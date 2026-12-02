@@ -6,3 +6,8 @@ license.workspace = true
 
 [dependencies]
 beaglers-core.workspace = true
+beaglers-io.workspace = true
+anyhow.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+log.workspace = true
