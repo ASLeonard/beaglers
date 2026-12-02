@@ -10,6 +10,7 @@ use beaglers_io::{
     RefRecordIter, RefTargSlidingWindow, SharedChromIds, TargSlidingWindow, TargetRecordIter,
     VcfImputedWriter, VcfRefReader, VcfTargetReader, new_shared_chrom_ids,
 };
+use beaglers_phase::phase_window;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -63,15 +64,7 @@ pub fn run_with_config(cfg: Config, chrom_ids: SharedChromIds) -> Result<RunSumm
         )?;
         let gen_map = Arc::new(explicit_map.unwrap_or_default());
         let ped = targ_it.pedigree().cloned();
-        dispatch_ref_and_run(
-            &cfg,
-            chrom_ids,
-            filters,
-            gen_map,
-            ped,
-            targ_it,
-            false,
-        )
+        dispatch_ref_and_run(&cfg, chrom_ids, filters, gen_map, ped, targ_it)
     } else if let Some(ref bed_path) = cfg.bed {
         let targ_it = PlinkBedReader::open_with(bed_path, Arc::clone(&chrom_ids), filters.clone())?;
         let gen_map = Arc::new(match explicit_map {
@@ -85,17 +78,9 @@ pub fn run_with_config(cfg: Config, chrom_ids: SharedChromIds) -> Result<RunSumm
                 })?;
                 Some(Pedigree::from_reader(targ_it.samples(), BufReader::new(f))?)
             }
-            None => TargetRecordIter::pedigree(&targ_it).cloned(),
+            None => Some(targ_it.pedigree().clone()),
         };
-        dispatch_ref_and_run(
-            &cfg,
-            chrom_ids,
-            filters,
-            gen_map,
-            ped,
-            targ_it,
-            true,
-        )
+        dispatch_ref_and_run(&cfg, chrom_ids, filters, gen_map, ped, targ_it)
     } else {
         unreachable!("validated in validate_config")
     }
@@ -110,15 +95,12 @@ fn validate_config(cfg: &Config) -> Result<()> {
         bail!("out parameter cannot be a directory: '{}'", cfg.out);
     }
     if cfg.gl.is_some() || cfg.gtgl.is_some() {
-        bail!("GL/PL calling (gl=/gtgl=) is not yet wired in Stage 2 (planned for Stage 4)");
+        bail!("GL/PL calling (gl=/gtgl=) is not yet wired in Stage 3 (planned for Stage 4)");
     }
     match (&cfg.gt, &cfg.bed) {
         (None, None) => bail!("missing target input: specify gt=/--gt or bed=/--bed"),
         (Some(_), Some(_)) => bail!("cannot specify both gt= and bed= simultaneously"),
         _ => {}
-    }
-    if cfg.impute && cfg.ref_panel.is_none() {
-        bail!("pre-phased imputation requires ref=/--ref (phasing-only without ref arrives in Stage 3)");
     }
     if cfg.window < 1.1 * cfg.overlap {
         bail!(
@@ -176,7 +158,6 @@ fn dispatch_ref_and_run<T: TargetRecordIter + 'static>(
     gen_map: Arc<GeneticMap>,
     ped: Option<Pedigree>,
     targ_it: T,
-    is_bed: bool,
 ) -> Result<RunSummary> {
     if let Some(ref ref_path) = cfg.ref_panel {
         let is_bref3 = ref_path
@@ -185,13 +166,13 @@ fn dispatch_ref_and_run<T: TargetRecordIter + 'static>(
             .is_some_and(|e| e.eq_ignore_ascii_case("bref3"));
         if is_bref3 {
             let ref_it = Bref3Reader::open_with(ref_path, Arc::clone(&chrom_ids), filters)?;
-            run_ref_targ_pipeline(cfg, chrom_ids, gen_map, ped, ref_it, targ_it, is_bed)
+            run_ref_targ_pipeline(cfg, chrom_ids, gen_map, ped, ref_it, targ_it)
         } else {
             let ref_it = VcfRefReader::open_with(ref_path, Arc::clone(&chrom_ids), filters)?;
-            run_ref_targ_pipeline(cfg, chrom_ids, gen_map, ped, ref_it, targ_it, is_bed)
+            run_ref_targ_pipeline(cfg, chrom_ids, gen_map, ped, ref_it, targ_it)
         }
     } else {
-        run_targ_only_pipeline(cfg, chrom_ids, gen_map, ped, targ_it, is_bed)
+        run_targ_only_pipeline(cfg, chrom_ids, gen_map, ped, targ_it)
     }
 }
 
@@ -202,7 +183,6 @@ fn run_ref_targ_pipeline<R: RefRecordIter + 'static, T: TargetRecordIter + 'stat
     ped: Option<Pedigree>,
     ref_it: R,
     targ_it: T,
-    is_bed: bool,
 ) -> Result<RunSummary> {
     let mut sw = RefTargSlidingWindow::new(
         ref_it,
@@ -216,7 +196,8 @@ fn run_ref_targ_pipeline<R: RefRecordIter + 'static, T: TargetRecordIter + 'stat
         cfg.allow_strand_flip,
     )?;
 
-    let mut writer = create_writer(cfg, sw.ped(), &gen_map)?;
+    let ped_owned = sw.ped().clone();
+    let mut writer = create_writer(cfg, &ped_owned, &gen_map)?;
     {
         let ids = chrom_ids
             .read()
@@ -225,28 +206,28 @@ fn run_ref_targ_pipeline<R: RefRecordIter + 'static, T: TargetRecordIter + 'stat
     }
 
     let mut summary = RunSummary::default();
-    let mut win_rng = JavaRng::new(cfg.seed);
-    let mut warned_bed_unphased = false;
+    let mut imp_rng = JavaRng::new(cfg.seed);
+    let mut phased_overlap: Option<Arc<HaplotypeMatrix>> = None;
 
     while let Some(window) = sw.next_window()? {
         summary.windows += 1;
-        let targ_gt = window
-            .targ_gt
-            .as_ref()
-            .context("sliding window missing targ_gt")?;
-        let phased_targ = pack_target_haps(targ_gt, is_bed, &mut warned_bed_unphased)?;
+        let (phased_targ, next_overlap) =
+            phase_or_extract_haps(cfg, &ped_owned, &window, phased_overlap)?;
+        phased_overlap = next_overlap;
 
-        let mut win_cfg = cfg.clone();
-        win_cfg.seed = win_rng.next_long();
+        let mut imp_cfg = cfg.clone();
+        imp_cfg.seed = imp_rng.next_long();
 
         let ids = chrom_ids
             .read()
             .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
 
-        let w_stats = if window.indices.n_markers() == window.indices.n_targ_markers() {
-            emit_phased_target_window(&win_cfg, &window, &phased_targ, &ids, writer.as_mut())?
+        let do_impute =
+            cfg.impute && window.indices.n_markers() > window.indices.n_targ_markers();
+        let w_stats = if do_impute {
+            impute_window(&imp_cfg, &window, &phased_targ, &ids, writer.as_mut())?
         } else {
-            impute_window(&win_cfg, &window, &phased_targ, &ids, writer.as_mut())?
+            emit_phased_target_window(&imp_cfg, &window, &phased_targ, &ids, writer.as_mut())?
         };
         summary.stats.merge(&w_stats);
     }
@@ -271,7 +252,6 @@ fn run_targ_only_pipeline<T: TargetRecordIter + 'static>(
     gen_map: Arc<GeneticMap>,
     ped: Option<Pedigree>,
     targ_it: T,
-    is_bed: bool,
 ) -> Result<RunSummary> {
     let mut sw = TargSlidingWindow::new(
         targ_it,
@@ -282,7 +262,8 @@ fn run_targ_only_pipeline<T: TargetRecordIter + 'static>(
         cfg.overlap,
     )?;
 
-    let mut writer = create_writer(cfg, sw.ped(), &gen_map)?;
+    let ped_owned = sw.ped().clone();
+    let mut writer = create_writer(cfg, &ped_owned, &gen_map)?;
     {
         let ids = chrom_ids
             .read()
@@ -291,62 +272,60 @@ fn run_targ_only_pipeline<T: TargetRecordIter + 'static>(
     }
 
     let mut summary = RunSummary::default();
-    let mut warned_bed_unphased = false;
+    let mut phased_overlap: Option<Arc<HaplotypeMatrix>> = None;
 
     while let Some(window) = sw.next_window()? {
         summary.windows += 1;
-        let targ_gt = window
-            .targ_gt
-            .as_ref()
-            .context("sliding window missing targ_gt")?;
-        let phased_targ = pack_target_haps(targ_gt, is_bed, &mut warned_bed_unphased)?;
+        let (phased_targ, next_overlap) =
+            phase_or_extract_haps(cfg, &ped_owned, &window, phased_overlap)?;
+        phased_overlap = next_overlap;
 
         let ids = chrom_ids
             .read()
             .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
-        let w_stats = emit_phased_target_window(cfg, &window, &phased_targ, &ids, writer.as_mut())?;
+        let w_stats =
+            emit_phased_target_window(cfg, &window, &phased_targ, &ids, writer.as_mut())?;
         summary.stats.merge(&w_stats);
     }
 
     writer.finish()?;
     summary.cum_targ_markers = sw.cum_targ_markers();
     summary.cum_ref_markers = sw.cum_markers();
+    log::info!(
+        "Completed {} window(s) (target-only phasing): {} target markers, {} emitted / {} total sites",
+        summary.windows,
+        summary.cum_targ_markers,
+        summary.stats.emitted_sites,
+        summary.stats.total_sites
+    );
     Ok(summary)
 }
 
-fn pack_target_haps(
-    targ_gt: &TargetGT,
-    is_bed: bool,
-    warned_bed_unphased: &mut bool,
-) -> Result<HaplotypeMatrix> {
+fn phase_or_extract_haps(
+    cfg: &Config,
+    ped: &Pedigree,
+    window: &Window,
+    phased_overlap: Option<Arc<HaplotypeMatrix>>,
+) -> Result<(HaplotypeMatrix, Option<Arc<HaplotypeMatrix>>)> {
+    let targ_gt = window
+        .targ_gt
+        .as_ref()
+        .context("sliding window missing targ_gt")?;
+
     if targ_gt.is_all_phased() && !has_missing_alleles(targ_gt) {
-        return HaplotypeMatrix::from_unphased_or_phased(targ_gt);
+        let phased_targ = HaplotypeMatrix::from_unphased_or_phased(targ_gt)?;
+        let mi = &window.indices;
+        let next_overlap = if mi.targ_next_splice > mi.targ_overlap_start {
+            Some(Arc::new(
+                phased_targ.restrict_markers(mi.targ_overlap_start..mi.targ_next_splice)?,
+            ))
+        } else {
+            None
+        };
+        return Ok((phased_targ, next_overlap));
     }
-    if !is_bed {
-        bail!(
-            "target VCF contains unphased or missing genotypes; Stage 2 supports pre-phased non-missing VCFs (unphased phasing arrives in Stage 3)"
-        );
-    }
-    if !*warned_bed_unphased {
-        log::warn!(
-            "Stage 2 pre-phased mode: treating PLINK .bed genotypes as pre-phased (missing alleles set to REF); full phasing arrives in Stage 3"
-        );
-        *warned_bed_unphased = true;
-    }
-    let n_markers = targ_gt.n_markers();
-    let n_haps = targ_gt.n_haps();
-    let mut packed = Vec::with_capacity(n_markers * n_haps);
-    for m in 0..n_markers {
-        for h in 0..n_haps {
-            let a = targ_gt.allele(m, h);
-            packed.push(if a < 0 { 0u8 } else { a as u8 });
-        }
-    }
-    HaplotypeMatrix::from_phased_alleles(
-        targ_gt.markers_arc().clone(),
-        targ_gt.samples_arc().clone(),
-        &packed,
-    )
+
+    phase_window(cfg, ped, window, phased_overlap, None)
 }
 
 fn has_missing_alleles(gt: &TargetGT) -> bool {
