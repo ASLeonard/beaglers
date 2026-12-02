@@ -1,12 +1,23 @@
-//! Beagle 4.1 GL front-end (`MergeableDag`, `SingleBaum`, `RecombSingleBaum`, `ConsensusPhaser`).
+//! Beagle 4.1 GL front-end: arena-flattened CSR `MergeableDag`/`ImmutableDag`,
+//! `LinkageEquilibriumDag`, `SingleBaum`, `RecombSingleBaum`, `ConsensusPhaser`,
+//! `GenotypeCorrection`, `GenotypeValues`, and `gl_phase_window`.
 
-use beaglers_core::{Config, GlMatrix};
+pub mod consensus;
+pub mod dag;
+pub mod gl_pipeline;
+pub mod gl_view;
+pub mod recomb_baum;
+pub mod sampler;
+pub mod single_baum;
 
-/// Placeholder GL calling/phasing engine descriptor for Milestone 4.
-pub struct GlEngine;
-
-impl GlEngine {
-    pub fn describe(_cfg: &Config, _gl: &GlMatrix) -> &'static str {
-        "beaglers-gl"
-    }
-}
+pub use consensus::{
+    ConsensusPhaser, GenotypeCorrection, GenotypeValues, HapPair, hap_pairs_to_matrix,
+};
+pub use dag::{Dag, ImmutableDag, LinkageEquilibriumDag, MergeableDag, MergeableDagLevel};
+pub use gl_pipeline::gl_phase_window;
+pub use gl_view::GlView;
+pub use recomb_baum::{
+    PermittedStates, RecombSingleBaum, RecombSingleBaumLevel, RecombSingleNodes, RestrictedDag,
+};
+pub use sampler::{HapPairSampler, RecombHapPairSampler, compute_recomb_rate, compute_weights};
+pub use single_baum::{SingleBaum, SingleBaumLevel, SingleNodes};

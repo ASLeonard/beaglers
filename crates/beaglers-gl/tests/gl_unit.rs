@@ -1,0 +1,305 @@
+use beaglers_core::gl::{quantize_gl_values, quantize_pl_values};
+use beaglers_core::{
+    Config, GlMatrix, HaplotypeMatrix, JavaRng, MarkerTable, Pedigree, RefPanel, RefRecord,
+    SampleTable,
+};
+use beaglers_gl::{
+    ConsensusPhaser, Dag, GenotypeCorrection, GenotypeValues, GlView, HapPair,
+    LinkageEquilibriumDag, MergeableDag, RecombSingleBaum, RecombSingleNodes, RestrictedDag,
+    SingleBaum, SingleNodes,
+};
+use std::sync::Arc;
+
+fn make_markers(n_markers: usize, multiallelic_every: Option<usize>) -> Arc<MarkerTable> {
+    let mut mt = MarkerTable::new();
+    for m in 0..n_markers {
+        let pos = ((m + 1) * 1000) as u32;
+        if multiallelic_every.is_some_and(|k| m % k == 1) {
+            mt.push(0, pos, -1, &format!("m{m}"), "A", &["G", "T"], None)
+                .unwrap();
+        } else {
+            mt.push(0, pos, -1, &format!("m{m}"), "A", &["G"], None)
+                .unwrap();
+        }
+    }
+    Arc::new(mt)
+}
+
+#[test]
+fn dag_mergeable_invariants_and_ref_panel() {
+    let markers = make_markers(25, Some(7));
+    let n_markers = markers.len();
+    let samples = Arc::new(SampleTable::all_diploid((0..10).map(|i| format!("S{i}")).collect()).unwrap());
+    let n_haps = 2 * samples.len();
+
+    // Create 4 founder haplotypes + mosaic copies so MergeableDag actively merges nodes
+    let mut rng = JavaRng::new(12345);
+    let mut founders = vec![vec![0u8; n_markers]; 4];
+    for f in &mut founders {
+        for (m, dst) in f.iter_mut().enumerate() {
+            let n_al = markers.n_alleles(m) as i32;
+            *dst = rng.next_int(n_al) as u8;
+        }
+    }
+    let mut records = Vec::with_capacity(n_markers);
+    #[allow(clippy::needless_range_loop)]
+    for m in 0..n_markers {
+        let mut row = vec![0u8; n_haps];
+        for (h, dst) in row.iter_mut().enumerate() {
+            let f_idx = if m < n_markers / 2 { h % 4 } else { (h + 1) % 4 };
+            *dst = founders[f_idx][m];
+        }
+        records.push(RefRecord::dense_from_alleles(markers.n_alleles(m), &row));
+    }
+    let panel = RefPanel::new(markers.clone(), samples, records).unwrap();
+
+    for reversed in [false, true] {
+        let dag = MergeableDag::from_ref_panel(&panel, 0.8, 10, reversed).unwrap();
+        assert_eq!(dag.n_levels(), n_markers);
+        assert_eq!(dag.n_parent_nodes(0), 1);
+
+        let pos = dag.pos_array();
+        assert_eq!(pos.len(), n_markers);
+        for w in pos.windows(2) {
+            assert!(w[1] >= w[0]);
+        }
+
+        for lvl in 0..n_markers {
+            let n_p = dag.n_parent_nodes(lvl);
+            let n_c = dag.n_child_nodes(lvl);
+            if lvl + 1 < n_markers {
+                assert_eq!(n_c, dag.n_parent_nodes(lvl + 1));
+            }
+            for p in 0..n_p {
+                let mut sum_prob = 0.0f32;
+                let mut syms = Vec::new();
+                for oe in 0..dag.n_out_edges(lvl, p) {
+                    let e = dag.out_edge(lvl, p, oe);
+                    assert_eq!(dag.parent_node(lvl, e), p);
+                    sum_prob += dag.cond_edge_prob(lvl, e);
+                    let sym = dag.symbol(lvl, e);
+                    syms.push(sym);
+                    assert_eq!(dag.out_edge_by_symbol(lvl, p, sym), Some(e));
+                }
+                assert!((sum_prob - 1.0).abs() < 1e-5, "level {lvl} parent {p} sum={sum_prob}");
+                syms.sort_unstable();
+                syms.dedup();
+                assert_eq!(syms.len(), dag.n_out_edges(lvl, p));
+            }
+            for c in 0..n_c {
+                assert!(dag.n_in_edges(lvl, c) >= 1);
+                for ie in 0..dag.n_in_edges(lvl, c) {
+                    let e = dag.in_edge(lvl, c, ie);
+                    assert_eq!(dag.child_node(lvl, e), c);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn linkage_equilibrium_dag_freqs_and_min_clamp() {
+    let markers = make_markers(4, Some(3));
+    let samples = Arc::new(SampleTable::all_diploid(vec!["S0".into(), "S1".into()]).unwrap());
+    let mut builder = GlMatrix::builder(markers.clone(), samples.clone(), false);
+
+    let mut pl2 = [0u8; 6];
+    let mut pl3 = [0u8; 12];
+    for m in 0..4 {
+        if markers.n_alleles(m) == 2 {
+            // Both samples confidently 0/0 -> allele 1 has frequency 0 -> clamped to 0.01
+            quantize_pl_values(&[0, 40, 80], 5000.0, &mut pl2[0..3]);
+            quantize_pl_values(&[0, 40, 80], 5000.0, &mut pl2[3..6]);
+            builder.push_marker_pls(Some(&pl2)).unwrap();
+        } else {
+            // S0: 0/2, S1: 1/2
+            quantize_gl_values(&[-4.0, -4.0, -4.0, 0.0, -4.0, -4.0], 5000.0, &mut pl3[0..6]);
+            quantize_gl_values(&[-4.0, -4.0, -4.0, -4.0, 0.0, -4.0], 5000.0, &mut pl3[6..12]);
+            builder.push_marker_pls(Some(&pl3)).unwrap();
+        }
+    }
+    let gl_mat = builder.build().unwrap();
+    let gl_view = GlView::new(&gl_mat);
+    let le = LinkageEquilibriumDag::new(&gl_view, 0.01).unwrap();
+    assert_eq!(le.n_levels(), 4);
+    assert_eq!(le.max_nodes(), 1);
+    assert_eq!(le.max_edges(), 3);
+    // Clamped min freq (0.01 / 1.01 after renormalization)
+    assert!((le.cond_edge_prob(0, 1) - (0.01 / 1.01)).abs() < 1e-3);
+    assert!((le.cond_edge_prob(0, 0) - (1.0 / 1.01)).abs() < 1e-3);
+    // Triallelic at marker 1: allele 0 ~0.25, allele 1 ~0.25, allele 2 ~0.5
+    assert!((le.cond_edge_prob(1, 2) - 0.5).abs() < 0.02);
+}
+
+#[test]
+fn single_nodes_and_recomb_single_nodes_rehash_and_clear() {
+    let mut sn = SingleNodes::new();
+    for i in 0..2000usize {
+        sn.sum_update(i % 50, i, 1.5);
+    }
+    assert_eq!(sn.size(), 2000);
+    sn.sum_update(5, 5, 2.5);
+    assert!((sn.value(5, 5) - 4.0).abs() < 1e-6);
+    sn.clear();
+    assert_eq!(sn.size(), 0);
+    assert_eq!(sn.value(5, 5), 0.0);
+
+    let mut rsn = RecombSingleNodes::new(100);
+    for i in 0..1500usize {
+        rsn.sum_update(i % 40, i % 100, 0.5);
+    }
+    assert!((rsn.sum_value() - 750.0).abs() < 1e-3);
+    rsn.clear();
+    assert_eq!(rsn.sum_value(), 0.0);
+    assert_eq!(rsn.sum_node1_value(0), 0.0);
+    assert_eq!(rsn.sum_node2_value(0), 0.0);
+}
+
+#[test]
+fn single_baum_and_recomb_baum_lowmem_matches_full_mem_exactly() {
+    for n_markers in [1usize, 5, 19, 45] {
+        let markers = make_markers(n_markers, Some(4));
+        let samples =
+            Arc::new(SampleTable::all_diploid((0..6).map(|i| format!("S{i}")).collect()).unwrap());
+        let mut rng = JavaRng::new(9876 + n_markers as i64);
+
+        let mut hap_pairs = Vec::new();
+        for s in 0..samples.len() {
+            let mut a1 = vec![0u8; n_markers];
+            let mut a2 = vec![0u8; n_markers];
+            for m in 0..n_markers {
+                let na = markers.n_alleles(m) as i32;
+                a1[m] = rng.next_int(na) as u8;
+                a2[m] = rng.next_int(na) as u8;
+            }
+            hap_pairs.push(HapPair::new(s, a1, a2));
+        }
+
+        let mut builder = GlMatrix::builder(markers.clone(), samples.clone(), false);
+        let mut pls = Vec::new();
+        for m in 0..n_markers {
+            let n_gt = markers.n_genotypes(m) as usize;
+            pls.resize(samples.len() * n_gt, 0u8);
+            for s in 0..samples.len() {
+                for g in 0..n_gt {
+                    pls[s * n_gt + g] = if g == (s + m) % n_gt { 0 } else { 10 };
+                }
+            }
+            builder.push_marker_pls(Some(&pls)).unwrap();
+        }
+        let gl_mat = builder.build().unwrap();
+        let gl_view = GlView::new(&gl_mat);
+
+        let weights = vec![1.0f32; 2 * samples.len()];
+        let dag = MergeableDag::from_hap_pairs(
+            markers.clone(),
+            &hap_pairs,
+            None,
+            &weights,
+            0.8,
+            500,
+            false,
+        )
+        .unwrap();
+
+        let mut sb_full = SingleBaum::new(&dag, &gl_view, 777, 4, false);
+        let mut sb_low = SingleBaum::new(&dag, &gl_view, 777, 4, true);
+
+        let total_gt = markers.total_genotypes() as usize;
+        let mut gp_full = vec![0.0f64; total_gt];
+        let mut gp_low = vec![0.0f64; total_gt];
+
+        let hps_full = sb_full.random_sample(0, Some(&mut gp_full));
+        let hps_low = sb_low.random_sample(0, Some(&mut gp_low));
+        assert_eq!(hps_full, hps_low, "SingleBaum lowmem mismatch for M={n_markers}");
+        for (a, b) in gp_full.iter().zip(gp_low.iter()) {
+            assert!((a - b).abs() < 1e-12);
+        }
+
+        let p_recomb = vec![0.01f32; n_markers];
+        let rdag = RestrictedDag::new(dag, &hap_pairs, None, false, 0.07, 0.13);
+        let gl_fuzzy = gl_view.with_fuzzy_err(0.0001);
+        let mut rb_full = RecombSingleBaum::new(&rdag, &gl_fuzzy, &p_recomb, 555, 4, false);
+        let mut rb_low = RecombSingleBaum::new(&rdag, &gl_fuzzy, &p_recomb, 555, 4, true);
+        let mut p1 = rdag.single_states(0);
+        let mut p2 = rdag.single_states(0);
+        let rhps_full = rb_full.random_sample(0, &mut p1, Some(&mut gp_full));
+        let rhps_low = rb_low.random_sample(0, &mut p2, Some(&mut gp_low));
+        assert_eq!(rhps_full, rhps_low, "RecombSingleBaum lowmem mismatch for M={n_markers}");
+        for (a, b) in gp_full.iter().zip(gp_low.iter()) {
+            assert!((a - b).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn consensus_phaser_genotype_correction_and_gv_accumulation() {
+    let markers = make_markers(6, Some(2));
+    let samples = Arc::new(SampleTable::all_diploid(vec!["S0".into()]).unwrap());
+
+    // 4 noisy copies of sample 0, majority has 0|1 at het markers 0, 2, 4
+    let copies = vec![
+        HapPair::new(0, vec![0, 0, 0, 0, 0, 0], vec![1, 0, 1, 0, 1, 0]),
+        HapPair::new(0, vec![0, 0, 0, 0, 0, 0], vec![1, 0, 1, 0, 1, 0]),
+        HapPair::new(0, vec![1, 0, 1, 0, 1, 0], vec![0, 0, 0, 0, 0, 0]),
+        HapPair::new(0, vec![0, 1, 0, 0, 0, 0], vec![0, 1, 1, 0, 1, 0]),
+    ];
+    let mut consensus = ConsensusPhaser::run(&markers, &copies);
+    assert_eq!(consensus.len(), 1);
+    // Markers 0, 2, 4 must all be heterozygous in consistent cis phase (either 0|1 or 1|0 across all three)
+    assert_ne!(consensus[0].allele1(0), consensus[0].allele2(0));
+    assert_eq!(consensus[0].allele1(0), consensus[0].allele1(2));
+    assert_eq!(consensus[0].allele1(2), consensus[0].allele1(4));
+    assert_eq!(consensus[0].allele1(1), 0);
+    assert_eq!(consensus[0].allele2(1), 0);
+
+    // GenotypeCorrection with MaskedEndsGL: set hard GT on markers 0..6 = 1/1 at marker 1 and 5,
+    // mask [1, 5) so marker 5 is outside active splice and MUST NOT be corrected while marker 1 IS corrected.
+    let mut builder = GlMatrix::builder(markers.clone(), samples.clone(), true);
+    for m in 0..6 {
+        builder.push_marker_pls(None).unwrap();
+        if m == 1 || m == 5 {
+            builder.set_gt(m, 0, 1, 1, false);
+        }
+    }
+    let gl_mat = builder.build().unwrap();
+    let masked = GlView::new(&gl_mat).with_mask_range(1, 5);
+    GenotypeCorrection::run(&mut consensus, &masked, -99999);
+    assert_eq!((consensus[0].allele1(1), consensus[0].allele2(1)), (1, 1));
+    assert_eq!((consensus[0].allele1(5), consensus[0].allele2(5)), (0, 0));
+
+    // GenotypeValues forward vs reversed accumulation & dosage/GP checks
+    let mut gv_fwd = GenotypeValues::new(markers.clone(), samples.clone());
+    let mut gv_rev = GenotypeValues::new(markers.clone(), samples.clone());
+    let total_gt = markers.total_genotypes() as usize;
+    let mut probs_fwd = vec![0.0f64; total_gt];
+    let mut probs_rev = vec![0.0f64; total_gt];
+
+    for m in 0..6 {
+        let n_gt = markers.n_genotypes(m) as usize;
+        let f_off = markers.cum_genotypes(m) as usize;
+        probs_fwd[f_off + 1] = 0.8;
+        probs_fwd[f_off + n_gt - 1] = 0.2;
+
+        let mut r_off = 0usize;
+        for mr in 0..(5 - m) {
+            r_off += markers.n_genotypes(5 - mr) as usize;
+        }
+        probs_rev[r_off + 1] = 0.8;
+        probs_rev[r_off + n_gt - 1] = 0.2;
+    }
+    gv_fwd.add_sample_values(0, &probs_fwd, false);
+    gv_rev.add_sample_values(0, &probs_rev, true);
+    for m in 0..6 {
+        for g in 0..(markers.n_genotypes(m) as usize) {
+            assert!((gv_fwd.value(m, 0, g) - gv_rev.value(m, 0, g)).abs() < 1e-6);
+        }
+    }
+    assert_eq!(gv_fwd.best_gt(0, 0), (0, 1));
+    // Marker 0: 0.8 * 1 + 0.2 * 2 = 1.2
+    assert!((gv_fwd.alt_dosage(0, 0) - 1.2).abs() < 1e-6);
+
+    let _ = Config::default();
+    let _ = Pedigree::unrelated(1);
+    let _ = HaplotypeMatrix::from_phased_alleles(markers, samples, &[0; 12]).unwrap();
+}
