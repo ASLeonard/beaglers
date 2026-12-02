@@ -21,7 +21,7 @@ pub use imp_data::ImpData;
 pub use imp_ibs::ImpIbs;
 pub use imp_ls_baum::{ImpLS, ImpLSBaum, ImpWorkerScratch};
 pub use imp_states::ImpStates;
-pub use state_probs::CsrStateProbs;
+pub use state_probs::{ClusterProbSlice, CsrStateProbs, StateProbValues};
 
 use anyhow::Result;
 use beaglers_core::{ChromIds, Config, HaplotypeMatrix, Window};

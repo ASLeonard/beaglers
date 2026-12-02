@@ -27,8 +27,9 @@ pub use plink_bed::{
     reconcile_biallelic_alleles, reconcile_target_gt,
 };
 pub use plink_pgen::{
-    PGEN_DOSAGE_MISSING, PgenWriteMode, PlinkPgenWriter, quantize_pgen_dosage,
-    resolve_pgen_output_paths, sample_pgen_gt_and_dosage,
+    PGEN_DOSAGE_MISSING, PgenWriteMode, PlinkPgenWriter, encode_pgen_biallelic_row,
+    quantize_pgen_dosage, quantize_pgen_dosage_slice, resolve_pgen_output_paths,
+    sample_pgen_gt_and_dosage,
 };
 pub use sliding_window::{GlSlidingWindow, RefTargSlidingWindow, TargSlidingWindow};
 pub use vcf::{
@@ -120,6 +121,13 @@ pub trait ImputedWriter: Send {
     fn write_header(&mut self, samples: &SampleTable, chrom_ids: &ChromIds) -> Result<()>;
 
     fn write_site(&mut self, site: &ImputedSiteSummary) -> Result<()>;
+
+    fn write_sites_batch(&mut self, sites: &[ImputedSiteSummary]) -> Result<()> {
+        for site in sites {
+            self.write_site(site)?;
+        }
+        Ok(())
+    }
 
     fn finish(&mut self) -> Result<()>;
 }

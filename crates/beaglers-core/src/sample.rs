@@ -10,6 +10,7 @@ use std::io::BufRead;
 pub struct SampleTable {
     ids: Vec<String>,
     is_diploid: Vec<bool>,
+    all_diploid: bool,
     id_to_idx: FxHashMap<String, usize>,
 }
 
@@ -34,9 +35,11 @@ impl SampleTable {
                 id_to_idx.insert(id.clone(), i);
             }
         }
+        let all_diploid = is_diploid.iter().all(|&d| d);
         Ok(Self {
             ids,
             is_diploid,
+            all_diploid,
             id_to_idx,
         })
     }
@@ -70,6 +73,11 @@ impl SampleTable {
     #[inline]
     pub fn is_diploid(&self, sample: usize) -> bool {
         self.is_diploid[sample]
+    }
+
+    #[inline]
+    pub fn is_all_diploid(&self) -> bool {
+        self.all_diploid
     }
 
     #[inline]

@@ -272,6 +272,11 @@ impl<'a> ImpData<'a> {
     pub fn weight(&self, ref_marker: usize) -> f64 {
         self.weight[ref_marker] as f64
     }
+
+    #[inline]
+    pub fn weight_f32(&self, ref_marker: usize) -> f32 {
+        self.weight[ref_marker]
+    }
 }
 
 fn cum_pos(markers: &MarkerTable, map: &GeneticMap) -> Result<Vec<f64>> {

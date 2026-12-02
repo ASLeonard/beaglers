@@ -149,6 +149,7 @@ dependencies = [
  "rayon",
  "rustc-hash",
  "tempfile",
+ "wide",
 ]
 
 [[package]]

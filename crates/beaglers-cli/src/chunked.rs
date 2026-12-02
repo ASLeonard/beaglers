@@ -13,8 +13,8 @@ use beaglers_imp::{
 };
 use beaglers_io::{
     ImputedSiteSummary, ImputedWriter, PlinkBedWriter, PlinkPgenWriter, VcfImputedWriter,
-    bit_interleave_2bit_rows, format_vcf_record_prefix, format_vcf_sample_cells,
-    quantize_pgen_dosage, sample_pgen_gt_and_dosage,
+    bit_interleave_2bit_rows, encode_pgen_biallelic_row, format_vcf_record_prefix,
+    format_vcf_sample_cells,
 };
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -656,29 +656,15 @@ fn write_site_to_shard(
                                   shard_w: &mut BufWriter<File>|
              -> Result<()> {
                 row_buf.resize(row_bytes, 0);
-                row_buf.fill(0);
-                if has_ds {
-                    cell_buf.clear();
-                    cell_buf.reserve(n_c * 2);
-                }
-                for s in 0..n_c {
-                    let (code, ds_opt) =
-                        sample_pgen_gt_and_dosage(site, s, alt_idx, n_al, *hardcall_thresh);
-                    row_buf[s >> 2] |= code << ((s & 3) << 1);
-                    if has_ds {
-                        let q = match ds_opt {
-                            Some(ds) => quantize_pgen_dosage(ds),
-                            None => {
-                                if code == 0b11 {
-                                    beaglers_io::PGEN_DOSAGE_MISSING
-                                } else {
-                                    quantize_pgen_dosage(code as f32)
-                                }
-                            }
-                        };
-                        cell_buf.extend_from_slice(&q.to_le_bytes());
-                    }
-                }
+                encode_pgen_biallelic_row(
+                    site,
+                    n_c,
+                    alt_idx,
+                    *hardcall_thresh,
+                    has_ds,
+                    row_buf,
+                    cell_buf,
+                );
                 shard_w.write_all(row_buf)?;
                 if has_ds {
                     shard_w.write_all(cell_buf)?;

@@ -4,7 +4,7 @@ use beaglers_core::{
     RefPanel, RefRecord, SampleTable, TargetGT, Window,
 };
 use beaglers_imp::{
-    CsrStateProbs, EmitOptions, HaplotypeCoder, ImpData, ImpIbs, ImpLS, beagle_dr2,
+    CsrStateProbs, EmitOptions, HaplotypeCoder, ImpData, ImpIbs, ImpLS, RefHapHash, beagle_dr2,
     emit_window_clusters, impute_window, stream_imputed_window,
 };
 use beaglers_io::{ImputedSiteSummary, ImputedWriter};
@@ -840,5 +840,182 @@ fn multiallelic_imputation_and_ibs_rng_modes() {
         assert_eq!(gp.len(), 6); // 3 * 4 / 2 = 6 genotypes: 0/0, 0/1, 1/1, 0/2, 1/2, 2/2
         // Genotype (1, 2) is at index 2*(2+1)/2 + 1 = 4
         assert!(gp[4] > 0.9, "expected GP(1/2) > 0.9, got {}", gp[4]);
+    }
+}
+
+#[test]
+fn compact_csr_state_probs_caps_fallback_and_quantization() {
+    // Test 1: >64 states pass 0.005 -> capped at 64, deterministic tie-break on smaller j, sorted slots
+    let n_states = 100usize;
+    let n_markers = 3usize;
+    let mut hap_indices = Vec::with_capacity(n_markers * n_states);
+    for m in 0..n_markers {
+        for j in 0..n_states {
+            hap_indices.push((m * 1000 + j) as u32);
+        }
+    }
+    let mut state_probs = vec![0.0_f32; n_markers * n_states];
+    // Cluster 0: 80 states > 0.005 (slots 10..90). Give slots 20..84 higher probs, with ties at 0.010.
+    for (j, slot) in state_probs.iter_mut().enumerate().take(90).skip(10) {
+        *slot = if (20..50).contains(&j) {
+            0.020
+        } else {
+            0.010
+        };
+    }
+    // Cluster 1: 0 states > 0.005, 50 states > threshold(100)=0.005? Wait: threshold(100) = min(0.005, 0.9999/100) = 0.005!
+    // Use n_states = 500 for fallback test below; here set all Cluster 1 <= 0.005 -> argmax fallback!
+    state_probs[n_states + 42] = 0.0049;
+    state_probs[n_states + 17] = 0.0049; // tie with 42 -> slot 17 must win!
+    // Cluster 2: same argmax tie test via p1 on cluster 1 -> cluster 1 sees p1 at cluster 2
+    state_probs[2 * n_states + 7] = 0.004;
+
+    let csr = CsrStateProbs::from_baum_buffers_mode(3, n_markers, n_states, &hap_indices, &state_probs, false);
+    assert!(!csr.is_exact());
+    assert_eq!(csr.n_states(0), 64);
+    // Slots in cluster 0 must be strictly sorted
+    let h0 = csr.cluster_haps(0);
+    assert!(h0.windows(2).all(|w| w[0] < w[1]));
+    // All 30 higher-prob slots (20..50) must be present, plus first 34 of the 0.010 slots: 10..20 (10) + 50..74 (24)
+    assert!(h0.contains(&20) && h0.contains(&49));
+    assert!(h0.contains(&10) && h0.contains(&19));
+    assert!(h0.contains(&50) && h0.contains(&73));
+    assert!(!h0.contains(&74));
+    // Verify u16 quantization accuracy
+    let (_, p0_slice, _) = csr.cluster_slice(0);
+    for (idx, &hap) in h0.iter().enumerate() {
+        let j = hap as usize;
+        assert!((p0_slice.get(idx) - state_probs[j]).abs() < 2e-5);
+    }
+
+    // Cluster 1: argmax tie at 17 vs 42 -> slot 17 selected
+    assert_eq!(csr.n_states(1), 1);
+    assert_eq!(csr.ref_hap(1, 0), 1000 + 17);
+
+    // Test 2: fallback with n_states = 500 -> threshold = 0.9999/500 = 0.0019998 < 0.005
+    // Give 45 states p in (0.002, 0.004) so 0 pass 0.005, fallback caps at 32!
+    let n_states_big = 500usize;
+    let hap_big: Vec<u32> = (0..n_states_big as u32).collect();
+    let mut probs_big = vec![0.0_f32; n_states_big];
+    for (j, slot) in probs_big.iter_mut().enumerate().take(45) {
+        *slot = 0.0021 + (j as f32) * 0.00004;
+    }
+    let csr_big = CsrStateProbs::from_baum_buffers_mode(0, 1, n_states_big, &hap_big, &probs_big, false);
+    assert_eq!(csr_big.n_states(0), 32);
+    // Top 32 are slots 13..45 in sorted order
+    let expected: Vec<u32> = (13..45).collect();
+    assert_eq!(csr_big.cluster_haps(0), expected.as_slice());
+}
+
+#[test]
+fn sparse_alt_emitter_and_o1_rhh_match_exact_within_tolerance() {
+    // 6 markers: t0 (0), imp1 (1), imp2 (2, inter-cluster gap!), imp3 (3, multiallelic), t4 (4), t5 (5)
+    let mut chrom_ids = ChromIds::new();
+    let c0 = chrom_ids.get_or_insert("22").unwrap();
+    let mut ref_mt = MarkerTable::new();
+    let positions = [100_000u32, 150_000, 250_000, 350_000, 400_000, 410_000];
+    for (i, &pos) in positions.iter().enumerate() {
+        if i == 3 {
+            ref_mt.push(c0, pos, -1, "m3", "A", &["C", "G"], None).unwrap();
+        } else {
+            ref_mt.push(c0, pos, -1, &format!("m{i}"), "A", &["G"], None).unwrap();
+        }
+    }
+    let ref_markers = Arc::new(ref_mt);
+    let ref_samples = Arc::new(
+        SampleTable::all_diploid(vec!["R0".into(), "R1".into(), "R2".into(), "R3".into()]).unwrap(),
+    );
+    let recs = vec![
+        RefRecord::dense_from_alleles(2, &[0, 0, 1, 1, 0, 1, 1, 0]),
+        RefRecord::dense_from_alleles(2, &[0, 1, 1, 0, 0, 1, 1, 0]),
+        RefRecord::dense_from_alleles(2, &[0, 0, 1, 1, 1, 0, 0, 1]),
+        RefRecord::AlleleCoded {
+            major_allele: 0,
+            minor_haps: vec![Box::new([]), Box::new([2, 3, 4]), Box::new([5, 6])],
+        },
+        RefRecord::dense_from_alleles(2, &[0, 0, 1, 1, 0, 1, 1, 0]),
+        RefRecord::dense_from_alleles(2, &[0, 1, 0, 1, 1, 0, 1, 0]),
+    ];
+    let ref_panel = RefPanel::new(ref_markers, ref_samples, recs).unwrap();
+
+    let targ_markers = Arc::new(ref_panel.markers().restrict(&[0, 4, 5]).unwrap());
+    let targ_samples = Arc::new(SampleTable::all_diploid(vec!["T0".into(), "T1".into()]).unwrap());
+    let phased_targ = HaplotypeMatrix::from_phased_alleles(
+        targ_markers,
+        targ_samples,
+        &[
+            0, 1, 0, 0, // m0
+            0, 1, 1, 0, // m4 (0.3 cM away -> triggers cluster boundary!)
+            0, 1, 1, 0, // m5
+        ],
+    )
+    .unwrap();
+    let mi = MarkerIndices::new(&[true, false, false, false, true, true], 0, 6).unwrap();
+    let window = Window::new(
+        Arc::new(GeneticMap::default()),
+        0,
+        true,
+        mi,
+        None,
+        None,
+        Some(ref_panel.clone()),
+    )
+    .unwrap();
+
+    let cfg_exact = Config {
+        cluster: 0.005,
+        ap: true,
+        gp: true,
+        exact: true,
+        imp_states: 8,
+        seed: 11,
+        ..Config::default()
+    };
+    let cfg_fast = Config {
+        exact: false,
+        ..cfg_exact.clone()
+    };
+
+    let imp_exact = ImpData::new(&cfg_exact, &window, &phased_targ).unwrap();
+    let sp_exact = ImpLS::state_probs(&imp_exact);
+    let cl_exact = emit_window_clusters(
+        &imp_exact,
+        &sp_exact,
+        &chrom_ids,
+        0,
+        6,
+        EmitOptions::from_config(&cfg_exact),
+    );
+
+    let imp_fast = ImpData::new(&cfg_fast, &window, &phased_targ).unwrap();
+    let sp_fast = ImpLS::state_probs(&imp_fast);
+    let cl_fast = emit_window_clusters(
+        &imp_fast,
+        &sp_fast,
+        &chrom_ids,
+        0,
+        6,
+        EmitOptions::from_config(&cfg_fast),
+    );
+
+    // Check O(1) RefHapHash rebuild across clusters with varying hap sets
+    let mut rhh = RefHapHash::default();
+    for c in 0..imp_fast.n_clusters() {
+        rhh.rebuild(&sp_fast, c, &ref_panel, 0, 6);
+        for i in 0..rhh.n_haps() {
+            assert_eq!(rhh.hap_to_index(rhh.hap(i)), Some(i));
+        }
+    }
+
+    let sites_exact: Vec<_> = cl_exact.into_iter().flat_map(|c| c.sites).collect();
+    let sites_fast: Vec<_> = cl_fast.into_iter().flat_map(|c| c.sites).collect();
+    assert_eq!(sites_exact.len(), sites_fast.len());
+    for (se, sf) in sites_exact.iter().zip(sites_fast.iter()) {
+        assert!((se.dr2 - sf.dr2).abs() < 0.02, "dr2 diff: {} vs {}", se.dr2, sf.dr2);
+        if let (Some(de), Some(df)) = (&se.dosages, &sf.dosages) {
+            for (x, y) in de.iter().zip(df.iter()) {
+                assert!((x - y).abs() < 0.02, "ds diff: {x} vs {y}");
+            }
+        }
     }
 }

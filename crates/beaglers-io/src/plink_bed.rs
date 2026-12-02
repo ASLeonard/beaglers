@@ -12,6 +12,8 @@ use beaglers_core::{
     SampleTable, TargetGT, profiler,
 };
 use memmap2::Mmap;
+use rayon::prelude::*;
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Cursor, Write};
 use std::path::{Path, PathBuf};
@@ -1047,8 +1049,16 @@ impl PlinkBedWriter {
         hardcall_thresh: f32,
         out_row: &mut [u8],
     ) {
-        out_row.fill(0);
         let n_al = 1 + site.alt_alleles.len();
+        if site.hap_allele_probs.is_none()
+            && site.genotype_probs.is_none()
+            && n_al == 2
+            && alt_idx == 1
+        {
+            encode_bed_row_biallelic_fast(&site.hap_alleles, n_samples, out_row);
+            return;
+        }
+        out_row.fill(0);
         for s in 0..n_samples {
             let code = sample_bed_code_with(site, s, alt_idx, n_al, hardcall_thresh);
             let byte_idx = s >> 2;
@@ -1093,6 +1103,43 @@ impl PlinkBedWriter {
         n_al: usize,
     ) -> u8 {
         sample_bed_code_with(site, sample, alt_idx, n_al, self.hardcall_thresh)
+    }
+}
+
+#[inline(always)]
+fn bed_code_biallelic(a1: u8, a2: u8) -> u8 {
+    if a1 == u8::MAX || a2 == u8::MAX {
+        return 0b01;
+    }
+    const CODES: [u8; 3] = [0b11, 0b10, 0b00];
+    let idx = usize::from(a1 == 1) + usize::from(a2 == 1);
+    CODES[idx]
+}
+
+fn encode_bed_row_biallelic_fast(hap_alleles: &[u8], n_samples: usize, out_row: &mut [u8]) {
+    let n_bytes = n_samples.div_ceil(4);
+    if out_row.len() > n_bytes {
+        out_row[n_bytes..].fill(0);
+    }
+    let (full_chunks, rem) = hap_alleles[..n_samples * 2].as_chunks::<8>();
+    for (byte_slot, c) in out_row[..full_chunks.len()]
+        .iter_mut()
+        .zip(full_chunks.iter())
+    {
+        let c0 = bed_code_biallelic(c[0], c[1]);
+        let c1 = bed_code_biallelic(c[2], c[3]);
+        let c2 = bed_code_biallelic(c[4], c[5]);
+        let c3 = bed_code_biallelic(c[6], c[7]);
+        *byte_slot = c0 | (c1 << 2) | (c2 << 4) | (c3 << 6);
+    }
+    let rem_samples = rem.len() >> 1;
+    if rem_samples > 0 {
+        let mut last_byte = 0u8;
+        for i in 0..rem_samples {
+            let code = bed_code_biallelic(rem[2 * i], rem[2 * i + 1]);
+            last_byte |= code << (i << 1);
+        }
+        out_row[full_chunks.len()] = last_byte;
     }
 }
 
@@ -1328,6 +1375,126 @@ impl ImputedWriter for PlinkBedWriter {
         }
     }
 
+    fn write_sites_batch(&mut self, sites: &[ImputedSiteSummary]) -> Result<()> {
+        let _prof = profiler::guard_output_write();
+        if sites.len() <= 1 {
+            for site in sites {
+                self.write_site(site)?;
+            }
+            return Ok(());
+        }
+
+        let mut items: Vec<(&ImputedSiteSummary, usize, &str, f32, f32)> =
+            Vec::with_capacity(sites.len());
+        for site in sites {
+            if site.hap_alleles.len() != 2 * self.n_samples {
+                bail!(
+                    "site {}:{}: expected {} hap alleles, got {}",
+                    site.chrom,
+                    site.pos,
+                    2 * self.n_samples,
+                    site.hap_alleles.len()
+                );
+            }
+            if site.dr2 < self.min_dr2 {
+                self.skipped_qc += 1;
+                continue;
+            }
+            if site.alt_alleles.is_empty() {
+                if self.min_maf > 0.0 {
+                    self.skipped_qc += 1;
+                    continue;
+                }
+                items.push((site, 1, ".", 0.0, site.dr2));
+            } else if site.alt_alleles.len() == 1 {
+                let af = site.af.first().copied().unwrap_or(0.0);
+                if af.min(1.0 - af) < self.min_maf {
+                    self.skipped_qc += 1;
+                    continue;
+                }
+                let dr2_val = site.allele_dr2.first().copied().unwrap_or(site.dr2);
+                items.push((site, 1, &site.alt_alleles[0], af, dr2_val));
+            } else {
+                match self.bed_multiallelic {
+                    BedMultiallelic::Skip => {
+                        self.skipped_multiallelic += 1;
+                    }
+                    BedMultiallelic::Split => {
+                        for (k, alt) in site.alt_alleles.iter().enumerate() {
+                            let af = site.af.get(k).copied().unwrap_or(0.0);
+                            if af.min(1.0 - af) < self.min_maf {
+                                self.skipped_qc += 1;
+                                continue;
+                            }
+                            let dr2_val = site.allele_dr2.get(k).copied().unwrap_or(site.dr2);
+                            items.push((site, k + 1, alt.as_str(), af, dr2_val));
+                        }
+                    }
+                }
+            }
+        }
+
+        if items.is_empty() {
+            return Ok(());
+        }
+        if items.len() == 1 {
+            let (site, alt_idx, alt_str, af_val, dr2_val) = items[0];
+            return self.write_biallelic_record(site, alt_idx, alt_str, af_val, dr2_val);
+        }
+
+        if self.bim_out.is_none() || self.bed_out.is_none() || self.dr2_out.is_none() {
+            bail!("PlinkBedWriter::write_header must be called before write_site");
+        }
+
+        let n_samples = self.n_samples;
+        let bytes_per_snp = self.bytes_per_snp;
+        let hardcall_thresh = self.hardcall_thresh;
+        let gen_map = self.gen_map.as_ref();
+
+        let encoded: Vec<(Vec<u8>, String, String)> = items
+            .par_iter()
+            .map(|&(site, alt_idx, alt_str, af_val, dr2_val)| {
+                let mut bed_row = vec![0u8; bytes_per_snp];
+                Self::encode_biallelic_row(site, n_samples, alt_idx, hardcall_thresh, &mut bed_row);
+
+                let cm = match gen_map {
+                    Some(gm) => gm.gen_pos(site.chrom_idx, site.pos).unwrap_or(0.0),
+                    None => 0.0,
+                };
+                let id_str = if site.id.is_empty() { "." } else { &site.id };
+
+                let mut bim_line = String::with_capacity(64);
+                let _ = writeln!(
+                    bim_line,
+                    "{}\t{id_str}\t{cm:.6}\t{}\t{alt_str}\t{}",
+                    site.chrom, site.pos, site.ref_allele
+                );
+
+                let mut dr2_line = String::with_capacity(64);
+                let _ = writeln!(
+                    dr2_line,
+                    "{}\t{}\t{id_str}\t{}\t{alt_str}\t{af_val:.4}\t{dr2_val:.2}\t{}",
+                    site.chrom,
+                    site.pos,
+                    site.ref_allele,
+                    u8::from(site.imputed)
+                );
+                (bed_row, bim_line, dr2_line)
+            })
+            .collect();
+
+        let bim = self.bim_out.as_mut().unwrap();
+        let bed = self.bed_out.as_mut().unwrap();
+        let dr2 = self.dr2_out.as_mut().unwrap();
+        for (bed_row, bim_line, dr2_line) in &encoded {
+            bim.write_all(bim_line.as_bytes())?;
+            bed.write_all(bed_row)?;
+            dr2.write_all(dr2_line.as_bytes())?;
+        }
+        self.written_sites += encoded.len();
+        Ok(())
+    }
+
     fn finish(&mut self) -> Result<()> {
         let _prof = profiler::guard_output_write();
         if self.finished {
@@ -1495,6 +1662,74 @@ mod tests {
             let mut merged = vec![0u8; expected.len()];
             bit_interleave_2bit_rows(&shard_refs, &counts, &mut merged);
             assert_eq!(merged, expected, "chunk_size={chunk_size}");
+        }
+    }
+
+    #[test]
+    fn bed_write_sites_batch_matches_serial_write_site() {
+        let dir = tempdir().unwrap();
+        for &n_samples in &[1usize, 5, 13] {
+            let ids: Vec<String> = (0..n_samples).map(|i| format!("S{i}")).collect();
+            let samples = SampleTable::all_diploid(ids).unwrap();
+            let chrom_ids = ChromIds::new();
+
+            let sites: Vec<ImputedSiteSummary> = (0..4)
+                .map(|m| {
+                    let hap_alleles: Vec<u8> = (0..n_samples * 2)
+                        .map(|h| {
+                            if (h + m) % 11 == 0 {
+                                u8::MAX
+                            } else {
+                                ((h * 3 + m) % 2) as u8
+                            }
+                        })
+                        .collect();
+                    ImputedSiteSummary {
+                        chrom_idx: 0,
+                        chrom: "22".into(),
+                        pos: 1000 + (m as u32) * 100,
+                        end_pos: -1,
+                        id: format!("rs{m}"),
+                        ref_allele: "A".into(),
+                        alt_alleles: vec!["G".into()],
+                        af: vec![0.25],
+                        dr2: 0.9,
+                        allele_dr2: vec![0.9],
+                        imputed: m % 2 == 0,
+                        hap_alleles,
+                        dosages: None,
+                        hap_allele_probs: None,
+                        genotype_probs: None,
+                    }
+                })
+                .collect();
+
+            let p_serial = dir.path().join(format!("serial_{n_samples}"));
+            let mut w_serial = PlinkBedWriter::new(&p_serial);
+            w_serial.write_header(&samples, &chrom_ids).unwrap();
+            for s in &sites {
+                w_serial.write_site(s).unwrap();
+            }
+            w_serial.finish().unwrap();
+
+            let p_batch = dir.path().join(format!("batch_{n_samples}"));
+            let mut w_batch = PlinkBedWriter::new(&p_batch);
+            w_batch.write_header(&samples, &chrom_ids).unwrap();
+            w_batch.write_sites_batch(&sites).unwrap();
+            w_batch.finish().unwrap();
+
+            assert_eq!(
+                std::fs::read(p_serial.with_extension("bed")).unwrap(),
+                std::fs::read(p_batch.with_extension("bed")).unwrap()
+            );
+            assert_eq!(
+                std::fs::read(p_serial.with_extension("bim")).unwrap(),
+                std::fs::read(p_batch.with_extension("bim")).unwrap()
+            );
+            assert_eq!(
+                std::fs::read(p_serial.with_extension("dr2.tsv")).unwrap(),
+                std::fs::read(p_batch.with_extension("dr2.tsv")).unwrap()
+            );
         }
     }
 }

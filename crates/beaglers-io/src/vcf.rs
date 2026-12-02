@@ -149,6 +149,45 @@ fn parse_allele_bytes(tok: &[u8], n_alleles: u16) -> Result<i16> {
     Ok(al)
 }
 
+#[inline(always)]
+fn try_scan_biallelic_diploid_gt0(line: &[u8], cur: &mut usize) -> Option<(i16, i16, bool)> {
+    let pos = *cur;
+    let rem = line.get(pos..)?;
+    if rem.len() < 3 {
+        return None;
+    }
+    let res = match (rem[0], rem[1], rem[2]) {
+        (b'0', b'|', b'0') => (0, 0, true),
+        (b'0', b'|', b'1') => (0, 1, true),
+        (b'1', b'|', b'0') => (1, 0, true),
+        (b'1', b'|', b'1') => (1, 1, true),
+        (b'0', b'/', b'0') => (0, 0, false),
+        (b'0', b'/', b'1') => (0, 1, false),
+        (b'1', b'/', b'0') => (1, 0, false),
+        (b'1', b'/', b'1') => (1, 1, false),
+        (b'.', b'/', b'.') | (b'.', b'|', b'.') => (-1, -1, false),
+        _ => return None,
+    };
+    if rem.len() == 3 {
+        *cur = line.len() + 1;
+        return Some(res);
+    }
+    match rem[3] {
+        b'\t' => {
+            *cur = pos + 4;
+            Some(res)
+        }
+        b':' => {
+            match memchr(b'\t', &rem[4..]) {
+                Some(rel) => *cur = pos + 4 + rel + 1,
+                None => *cur = line.len() + 1,
+            }
+            Some(res)
+        }
+        _ => None,
+    }
+}
+
 #[inline]
 fn parse_gt_subfield(gt: &[u8], n_alleles: u16, is_diploid: bool) -> Result<(i16, i16, bool)> {
     if is_diploid {
@@ -526,19 +565,40 @@ impl TargetRecordIter for VcfTargetReader {
         let mut phased = Vec::with_capacity(n_out);
         let line = &self.stream.line_buf;
 
-        let mut out_s = 0usize;
-        for orig_s in 0..self.stream.unfiltered_n_samples {
-            let cell = next_tab_slice(line, &mut cur)?;
-            if !self.stream.all_samples_included && !self.stream.included_sample_mask[orig_s] {
-                continue;
+        let fast_gt0 = self.stream.all_samples_included
+            && marker.n_alleles == 2
+            && gt_idx == 0
+            && self.stream.samples.is_all_diploid();
+
+        if fast_gt0 {
+            for _ in 0..n_out {
+                let (a1, a2, is_p) = match try_scan_biallelic_diploid_gt0(line, &mut cur) {
+                    Some(v) => v,
+                    None => {
+                        let cell = next_tab_slice(line, &mut cur)?;
+                        let gt = extract_colon_subfield(cell, 0);
+                        parse_gt_subfield(gt, 2, true)?
+                    }
+                };
+                alleles.push(a1);
+                alleles.push(a2);
+                phased.push(is_p);
             }
-            let gt = extract_colon_subfield(cell, gt_idx);
-            let is_dip = self.stream.samples.is_diploid(out_s);
-            let (a1, a2, is_p) = parse_gt_subfield(gt, marker.n_alleles, is_dip)?;
-            alleles.push(a1);
-            alleles.push(a2);
-            phased.push(is_p);
-            out_s += 1;
+        } else {
+            let mut out_s = 0usize;
+            for orig_s in 0..self.stream.unfiltered_n_samples {
+                let cell = next_tab_slice(line, &mut cur)?;
+                if !self.stream.all_samples_included && !self.stream.included_sample_mask[orig_s] {
+                    continue;
+                }
+                let gt = extract_colon_subfield(cell, gt_idx);
+                let is_dip = self.stream.samples.is_diploid(out_s);
+                let (a1, a2, is_p) = parse_gt_subfield(gt, marker.n_alleles, is_dip)?;
+                alleles.push(a1);
+                alleles.push(a2);
+                phased.push(is_p);
+                out_s += 1;
+            }
         }
         if cur <= line.len() {
             bail!("too many sample columns in VCF record at pos {}", marker.pos);
@@ -683,29 +743,60 @@ impl RefRecordIter for VcfRefReader {
         let mut counts = vec![0usize; n_alleles];
         let line = &self.stream.line_buf;
 
-        let mut out_s = 0usize;
-        for orig_s in 0..self.stream.unfiltered_n_samples {
-            let cell = next_tab_slice(line, &mut cur)?;
-            if !self.stream.all_samples_included && !self.stream.included_sample_mask[orig_s] {
-                continue;
+        let fast_gt0 = self.stream.all_samples_included
+            && marker.n_alleles == 2
+            && gt_idx == 0
+            && self.stream.samples.is_all_diploid();
+
+        if fast_gt0 {
+            for out_s in 0..n_out {
+                let (a1, a2, is_p) = match try_scan_biallelic_diploid_gt0(line, &mut cur) {
+                    Some(v) => v,
+                    None => {
+                        let cell = next_tab_slice(line, &mut cur)?;
+                        let gt = extract_colon_subfield(cell, 0);
+                        parse_gt_subfield(gt, 2, true)?
+                    }
+                };
+                if !is_p || a1 < 0 || a2 < 0 {
+                    bail!(
+                        "reference VCF record at pos {} contains unphased or missing genotype for sample {}",
+                        marker.pos,
+                        self.stream.samples.id(out_s)
+                    );
+                }
+                let u1 = a1 as u8;
+                let u2 = a2 as u8;
+                self.hap_scratch.push(u1);
+                self.hap_scratch.push(u2);
+                counts[u1 as usize] += 1;
+                counts[u2 as usize] += 1;
             }
-            let gt = extract_colon_subfield(cell, gt_idx);
-            let is_dip = self.stream.samples.is_diploid(out_s);
-            let (a1, a2, is_p) = parse_gt_subfield(gt, marker.n_alleles, is_dip)?;
-            if !is_p || a1 < 0 || a2 < 0 {
-                bail!(
-                    "reference VCF record at pos {} contains unphased or missing genotype for sample {}",
-                    marker.pos,
-                    self.stream.samples.id(out_s)
-                );
+        } else {
+            let mut out_s = 0usize;
+            for orig_s in 0..self.stream.unfiltered_n_samples {
+                let cell = next_tab_slice(line, &mut cur)?;
+                if !self.stream.all_samples_included && !self.stream.included_sample_mask[orig_s] {
+                    continue;
+                }
+                let gt = extract_colon_subfield(cell, gt_idx);
+                let is_dip = self.stream.samples.is_diploid(out_s);
+                let (a1, a2, is_p) = parse_gt_subfield(gt, marker.n_alleles, is_dip)?;
+                if !is_p || a1 < 0 || a2 < 0 {
+                    bail!(
+                        "reference VCF record at pos {} contains unphased or missing genotype for sample {}",
+                        marker.pos,
+                        self.stream.samples.id(out_s)
+                    );
+                }
+                let u1 = a1 as u8;
+                let u2 = a2 as u8;
+                self.hap_scratch.push(u1);
+                self.hap_scratch.push(u2);
+                counts[u1 as usize] += 1;
+                counts[u2 as usize] += 1;
+                out_s += 1;
             }
-            let u1 = a1 as u8;
-            let u2 = a2 as u8;
-            self.hap_scratch.push(u1);
-            self.hap_scratch.push(u2);
-            counts[u1 as usize] += 1;
-            counts[u2 as usize] += 1;
-            out_s += 1;
         }
         if cur <= line.len() {
             bail!("too many sample columns in reference VCF record at pos {}", marker.pos);
@@ -1178,6 +1269,26 @@ fn ds_lut() -> &'static [String; 201] {
     })
 }
 
+/// Precomputed 804-entry byte-token LUT for biallelic diploid `GT:DS` cells:
+/// `gt_code = (a1 << 1) | a2` in `0..4` (`"0|0:"`, `"0|1:"`, `"1|0:"`, `"1|1:"`),
+/// `ds_idx` in `0..=200`, stored as `([u8; 8], len)`.
+fn diploid_biallelic_ds_lut() -> &'static [([u8; 8], u8); 804] {
+    static LUT: OnceLock<[([u8; 8], u8); 804]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let ds_vals = ds_lut();
+        let prefixes: [&[u8; 4]; 4] = [b"0|0:", b"0|1:", b"1|0:", b"1|1:"];
+        std::array::from_fn(|idx| {
+            let gt_code = idx / 201;
+            let ds_idx = idx % 201;
+            let ds_bytes = ds_vals[ds_idx].as_bytes();
+            let mut buf = [0u8; 8];
+            buf[..4].copy_from_slice(prefixes[gt_code]);
+            buf[4..4 + ds_bytes.len()].copy_from_slice(ds_bytes);
+            (buf, (4 + ds_bytes.len()) as u8)
+        })
+    })
+}
+
 /// Lookup table `0..=100` formatted like Beagle `R2_VALS` (`"0.00"`..`"1.00"`).
 fn r2_lut() -> &'static [String; 101] {
     static LUT: OnceLock<[String; 101]> = OnceLock::new();
@@ -1285,87 +1396,6 @@ impl VcfImputedWriter {
 
     pub fn skipped_qc(&self) -> usize {
         self.skipped_qc
-    }
-
-    /// Formats and writes a batch of sites in parallel (`rayon` + parallel `libdeflater` BGZF).
-    pub fn write_sites_batch(&mut self, sites: &[ImputedSiteSummary]) -> Result<()> {
-        let samples = self
-            .samples
-            .as_ref()
-            .context("VcfImputedWriter::write_header must be called before write_sites_batch")?;
-        let filtered: Vec<&ImputedSiteSummary> = sites
-            .iter()
-            .filter(|s| self.passes_qc(s))
-            .collect();
-        self.skipped_qc += sites.len() - filtered.len();
-        if filtered.is_empty() {
-            return Ok(());
-        }
-
-        let formatted: Result<Vec<Vec<u8>>> = if filtered.len() > 1 && self.n_threads > 1 {
-            filtered
-                .par_iter()
-                .map(|&site| {
-                    let mut buf = Vec::with_capacity(128 + samples.len() * 12);
-                    format_vcf_record(
-                        site,
-                        samples,
-                        self.write_ds,
-                        self.write_ap,
-                        self.write_gp,
-                        &mut buf,
-                    )?;
-                    Ok(buf)
-                })
-                .collect()
-        } else {
-            filtered
-                .iter()
-                .map(|&site| {
-                    let mut buf = Vec::with_capacity(128 + samples.len() * 12);
-                    format_vcf_record(
-                        site,
-                        samples,
-                        self.write_ds,
-                        self.write_ap,
-                        self.write_gp,
-                        &mut buf,
-                    )?;
-                    Ok(buf)
-                })
-                .collect()
-        };
-        let rows = formatted?;
-
-        // Coalesce formatted rows into <= BGZF_MAX_BLOCK_SIZE chunks for parallel BGZF compression.
-        let mut chunks: Vec<Vec<u8>> = Vec::new();
-        let mut cur = Vec::with_capacity(BGZF_MAX_BLOCK_SIZE);
-        for row in rows {
-            if row.len() > BGZF_MAX_BLOCK_SIZE {
-                if !cur.is_empty() {
-                    chunks.push(std::mem::take(&mut cur));
-                }
-                for sub in row.chunks(BGZF_MAX_BLOCK_SIZE) {
-                    chunks.push(sub.to_vec());
-                }
-                continue;
-            }
-            if cur.len() + row.len() > BGZF_MAX_BLOCK_SIZE {
-                chunks.push(std::mem::take(&mut cur));
-            }
-            cur.extend_from_slice(&row);
-        }
-        if !cur.is_empty() {
-            chunks.push(cur);
-        }
-
-        let chunk_refs: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
-        self.sink
-            .as_mut()
-            .unwrap()
-            .write_parallel_chunks(&chunk_refs)?;
-        self.written_sites += filtered.len();
-        Ok(())
     }
 
     /// Writes already-formatted VCF lines (each ending with `\n`) in parallel BGZF chunks.
@@ -1584,6 +1614,87 @@ impl ImputedWriter for VcfImputedWriter {
         Ok(())
     }
 
+    fn write_sites_batch(&mut self, sites: &[ImputedSiteSummary]) -> Result<()> {
+        let _prof = profiler::guard_output_write();
+        let samples = self
+            .samples
+            .as_ref()
+            .context("VcfImputedWriter::write_header must be called before write_sites_batch")?;
+        let filtered: Vec<&ImputedSiteSummary> = sites
+            .iter()
+            .filter(|s| self.passes_qc(s))
+            .collect();
+        self.skipped_qc += sites.len() - filtered.len();
+        if filtered.is_empty() {
+            return Ok(());
+        }
+
+        let formatted: Result<Vec<Vec<u8>>> = if filtered.len() > 1 && self.n_threads > 1 {
+            filtered
+                .par_iter()
+                .map(|&site| {
+                    let mut buf = Vec::with_capacity(128 + samples.len() * 12);
+                    format_vcf_record(
+                        site,
+                        samples,
+                        self.write_ds,
+                        self.write_ap,
+                        self.write_gp,
+                        &mut buf,
+                    )?;
+                    Ok(buf)
+                })
+                .collect()
+        } else {
+            filtered
+                .iter()
+                .map(|&site| {
+                    let mut buf = Vec::with_capacity(128 + samples.len() * 12);
+                    format_vcf_record(
+                        site,
+                        samples,
+                        self.write_ds,
+                        self.write_ap,
+                        self.write_gp,
+                        &mut buf,
+                    )?;
+                    Ok(buf)
+                })
+                .collect()
+        };
+        let rows = formatted?;
+
+        // Coalesce formatted rows into <= BGZF_MAX_BLOCK_SIZE chunks for parallel BGZF compression.
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        let mut cur = Vec::with_capacity(BGZF_MAX_BLOCK_SIZE);
+        for row in rows {
+            if row.len() > BGZF_MAX_BLOCK_SIZE {
+                if !cur.is_empty() {
+                    chunks.push(std::mem::take(&mut cur));
+                }
+                for sub in row.chunks(BGZF_MAX_BLOCK_SIZE) {
+                    chunks.push(sub.to_vec());
+                }
+                continue;
+            }
+            if cur.len() + row.len() > BGZF_MAX_BLOCK_SIZE {
+                chunks.push(std::mem::take(&mut cur));
+            }
+            cur.extend_from_slice(&row);
+        }
+        if !cur.is_empty() {
+            chunks.push(cur);
+        }
+
+        let chunk_refs: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
+        self.sink
+            .as_mut()
+            .unwrap()
+            .write_parallel_chunks(&chunk_refs)?;
+        self.written_sites += filtered.len();
+        Ok(())
+    }
+
     fn finish(&mut self) -> Result<()> {
         let _prof = profiler::guard_output_write();
         if self.finished {
@@ -1727,6 +1838,61 @@ pub fn format_vcf_sample_cells(
 
     let n_al = 1 + site.alt_alleles.len();
     let n_gt = (n_al * (n_al + 1)) >> 1;
+
+    if n_al == 2
+        && samples.is_all_diploid()
+        && emit_ds
+        && !emit_ap
+        && !emit_gp
+        && site.hap_allele_probs.is_none()
+    {
+        let lut = diploid_biallelic_ds_lut();
+        out.reserve(n_samples * 9);
+        let (hap_pairs, _) = site.hap_alleles.as_chunks::<2>();
+        if let Some(ref ds) = site.dosages {
+            for (&[a1, a2], &dose) in hap_pairs.iter().zip(ds[..n_samples].iter()) {
+                let ds_idx = ((dose.clamp(0.0, 2.0) * 100.0).round_ties_even() as usize).min(200);
+                out.push(b'\t');
+                if a1 <= 1 && a2 <= 1 {
+                    let gt_code = ((a1 as usize) << 1) | (a2 as usize);
+                    let (bytes, len) = lut[gt_code * 201 + ds_idx];
+                    out.extend_from_slice(&bytes[..len as usize]);
+                } else {
+                    if a1 == u8::MAX || a2 == u8::MAX {
+                        out.extend_from_slice(b"./.:");
+                    } else {
+                        out.extend_from_slice(ibuf.format(a1).as_bytes());
+                        out.push(b'|');
+                        out.extend_from_slice(ibuf.format(a2).as_bytes());
+                        out.push(b':');
+                    }
+                    out.extend_from_slice(ds_vals[ds_idx].as_bytes());
+                }
+            }
+        } else {
+            for &[a1, a2] in hap_pairs {
+                let dose = f32::from(u8::from(a1 == 1)) + f32::from(u8::from(a2 == 1));
+                let ds_idx = ((dose.clamp(0.0, 2.0) * 100.0).round_ties_even() as usize).min(200);
+                out.push(b'\t');
+                if a1 <= 1 && a2 <= 1 {
+                    let gt_code = ((a1 as usize) << 1) | (a2 as usize);
+                    let (bytes, len) = lut[gt_code * 201 + ds_idx];
+                    out.extend_from_slice(&bytes[..len as usize]);
+                } else {
+                    if a1 == u8::MAX || a2 == u8::MAX {
+                        out.extend_from_slice(b"./.:");
+                    } else {
+                        out.extend_from_slice(ibuf.format(a1).as_bytes());
+                        out.push(b'|');
+                        out.extend_from_slice(ibuf.format(a2).as_bytes());
+                        out.push(b':');
+                    }
+                    out.extend_from_slice(ds_vals[ds_idx].as_bytes());
+                }
+            }
+        }
+        return Ok(());
+    }
 
     for s in 0..n_samples {
         out.push(b'\t');
@@ -1875,5 +2041,120 @@ mod tests {
         assert_eq!(panel.allele(0, 1), 1);
         assert_eq!(panel.allele(0, 2), 1);
         assert_eq!(panel.allele(0, 3), 1);
+    }
+
+    #[test]
+    fn vcf_byte_lut_matches_general_formatter_byte_for_byte() {
+        let samples = SampleTable::all_diploid(vec![
+            "S0".into(),
+            "S1".into(),
+            "S2".into(),
+            "S3".into(),
+            "S4".into(),
+            "S5".into(),
+        ])
+        .unwrap();
+        // Test all 4 diploid phased GT pairs, missing ./., and boundary rounding dosages
+        let mut dosages = vec![0.0_f32, 0.004, 0.005, 0.015, 0.995, 2.0];
+        let mut hap_alleles = vec![0u8, 0, 0, 1, 1, 0, 1, 1, u8::MAX, u8::MAX, 1, 0];
+        // Also test an expanded batch covering 0..=200
+        for idx in 0..=200usize {
+            let d = (idx as f32) / 100.0;
+            let a1 = (idx % 2) as u8;
+            let a2 = ((idx / 2) % 2) as u8;
+            dosages.push(d);
+            hap_alleles.push(a1);
+            hap_alleles.push(a2);
+        }
+        let n_all = dosages.len();
+        let ids: Vec<String> = (0..n_all).map(|i| format!("S{i}")).collect();
+        let samples_big = SampleTable::all_diploid(ids).unwrap();
+        let site = ImputedSiteSummary {
+            chrom_idx: 0,
+            chrom: "22".into(),
+            pos: 100,
+            end_pos: -1,
+            id: "rs_lut".into(),
+            ref_allele: "A".into(),
+            alt_alleles: vec!["G".into()],
+            af: vec![0.5],
+            dr2: 0.95,
+            allele_dr2: vec![0.95],
+            imputed: true,
+            hap_alleles,
+            dosages: Some(dosages),
+            hap_allele_probs: None,
+            genotype_probs: None,
+        };
+        let _ = samples;
+
+        let mut fast_out = Vec::new();
+        format_vcf_sample_cells(&site, &samples_big, true, false, false, &mut fast_out).unwrap();
+
+        // Compare against general path by constructing a non-all-diploid SampleTable with an extra trailing haploid
+        // Wait: instead compare each sample against ds_lut + itoa formatting directly!
+        let mut expected = Vec::new();
+        let mut ibuf = itoa::Buffer::new();
+        let ds_vals = ds_lut();
+        let ds = site.dosages.as_ref().unwrap();
+        for s in 0..n_all {
+            expected.push(b'\t');
+            let a1 = site.hap_alleles[2 * s];
+            let a2 = site.hap_alleles[2 * s + 1];
+            if a1 == u8::MAX || a2 == u8::MAX {
+                expected.extend_from_slice(b"./.");
+            } else {
+                expected.extend_from_slice(ibuf.format(a1).as_bytes());
+                expected.push(b'|');
+                expected.extend_from_slice(ibuf.format(a2).as_bytes());
+            }
+            expected.push(b':');
+            let idx = (ds[s].clamp(0.0, 2.0) * 100.0).round_ties_even() as usize;
+            expected.extend_from_slice(ds_vals[idx.min(200)].as_bytes());
+        }
+        assert_eq!(fast_out, expected);
+    }
+
+    #[test]
+    fn fast_vcf_gt_scanner_handles_tokens_suffixes_and_fallbacks() {
+        let dir = tempdir().unwrap();
+        let targ_vcf = dir.path().join("fast_targ.vcf");
+        // Line 1: gt_idx == 0, all 10 fast tokens + :suffix + fallback ./1 on last sample
+        // Line 2: gt_idx == 1 (forces slow path), identical genotypes for comparison
+        let content = concat!(
+            "##fileformat=VCFv4.2\n",
+            "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n",
+            "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"DP\">\n",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS0\tS1\tS2\tS3\tS4\tS5\tS6\tS7\tS8\tS9\tS10\n",
+            "22\t100\trs1\tA\tG\t.\tPASS\t.\tGT:DP\t0|0:10\t0|1\t1|0:20\t1|1\t0/0:5\t0/1\t1/0:.\t1/1\t./.\t.|.:99\t./1\n",
+            "22\t200\trs2\tA\tG\t.\tPASS\t.\tDP:GT\t10:0|0\t5:0|1\t20:1|0\t1:1|1\t5:0/0\t2:0/1\t3:1/0\t4:1/1\t6:./.\t99:.|.\t8:./1\n",
+        );
+        std::fs::write(&targ_vcf, content).unwrap();
+        let mut reader = VcfTargetReader::open(&targ_vcf).unwrap();
+        let r1 = TargetRecordIter::next_record(&mut reader).unwrap().unwrap();
+        let r2 = TargetRecordIter::next_record(&mut reader).unwrap().unwrap();
+        assert_eq!(r1.alleles, r2.alleles);
+        assert_eq!(r1.phased, r2.phased);
+        assert!(TargetRecordIter::next_record(&mut reader).unwrap().is_none());
+
+        // Reference VCF fast scanner + unphased fallback rejection
+        let ref_vcf = dir.path().join("fast_ref.vcf");
+        let ref_ok = concat!(
+            "##fileformat=VCFv4.2\n",
+            "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n",
+            "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"DP\">\n",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tR0\tR1\tR2\tR3\n",
+            "22\t100\trs1\tA\tG\t.\tPASS\t.\tGT:DP\t0|0:10\t0|1\t1|0:3\t1|1\n",
+            "22\t200\trs2\tA\tG\t.\tPASS\t.\tGT\t0|0\t0/1\t1|0\t1|1\n",
+        );
+        std::fs::write(&ref_vcf, ref_ok).unwrap();
+        let mut ref_r = VcfRefReader::open(&ref_vcf).unwrap();
+        let rr1 = RefRecordIter::next_record(&mut ref_r).unwrap().unwrap();
+        assert_eq!(rr1.record.allele(0), 0);
+        assert_eq!(rr1.record.allele(3), 1);
+        assert_eq!(rr1.record.allele(4), 1);
+        assert_eq!(rr1.record.allele(7), 1);
+        // Line 2 has unphased 0/1 -> must bail cleanly
+        assert!(RefRecordIter::next_record(&mut ref_r).is_err());
     }
 }

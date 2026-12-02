@@ -31,6 +31,7 @@ pub struct ImpWorkerScratch {
     alleles_match: Vec<u8>,
     fwd_val: Vec<f32>,
     bwd_val: Vec<f32>,
+    csr_candidates: Vec<(u32, f32)>,
 }
 
 impl ImpWorkerScratch {
@@ -43,6 +44,7 @@ impl ImpWorkerScratch {
             alleles_match: Vec::with_capacity(cap),
             fwd_val: Vec::with_capacity(cap),
             bwd_val: Vec::with_capacity(max_states),
+            csr_candidates: Vec::with_capacity(max_states.min(128)),
         }
     }
 }
@@ -120,12 +122,14 @@ impl ImpLSBaum {
             };
         }
 
-        CsrStateProbs::from_baum_buffers(
+        CsrStateProbs::from_baum_buffers_with_scratch(
             targ_hap,
             n_clusters,
             n_states,
             &scratch.hap_indices[..needed],
             &scratch.fwd_val[..needed],
+            exact,
+            &mut scratch.csr_candidates,
         )
     }
 }

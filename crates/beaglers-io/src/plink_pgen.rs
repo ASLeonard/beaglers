@@ -5,10 +5,13 @@
 use crate::{ImputedSiteSummary, ImputedWriter};
 use anyhow::{Context, Result, bail};
 use beaglers_core::{BedMultiallelic, ChromIds, GeneticMap, Pedigree, SampleTable, profiler};
+use rayon::prelude::*;
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
+use wide::f32x8;
 
 /// PGEN 2-byte file magic (`0x6c, 0x1b`).
 pub const PGEN_MAGIC: [u8; 2] = [0x6c, 0x1b];
@@ -68,6 +71,146 @@ pub fn quantize_pgen_dosage(ds: f32) -> u16 {
     }
     let q = (ds.clamp(0.0, 2.0) * PGEN_DOSAGE_SCALE).round() as u32;
     q.min(32768) as u16
+}
+
+/// Vectorized `wide::f32x8` quantization of diploid dosages to 16-bit little-endian PGEN bytes.
+pub fn quantize_pgen_dosage_slice(dosages: &[f32], out_le_bytes: &mut Vec<u8>) {
+    out_le_bytes.clear();
+    out_le_bytes.reserve(dosages.len() * 2);
+
+    let zero = f32x8::ZERO;
+    let two = f32x8::splat(2.0_f32);
+    let scale = f32x8::splat(PGEN_DOSAGE_SCALE);
+    let max_qf = f32x8::splat(32768.0_f32);
+    let missing_qf = f32x8::splat(PGEN_DOSAGE_MISSING as f32);
+
+    let (chunks, tail) = dosages.as_chunks::<8>();
+    for &c in chunks {
+        let v = f32x8::new(c);
+        let valid = v.is_finite() & v.simd_ge(zero);
+        let clamped = v.max(zero).min(two);
+        let q_f = (clamped * scale).round().min(max_qf);
+        let sel_f = valid.select(q_f, missing_qf);
+        let arr = sel_f.trunc_int().to_array();
+        let mut bytes = [0u8; 16];
+        for (k, &q) in arr.iter().enumerate() {
+            let le = (q as u16).to_le_bytes();
+            bytes[2 * k] = le[0];
+            bytes[2 * k + 1] = le[1];
+        }
+        out_le_bytes.extend_from_slice(&bytes);
+    }
+    for &ds in tail {
+        out_le_bytes.extend_from_slice(&quantize_pgen_dosage(ds).to_le_bytes());
+    }
+}
+
+#[inline(always)]
+fn pgen_code_biallelic(a1: u8, a2: u8) -> u8 {
+    if a1 == u8::MAX || a2 == u8::MAX {
+        0b11
+    } else {
+        u8::from(a1 == 1) + u8::from(a2 == 1)
+    }
+}
+
+fn encode_pgen_gt_row_fast(hap_alleles: &[u8], n_samples: usize, out_row: &mut [u8]) {
+    let n_bytes = n_samples.div_ceil(4);
+    if out_row.len() > n_bytes {
+        out_row[n_bytes..].fill(0);
+    }
+    let (full_chunks, rem) = hap_alleles[..n_samples * 2].as_chunks::<8>();
+    for (byte_slot, c) in out_row[..full_chunks.len()]
+        .iter_mut()
+        .zip(full_chunks.iter())
+    {
+        let c0 = pgen_code_biallelic(c[0], c[1]);
+        let c1 = pgen_code_biallelic(c[2], c[3]);
+        let c2 = pgen_code_biallelic(c[4], c[5]);
+        let c3 = pgen_code_biallelic(c[6], c[7]);
+        *byte_slot = c0 | (c1 << 2) | (c2 << 4) | (c3 << 6);
+    }
+    let rem_samples = rem.len() >> 1;
+    if rem_samples > 0 {
+        let mut last_byte = 0u8;
+        for i in 0..rem_samples {
+            let code = pgen_code_biallelic(rem[2 * i], rem[2 * i + 1]);
+            last_byte |= code << (i << 1);
+        }
+        out_row[full_chunks.len()] = last_byte;
+    }
+}
+
+fn encode_pgen_ds_from_hap_alleles(
+    hap_alleles: &[u8],
+    n_samples: usize,
+    out_le_bytes: &mut Vec<u8>,
+) {
+    out_le_bytes.clear();
+    out_le_bytes.reserve(n_samples * 2);
+    let (pairs, _) = hap_alleles[..n_samples * 2].as_chunks::<2>();
+    for &[a1, a2] in pairs {
+        let q = if a1 == u8::MAX || a2 == u8::MAX {
+            PGEN_DOSAGE_MISSING
+        } else {
+            (u16::from(a1 == 1) + u16::from(a2 == 1)) * 16384
+        };
+        out_le_bytes.extend_from_slice(&q.to_le_bytes());
+    }
+}
+
+/// Encodes a biallelic PGEN 2-bit GT row (and optional 16-bit LE dosage track) for `site` at `alt_idx`.
+pub fn encode_pgen_biallelic_row(
+    site: &ImputedSiteSummary,
+    n_samples: usize,
+    alt_idx: usize,
+    hardcall_thresh: f32,
+    has_ds: bool,
+    gt_row_buf: &mut [u8],
+    ds_row_buf: &mut Vec<u8>,
+) {
+    let n_al = 1 + site.alt_alleles.len();
+    if site.hap_allele_probs.is_none()
+        && site.genotype_probs.is_none()
+        && n_al == 2
+        && alt_idx == 1
+    {
+        encode_pgen_gt_row_fast(&site.hap_alleles, n_samples, gt_row_buf);
+        if has_ds {
+            if let Some(ref ds) = site.dosages {
+                quantize_pgen_dosage_slice(&ds[..n_samples], ds_row_buf);
+            } else {
+                encode_pgen_ds_from_hap_alleles(&site.hap_alleles, n_samples, ds_row_buf);
+            }
+        }
+        return;
+    }
+
+    gt_row_buf.fill(0);
+    if has_ds {
+        ds_row_buf.clear();
+        ds_row_buf.reserve(n_samples * 2);
+    }
+    for s in 0..n_samples {
+        let (code, ds_opt) = sample_pgen_gt_and_dosage(site, s, alt_idx, n_al, hardcall_thresh);
+        let byte_idx = s >> 2;
+        let shift = (s & 3) << 1;
+        gt_row_buf[byte_idx] |= code << shift;
+
+        if has_ds {
+            let q = match ds_opt {
+                Some(ds) => quantize_pgen_dosage(ds),
+                None => {
+                    if code == 0b11 {
+                        PGEN_DOSAGE_MISSING
+                    } else {
+                        quantize_pgen_dosage(code as f32)
+                    }
+                }
+            };
+            ds_row_buf.extend_from_slice(&q.to_le_bytes());
+        }
+    }
 }
 
 /// Encodes hard-call probabilities `(p00, p01, p11)` to PLINK2 2-bit genotype code:
@@ -353,7 +496,6 @@ impl PlinkPgenWriter {
         alt_str: &str,
         af_val: f32,
     ) -> Result<()> {
-        self.gt_row_buf.fill(0);
         let n_al = 1 + site.alt_alleles.len();
         let allow_ds = self.mode != PgenWriteMode::HardcallOnly;
         let has_ds = allow_ds
@@ -362,35 +504,17 @@ impl PlinkPgenWriter {
                 || (site.genotype_probs.is_some() && n_al == 2 && alt_idx == 1)
                 || self.mode == PgenWriteMode::HardcallAndDosage);
 
-        if has_ds {
-            self.ds_row_buf.clear();
-            self.ds_row_buf.reserve(self.n_samples * 2);
-        }
-
-        for s in 0..self.n_samples {
-            let (code, ds_opt) =
-                sample_pgen_gt_and_dosage(site, s, alt_idx, n_al, self.hardcall_thresh);
-            let byte_idx = s >> 2;
-            let shift = (s & 3) << 1;
-            self.gt_row_buf[byte_idx] |= code << shift;
-
-            if has_ds {
-                let q = match ds_opt {
-                    Some(ds) => quantize_pgen_dosage(ds),
-                    None => {
-                        if code == 0b11 {
-                            PGEN_DOSAGE_MISSING
-                        } else {
-                            quantize_pgen_dosage(code as f32)
-                        }
-                    }
-                };
-                self.ds_row_buf.extend_from_slice(&q.to_le_bytes());
-            }
-        }
-
-        let gt_bytes = std::mem::take(&mut self.gt_row_buf);
-        let ds_bytes = std::mem::take(&mut self.ds_row_buf);
+        let mut gt_bytes = std::mem::take(&mut self.gt_row_buf);
+        let mut ds_bytes = std::mem::take(&mut self.ds_row_buf);
+        encode_pgen_biallelic_row(
+            site,
+            self.n_samples,
+            alt_idx,
+            self.hardcall_thresh,
+            has_ds,
+            &mut gt_bytes,
+            &mut ds_bytes,
+        );
         let ds_slice = if has_ds {
             Some(ds_bytes.as_slice())
         } else {
@@ -549,6 +673,162 @@ impl ImputedWriter for PlinkPgenWriter {
                 Ok(())
             }
         }
+    }
+
+    fn write_sites_batch(&mut self, sites: &[ImputedSiteSummary]) -> Result<()> {
+        let _prof = profiler::guard_output_write();
+        if sites.len() <= 1 {
+            for site in sites {
+                self.write_site(site)?;
+            }
+            return Ok(());
+        }
+
+        let mut items: Vec<(&ImputedSiteSummary, usize, &str, f32)> =
+            Vec::with_capacity(sites.len());
+        for site in sites {
+            if site.hap_alleles.len() != 2 * self.n_samples {
+                bail!(
+                    "site {}:{}: expected {} hap alleles, got {}",
+                    site.chrom,
+                    site.pos,
+                    2 * self.n_samples,
+                    site.hap_alleles.len()
+                );
+            }
+            if site.dr2 < self.min_dr2 {
+                self.skipped_qc += 1;
+                continue;
+            }
+            if site.alt_alleles.is_empty() {
+                if self.min_maf > 0.0 {
+                    self.skipped_qc += 1;
+                    continue;
+                }
+                items.push((site, 1, ".", 0.0));
+            } else if site.alt_alleles.len() == 1 {
+                let af = site.af.first().copied().unwrap_or(0.0);
+                if af.min(1.0 - af) < self.min_maf {
+                    self.skipped_qc += 1;
+                    continue;
+                }
+                items.push((site, 1, &site.alt_alleles[0], af));
+            } else {
+                match self.multiallelic {
+                    BedMultiallelic::Skip => {
+                        self.skipped_multiallelic += 1;
+                    }
+                    BedMultiallelic::Split => {
+                        for (k, alt) in site.alt_alleles.iter().enumerate() {
+                            let af = site.af.get(k).copied().unwrap_or(0.0);
+                            if af.min(1.0 - af) < self.min_maf {
+                                self.skipped_qc += 1;
+                                continue;
+                            }
+                            items.push((site, k + 1, alt.as_str(), af));
+                        }
+                    }
+                }
+            }
+        }
+
+        if items.is_empty() {
+            return Ok(());
+        }
+        if items.len() == 1 {
+            let (site, alt_idx, alt_str, af_val) = items[0];
+            return self.write_biallelic_record(site, alt_idx, alt_str, af_val);
+        }
+
+        if self.pvar_out.is_none()
+            || (self.direct_pgen_out.is_none() && self.body_tmp.is_none())
+        {
+            bail!("PlinkPgenWriter::write_header must be called before write_site");
+        }
+
+        let n_samples = self.n_samples;
+        let bytes_per_gt_row = self.bytes_per_gt_row;
+        let hardcall_thresh = self.hardcall_thresh;
+        let mode = self.mode;
+        let allow_ds = mode != PgenWriteMode::HardcallOnly;
+
+        let encoded: Vec<(Vec<u8>, Option<Vec<u8>>, String)> = items
+            .par_iter()
+            .map(|&(site, alt_idx, alt_str, af_val)| {
+                let n_al = 1 + site.alt_alleles.len();
+                let has_ds = allow_ds
+                    && (site.dosages.is_some()
+                        || site.hap_allele_probs.is_some()
+                        || (site.genotype_probs.is_some() && n_al == 2 && alt_idx == 1)
+                        || mode == PgenWriteMode::HardcallAndDosage);
+                let mut gt_bytes = vec![0u8; bytes_per_gt_row];
+                let mut ds_bytes = Vec::new();
+                encode_pgen_biallelic_row(
+                    site,
+                    n_samples,
+                    alt_idx,
+                    hardcall_thresh,
+                    has_ds,
+                    &mut gt_bytes,
+                    &mut ds_bytes,
+                );
+
+                let dr2_val = if alt_idx >= 1 {
+                    site.allele_dr2
+                        .get(alt_idx - 1)
+                        .copied()
+                        .unwrap_or(site.dr2)
+                } else {
+                    site.dr2
+                };
+                let id_str = if site.id.is_empty() { "." } else { &site.id };
+                let mut pvar_line = String::with_capacity(64);
+                if site.imputed {
+                    let _ = writeln!(
+                        pvar_line,
+                        "{}\t{}\t{id_str}\t{}\t{alt_str}\tDR2={dr2_val:.2};AF={af_val:.4};IMP",
+                        site.chrom, site.pos, site.ref_allele
+                    );
+                } else {
+                    let _ = writeln!(
+                        pvar_line,
+                        "{}\t{}\t{id_str}\t{}\t{alt_str}\tDR2={dr2_val:.2};AF={af_val:.4}",
+                        site.chrom, site.pos, site.ref_allele
+                    );
+                }
+                (gt_bytes, if has_ds { Some(ds_bytes) } else { None }, pvar_line)
+            })
+            .collect();
+
+        let pvar = self.pvar_out.as_mut().unwrap();
+        for (_, _, pvar_line) in &encoded {
+            pvar.write_all(pvar_line.as_bytes())?;
+        }
+
+        if let Some(ref mut direct) = self.direct_pgen_out {
+            for (gt_bytes, _, _) in &encoded {
+                direct.write_all(gt_bytes)?;
+            }
+            self.written_sites += encoded.len();
+            return Ok(());
+        }
+
+        let body = self.body_tmp.as_mut().unwrap();
+        for (gt_bytes, ds_opt, _) in &encoded {
+            body.write_all(gt_bytes)?;
+            if let Some(ds_bytes) = ds_opt {
+                body.write_all(ds_bytes)?;
+                self.any_dosage = true;
+                self.vrtypes.push(PGEN_VRTYPE_2BIT_GT_DOSAGE16);
+                self.vrec_lens
+                    .push(u32::try_from(gt_bytes.len() + ds_bytes.len())?);
+            } else {
+                self.vrtypes.push(PGEN_VRTYPE_2BIT_GT);
+                self.vrec_lens.push(u32::try_from(gt_bytes.len())?);
+            }
+        }
+        self.written_sites += encoded.len();
+        Ok(())
     }
 
     fn finish(&mut self) -> Result<()> {
@@ -778,5 +1058,94 @@ mod tests {
 
         let pvar = std::fs::read_to_string(dir.path().join("ds.pvar")).unwrap();
         assert!(pvar.contains("22\t200\trs2\tC\tT\tDR2=0.92;AF=0.3500;IMP"));
+    }
+
+    #[test]
+    fn pgen_simd_quantize_and_write_sites_batch_match_scalar() {
+        let mut test_vals = vec![
+            0.0_f32,
+            0.25,
+            0.5,
+            1.0,
+            1.5,
+            2.0,
+            -0.5,
+            2.5,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.5 / PGEN_DOSAGE_SCALE,
+            1.5 / PGEN_DOSAGE_SCALE,
+            1.99999,
+        ];
+        for i in 0..17 {
+            test_vals.push((i as f32) * 0.117);
+        }
+        for len in 1..=test_vals.len() {
+            let slice = &test_vals[..len];
+            let mut simd_bytes = Vec::new();
+            quantize_pgen_dosage_slice(slice, &mut simd_bytes);
+            let mut scalar_bytes = Vec::with_capacity(len * 2);
+            for &d in slice {
+                scalar_bytes.extend_from_slice(&quantize_pgen_dosage(d).to_le_bytes());
+            }
+            assert_eq!(simd_bytes, scalar_bytes, "mismatch at len={len}");
+        }
+
+        let dir = tempdir().unwrap();
+        let n_samples = 13usize;
+        let ids: Vec<String> = (0..n_samples).map(|i| format!("S{i}")).collect();
+        let samples = SampleTable::all_diploid(ids).unwrap();
+        let chrom_ids = ChromIds::new();
+        let sites: Vec<ImputedSiteSummary> = (0..3)
+            .map(|m| {
+                let hap_alleles: Vec<u8> = (0..n_samples * 2)
+                    .map(|h| if (h + m) % 9 == 0 { u8::MAX } else { ((h + m) % 2) as u8 })
+                    .collect();
+                let dosages: Vec<f32> = (0..n_samples)
+                    .map(|s| if s == 5 { f32::NAN } else { ((s % 5) as f32) * 0.45 })
+                    .collect();
+                ImputedSiteSummary {
+                    chrom_idx: 0,
+                    chrom: "22".into(),
+                    pos: 500 + (m as u32) * 50,
+                    end_pos: -1,
+                    id: format!("rs_p{m}"),
+                    ref_allele: "C".into(),
+                    alt_alleles: vec!["T".into()],
+                    af: vec![0.4],
+                    dr2: 0.91,
+                    allele_dr2: vec![0.91],
+                    imputed: true,
+                    hap_alleles,
+                    dosages: Some(dosages),
+                    hap_allele_probs: None,
+                    genotype_probs: None,
+                }
+            })
+            .collect();
+
+        let p_serial = dir.path().join("p_serial");
+        let mut w_serial = PlinkPgenWriter::new(&p_serial);
+        w_serial.write_header(&samples, &chrom_ids).unwrap();
+        for s in &sites {
+            w_serial.write_site(s).unwrap();
+        }
+        w_serial.finish().unwrap();
+
+        let p_batch = dir.path().join("p_batch");
+        let mut w_batch = PlinkPgenWriter::new(&p_batch);
+        w_batch.write_header(&samples, &chrom_ids).unwrap();
+        w_batch.write_sites_batch(&sites).unwrap();
+        w_batch.finish().unwrap();
+
+        assert_eq!(
+            std::fs::read(p_serial.with_extension("pgen")).unwrap(),
+            std::fs::read(p_batch.with_extension("pgen")).unwrap()
+        );
+        assert_eq!(
+            std::fs::read(p_serial.with_extension("pvar")).unwrap(),
+            std::fs::read(p_batch.with_extension("pvar")).unwrap()
+        );
     }
 }

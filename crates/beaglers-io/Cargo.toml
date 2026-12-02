@@ -21,5 +21,6 @@ noodles-bcf.workspace = true
 noodles-bgzf.workspace = true
 noodles-vcf.workspace = true
 tempfile.workspace = true
+wide.workspace = true
 
 [dev-dependencies]
