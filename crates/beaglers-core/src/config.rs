@@ -221,8 +221,10 @@ impl Config {
 
     /// Parses mixed Beagle `key=value` and `--flag [value]` CLI arguments.
     pub fn parse_args<S: AsRef<str>>(args: &[S], chrom_ids: &mut ChromIds) -> Result<Self> {
-        let mut cfg = Self::default();
-        cfg.raw_args = args.iter().map(|s| s.as_ref().to_owned()).collect();
+        let mut cfg = Self {
+            raw_args: args.iter().map(|s| s.as_ref().to_owned()).collect(),
+            ..Self::default()
+        };
         let mut out_format_explicit = false;
         let mut i = 0;
         while i < args.len() {

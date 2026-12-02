@@ -10,17 +10,17 @@ fn print_usage() {
          Usage: beaglers [key=value | --flag value]...\n\
          \n\
          Common options:\n\
-           gt=<vcf/vcf.gz> | --gt <path>          Target genotypes (phased or unphased)\n\
+           gt=<vcf/vcf.gz/bcf> | --gt <path>      Target genotypes (phased or unphased)\n\
            bed=<prefix/.bed> | --bed <path>       PLINK1 .bed/.bim/.fam target genotypes\n\
-           gl=<vcf/vcf.gz> | --gl <path>          Target genotype likelihoods (GL/PL)\n\
-           gtgl=<vcf/vcf.gz> | --gtgl <path>      Target GT+GL/PL hybrid genotypes\n\
-           ref=<bref3/vcf.gz> | --ref <path>      Phased reference panel\n\
+           gl=<vcf/vcf.gz/bcf> | --gl <path>      Target genotype likelihoods (GL/PL)\n\
+           gtgl=<vcf/vcf.gz/bcf> | --gtgl <path>  Target GT+GL/PL hybrid genotypes\n\
+           ref=<bref3/vcf.gz/bcf> | --ref <path>  Phased reference panel\n\
            map=<plink.map> | --map <path>         PLINK genetic map (cM)\n\
            chrom=<chrom[:start-end]>              Chromosome/interval filter\n\
            out=<prefix> | --out <prefix>          Output prefix\n\
-           --out-format <vcf|bed>                 Output format (default: vcf, or bed with --bed)\n\
+           --out-format <vcf|bed|pgen>            Output format (default: vcf, or bed with --bed)\n\
            --gl-ref-dag                           Reference-guided DAG construction for gl=/gtgl=\n\
-           --sample-chunk <int>                   Sample chunk size for --gl-ref-dag\n\
+           --sample-chunk <int>                   Target sample chunk size for bounded RSS\n\
            --min-dr2 <float>                      Minimum DR2 filter (default: 0.0)\n\
            --min-maf <float>                      Minimum MAF filter (default: 0.0)\n\
            --hardcall-thresh <float>              Minimum posterior GP for BED calls (default: 0.0)\n\

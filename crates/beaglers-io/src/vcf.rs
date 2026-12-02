@@ -1362,6 +1362,46 @@ impl VcfImputedWriter {
         Ok(())
     }
 
+    /// Writes already-formatted VCF lines (each ending with `\n`) in parallel BGZF chunks.
+    pub fn write_raw_lines_batch(&mut self, lines: &[&[u8]]) -> Result<()> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let _ = self
+            .sink
+            .as_ref()
+            .context("VcfImputedWriter::write_header must be called before write_raw_lines_batch")?;
+
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        let mut cur = Vec::with_capacity(BGZF_MAX_BLOCK_SIZE);
+        for &row in lines {
+            if row.len() > BGZF_MAX_BLOCK_SIZE {
+                if !cur.is_empty() {
+                    chunks.push(std::mem::take(&mut cur));
+                }
+                for sub in row.chunks(BGZF_MAX_BLOCK_SIZE) {
+                    chunks.push(sub.to_vec());
+                }
+                continue;
+            }
+            if cur.len() + row.len() > BGZF_MAX_BLOCK_SIZE {
+                chunks.push(std::mem::take(&mut cur));
+            }
+            cur.extend_from_slice(row);
+        }
+        if !cur.is_empty() {
+            chunks.push(cur);
+        }
+
+        let chunk_refs: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
+        self.sink
+            .as_mut()
+            .unwrap()
+            .write_parallel_chunks(&chunk_refs)?;
+        self.written_sites += lines.len();
+        Ok(())
+    }
+
     /// Convenience helper: writes an entire `TargetGT` (useful for `BED -> VCF.GZ` round-trip).
     pub fn write_target_gt(&mut self, gt: &TargetGT, chrom_ids: &ChromIds) -> Result<()> {
         self.write_header(gt.samples(), chrom_ids)?;
@@ -1545,27 +1585,16 @@ impl ImputedWriter for VcfImputedWriter {
     }
 }
 
-fn format_vcf_record(
+/// Formats the fixed + INFO + FORMAT columns (`CHROM..FORMAT`, without trailing `\t` or `\n`)
+/// for a VCF site record.
+pub fn format_vcf_record_prefix(
     site: &ImputedSiteSummary,
-    samples: &SampleTable,
     write_ds: bool,
     write_ap: bool,
     write_gp: bool,
     out: &mut Vec<u8>,
-) -> Result<()> {
-    let n_samples = samples.len();
-    if site.hap_alleles.len() != 2 * n_samples {
-        bail!(
-            "site {}:{}: expected {} hap alleles, got {}",
-            site.chrom,
-            site.pos,
-            2 * n_samples,
-            site.hap_alleles.len()
-        );
-    }
-
+) {
     let mut ibuf = itoa::Buffer::new();
-    let ds_vals = ds_lut();
 
     out.extend_from_slice(site.chrom.as_bytes());
     out.push(b'\t');
@@ -1622,7 +1651,8 @@ fn format_vcf_record(
     // FORMAT field
     let emit_ds = has_dosage && !site.alt_alleles.is_empty();
     let emit_ap = emit_ds && write_ap && site.hap_allele_probs.is_some();
-    let emit_gp = emit_ds && write_gp && (site.genotype_probs.is_some() || site.hap_allele_probs.is_some());
+    let emit_gp =
+        emit_ds && write_gp && (site.genotype_probs.is_some() || site.hap_allele_probs.is_some());
 
     out.extend_from_slice(b"\tGT");
     if emit_ds {
@@ -1634,6 +1664,35 @@ fn format_vcf_record(
     if emit_gp {
         out.extend_from_slice(b":GP");
     }
+}
+
+/// Formats only the `\t<sample_0>...\t<sample_{n-1}>` sample columns (no trailing `\n`) for a VCF site.
+pub fn format_vcf_sample_cells(
+    site: &ImputedSiteSummary,
+    samples: &SampleTable,
+    write_ds: bool,
+    write_ap: bool,
+    write_gp: bool,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let n_samples = samples.len();
+    if site.hap_alleles.len() != 2 * n_samples {
+        bail!(
+            "site {}:{}: expected {} hap alleles, got {}",
+            site.chrom,
+            site.pos,
+            2 * n_samples,
+            site.hap_alleles.len()
+        );
+    }
+
+    let mut ibuf = itoa::Buffer::new();
+    let ds_vals = ds_lut();
+    let has_dosage = write_ds && (site.dosages.is_some() || site.hap_allele_probs.is_some());
+    let emit_ds = has_dosage && !site.alt_alleles.is_empty();
+    let emit_ap = emit_ds && write_ap && site.hap_allele_probs.is_some();
+    let emit_gp =
+        emit_ds && write_gp && (site.genotype_probs.is_some() || site.hap_allele_probs.is_some());
 
     let n_al = 1 + site.alt_alleles.len();
     let n_gt = (n_al * (n_al + 1)) >> 1;
@@ -1726,6 +1785,19 @@ fn format_vcf_record(
         }
     }
 
+    Ok(())
+}
+
+fn format_vcf_record(
+    site: &ImputedSiteSummary,
+    samples: &SampleTable,
+    write_ds: bool,
+    write_ap: bool,
+    write_gp: bool,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    format_vcf_record_prefix(site, write_ds, write_ap, write_gp, out);
+    format_vcf_sample_cells(site, samples, write_ds, write_ap, write_gp, out)?;
     out.push(b'\n');
     Ok(())
 }

@@ -85,6 +85,10 @@ impl TargSlidingWindow {
         &self.samples
     }
 
+    pub fn targ_samples_arc(&self) -> &Arc<SampleTable> {
+        &self.samples
+    }
+
     pub fn ped(&self) -> &Pedigree {
         &self.pedigree
     }
@@ -301,6 +305,10 @@ impl RefTargSlidingWindow {
     }
 
     pub fn targ_samples(&self) -> &SampleTable {
+        &self.samples
+    }
+
+    pub fn targ_samples_arc(&self) -> &Arc<SampleTable> {
         &self.samples
     }
 
@@ -737,6 +745,10 @@ impl GlSlidingWindow {
     }
 
     pub fn targ_samples(&self) -> &SampleTable {
+        &self.samples
+    }
+
+    pub fn targ_samples_arc(&self) -> &Arc<SampleTable> {
         &self.samples
     }
 

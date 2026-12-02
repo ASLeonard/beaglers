@@ -370,20 +370,12 @@ impl<'a> PhaseBaum2<'a> {
     fn phase_het(&mut self, sample_phase: &mut SamplePhase, unph_het_idx: usize, cluster: usize) {
         let b1 = &self.bwd_het1[unph_het_idx];
         let b2 = &self.bwd_het2[unph_het_idx];
-        let mut p11 = 0.0f32;
-        let mut p12 = 0.0f32;
-        let mut p21 = 0.0f32;
-        let mut p22 = 0.0f32;
-        for k in 0..self.n_states {
-            let f1 = self.fwd[1][k];
-            let f2 = self.fwd[2][k];
-            let b1k = b1[k];
-            let b2k = b2[k];
-            p11 += f1 * b1k;
-            p12 += f1 * b2k;
-            p21 += f2 * b1k;
-            p22 += f2 * b2k;
-        }
+        let (p11, p12, p21, p22) = hmm::dot4(
+            &self.fwd[1][..self.n_states],
+            &self.fwd[2][..self.n_states],
+            &b1[..self.n_states],
+            &b2[..self.n_states],
+        );
         let num = p11 * p22;
         let den = p12 * p21;
         let last_swap_haps = self.swap_haps;

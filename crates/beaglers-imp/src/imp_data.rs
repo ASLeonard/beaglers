@@ -40,6 +40,17 @@ impl<'a> ImpData<'a> {
         window: &'a Window,
         phased_targ: &'a HaplotypeMatrix,
     ) -> Result<Self> {
+        Self::new_with_total_targ_haps(config, window, phased_targ, phased_targ.n_haps())
+    }
+
+    /// Constructs `ImpData` for a target sample chunk while computing the global
+    /// Li & Stephens error probability against `total_targ_haps` (matching unchunked runs).
+    pub fn new_with_total_targ_haps(
+        config: &'a Config,
+        window: &'a Window,
+        phased_targ: &'a HaplotypeMatrix,
+        total_targ_haps: usize,
+    ) -> Result<Self> {
         let ref_gt = window
             .ref_gt
             .as_ref()
@@ -106,6 +117,7 @@ impl<'a> ImpData<'a> {
             .map(|&d| if d { 2usize } else { 1usize })
             .sum();
         let n_haps = n_ref_haps + n_targ_haps;
+        let global_n_haps = n_ref_haps + total_targ_haps.max(n_targ_haps);
 
         let coder = HaplotypeCoder::new(restrict_ref, phased_targ)?;
         let hap_to_seq: Vec<ClusterSeqs> = (0..n_clusters)
@@ -125,7 +137,7 @@ impl<'a> ImpData<'a> {
         let ref_cluster_end: Vec<usize> = (0..n_clusters)
             .map(|c| targ_to_ref[targ_clust_start_end[c + 1] - 1] + 1)
             .collect();
-        let err_prob = compute_err_probs(config.err(n_haps), &targ_clust_start_end);
+        let err_prob = compute_err_probs(config.err(global_n_haps), &targ_clust_start_end);
         let p_recomb = compute_p_recomb(config.ne, n_ref_haps, &pos);
         let weight = compute_weights(ref_gt.markers(), &ref_cluster_start, &ref_cluster_end, map)?;
 

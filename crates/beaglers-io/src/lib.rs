@@ -1,9 +1,11 @@
 //! Format-agnostic I/O traits and readers/writers for `beaglers`
 //! (`.bed`/`.bim`/`.fam`, `.bref3`, `.vcf`/`.vcf.gz`, BGZIP, and sliding windows).
 
+pub mod bcf;
 pub mod bgzip;
 pub mod bref3;
 pub mod plink_bed;
+pub mod plink_pgen;
 pub mod sliding_window;
 pub mod vcf;
 
@@ -18,13 +20,21 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
+pub use bcf::{BcfGlReader, BcfRefReader, BcfTargetReader, is_bcf_path};
 pub use bref3::Bref3Reader;
 pub use plink_bed::{
-    AlleleMatch, PlinkBedReader, PlinkBedWriter, ReconcileStats, reconcile_biallelic_alleles,
-    reconcile_target_gt,
+    AlleleMatch, PlinkBedReader, PlinkBedWriter, ReconcileStats, bit_interleave_2bit_rows,
+    reconcile_biallelic_alleles, reconcile_target_gt,
+};
+pub use plink_pgen::{
+    PGEN_DOSAGE_MISSING, PgenWriteMode, PlinkPgenWriter, quantize_pgen_dosage,
+    resolve_pgen_output_paths, sample_pgen_gt_and_dosage,
 };
 pub use sliding_window::{GlSlidingWindow, RefTargSlidingWindow, TargSlidingWindow};
-pub use vcf::{VcfGlReader, VcfImputedWriter, VcfRefReader, VcfTargetReader};
+pub use vcf::{
+    VcfGlReader, VcfImputedWriter, VcfRefReader, VcfTargetReader, format_vcf_record_prefix,
+    format_vcf_sample_cells,
+};
 
 /// Thread-safe shared chromosome interner across readers, genetic maps, and writers.
 pub type SharedChromIds = Arc<RwLock<ChromIds>>;

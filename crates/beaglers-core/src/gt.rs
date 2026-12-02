@@ -122,17 +122,15 @@ impl BitArray {
         let mut src_word = from >> LOG2_BITS_PER_WORD;
 
         if from_bit == 0 {
-            for w in 0..n_result_words_m1 {
-                result.words[w] = self.words[src_word];
-                src_word += 1;
-            }
+            result.words[..n_result_words_m1]
+                .copy_from_slice(&self.words[src_word..src_word + n_result_words_m1]);
+            src_word += n_result_words_m1;
             result.words[n_result_words_m1] = self.words[src_word] & end_word_mask;
         } else {
             let rshift = from_bit;
             let lshift = 64 - from_bit;
-            for w in 0..n_result_words_m1 {
-                result.words[w] =
-                    (self.words[src_word] >> rshift) | (self.words[src_word + 1] << lshift);
+            for dst in &mut result.words[..n_result_words_m1] {
+                *dst = (self.words[src_word] >> rshift) | (self.words[src_word + 1] << lshift);
                 src_word += 1;
             }
             result.words[n_result_words_m1] = if to_m1_bit < from_bit {
@@ -1092,7 +1090,7 @@ mod tests {
         let ov = Arc::new(hm.restrict_markers(0..1).unwrap());
         let mut target_alleles = vec![0i16; 3 * 4];
         target_alleles[0] = -1; // missing at m0 before splicing
-        target_alleles[4 + 0] = 0;
+        target_alleles[4] = 0;
         target_alleles[4 + 1] = 2;
         target_alleles[8 + 2] = 1;
         let phased = BitArray::new(3 * 2);

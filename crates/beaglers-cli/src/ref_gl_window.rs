@@ -90,6 +90,10 @@ impl RefGlSlidingWindow {
         &self.samples
     }
 
+    pub fn targ_samples_arc(&self) -> &Arc<SampleTable> {
+        &self.samples
+    }
+
     pub fn ref_samples(&self) -> &SampleTable {
         &self.ref_samples
     }

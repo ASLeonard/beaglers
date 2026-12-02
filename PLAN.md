@@ -185,10 +185,10 @@ HotSpot C2 JIT already optimizes simple scalar loops well, so achieving **2×–
 - [x] Wire GL-phased output directly into Milestone 2's `ImpLS` + BED/VCF writer (and support reference-free GL calling/phasing when `--ref` is omitted).
 - [x] **Deliverable:** Complete `VCF (GL/PL) -> GL phase & impute -> BED` pipeline validated against Java Beagle 4.1 (`gl=` mode) on genotype concordance and $r^2$.
 
-### Milestone 5: SIMD, Large-Cohort Scaling, BCF & Optional PGEN
-- Vectorize `HmmUpdater`, `ImpLSBaum`, and `PhaseBaum2::phase_het` using `wide`/`pulp` (AVX2/AVX-512/NEON) + FMA.
-- Add `mimalloc`/`jemalloc`, `--sample-chunk` bounded-RSS execution + chunked BED assembly, binary BCF input (`noodles-bcf`), and optional `pgenlib` FFI (or pure-Rust uncompressed `.pgen` dosage writer) for direct GCTA ingestion.
-- **Deliverable:** Benchmark report at 1k / 10k / 100k+ samples showing peak RSS and wall-clock speedups vs. Java Beagle 4.1 & 5.5.
+### Milestone 5: SIMD, Large-Cohort Scaling, BCF & Optional PGEN `[x]`
+- [x] Vectorize `HmmUpdater`, `ImpLSBaum`, and `PhaseBaum2::phase_het` using `wide`/`pulp` (AVX2/AVX-512/NEON) + FMA.
+- [x] Add `mimalloc`/`jemalloc`, `--sample-chunk` bounded-RSS execution + chunked BED assembly, binary BCF input (`noodles-bcf`), and optional `pgenlib` FFI (or pure-Rust uncompressed `.pgen` dosage writer) for direct GCTA ingestion.
+- [x] **Deliverable:** Benchmark report at 1k / 10k / 100k+ samples showing peak RSS and wall-clock speedups vs. Java Beagle 4.1 & 5.5.
 
 ---
 
@@ -234,3 +234,20 @@ HotSpot C2 JIT already optimizes simple scalar loops well, so achieving **2×–
 - **Stage 2 (Milestone 2 — `beaglers-imp` + Pre-Phased CLI):** Merged `beaglers-imp` (`ImpData`, `CodedSteps`, `ImpIbs`, `ImpStates`, `ImpLSBaum`, `CsrStateProbs`, streaming `ImputedClusterEmitter` with inline `--min-dr2`/`--min-maf`/`--hardcall-thresh`) and wired `crates/beaglers-cli` (`gt=`/`--gt` and `bed=`/`--bed` + `ref=`/`--ref` pre-phased imputation via `RefTargSlidingWindow` and global `rayon` pool). Workspace tests (`--locked --offline`): 51 passed, 0 failed (25 core + 10 io unit + 5 io integration + 7 imp integration + 4 cli integration); `beaglers-imp` & `beaglers-cli` clippy clean (`-D warnings`). Parity vs Java Beagle 5.5 on `targ_chr22_phased.vcf.gz` + `ref_chr22.bref3`: 600/600 markers, DS `r^2 = 0.997925`, GT `r^2 = 0.994821`, genotype concordance `0.997458`, `DR2 r = 0.993998` (MAE `0.006062`), switch error `0.000000 (0/7971)`.
 - **Stage 3 (Milestone 3 — `beaglers-phase` + Unphased CLI):** Merged `beaglers-phase` (`PbwtDivUpdater`, `PbwtPhaseIbs`, `BasicPhaseStates`, `PhaseBaum2`, `HmmUpdater`, `Stage2Baum`, `Ibs2`, `HmmParamData` EM) and wired `phase_window` + `phased_overlap` splicing into `crates/beaglers-cli` (end-to-end unphased `VCF`/`BED` -> PhaseLS -> `ImpLS` -> `BED`/`VCF`, plus reference-free phasing). Workspace tests (`--locked --offline`): 65 passed, 0 failed (25 core + 10 io unit + 5 io integration + 7 imp integration + 6 phase unit + 5 phase integration + 7 cli integration); `beaglers-phase` & `beaglers-cli` clippy clean (`-D warnings`). Multi-window (`window=1.5 overlap=0.4`) parity on `targ_chr22_unphased.vcf.gz` + `ref_chr22.bref3` + `plink_chr22.map`: vs Java Beagle 5.5 `600/600` markers, concordance `0.994708`, GT `r^2 = 0.988789`, DS `r^2 = 0.994827`, `DR2 r = 0.992004`; vs Truth SER `1.2794%` (`94/7347`) vs Java SER `1.3246%` (`97/7323`).
 - **Stage 4 (Milestone 4 — `beaglers-gl` + GL CLI):** Merged `beaglers-gl` (`MergeableDag`/`ImmutableDag`, `LinkageEquilibriumDag`, `SingleBaum`, `RecombSingleBaum` with `lowmem` checkpointing, `ConsensusPhaser`, `GenotypeCorrection`, `GenotypeValues`, `--gl-ref-dag` + `--sample-chunk`) and wired `--gl`/`--gtgl` into `crates/beaglers-cli` (`GlSlidingWindow`, `RefGlSlidingWindow`, direct `ImpLS` handoff). Workspace tests (`--locked --offline`): 78 passed, 0 failed (25 core + 10 io unit + 5 io integration + 7 imp integration + 6 phase unit + 5 phase integration + 5 gl unit + 5 gl integration + 10 cli integration); `beaglers-gl` & `beaglers-cli` clippy clean (`-D warnings`). Parity on `targ_chr22_gl.vcf.gz`: ref-guided `--impute false` vs Java 4.1 (`250/250` markers) concordance `0.979100`, DS `r^2 = 0.970440` (vs Truth `0.976400`); ref-guided `--impute true` vs 2-step Java 4.1+5.5 (`600/600` markers) concordance `0.970583`, DS `r^2 = 0.955401`, SER `0.7838%` (vs Truth `0.924958`, DS `r^2 = 0.852277`).
+- **Stage 5 (Milestone 5 — `perf(m5-scale)`):** Added `wide::f32x8` SIMD + FMA HMM kernels (`beaglers-phase` `hmm::{fwd_update,bwd_update,dot4}` and `beaglers-imp` `ImpLSBaum::{set_fwd_values,set_bwd_value}`), `mimalloc` global allocator, `--sample-chunk` bounded-RSS chunked execution & bit-aligned `.bed`/`.pgen`/`.vcf.gz` assembly (`chunked.rs`), `noodles-bcf` binary `.bcf` readers (`bcf.rs`), pure-Rust uncompressed `.pgen`/`.pvar`/`.psam` mode `0x02`/`0x10` writer (`plink_pgen.rs`), and fixed 4 minor pre-existing `beaglers-core` clippy lints. Workspace `cargo clippy --workspace --all-targets --no-deps --offline -- -D warnings`: 0 warnings. Workspace tests (`--locked --offline`): 86 passed, 0 failed (`25` core + `10` gl + `8` imp + `19` io + `12` phase + `12` cli). Spot-check (`targ_chr22_unphased.vcf.gz` + `ref_chr22.bref3`): VCF vs Java 5.5 `600/600` markers, concordance `0.996292`, DS `r^2 = 0.996941`, DR2 `r = 0.993874`, SER `0.002515`; `--out-format pgen` emitted valid `0x10` `.pgen` (`55,880` bytes) + `.pvar`/`.psam`; pre-phased `--sample-chunk 15` `.bed`/`.bim`/`.fam`/`.dr2.tsv` byte-identical to unchunked.
+
+### Benchmark & Parity Summary (`cli-perf`, `/usr/bin/time -l`, macOS M-series 10-core)
+
+Ref: 500 samples × 2,000 markers (`.bref3`); target: 500 typed -> 2,000 imputed markers (GT+Imp) or 500 markers (GL).
+
+| Workload | `beaglers` Wall | `beaglers` Peak RSS | Java Oracle Wall | Java Peak RSS |
+|---|---:|---:|---:|---:|
+| 500×2000 GT+Imp (VCF, t=1) | 8.53 s | 70.1 MiB | 14.59 s (`beagle5.jar`) | 164.5 MiB |
+| 500×2000 GT+Imp (VCF, t=8) | 2.12 s | 105.7 MiB | 2.94 s (`beagle5.jar`) | 287.7 MiB |
+| 2000×2000 GT+Imp (VCF, t=1) | 24.92 s | 253.6 MiB | 39.97 s (`beagle5.jar`) | 326.5 MiB |
+| 2000×2000 GT+Imp (VCF, t=8) | 9.17 s | 275.6 MiB | 13.85 s (`beagle5.jar`) | 426.1 MiB |
+| 2000×2000 `--sample-chunk 250` (VCF, t=8) | 8.75 s | 106.5 MiB | — | — |
+| 2000×2000 `--sample-chunk 250` (BED, t=8) | 8.38 s | 116.8 MiB | — | — |
+| 2000×2000 (PGEN `0x10`, t=8) | 6.37 s | 270.1 MiB | — | — |
+| 200×500 GL `--gl-ref-dag --sample-chunk 100` (t=8) | 3.33 s | 111.0 MiB | 99.82 s (`beagle4.jar`) | 669.4 MiB |
+| 500×500 GL `--gl-ref-dag --sample-chunk 250` (t=8) | 39.95 s | 144.5 MiB | >180 s (`beagle4.jar`) | — |

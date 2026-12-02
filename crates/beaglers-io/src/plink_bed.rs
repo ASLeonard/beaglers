@@ -986,6 +986,74 @@ impl PlinkBedWriter {
         self.finish()
     }
 
+    /// Writes a prebuilt biallelic `.bed` row alongside its `.bim` and `.dr2.tsv` entries
+    /// (used by `--sample-chunk` bit-aligned assembly).
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_prebuilt_biallelic_row(
+        &mut self,
+        chrom_idx: u16,
+        chrom: &str,
+        pos: u32,
+        id: &str,
+        ref_allele: &str,
+        alt_str: &str,
+        af_val: f32,
+        dr2: f32,
+        imputed: bool,
+        bed_row: &[u8],
+    ) -> Result<()> {
+        if bed_row.len() != self.bytes_per_snp {
+            bail!(
+                "BED row byte length mismatch: expected {}, got {}",
+                self.bytes_per_snp,
+                bed_row.len()
+            );
+        }
+        let cm = match &self.gen_map {
+            Some(gm) => gm.gen_pos(chrom_idx, pos).unwrap_or(0.0),
+            None => 0.0,
+        };
+        let bim = self
+            .bim_out
+            .as_mut()
+            .context("PlinkBedWriter::write_header must be called before write_site")?;
+        let id_str = if id.is_empty() { "." } else { id };
+        writeln!(
+            bim,
+            "{chrom}\t{id_str}\t{cm:.6}\t{pos}\t{alt_str}\t{ref_allele}"
+        )?;
+
+        let bed = self.bed_out.as_mut().unwrap();
+        bed.write_all(bed_row)?;
+
+        let dr2_out = self.dr2_out.as_mut().unwrap();
+        writeln!(
+            dr2_out,
+            "{chrom}\t{pos}\t{id_str}\t{ref_allele}\t{alt_str}\t{af_val:.4}\t{dr2:.2}\t{}",
+            u8::from(imputed)
+        )?;
+        self.written_sites += 1;
+        Ok(())
+    }
+
+    /// Encodes a biallelic 2-bit BED row for `site` (at allele `alt_idx`) into `out_row`.
+    pub fn encode_biallelic_row(
+        site: &ImputedSiteSummary,
+        n_samples: usize,
+        alt_idx: usize,
+        hardcall_thresh: f32,
+        out_row: &mut [u8],
+    ) {
+        out_row.fill(0);
+        let n_al = 1 + site.alt_alleles.len();
+        for s in 0..n_samples {
+            let code = sample_bed_code_with(site, s, alt_idx, n_al, hardcall_thresh);
+            let byte_idx = s >> 2;
+            let shift = (s & 3) << 1;
+            out_row[byte_idx] |= code << shift;
+        }
+    }
+
     fn write_biallelic_record(
         &mut self,
         site: &ImputedSiteSummary,
@@ -993,50 +1061,26 @@ impl PlinkBedWriter {
         alt_str: &str,
         af_val: f32,
     ) -> Result<()> {
-        let cm = match &self.gen_map {
-            Some(gm) => gm.gen_pos(site.chrom_idx, site.pos).unwrap_or(0.0),
-            None => 0.0,
-        };
-        let bim = self
-            .bim_out
-            .as_mut()
-            .context("PlinkBedWriter::write_header must be called before write_site")?;
-        let id = if site.id.is_empty() { "." } else { &site.id };
-        writeln!(
-            bim,
-            "{}\t{}\t{:.6}\t{}\t{}\t{}",
-            site.chrom, id, cm, site.pos, alt_str, site.ref_allele
-        )?;
-
-        self.row_buf.fill(0);
-        let n_al = 1 + site.alt_alleles.len();
-        for s in 0..self.n_samples {
-            let code = self.sample_bed_code(site, s, alt_idx, n_al);
-            let byte_idx = s >> 2;
-            let shift = (s & 3) << 1;
-            self.row_buf[byte_idx] |= code << shift;
-        }
-        let bed = self.bed_out.as_mut().unwrap();
-        bed.write_all(&self.row_buf)?;
-
-        let dr2_out = self.dr2_out.as_mut().unwrap();
-        writeln!(
-            dr2_out,
-            "{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.2}\t{}",
-            site.chrom,
+        let mut row = std::mem::take(&mut self.row_buf);
+        Self::encode_biallelic_row(site, self.n_samples, alt_idx, self.hardcall_thresh, &mut row);
+        let res = self.write_prebuilt_biallelic_row(
+            site.chrom_idx,
+            &site.chrom,
             site.pos,
-            id,
-            site.ref_allele,
+            &site.id,
+            &site.ref_allele,
             alt_str,
             af_val,
             site.dr2,
-            u8::from(site.imputed)
-        )?;
-        self.written_sites += 1;
-        Ok(())
+            site.imputed,
+            &row,
+        );
+        self.row_buf = row;
+        res
     }
 
     #[inline]
+    #[allow(dead_code)]
     fn sample_bed_code(
         &self,
         site: &ImputedSiteSummary,
@@ -1044,57 +1088,116 @@ impl PlinkBedWriter {
         alt_idx: usize,
         n_al: usize,
     ) -> u8 {
-        let h1 = sample << 1;
-        let h2 = h1 | 1;
+        sample_bed_code_with(site, sample, alt_idx, n_al, self.hardcall_thresh)
+    }
+}
 
-        // 1. Prefer haplotype allele probabilities if available
-        if let Some(ref ap) = site.hap_allele_probs {
-            let base1 = h1 * n_al;
-            let base2 = h2 * n_al;
-            if alt_idx == 1 && n_al == 2 {
-                let a1_0 = ap[base1];
-                let a1_1 = ap[base1 + 1];
-                let a2_0 = ap[base2];
-                let a2_1 = ap[base2 + 1];
-                let p00 = a1_0 * a2_0; // A2/A2 (REF/REF) -> 0b11
-                let p01 = a1_0 * a2_1 + a1_1 * a2_0; // A1/A2 -> 0b10
-                let p11 = a1_1 * a2_1; // A1/A1 (ALT/ALT) -> 0b00
-                return probs_to_bed_code(p00, p01, p11, self.hardcall_thresh);
-            } else {
-                let p1 = ap[base1 + alt_idx];
-                let p2 = ap[base2 + alt_idx];
-                let q1 = 1.0 - p1;
-                let q2 = 1.0 - p2;
-                let p00 = q1 * q2;
-                let p01 = q1 * p2 + p1 * q2;
-                let p11 = p1 * p2;
-                return probs_to_bed_code(p00, p01, p11, self.hardcall_thresh);
+#[inline]
+fn sample_bed_code_with(
+    site: &ImputedSiteSummary,
+    sample: usize,
+    alt_idx: usize,
+    n_al: usize,
+    hardcall_thresh: f32,
+) -> u8 {
+    let h1 = sample << 1;
+    let h2 = h1 | 1;
+
+    // 1. Prefer haplotype allele probabilities if available
+    if let Some(ref ap) = site.hap_allele_probs {
+        let base1 = h1 * n_al;
+        let base2 = h2 * n_al;
+        if alt_idx == 1 && n_al == 2 {
+            let a1_0 = ap[base1];
+            let a1_1 = ap[base1 + 1];
+            let a2_0 = ap[base2];
+            let a2_1 = ap[base2 + 1];
+            let p00 = a1_0 * a2_0; // A2/A2 (REF/REF) -> 0b11
+            let p01 = a1_0 * a2_1 + a1_1 * a2_0; // A1/A2 -> 0b10
+            let p11 = a1_1 * a2_1; // A1/A1 (ALT/ALT) -> 0b00
+            return probs_to_bed_code(p00, p01, p11, hardcall_thresh);
+        } else {
+            let p1 = ap[base1 + alt_idx];
+            let p2 = ap[base2 + alt_idx];
+            let q1 = 1.0 - p1;
+            let q2 = 1.0 - p2;
+            let p00 = q1 * q2;
+            let p01 = q1 * p2 + p1 * q2;
+            let p11 = p1 * p2;
+            return probs_to_bed_code(p00, p01, p11, hardcall_thresh);
+        }
+    }
+
+    // 2. Else use genotype_probs if available (biallelic)
+    if let Some(ref gp) = site.genotype_probs
+        && n_al == 2
+        && alt_idx == 1
+    {
+        let base = sample * 3;
+        return probs_to_bed_code(gp[base], gp[base + 1], gp[base + 2], hardcall_thresh);
+    }
+
+    // 3. Fall back to hard-called hap_alleles
+    let a1 = site.hap_alleles[h1];
+    let a2 = site.hap_alleles[h2];
+    if a1 == u8::MAX || a2 == u8::MAX {
+        return 0b01;
+    }
+    let d1 = u8::from(a1 as usize == alt_idx);
+    let d2 = u8::from(a2 as usize == alt_idx);
+    match d1 + d2 {
+        0 => 0b11, // REF/REF = A2/A2
+        1 => 0b10, // REF/ALT = A1/A2
+        2 => 0b00, // ALT/ALT = A1/A1
+        _ => 0b01,
+    }
+}
+
+/// Concatenates per-chunk 2-bit variant rows (`shard_rows[c]` with `chunk_sample_counts[c]` samples)
+/// into a single bit-aligned output row `out_row` (length `ceil(sum(chunk_sample_counts) / 4)`).
+///
+/// Handles non-multiple-of-4 chunk boundaries cleanly for both PLINK1 `.bed` and PLINK2 `.pgen`.
+pub fn bit_interleave_2bit_rows(
+    shard_rows: &[&[u8]],
+    chunk_sample_counts: &[usize],
+    out_row: &mut [u8],
+) {
+    out_row.fill(0);
+    let mut bit_offset = 0usize;
+    for (&row_c, &n_c) in shard_rows.iter().zip(chunk_sample_counts.iter()) {
+        if n_c == 0 {
+            continue;
+        }
+        let byte_idx = bit_offset >> 3;
+        let bit_shift = bit_offset & 7;
+        let full_bytes = n_c >> 2;
+        let rem_samples = n_c & 3;
+
+        if bit_shift == 0 {
+            let n_bytes = n_c.div_ceil(4);
+            out_row[byte_idx..byte_idx + n_bytes].copy_from_slice(&row_c[..n_bytes]);
+            if rem_samples > 0 {
+                let mask = (1u8 << (rem_samples << 1)) - 1;
+                out_row[byte_idx + full_bytes] &= mask;
+            }
+        } else {
+            let rshift = 8 - bit_shift;
+            for b in 0..full_bytes {
+                let v = row_c[b];
+                out_row[byte_idx + b] |= v << bit_shift;
+                out_row[byte_idx + b + 1] |= v >> rshift;
+            }
+            if rem_samples > 0 {
+                let rem_bits = rem_samples << 1;
+                let mask = (1u8 << rem_bits) - 1;
+                let v = row_c[full_bytes] & mask;
+                out_row[byte_idx + full_bytes] |= v << bit_shift;
+                if bit_shift + rem_bits > 8 {
+                    out_row[byte_idx + full_bytes + 1] |= v >> rshift;
+                }
             }
         }
-
-        // 2. Else use genotype_probs if available (biallelic)
-        if let Some(ref gp) = site.genotype_probs
-            && n_al == 2
-            && alt_idx == 1
-        {
-            let base = sample * 3;
-            return probs_to_bed_code(gp[base], gp[base + 1], gp[base + 2], self.hardcall_thresh);
-        }
-
-        // 3. Fall back to hard-called hap_alleles
-        let a1 = site.hap_alleles[h1];
-        let a2 = site.hap_alleles[h2];
-        if a1 == u8::MAX || a2 == u8::MAX {
-            return 0b01;
-        }
-        let d1 = u8::from(a1 as usize == alt_idx);
-        let d2 = u8::from(a2 as usize == alt_idx);
-        match d1 + d2 {
-            0 => 0b11, // REF/REF = A2/A2
-            1 => 0b10, // REF/ALT = A1/A2
-            2 => 0b00, // ALT/ALT = A1/A1
-            _ => 0b01,
-        }
+        bit_offset += n_c << 1;
     }
 }
 
@@ -1356,5 +1459,31 @@ mod tests {
         let dr2_text = std::fs::read_to_string(prefix.with_extension("dr2.tsv")).unwrap();
         assert!(dr2_text.contains("CHROM\tPOS\tID\tREF\tALT\tAF\tDR2\tIMP"));
         assert!(dr2_text.contains("22\t1000\trs_multi\tA\tG\t0.4000\t0.88\t1"));
+    }
+
+    #[test]
+    fn bit_interleave_handles_non_multiple_of_4_chunks() {
+        let codes: Vec<u8> = (0..37).map(|i| ((i * 3 + 1) % 4) as u8).collect();
+        let mut expected = vec![0u8; codes.len().div_ceil(4)];
+        for (s, &c) in codes.iter().enumerate() {
+            expected[s >> 2] |= c << ((s & 3) << 1);
+        }
+
+        for &chunk_size in &[1usize, 2, 3, 4, 5, 7, 15, 16, 17] {
+            let mut shard_storage = Vec::new();
+            let mut counts = Vec::new();
+            for chunk in codes.chunks(chunk_size) {
+                let mut row = vec![0u8; chunk.len().div_ceil(4)];
+                for (i, &c) in chunk.iter().enumerate() {
+                    row[i >> 2] |= c << ((i & 3) << 1);
+                }
+                shard_storage.push(row);
+                counts.push(chunk.len());
+            }
+            let shard_refs: Vec<&[u8]> = shard_storage.iter().map(Vec::as_slice).collect();
+            let mut merged = vec![0u8; expected.len()];
+            bit_interleave_2bit_rows(&shard_refs, &counts, &mut merged);
+            assert_eq!(merged, expected, "chunk_size={chunk_size}");
+        }
     }
 }
