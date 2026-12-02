@@ -1,0 +1,16 @@
+[package]
+name = "beaglers-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "beaglers"
+path = "src/main.rs"
+
+[dependencies]
+beaglers-core.workspace = true
+anyhow.workspace = true
+mimalloc.workspace = true
+log.workspace = true
+env_logger.workspace = true

@@ -1,0 +1,232 @@
+# `beaglers`: Rust Reimplementation Plan (Beagle 5.5 GT + Beagle 4.1 GL + Native BED/PGEN)
+
+## 1. Executive Summary & Goals
+
+`beaglers` is an internal, high-throughput, low-memory Rust reimplementation combining **Beagle 5.5** (`beagle5/`, 135 files / 32,647 Java lines) for hard-called genotype (`GT`) phasing and imputation with **Beagle 4.1** (`beagle4/`, 166 files / 38,867 Java lines) for genotype-likelihood (`GL`/`PL`) calling and phasing. Its primary objective is eliminating JVM memory overhead and `.vcf.gz` conversion bottlenecks in massive-cohort imputation pipelines feeding a downstream Rust GCTA rewrite.
+
+### Primary Workflows
+
+1. **Array / Hard-Call Cohort Pipeline (Beagle 5 Engine):**
+   `PLINK1 BED (.bed/.bim/.fam) -> GT Phasing (PBWT + PhaseBaum2) & Imputation (ImpLS) -> PLINK1 BED (or PGEN / VCF.GZ)`
+2. **Low-Coverage Sequencing Pipeline (Beagle 4 GL Front-End + Beagle 5 Imputation):**
+   `VCF/BCF (GL/PL) -> GL Calling & Phasing (MergeableDag + SingleBaum/RecombSingleBaum) -> ImpLS Imputation -> PLINK1 BED (or PGEN / VCF.GZ)`
+3. **Reference Panel Inputs:**
+   - `.bref3` (native pure-Rust reader matching `beagle5/bref/Bref3Reader.java`)
+   - `.vcf` / `.vcf.gz` / `.bcf`
+   - Optional `.pgen` in Milestone 5 via a shared thin `pgenlib` FFI crate (explicitly avoiding rewriting PLINK/`pgenlib`).
+
+### Explicit Non-Goals (v1)
+
+- **No PLINK/PGEN rewrite:** `.bed`/`.bim`/`.fam` is ~300–400 LOC in pure Rust; if `.pgen` input or compressed `.pgen` output is needed later, wrap `pgenlib` via FFI (or emit minimal uncompressed `.pgen` mode `0x02`/`0x10`).
+- **No Beagle 4 refined IBD (`beagle4/ibd/`):** Focuses strictly on phasing, calling, and imputation.
+- **No legacy `.bref` v1/v2 support:** Only `.bref3` (matching `beagle5/vcf/RefTargSlidingWindow.java`).
+- **No exotic VCF INFO/FORMAT preservation beyond core phasing/imputation fields** (`GT`, `DS`, `AP1`/`AP2`, `GP`, `DR2`, `AF`, `IMP`, `END`).
+
+---
+
+## 2. Unified Pipeline Architecture & Crate Layout
+
+Both Beagle 5 (`beagle5/main/Main.java`) and Beagle 4 (`beagle4/main/MainHelper.java`) already separate file I/O, sliding window orchestration, per-window phasing/imputation, and output emission. `beaglers` preserves this clean boundary behind format-agnostic Rust traits so `BED` and `VCF/BCF` inputs share the exact same `ImpLS` imputation engine and `ImputedWriter` backend.
+
+### Dataflow Architecture
+
+```text
+  [Inputs]                                [Windowing & Core]                    [Outputs]
+
+  PLINK1 .bed/.bim/.fam ──┐
+                          ├──► TargetReader ──┐
+  VCF / VCF.GZ (GT) ──────┘                   │
+                                              ├──► SlidingWindow (cap = 1)
+  VCF / BCF (GL / PL) ───────► GlReader ──────┤        │
+                                              │        ├──► gt= mode ──► PhaseLS (beagle5)
+  Bref3 / VCF.GZ / BCF ──────► RefReader ─────┘        │                 (PBWT + PhaseBaum2 + Stage2Baum)
+                                                       │                        │
+                                                       └──► gl= mode ──► GlPhase (beagle4)
+                                                                         (Dag + SingleBaum/RecombSingleBaum)
+                                                                                │
+                                                                                ▼ (PhasedGT / RefPanel)
+                                                                         ImpLS (beagle5)
+                                                                         (ImpIbs + ImpLSBaum + CSR StateProbs)
+                                                                                │
+                                                                                ▼ (Inline DR2 / MAF / Hardcall QC)
+                                                                         ImputedWriter ──► .bed/.bim/.fam (+ .dr2)
+                                                                                       ──► .vcf.gz (libdeflate)
+                                                                                       ──► .pgen (optional M5)
+```
+
+### Cargo Workspace Structure
+
+| Crate | Responsibility | Java Source Counterparts |
+| :--- | :--- | :--- |
+| `beaglers-core` | SoA `MarkerTable` + string arena, `SampleTable` + `Pedigree`, `GeneticMap`, bit-packed `HaplotypeMatrix` (`XRefGT`), `RefPanel` (`SeqCoder3` + sparse low-MAF records), quantized `GlMatrix`, `SlidingWindow` | `beagle5/vcf/*`, `beagle5/blbutil/BitArray.java`, `beagle5/ints/*`, `beagle5/main/Pedigree.java`, `beagle4/vcf/BasicGL.java` |
+| `beaglers-io` | `TargetReader`, `RefReader`, `ImputedWriter` traits; pure-Rust `.bed`/`.bim`/`.fam` (`memmap2`), `&[u8]` VCF + `libdeflate` BGZIP, `.bref3` reader, optional `noodles-bcf` & `pgenlib` FFI | `beagle5/bref/*`, `beagle5/vcf/VcfIt.java`, `beagle5/blbutil/BGZIPOutputStream.java`, `beagle5/main/WindowWriter.java` |
+| `beaglers-phase` | Beagle 5.5 Stage 1 & Stage 2 phasing: `PbwtDivUpdater`, `PbwtPhaseIbs`, `BasicPhaseStates`, `PhaseBaum2`, `HmmUpdater`, `Stage2Baum`, `HmmParamData` EM updates | `beagle5/phase/*`, `beagle5/beagleutil/PbwtDivUpdater.java` |
+| `beaglers-gl` | Beagle 4.1 GL front-end: arena-flattened `MergeableDag`/`ImmutableDag`, `LinkageEquilibriumDag`, `SingleBaum`, `RecombSingleBaum`, `ConsensusPhaser`, `GenotypeCorrection`, `GenotypeValues` | `beagle4/dag/*`, `beagle4/sample/*`, `beagle4/main/HapPairSampler.java`, `beagle4/main/MainHelper.java` |
+| `beaglers-imp` | Beagle 5.5 imputation: `ImpData`, `ImpIbs`, `ImpStates`, `ImpLSBaum`, CSR `StateProbs`, streaming `ImputedClusterEmitter` with inline `DR2`/`AF` QC filtering | `beagle5/imp/*` |
+| `beaglers-cli` | CLI binary supporting Beagle-style `key=val` or `--flag val` options (`--bed`, `--gt`, `--gl`, `--gtgl`, `--ref`, `--out`, `--out-format`, `--min-dr2`, `--min-maf`, `--hardcall-thresh`, `--sample-chunk`, `--java-rng`) | `beagle5/main/Main.java`, `beagle5/main/Par.java`, `beagle4/main/Par.java` |
+
+> **Scaling Note on `beagle4` GL Mode for Massive Cohorts:**
+> `beagle4/dag/MergeableDag.java` builds a single haplotype-cluster DAG across all samples in the window, which scales poorly past tens of thousands of samples. In `beaglers-gl`, when a reference panel is supplied (`ref=`), we can optionally build the DAG from the reference panel (or a fixed-size subsample) and evaluate target samples in independent `--sample-chunk` batches. If reference-free `gl=` scaling at 100k+ samples becomes a priority later, `beaglers-gl` is cleanly isolated enough to swap in a diploid Li & Stephens ($O(K^2)$ SIMD) kernel without touching I/O or `beaglers-imp`.
+
+---
+
+## 3. Memory Management & Massive-Cohort Scalability Plan
+
+Beagle 5 already avoids boxed primitives where possible (`BitArray`, `LowMafDiallelicGTRec`, `SeqCoder3`), yet at biobank scale (50k–500k samples, millions of markers) HotSpot's object model and allocation patterns still create severe RSS pressure. Below are the specific bottlenecks inspected in `beagle5/` and `beagle4/` and their Rust replacements.
+
+### Java Bottlenecks vs. Rust Replacements
+
+| Component | Observed Bottleneck in Java Source | Rust Replacement Strategy | Expected Impact |
+| :--- | :--- | :--- | :--- |
+| **Runtime & Heap** | JVM requires 1.5×–2× live-set GC headroom; HPC users over-provision `-Xmx`. | Deterministic RAII `Drop` per window + `mimalloc`/`jemalloc` global allocator to avoid multi-thread arena bloat. | **1.5×–2× lower baseline RSS** |
+| **`StateProbs`** | `beagle5/imp/StateProbsFactory.java` (`BasicStateProbs`, lines 136–148) stores `int[][]`, `float[][]`, `float[][]` = **3 separate heap arrays per marker per target hap** (16B JVM headers + 8B refs each). At 100k haps × 5k markers = 1.5B arrays. | **Flat CSR layout per haplotype:** `offsets: Vec<u32>`, `haps: Vec<u32>`, `probs: Vec<f32>`, `probs_p1: Vec<f32>`. Zero per-marker heap headers. | **3×–5× lower `StateProbs` RAM** |
+| **`Marker` & `RefGT`** | `beagle5/vcf/RefGT.java` holds `RefGTRec[]`; `Marker.java` stores one `String fields` + object header per marker. | **SoA `MarkerTable`:** parallel `Vec<u16>` (`chrom_idx`), `Vec<i32>` (`pos`), `Vec<u16>` (`field_info`), `Vec<u32>` (`str_offsets`) indexing a single `Vec<u8>` arena. | **~2×–3× lower marker metadata RAM** |
+| **Worker Scratch** | `PhaseBaum2.java` (`byte[3][nMarkers][maxStates]`), `Stage2Baum.java` (`int[2][nStage1][maxStates]`), `ImpLSBaum.java` (`boolean[nMarkers][maxStates]`) allocate ragged arrays per thread; `Stage2Baum.java:137` & `ImputedVcfWriter.java:152` allocate per-site/per-hap. | Reusable **WorkerScratch** struct per `rayon` thread using flat contiguous `Vec`s (`n_markers * max_states`), bit-packed `alleles_match`, and stack/reused `al_probs` buffers. | **Zero inner-loop heap allocations** |
+| **GL Storage** | `beagle4/vcf/BasicGL.java` delegates per-marker `VcfEmission` objects; raw `f32` likelihoods take 12B/sample/marker (biallelic). | **Quantized `GlMatrix`:** `u8` Phred-scaled PLs (3 bytes/sample/biallelic marker) decoded via a 256-entry `f32` LUT; sparse exception list for confident hom-ref/missing calls; sidecar arena for multiallelics. | **4×+ lower GL storage RAM** |
+| **Beagle 4 DAG & Baum** | `MergeableDag.java` & `SingleBaumLevel.java` chase heap objects and resize per-level arrays (`edges1`, `edges2`, `fwdValues`). | **Arena CSR DAG** (`Vec<u32>` node/edge spans) + retained `lowmem` $\sqrt{M}$ checkpointing (`ceil(sqrt(1 + 8*L)/2) + 1` levels, matching `SingleBaum.java:100-102`). | **3×–5× lower DAG/Baum RAM** |
+| **Output Buffering** | `beagle5/main/WindowWriter.java:136-140` materializes `UnsignedByteArray[]` for **all** clusters in parallel before writing; `ImputedRecBuilder.java` keeps a `StringBuilder` per marker. | Bounded ordered streaming channel (`nthreads * 2` chunks): workers format/pack `.bed` or compress BGZIP blocks and flush sequentially as clusters complete. | **O(threads) output RAM** |
+
+### Target Sample Chunking (`--sample-chunk`) for 100k–500k+ Cohorts
+
+When imputing against a reference panel (or running reference-guided GL phasing), target haplotypes are independent given the reference panel (in `ImpLS` and Stage 2/reference-guided GL). Adding `--sample-chunk <N>` (e.g., 10,000–25,000 samples per pass):
+- Bounds peak RSS to $O(N_{\text{ref}} + N_{\text{chunk}})$ rather than $O(N_{\text{ref}} + N_{\text{total}})$ by capping live `StateProbs` and `PhaseData` arrays.
+- **BED output note:** Because PLINK `.bed` is variant-major (all samples for variant $m$ contiguous in `ceil(N_total / 4)` bytes), chunked imputation either:
+  1. Streams single-chunk runs directly to `.bed` when all target samples fit in RAM (most cohorts up to ~100k samples fit comfortably in Rust once `StateProbs` is CSR-flattened), or
+  2. Writes per-chunk temporary variant-major `.bed` shards and performs a fast sequential byte-interleave pass (bit-aligning non-multiple-of-4 chunk boundaries) at the end of each window.
+
+---
+
+## 4. Throughput & SIMD Optimization Plan
+
+HotSpot C2 JIT already optimizes simple scalar loops well, so achieving **2×–4×+ end-to-end throughput gains** relies on removing JVM/I/O bottlenecks and enabling explicit vectorization:
+
+1. **Persistent Thread Pool (`rayon`):**
+   Replace per-iteration `Executors.newFixedThreadPool(nThreads)` creation in `beagle5/phase/PhaseLS.java:66` and `beagle5/imp/ImpLS.java:58` (and mixing with `ForkJoinPool.commonPool()`) with a single global `rayon::ThreadPool` initialized once at startup.
+2. **Explicit SIMD + FMA in HMM Kernels (`wide` or `pulp`):**
+   - In `beagle5/phase/HmmUpdater.java` (`fwdUpdate` / `bwdUpdate`) and `beagle5/imp/ImpLSBaum.java` (`setFwdValues` / `setBwdValue`), Java's indirect lookup `pMismatch[mismatch[k]]`, scalar ternary `allelesMatch[m][j] ? pNoErr : pErr`, and strict left-to-right float accumulation (`fwdSum += fwd[k]`) block C2 auto-vectorization.
+   - Replace with SIMD mask-select (`simd_select` on 8-lane AVX2 / 16-lane AVX-512 / 4-lane NEON), FMA (`scale.mul_add(fwd[k], shift)`), and 4-to-8-lane independent accumulators for horizontal sums (same for the 4 dot products in `PhaseBaum2.java:331-336`).
+3. **Word-Level Bitwise Mismatch Construction:**
+   `BasicPhaseStates.java:286-305` compares `BitArray` ranges sequentially per state. In Rust, operating directly on `&[u64]` words (`(w1 ^ w2) & mask == 0`) constructs mismatch masks at memory-bandwidth speed.
+4. **Zero-Allocation `PbwtDivUpdater`:**
+   `beagle5/beagleutil/PbwtDivUpdater.java:181-182` calls `a[al].toArray()` and `d[al].toArray()` on every allele of every PBWT step (`IntList.toArray()` allocates via `Arrays.copyOf` only to immediately `System.arraycopy` and discard it), and accesses `rec.get(prefix[i])` through polymorphic `IntArray` virtual dispatch. In Rust, reuse pre-allocated scratch `Vec<i32>`/`Vec<u32>` slices with `copy_from_slice` and monomorphize over the compact allele storage variants.
+5. **Fast I/O (`memmap2`, `&[u8]` Parsing, `libdeflate`):**
+   - `BED` decoding/encoding via `memmap2` + 256-byte lookup tables (4 samples/byte at GB/s).
+   - Zero-copy `&[u8]` VCF parsing (no per-line `String` allocations).
+   - `libdeflate` (via `libdeflater`) replacing JDK's `Deflater` in `BGZIPOutputStream.java` (**2×–4× faster** BGZIP compression/decompression).
+   - Inline `DR2` and `AF` filtering (`--min-dr2`, `--min-maf`) *before* formatting/compressing output bytes.
+
+---
+
+## 5. File Format Specifications & Edge Cases
+
+### 5.1 PLINK1 BED / BIM / FAM (`--bed` / `--out-format bed`)
+
+- **Reading `.bed` / `.bim` / `.fam`:**
+  - Validate 3-byte magic `0x6C 0x1B 0x01` (SNP-major mode; reject or transpose rare individual-major `0x00`).
+  - Map `.fam` columns 3–4 (`PAT`, `MAT`) directly into `Pedigree` (`beagle5/main/Pedigree.java`).
+  - Use `.bim` column 3 (`cM`) as genetic position fallback when `--map` is not supplied (defaulting to physical-bp linear scaling only if all `cM == 0`).
+- **Allele Reconciliation (`A1`/`A2` vs. Reference `REF`/`ALT`):**
+  - PLINK `.bim` `A1`/`A2` does **not** guarantee `ALT`/`REF` orientation.
+  - At every overlapping marker `(chrom, pos)`, match target `(A1, A2)` against reference `(REF, ALT)` for biallelic sites:
+    1. Exact (`A1 == ALT && A2 == REF`) → keep.
+    2. Swapped (`A1 == REF && A2 == ALT`) → flip target dosage (`0 <-> 2`, unphased `1` unchanged).
+    3. Optional `--allow-strand-flip`: complement non-ambiguous SNPs (`A<->T`, `C<->G`), **dropping strand-ambiguous `A/T` and `C/G` SNPs** when strand flipping is enabled (or strict-dropping all mismatches by default, logging counts).
+- **Writing Imputed `.bed` / `.bim` / `.fam` + `.dr2` Sidecar:**
+  - **Multiallelic handling:** `.bed` is strictly biallelic. Default policy: `--bed-multiallelic skip` (drop multiallelic sites from `.bed` output and log summary counts) or `--bed-multiallelic split` (emit one biallelic pseudo-record per ALT allele `REF vs ALT_k`).
+  - **Hard-call thresholding (`--hardcall-thresh`):** Given normalized haplotype allele probabilities $a_1, a_2$ (matching `ImputedRecBuilder.java`), derive diploid genotype probabilities $P(0/0), P(0/1), P(1/1)$ (for biallelic: $a_1[0]a_2[0]$, $a_1[0]a_2[1] + a_1[1]a_2[0]$, $a_1[1]a_2[1]$). If $\max_g P(g) < \text{thresh}$ (default e.g. `0.0` for pure best-guess or `0.9` for clean GCTA GRMs), emit BED missing `01`; otherwise encode `00` (`A1/A1`), `10` (`A1/A2`), or `11` (`A2/A2`).
+  - **QC Sidecar (`<out>.dr2.tsv`):** Since `.bim` cannot store `DR2` or `AF`, emit a lightweight tabular sidecar (`CHROM POS ID REF ALT AF DR2 IMP`) alongside `.bed`/`.bim`/`.fam`, and apply `--min-dr2` / `--min-maf` inline before writing `.bed`/`.bim`.
+
+### 5.2 VCF / VCF.GZ / BCF (`GL` / `PL` / `GT`)
+
+- **Beagle 4 `GL`/`PL` Semantics (`beagle4/vcf/VcfRecGTParser.java`, `BasicGL.java`):**
+  - Support both `GL` ($\log_{10}$ likelihoods) and `PL` (Phred-scaled integer likelihoods, $10^{-PL/10}$), plus `gtgl=` mode (prefer `GT` when non-missing, fall back to `GL`/`PL`).
+  - Apply Beagle 4's `maxlr` likelihood-ratio clamping (`default = 5000.0` from `beagle4/main/Par.java:123`) so extreme likelihoods do not break `u8` quantization or cause numerical collapse in `SingleBaum`.
+  - Normalize per-sample likelihoods so $\max_g L(g) = 1.0$, storing quantized Phred scores `0..255` in `GlMatrix` (where `255` = effectively impossible / $0.0$).
+
+### 5.3 Bref3 (`beagle5/bref/`)
+
+- Port `Bref3Header.java` and `Bref3Reader.java` in pure Rust:
+  - Parse big-endian header, sample list, and `Bref3` block headers (`nRecs`, `chrom` UTF, `nSeq` `u16`, `hapToSeq` `u16[]`).
+  - Handle both `flag == 0` (`HapRefGTRec` sequence-coded records) and `flag == 1` (`AlleleRefGTRec` / sparse minor-allele records), plus `Marker::readNonPosFields` (`SNV_PERMS` bit-packed SNVs vs. stored `fields` string).
+  - Verify against real `.bref3` reference files generated by Java Beagle 5.5.
+
+### 5.4 Optional PLINK2 PGEN (Milestone 5)
+
+- **Never rewrite `pgenlib`.** If dosage-preserving `.pgen` output or `.pgen` reference input is required for the Rust GCTA rewrite:
+  - **Option 1 (shared internal crate):** Thin `cc` + `bindgen` wrapper around Chris Chang's `pgenlib` (`chrchang/plink-ng`, LGPLv3 — compatible with GPLv3), exposing `PgenReader`/`PgenWriter` for `GT`, phase, and `DS`, shared directly between `beaglers` and your GCTA rewrite.
+  - **Option 2 (pure-Rust uncompressed writer only):** ~400–600 LOC writing valid uncompressed PGEN mode `0x02` (hard calls) or `0x10` (2-bit `GT` + 16-bit `DS` dosage track), readable by `plink2` and `pgenlib` with zero C++ dependencies.
+
+---
+
+## 6. Phased Implementation Roadmap (Milestones 0–5)
+
+### Milestone 0: Workspace & Oracle Test Harness `[x]`
+- [x] Initialize Cargo workspace (`beaglers-core`, `beaglers-io`, `beaglers-phase`, `beaglers-gl`, `beaglers-imp`, `beaglers-cli`).
+- [x] Curate small/medium test fixtures (e.g., 1000 Genomes chr22 subsets: phased `.vcf.gz`/`.bref3` ref, unphased `.bed`/`.bim`/`.fam` target, low-coverage `PL`/`GL` `.vcf.gz` target, genetic map, `.ped`).
+- [x] Add automated test harness scripts invoking existing Java `beagle5/` and `beagle4/` JARs as ground-truth oracles for parity comparisons.
+
+### Milestone 1: Core Data Structures & I/O Layer
+- Implement `MarkerTable`, `SampleTable`, `Pedigree`, `GeneticMap`, `HaplotypeMatrix` (`BitArray` words), `RefPanel`, and `SlidingWindow` channel.
+- Implement pure-Rust `.bed`/`.bim`/`.fam` reader & writer (with allele reconciliation tests), `.bref3` reader (round-trip tested against Java Beagle 5), and `&[u8]` + `libdeflate` VCF/VCF.GZ reader & writer.
+- **Deliverable:** Round-trip `BED <-> VCF` and `.bref3` decoding tests passing with exact marker/genotype identity.
+
+### Milestone 2: Beagle 5 Imputation Engine (`ImpLS`)
+- Port `ImpData`, `ImpIbs` (+ `CodedSteps`), `ImpStates`, `ImpLSBaum`, CSR-flattened `StateProbs`, and streaming `ImputedClusterEmitter` (computing `DR2`, `AF`, `DS`, `GP` and writing `.bed`/`.bim`/`.fam` + `.dr2.tsv` or `.vcf.gz`).
+- Add inline `--min-dr2`, `--min-maf`, and `--hardcall-thresh` filtering.
+- **Deliverable:** Pre-phased target imputation parity validated against Java Beagle 5.5 on chr22 (`DR2` correlation and imputed dosage $r^2 > 0.999$).
+
+### Milestone 3: Beagle 5 Phasing Engine (`PhaseLS` Stage 1 & 2)
+- Port `PbwtDivUpdater` (zero-allocation), `PbwtPhaseIbs`, `BasicPhaseStates`, `PhaseBaum2`, `HmmUpdater`, `Stage2Baum`, `LowFreqPhaseIbs`, and `HmmParamData` EM updates.
+- Implement `Main` window overlap splicing (`phasedOverlap`).
+- **Deliverable:** Complete end-to-end `BED -> GT phase & impute -> BED` pipeline validated against Java Beagle 5.5 (`plink2 --vcf` conversion baseline) on switch error rate and imputation $r^2$.
+
+### Milestone 4: Beagle 4 GL Front-End (`gl=`)
+- Port quantized `GlMatrix`, arena-flattened `MergeableDag`/`ImmutableDag`, `LinkageEquilibriumDag`, `SingleBaum`, `RecombSingleBaum` (with `lowmem` $\sqrt{M}$ checkpointing), `ConsensusPhaser`, `GenotypeCorrection`, and `GenotypeValues`.
+- Wire GL-phased output directly into Milestone 2's `ImpLS` + BED/VCF writer (and support reference-free GL calling/phasing when `--ref` is omitted).
+- **Deliverable:** Complete `VCF (GL/PL) -> GL phase & impute -> BED` pipeline validated against Java Beagle 4.1 (`gl=` mode) on genotype concordance and $r^2$.
+
+### Milestone 5: SIMD, Large-Cohort Scaling, BCF & Optional PGEN
+- Vectorize `HmmUpdater`, `ImpLSBaum`, and `PhaseBaum2::phase_het` using `wide`/`pulp` (AVX2/AVX-512/NEON) + FMA.
+- Add `mimalloc`/`jemalloc`, `--sample-chunk` bounded-RSS execution + chunked BED assembly, binary BCF input (`noodles-bcf`), and optional `pgenlib` FFI (or pure-Rust uncompressed `.pgen` dosage writer) for direct GCTA ingestion.
+- **Deliverable:** Benchmark report at 1k / 10k / 100k+ samples showing peak RSS and wall-clock speedups vs. Java Beagle 4.1 & 5.5.
+
+---
+
+## 7. Verification, Parity & Benchmarking Plan
+
+1. **Deterministic Unit & RNG Parity (`--java-rng`):**
+   - Implement Java's 48-bit LCG (`(seed ^ 0x5DEECE66DL) & ((1L << 48) - 1)`) behind a `--java-rng` test flag so `PbwtPhaseIbs`, `ImpIbs`, `Stage2Baum`, `BasicPhaseStates`, and `SingleBaum` can be unit-tested step-by-step against Java outputs.
+   - Verify exact floating-point tolerances (including denormal/underflow guards such as `MIN_VALUE = 100 * Float.MIN_VALUE` in `beagle4/sample/SingleBaumLevel.java:39`).
+2. **Statistical Accuracy Parity:**
+   - **GT Phasing:** Switch error rate on held-out trio-phased haplotypes (Rust vs. Beagle 5.5).
+   - **Imputation:** Masked-array $r^2$ stratified by MAF bins (`<0.5%`, `0.5–5%`, `>5%`) and `DR2` calibration (Rust vs. Beagle 5.5).
+   - **GL Mode:** Genotype concordance, non-reference discordance, and dosage $r^2$ on downsampled 1×–4× WGS data (Rust vs. Beagle 4.1).
+3. **Downstream GCTA Interoperability:**
+   - Validate emitted `.bed`/`.bim`/`.fam` (and `.pgen` if enabled) with `plink2 --freq --missing` and ingest directly into the Rust GCTA rewrite to verify GRM correlation ($r > 0.9999$) against the legacy `PLINK -> Java Beagle -> PLINK -> GCTA` pipeline.
+4. **Performance & Memory Benchmarks:**
+   - Matrix: `N = 1,000`, `10,000`, `100,000` target samples × `M_ref = 50,000` haplotypes across `1`, `8`, `32` threads.
+   - Measure Peak RSS (`/usr/bin/time -v` / `heaptrack` / `dhat`) and phase-level wall time (Input I/O, PBWT/DAG, Phasing HMM, Imputation HMM, Output Formatting/Compression).
+
+---
+
+## 8. Risks, Mitigations & Open Decisions
+
+### Key Risks & Mitigations
+
+- **PLINK `A1`/`A2` vs. `REF`/`ALT` swaps & ambiguous SNPs:** Strict allele reconciliation at load time; refuse or explicitly log ambiguous `A/T`, `C/G` sites under `--allow-strand-flip`.
+- **`MergeableDag` scaling on massive `gl=` cohorts:** Mitigate via reference-guided DAG construction + `--sample-chunk`, with a clean trait boundary in `beaglers-gl` to introduce a diploid Li & Stephens kernel if reference-free 100k+ GL cohorts are required.
+- **BED variant-major layout under `--sample-chunk`:** Keep chunks large enough to fit 1 chunk in RAM cleanly, or write per-chunk `.bed` shards followed by a fast sequential bit-aligned merge per window.
+- **Floating-point underflow in long HMM chains:** Mirror Beagle's normalization-per-marker scaling (`lastSum`, `fwdSum`) and `MIN_VALUE` clamping; test extreme windows (`>100k` markers) for `NaN`/`Inf`.
+- **Licensing:** Both `beagle4/` and `beagle5/` are **GPLv3**, so `beaglers` (including any LGPLv3 `pgenlib` wrapper) must carry a GPLv3-compatible license if distributed.
+
+### Locked Decisions (Before Milestone 1)
+
+1. **Dosages vs. Hard Calls for GCTA (`--out-format bed|vcf|pgen`):** Support `.bed`/`.bim`/`.fam` (+ `.dr2.tsv` sidecar) and `.vcf.gz` in M1/M2, plus a pure-Rust uncompressed `.pgen` mode `0x02`/`0x10` writer in M5 via `--out-format bed|vcf|pgen`.
+2. **`gl=` Reference Mode:** Support both reference-free cohort mode and `--ref` mode (`--impute false` for Beagle 4.1 GL calling/phasing parity, and `--impute true` for direct handoff into `ImpLS`), with optional `--gl-ref-dag` reference-guided DAG construction for large cohorts.
+3. **Multiallelic BED Policy:** Support `--bed-multiallelic skip|split`, defaulting to `skip`.
+
+---
+
+## 9. Progress & Commit Log
+
+- **Stage 0 (Milestone 0 — Workspace & Oracle Harness):** Initialized 6-crate Cargo workspace (`edition = "2024"`, offline dependencies pinned), GPLv3 `LICENSE`, `.gitignore`, complete unit-tested `crates/beaglers-core` (25 tests passing), `beaglers-io` traits + crate stubs, Java 27 oracle build script (`scripts/build_oracles.sh` -> `oracle_jars/{beagle5,bref3,unbref3,beagle4}.jar`), seeded chr22 fixture generator (`scripts/gen_fixtures.py` -> `tests/fixtures/`), and parity comparison tool (`scripts/compare_parity.py`).

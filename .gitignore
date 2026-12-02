@@ -1,0 +1,7 @@
+/target/
+/oracle_jars/
+/beagle4/
+/beagle5/
+*.profraw
+.DS_Store
+/tmp_*
