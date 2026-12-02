@@ -118,6 +118,7 @@ pub struct Config {
     pub gl_ref_dag: bool,
     pub sample_chunk: Option<usize>,
     pub java_rng: bool,
+    pub exact: bool,
 }
 
 /// Alias matching Beagle Java's `Par` class name.
@@ -195,7 +196,8 @@ impl Default for Config {
             bed_multiallelic: BedMultiallelic::Skip,
             gl_ref_dag: false,
             sample_chunk: None,
-            java_rng: false,
+            java_rng: true,
+            exact: false,
         }
     }
 }
@@ -256,6 +258,9 @@ impl Config {
         if !out_format_explicit && cfg.bed.is_some() {
             cfg.out_format = OutFormat::Bed;
         }
+        if cfg.exact {
+            cfg.java_rng = true;
+        }
         Ok(cfg)
     }
 
@@ -274,6 +279,7 @@ impl Config {
                 | "gl_ref_dag"
                 | "java-rng"
                 | "java_rng"
+                | "exact"
         );
         if !is_bool_key {
             return false;
@@ -407,6 +413,7 @@ impl Config {
                 self.sample_chunk = Some(parse_usize_min(key, val, 1)?)
             }
             "java-rng" | "java_rng" => self.java_rng = parse_bool(key, val)?,
+            "exact" => self.exact = parse_bool(key, val)?,
 
             other => bail!("unknown parameter: {other}"),
         }
@@ -479,6 +486,8 @@ mod tests {
         assert_eq!(cfg.gl_ne, 1_000_000.0);
         assert_eq!(cfg.gl_err, 0.0001);
         assert_eq!(cfg.bed_multiallelic, BedMultiallelic::Skip);
+        assert!(cfg.java_rng);
+        assert!(!cfg.exact);
     }
 
     #[test]
@@ -527,5 +536,9 @@ mod tests {
         assert_eq!(cfg.sample_chunk, Some(10000));
         assert_eq!(cfg.bed_multiallelic, BedMultiallelic::Split);
         assert_eq!(cfg.chrom_int.unwrap().start, 100);
+
+        let exact_cfg = Config::parse_args(&["--java-rng", "false", "--exact"], &mut chrom_ids).unwrap();
+        assert!(exact_cfg.exact);
+        assert!(exact_cfg.java_rng);
     }
 }

@@ -5,7 +5,7 @@ pub mod ref_gl_window;
 
 use anyhow::{Context, Result, bail};
 use beaglers_core::{
-    ChromIds, Config, GeneticMap, HaplotypeMatrix, JavaRng, OutFormat, Pedigree, TargetGT, Window,
+    ChromIds, Config, GeneticMap, HaplotypeMatrix, OutFormat, Pedigree, TargetGT, Window,
 };
 use beaglers_gl::{GenotypeValues, gl_phase_window};
 use beaglers_imp::{EmitStats, impute_window};
@@ -322,7 +322,6 @@ fn run_ref_targ_pipeline<R: RefRecordIter + 'static, T: TargetRecordIter + 'stat
     }
 
     let mut summary = RunSummary::default();
-    let mut imp_rng = JavaRng::new(cfg.seed);
     let mut phased_overlap: Option<Arc<HaplotypeMatrix>> = None;
 
     while let Some(window) = sw.next_window()? {
@@ -331,9 +330,6 @@ fn run_ref_targ_pipeline<R: RefRecordIter + 'static, T: TargetRecordIter + 'stat
             phase_or_extract_haps(cfg, &ped_owned, &window, phased_overlap)?;
         phased_overlap = next_overlap;
 
-        let mut imp_cfg = cfg.clone();
-        imp_cfg.seed = imp_rng.next_long();
-
         let ids = chrom_ids
             .read()
             .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
@@ -341,9 +337,9 @@ fn run_ref_targ_pipeline<R: RefRecordIter + 'static, T: TargetRecordIter + 'stat
         let do_impute =
             cfg.impute && window.indices.n_markers() > window.indices.n_targ_markers();
         let w_stats = if do_impute {
-            impute_window(&imp_cfg, &window, &phased_targ, &ids, writer.as_mut())?
+            impute_window(cfg, &window, &phased_targ, &ids, writer.as_mut())?
         } else {
-            emit_phased_target_window(&imp_cfg, &window, &phased_targ, &ids, writer.as_mut())?
+            emit_phased_target_window(cfg, &window, &phased_targ, &ids, writer.as_mut())?
         };
         summary.stats.merge(&w_stats);
     }
@@ -445,7 +441,6 @@ fn run_ref_gl_pipeline<R: RefRecordIter + 'static, G: GlRecordIter + 'static>(
     }
 
     let mut summary = RunSummary::default();
-    let mut imp_rng = JavaRng::new(cfg.seed);
     let mut overlap_haps: Option<HaplotypeMatrix> = None;
 
     while let Some(window) = sw.next_window()? {
@@ -454,9 +449,6 @@ fn run_ref_gl_pipeline<R: RefRecordIter + 'static, G: GlRecordIter + 'static>(
             gl_phase_window(cfg, &ped_owned, &window, overlap_haps.as_ref())?;
         overlap_haps = next_overlap;
 
-        let mut imp_cfg = cfg.clone();
-        imp_cfg.seed = imp_rng.next_long();
-
         let ids = chrom_ids
             .read()
             .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
@@ -464,9 +456,9 @@ fn run_ref_gl_pipeline<R: RefRecordIter + 'static, G: GlRecordIter + 'static>(
         let do_impute =
             cfg.impute && window.indices.n_markers() > window.indices.n_targ_markers();
         let w_stats = if do_impute {
-            impute_window(&imp_cfg, &window, &phased_targ, &ids, writer.as_mut())?
+            impute_window(cfg, &window, &phased_targ, &ids, writer.as_mut())?
         } else {
-            emit_gv_window(&imp_cfg, &window, &phased_targ, &gv, &ids, writer.as_mut())?
+            emit_gv_window(cfg, &window, &phased_targ, &gv, &ids, writer.as_mut())?
         };
         summary.stats.merge(&w_stats);
     }
@@ -622,7 +614,7 @@ pub(crate) fn emit_gv_window(
         let mut sum_sq_expected = 0.0f64;
 
         let mut hap_alleles = Vec::with_capacity(n_haps);
-        let mut dosages = Vec::with_capacity(n_samples);
+        let mut dosages = Vec::with_capacity(n_samples * alt_alleles.len());
         let mut all_gp = if include_gp {
             Vec::with_capacity(n_samples * n_gt)
         } else {
@@ -662,7 +654,9 @@ pub(crate) fn emit_gv_window(
             sum_expected_sq += exp2;
             sum_sq_expected += exp * exp;
 
-            dosages.push(if n_al > 1 { dose_buf[1] as f32 } else { 0.0 });
+            for &d in &dose_buf[1..n_al] {
+                dosages.push(d as f32);
+            }
 
             let pa1 = phased_targ.allele(m, 2 * s);
             let pa2 = phased_targ.allele(m, 2 * s + 1);
@@ -718,11 +712,13 @@ pub(crate) fn emit_gv_window(
             chrom_idx,
             chrom,
             pos,
+            end_pos: mt.end_pos(m),
             id,
             ref_allele,
-            alt_alleles,
+            alt_alleles: alt_alleles.clone(),
             af,
             dr2,
+            allele_dr2: vec![dr2; alt_alleles.len()],
             imputed: false,
             hap_alleles,
             dosages: Some(dosages),
@@ -797,11 +793,13 @@ fn emit_phased_target_window(
             chrom_idx,
             chrom,
             pos,
+            end_pos: mt.end_pos(m),
             id,
             ref_allele,
-            alt_alleles,
+            alt_alleles: alt_alleles.clone(),
             af,
             dr2: 1.0,
+            allele_dr2: vec![1.0; alt_alleles.len()],
             imputed: false,
             hap_alleles,
             dosages: None,

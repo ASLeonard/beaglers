@@ -3,10 +3,9 @@
 
 use crate::phase_data::{ClustType, MarkerCluster, SamplePhase};
 use crate::phase_ibs::PbwtPhaseIbs;
-use beaglers_core::{BitArray, HaplotypeMatrix, JavaRng, MarkerTable, Steps};
+use beaglers_core::{BitArray, HaplotypeMatrix, JavaMinHeap, JavaRng, MarkerTable, Steps};
 use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
 
 /// Composite haplotype segment entry in the min-heap (`beagle5/beagleutil/CompHapSegment.java`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,13 +17,10 @@ pub struct CompHapSegment {
 }
 
 impl Ord for CompHapSegment {
-    /// Reversed ordering so `BinaryHeap` acts as a min-heap on `last_ibs_step`.
+    /// Ascending ordering on `last_ibs_step` for `JavaMinHeap` (matching `CompHapSegment.java`).
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .last_ibs_step
-            .cmp(&self.last_ibs_step)
-            .then_with(|| other.comp_hap_index.cmp(&self.comp_hap_index))
+        self.last_ibs_step.cmp(&other.last_ibs_step)
     }
 }
 
@@ -47,7 +43,7 @@ pub struct BasicPhaseStates<'a> {
     max_states: usize,
     min_steps: usize,
     hap_to_last_ibs_step: FxHashMap<usize, usize>,
-    q: BinaryHeap<CompHapSegment>,
+    q: JavaMinHeap<CompHapSegment>,
     comp_haps: Vec<BitArray>,
 }
 
@@ -76,7 +72,7 @@ impl<'a> BasicPhaseStates<'a> {
                 max_states * 2,
                 Default::default(),
             ),
-            q: BinaryHeap::with_capacity(max_states),
+            q: JavaMinHeap::with_capacity(max_states),
             comp_haps,
         }
     }
@@ -158,7 +154,7 @@ impl<'a> BasicPhaseStates<'a> {
                     .is_some_and(|head| step.saturating_sub(head.last_ibs_step) >= self.min_steps);
 
             if should_evict {
-                let mut head = self.q.pop().unwrap();
+                let mut head = self.q.poll().unwrap();
                 let index = head.comp_hap_index;
                 let prev_hap = head.hap;
                 let prev_start = head.start_marker;
@@ -173,10 +169,10 @@ impl<'a> BasicPhaseStates<'a> {
                 head.hap = ibs_hap;
                 head.start_marker = next_start;
                 head.last_ibs_step = step;
-                self.q.push(head);
+                self.q.offer(head);
             } else {
                 let index = self.q.len();
-                self.q.push(CompHapSegment {
+                self.q.offer(CompHapSegment {
                     hap: ibs_hap,
                     start_marker: 0,
                     last_ibs_step: step,
@@ -196,16 +192,16 @@ impl<'a> BasicPhaseStates<'a> {
             if head.last_ibs_step == last_ibs_step {
                 break;
             }
-            let mut popped = self.q.pop().unwrap();
+            let mut popped = self.q.poll().unwrap();
             popped.last_ibs_step = last_ibs_step;
-            self.q.push(popped);
+            self.q.offer(popped);
         }
     }
 
     fn copy_final_ref_segs(&mut self) -> usize {
         let n_comp_haps = self.q.len();
         let end_bit = self.markers.cum_hap_bits(self.n_markers) as usize;
-        while let Some(head) = self.q.pop() {
+        while let Some(head) = self.q.poll() {
             let start_bit = self.markers.cum_hap_bits(head.start_marker) as usize;
             self.comp_haps[head.comp_hap_index]
                 .copy_from(self.all_haps.hap_bits(head.hap), start_bit, end_bit)
@@ -313,7 +309,7 @@ impl<'a> BasicPhaseStates<'a> {
                 h = rng.next_int(n_haps as i32) as usize;
             }
             if !self.hap_to_last_ibs_step.contains_key(&h) {
-                self.q.push(CompHapSegment {
+                self.q.offer(CompHapSegment {
                     hap: h,
                     start_marker: 0,
                     last_ibs_step: 0,

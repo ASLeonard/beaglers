@@ -204,6 +204,78 @@ pub fn dot4(f1: &[f32], f2: &[f32], b1: &[f32], b2: &[f32]) -> (f32, f32, f32, f
     (p11, p12, p21, p22)
 }
 
+/// Strict IEEE-754 scalar forward HMM update matching `HmmUpdater.java:fwdUpdate`.
+#[inline]
+pub fn fwd_update_exact(
+    fwd: &mut [f32],
+    fwd_sum: f32,
+    p_switch: f32,
+    p_mismatch: &[f32; 2],
+    mismatch: &[u8],
+    n_states: usize,
+) -> f32 {
+    if n_states == 0 {
+        return 0.0;
+    }
+    let shift = p_switch / (n_states as f32);
+    let scale = (1.0f32 - p_switch) / fwd_sum;
+    let mut new_sum = 0.0f32;
+    let pm0 = p_mismatch[0];
+    let pm1 = p_mismatch[1];
+    for (f, &mm) in fwd[..n_states].iter_mut().zip(&mismatch[..n_states]) {
+        let em = if mm == 0 { pm0 } else { pm1 };
+        let val = em * (scale * (*f) + shift);
+        *f = val;
+        new_sum += val;
+    }
+    new_sum
+}
+
+/// Strict IEEE-754 scalar backward HMM update matching `HmmUpdater.java:bwdUpdate`.
+#[inline]
+pub fn bwd_update_exact(
+    bwd: &mut [f32],
+    p_switch: f32,
+    p_mismatch: &[f32; 2],
+    mismatch: &[u8],
+    n_states: usize,
+) {
+    if n_states == 0 {
+        return;
+    }
+    let pm0 = p_mismatch[0];
+    let pm1 = p_mismatch[1];
+    let mut sum = 0.0f32;
+    for (b, &mm) in bwd[..n_states].iter_mut().zip(&mismatch[..n_states]) {
+        let em = if mm == 0 { pm0 } else { pm1 };
+        let val = (*b) * em;
+        *b = val;
+        sum += val;
+    }
+    let shift = p_switch / (n_states as f32);
+    let scale = (1.0f32 - p_switch) / sum;
+    for b in &mut bwd[..n_states] {
+        *b = scale * (*b) + shift;
+    }
+}
+
+/// Strict IEEE-754 scalar 4-way dot product matching `PhaseBaum2.java:327-336`.
+#[inline]
+pub fn dot4_exact(f1: &[f32], f2: &[f32], b1: &[f32], b2: &[f32]) -> (f32, f32, f32, f32) {
+    let n = f1.len().min(f2.len()).min(b1.len()).min(b2.len());
+    let mut p11 = 0.0f32;
+    let mut p12 = 0.0f32;
+    let mut p21 = 0.0f32;
+    let mut p22 = 0.0f32;
+    for k in 0..n {
+        p11 += f1[k] * b1[k];
+        p12 += f1[k] * b2[k];
+        p21 += f2[k] * b1[k];
+        p22 += f2[k] * b2[k];
+    }
+    (p11, p12, p21, p22)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

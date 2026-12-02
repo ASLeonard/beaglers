@@ -50,18 +50,22 @@ pub struct ImputedSiteSummary {
     pub chrom_idx: u16,
     pub chrom: String,
     pub pos: u32,
+    /// Reference marker END coordinate (`>= 0` if `END=` present in INFO, `-1` otherwise).
+    pub end_pos: i32,
     pub id: String,
     pub ref_allele: String,
     pub alt_alleles: Vec<String>,
     /// Alternate allele frequencies (`len == alt_alleles.len()`).
     pub af: Vec<f32>,
-    /// Beagle dosage R^2 (`DR2`) across target samples.
+    /// Maximum Beagle dosage R^2 (`DR2`) across ALT alleles for site filtering.
     pub dr2: f32,
+    /// Per-ALT-allele Beagle dosage R^2 (`len == alt_alleles.len()`).
+    pub allele_dr2: Vec<f32>,
     /// `true` if site was imputed from reference panel (`IMP`), `false` if genotyped.
     pub imputed: bool,
     /// Per-haplotype called alleles (`len == 2 * n_samples`, `0` = REF, `1..` = ALT, `u8::MAX` = missing).
     pub hap_alleles: Vec<u8>,
-    /// Optional per-sample diploid dosage (`DS`) for the first ALT allele (`len == n_samples`).
+    /// Optional per-sample diploid dosages (`DS`) for all ALT alleles, row-major `[s * n_alt + (a - 1)]`.
     pub dosages: Option<Vec<f32>>,
     /// Optional per-haplotype allele probabilities flattened `(hap * n_alleles + al)`.
     pub hap_allele_probs: Option<Vec<f32>>,

@@ -99,8 +99,11 @@ pub fn sample_pgen_gt_and_dosage(
     let h1 = sample << 1;
     let h2 = h1 | 1;
 
-    let ds_val = if alt_idx == 1 {
-        site.dosages.as_ref().map(|v| v[sample])
+    let n_alt = n_al.saturating_sub(1);
+    let ds_val = if n_alt >= 1 && alt_idx >= 1 && alt_idx <= n_alt {
+        site.dosages
+            .as_ref()
+            .map(|v| v[sample * n_alt + (alt_idx - 1)])
     } else {
         None
     };
@@ -392,6 +395,14 @@ impl PlinkPgenWriter {
         } else {
             None
         };
+        let dr2_val = if alt_idx >= 1 {
+            site.allele_dr2
+                .get(alt_idx - 1)
+                .copied()
+                .unwrap_or(site.dr2)
+        } else {
+            site.dr2
+        };
         let res = self.write_prebuilt_biallelic_row(
             &site.chrom,
             site.pos,
@@ -399,7 +410,7 @@ impl PlinkPgenWriter {
             &site.ref_allele,
             alt_str,
             af_val,
-            site.dr2,
+            dr2_val,
             site.imputed,
             &gt_bytes,
             ds_slice,
@@ -657,11 +668,13 @@ mod tests {
             chrom_idx: 0,
             chrom: "22".into(),
             pos: 100,
+            end_pos: -1,
             id: "rs1".into(),
             ref_allele: "A".into(),
             alt_alleles: vec!["G".into()],
             af: vec![0.5],
             dr2: 1.0,
+            allele_dr2: vec![1.0],
             imputed: false,
             hap_alleles: vec![0, 0, 0, 1, 1, 1, u8::MAX, u8::MAX, 1, 0],
             dosages: None,
@@ -719,11 +732,13 @@ mod tests {
             chrom_idx: 0,
             chrom: "22".into(),
             pos: 200,
+            end_pos: -1,
             id: "rs2".into(),
             ref_allele: "C".into(),
             alt_alleles: vec!["T".into()],
             af: vec![0.35],
             dr2: 0.92,
+            allele_dr2: vec![0.92],
             imputed: true,
             hap_alleles: vec![0, 0, 0, 1, 1, 1, 0, 0, u8::MAX, u8::MAX],
             dosages: Some(vec![0.0, 1.0, 2.0, 0.25, f32::NAN]),

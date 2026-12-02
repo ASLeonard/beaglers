@@ -4,10 +4,9 @@
 use crate::coded_steps::CodedSteps;
 use crate::imp_data::ImpData;
 use crate::imp_ibs::ImpIbs;
-use beaglers_core::JavaRng;
+use beaglers_core::{JavaMinHeap, JavaRng};
 use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 struct CompHapSegment {
@@ -19,8 +18,8 @@ struct CompHapSegment {
 impl Ord for CompHapSegment {
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        // Min-heap by last_ibs_step
-        other.last_ibs_step.cmp(&self.last_ibs_step)
+        // Ascending order for JavaMinHeap (matching java.util.PriorityQueue)
+        self.last_ibs_step.cmp(&other.last_ibs_step)
     }
 }
 
@@ -35,7 +34,7 @@ impl PartialOrd for CompHapSegment {
 pub struct ImpStates {
     max_states: usize,
     hap_to_last_ibs_step: FxHashMap<u32, usize>,
-    q: BinaryHeap<CompHapSegment>,
+    q: JavaMinHeap<CompHapSegment>,
     comp_hap_hap: Vec<Vec<u32>>,
     comp_hap_end: Vec<Vec<usize>>,
     comp_hap_to_list_index: Vec<usize>,
@@ -51,7 +50,7 @@ impl ImpStates {
         Self {
             max_states,
             hap_to_last_ibs_step,
-            q: BinaryHeap::with_capacity(max_states),
+            q: JavaMinHeap::with_capacity(max_states),
             comp_hap_hap: vec![Vec::new(); max_states],
             comp_hap_end: vec![Vec::new(); max_states],
             comp_hap_to_list_index: vec![0; max_states],
@@ -108,18 +107,18 @@ impl ImpStates {
         if !self.hap_to_last_ibs_step.contains_key(&hap) {
             self.update_head_of_q();
             if self.q.len() == self.max_states {
-                let mut head = self.q.pop().expect("non-empty heap");
+                let mut head = self.q.poll().expect("non-empty heap");
                 let start_marker = coded_steps.step_start((head.last_ibs_step + step) >> 1);
                 self.hap_to_last_ibs_step.remove(&head.hap);
                 self.comp_hap_hap[head.comp_hap_index].push(hap);
                 self.comp_hap_end[head.comp_hap_index].push(start_marker);
                 head.hap = hap;
                 head.last_ibs_step = step;
-                self.q.push(head);
+                self.q.offer(head);
             } else {
                 let comp_hap_index = self.q.len();
                 self.comp_hap_hap[comp_hap_index].push(hap);
-                self.q.push(CompHapSegment {
+                self.q.offer(CompHapSegment {
                     hap,
                     last_ibs_step: step,
                     comp_hap_index,
@@ -135,9 +134,9 @@ impl ImpStates {
             if head.last_ibs_step == last_ibs_step {
                 break;
             }
-            let mut popped = self.q.pop().unwrap();
+            let mut popped = self.q.poll().unwrap();
             popped.last_ibs_step = last_ibs_step;
-            self.q.push(popped);
+            self.q.offer(popped);
         }
     }
 
@@ -190,7 +189,7 @@ impl ImpStates {
             }
             let h_u32 = h as u32;
             self.comp_hap_hap[j].push(h_u32);
-            self.q.push(CompHapSegment {
+            self.q.offer(CompHapSegment {
                 hap: h_u32,
                 last_ibs_step: 0,
                 comp_hap_index: j,

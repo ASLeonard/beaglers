@@ -89,6 +89,7 @@ impl ParamEstimates {
 /// Per-thread EM statistics generator for a haploid Li & Stephens HMM
 /// (`beagle5/phase/HmmParamData.java`).
 pub struct HmmParamData<'a> {
+    exact: bool,
     n_markers: usize,
     max_states: usize,
     gen_dist: &'a [f32],
@@ -116,6 +117,7 @@ impl<'a> HmmParamData<'a> {
         let states = BasicPhaseStates::new(phase_ibs, max_states);
 
         Self {
+            exact: fpd.config.exact,
             n_markers,
             max_states,
             gen_dist,
@@ -173,13 +175,23 @@ impl<'a> HmmParamData<'a> {
         for m in (0..self.n_markers - 1).rev() {
             let m_p1 = m + 1;
             let p1_off = m_p1 * stride;
-            hmm::bwd_update(
-                &mut self.bwd,
-                self.p_recomb[m_p1],
-                &self.em_probs,
-                &al_match[p1_off..],
-                n_states,
-            );
+            if self.exact {
+                hmm::bwd_update_exact(
+                    &mut self.bwd,
+                    self.p_recomb[m_p1],
+                    &self.em_probs,
+                    &al_match[p1_off..],
+                    n_states,
+                );
+            } else {
+                hmm::bwd_update(
+                    &mut self.bwd,
+                    self.p_recomb[m_p1],
+                    &self.em_probs,
+                    &al_match[p1_off..],
+                    n_states,
+                );
+            }
             let cur_off = m * stride;
             self.saved_bwd[cur_off..cur_off + n_states].copy_from_slice(&self.bwd[..n_states]);
         }

@@ -1178,6 +1178,12 @@ fn ds_lut() -> &'static [String; 201] {
     })
 }
 
+/// Lookup table `0..=100` formatted like Beagle `R2_VALS` (`"0.00"`..`"1.00"`).
+fn r2_lut() -> &'static [String; 101] {
+    static LUT: OnceLock<[String; 101]> = OnceLock::new();
+    LUT.get_or_init(|| std::array::from_fn(|i| format!("{:.2}", (i as f64) / 100.0)))
+}
+
 enum VcfSink {
     Bgzip(BgzipWriter<BufWriter<File>>),
     Plain(BufWriter<File>),
@@ -1448,11 +1454,13 @@ impl VcfImputedWriter {
                 chrom_idx,
                 chrom,
                 pos,
+                end_pos: mt.end_pos(m),
                 id,
                 ref_allele,
-                alt_alleles,
+                alt_alleles: alt_alleles.clone(),
                 af,
                 dr2: 1.0,
+                allele_dr2: vec![1.0; alt_alleles.len()],
                 imputed: false,
                 hap_alleles,
                 dosages: None,
@@ -1618,27 +1626,46 @@ pub fn format_vcf_record_prefix(
             out.extend_from_slice(alt.as_bytes());
         }
     }
-    out.extend_from_slice(b"\t.\tPASS\t");
-
-    // INFO field
+    // INFO & FILTER fields
     let has_dosage = write_ds && (site.dosages.is_some() || site.hap_allele_probs.is_some());
+    if has_dosage {
+        out.extend_from_slice(b"\t.\tPASS\t");
+    } else {
+        out.extend_from_slice(b"\t.\t.\t");
+    }
     if site.alt_alleles.is_empty() {
         if site.imputed {
             out.extend_from_slice(b"IMP");
+        } else if site.end_pos >= 0 {
+            out.extend_from_slice(b"END=");
+            out.extend_from_slice(ibuf.format(site.end_pos).as_bytes());
         } else {
             out.push(b'.');
         }
     } else if has_dosage {
-        let dr2_pct = (site.dr2.clamp(0.0, 1.0) * 100.0).round() as usize;
+        let r2_vals = r2_lut();
         for a in 0..site.alt_alleles.len() {
+            let d = site.allele_dr2.get(a).copied().unwrap_or(site.dr2);
+            let dr2_pct = (d.clamp(0.0, 1.0) * 100.0).round_ties_even() as usize;
             out.extend_from_slice(if a == 0 { b"DR2=" } else { b"," });
-            out.extend_from_slice(format!("{:.2}", (dr2_pct.min(100) as f32) / 100.0).as_bytes());
+            out.extend_from_slice(r2_vals[dr2_pct.min(100)].as_bytes());
         }
         for a in 0..site.alt_alleles.len() {
             let af_val = site.af.get(a).copied().unwrap_or(0.0);
+            let af_f64 = if af_val <= 0.0 { 0.0_f64 } else { af_val as f64 };
             out.extend_from_slice(if a == 0 { b";AF=" } else { b"," });
-            out.extend_from_slice(format!("{af_val:.4}").as_bytes());
+            out.extend_from_slice(format!("{af_f64:.4}").as_bytes());
         }
+        if site.end_pos >= 0 {
+            out.extend_from_slice(b";END=");
+            out.extend_from_slice(ibuf.format(site.end_pos).as_bytes());
+        }
+        if site.imputed {
+            out.extend_from_slice(b";IMP");
+        }
+    } else if site.end_pos >= 0 {
+        out.extend_from_slice(b"END=");
+        out.extend_from_slice(ibuf.format(site.end_pos).as_bytes());
         if site.imputed {
             out.extend_from_slice(b";IMP");
         }
@@ -1720,6 +1747,7 @@ pub fn format_vcf_sample_cells(
         }
 
         if emit_ds {
+            let n_alt = n_al - 1;
             for al in 1..n_al {
                 out.push(if al == 1 { b':' } else { b',' });
                 let dose = if let Some(ref ap) = site.hap_allele_probs {
@@ -1728,16 +1756,14 @@ pub fn format_vcf_sample_cells(
                     } else {
                         ap[h1 * n_al + al]
                     }
-                } else if al == 1
-                    && let Some(ref ds) = site.dosages
-                {
-                    ds[s]
+                } else if let Some(ref ds) = site.dosages {
+                    ds[s * n_alt + (al - 1)]
                 } else if is_dip {
                     f32::from(u8::from(a1 as usize == al)) + f32::from(u8::from(a2 as usize == al))
                 } else {
                     f32::from(u8::from(a1 as usize == al))
                 };
-                let idx = (dose.clamp(0.0, 2.0) * 100.0).round() as usize;
+                let idx = (dose.clamp(0.0, 2.0) * 100.0).round_ties_even() as usize;
                 out.extend_from_slice(ds_vals[idx.min(200)].as_bytes());
             }
         }
@@ -1747,13 +1773,14 @@ pub fn format_vcf_sample_cells(
         {
             for al in 1..n_al {
                 out.push(if al == 1 { b':' } else { b',' });
-                let idx = (ap[h1 * n_al + al].clamp(0.0, 1.0) * 100.0).round() as usize;
+                let idx = (ap[h1 * n_al + al].clamp(0.0, 1.0) * 100.0).round_ties_even() as usize;
                 out.extend_from_slice(ds_vals[idx.min(100)].as_bytes());
             }
             if is_dip {
                 for al in 1..n_al {
                     out.push(if al == 1 { b':' } else { b',' });
-                    let idx = (ap[h2 * n_al + al].clamp(0.0, 1.0) * 100.0).round() as usize;
+                    let idx =
+                        (ap[h2 * n_al + al].clamp(0.0, 1.0) * 100.0).round_ties_even() as usize;
                     out.extend_from_slice(ds_vals[idx.min(100)].as_bytes());
                 }
             }
@@ -1764,7 +1791,7 @@ pub fn format_vcf_sample_cells(
                 let base = s * n_gt;
                 for g in 0..n_gt {
                     out.push(if g == 0 { b':' } else { b',' });
-                    let idx = (gp[base + g].clamp(0.0, 1.0) * 100.0).round() as usize;
+                    let idx = (gp[base + g].clamp(0.0, 1.0) * 100.0).round_ties_even() as usize;
                     out.extend_from_slice(ds_vals[idx.min(100)].as_bytes());
                 }
             } else if let Some(ref ap) = site.hap_allele_probs {
@@ -1777,7 +1804,7 @@ pub fn format_vcf_sample_cells(
                         if i1 != i2 {
                             p += ap[h1 * n_al + i2] * ap[h2 * n_al + i1];
                         }
-                        let idx = (p.clamp(0.0, 1.0) * 100.0).round() as usize;
+                        let idx = (p.clamp(0.0, 1.0) * 100.0).round_ties_even() as usize;
                         out.extend_from_slice(ds_vals[idx.min(100)].as_bytes());
                     }
                 }
@@ -1820,11 +1847,13 @@ mod tests {
             chrom_idx: 0,
             chrom: "22".into(),
             pos: 16000000,
+            end_pos: -1,
             id: "rs1".into(),
             ref_allele: "A".into(),
             alt_alleles: vec!["G".into()],
             af: vec![0.35],
             dr2: 0.92,
+            allele_dr2: vec![0.92],
             imputed: true,
             hap_alleles: vec![0, 1, 1, 1],
             dosages: Some(vec![1.0, 1.9]),

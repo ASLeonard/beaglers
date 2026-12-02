@@ -28,6 +28,7 @@ fn print_usage() {
            --bed-multiallelic <skip|split>        Multiallelic handling for BED output (default: skip)\n\
            --ap / ap=<bool>                       Emit AP1/AP2 in VCF\n\
            --gp / gp=<bool> | --gprobs            Emit GP in VCF\n\
+           --exact / exact=<bool>                 Strict IEEE-754 scalar Beagle 5.5 parity mode\n\
            nthreads=<int> | --nthreads <int>      Worker threads"
     );
 }

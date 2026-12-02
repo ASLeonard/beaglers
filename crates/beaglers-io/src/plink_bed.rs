@@ -969,11 +969,13 @@ impl PlinkBedWriter {
                 chrom_idx,
                 chrom,
                 pos,
+                end_pos: mt.end_pos(m),
                 id,
                 ref_allele,
-                alt_alleles,
+                alt_alleles: alt_alleles.clone(),
                 af,
                 dr2: 1.0,
+                allele_dr2: vec![1.0; alt_alleles.len()],
                 imputed: false,
                 hap_alleles,
                 dosages: None,
@@ -1060,6 +1062,7 @@ impl PlinkBedWriter {
         alt_idx: usize,
         alt_str: &str,
         af_val: f32,
+        dr2_val: f32,
     ) -> Result<()> {
         let mut row = std::mem::take(&mut self.row_buf);
         Self::encode_biallelic_row(site, self.n_samples, alt_idx, self.hardcall_thresh, &mut row);
@@ -1071,7 +1074,7 @@ impl PlinkBedWriter {
             &site.ref_allele,
             alt_str,
             af_val,
-            site.dr2,
+            dr2_val,
             site.imputed,
             &row,
         );
@@ -1286,7 +1289,7 @@ impl ImputedWriter for PlinkBedWriter {
                 self.skipped_qc += 1;
                 return Ok(());
             }
-            return self.write_biallelic_record(site, 1, ".", 0.0);
+            return self.write_biallelic_record(site, 1, ".", 0.0, site.dr2);
         }
 
         if site.alt_alleles.len() == 1 {
@@ -1296,7 +1299,8 @@ impl ImputedWriter for PlinkBedWriter {
                 self.skipped_qc += 1;
                 return Ok(());
             }
-            return self.write_biallelic_record(site, 1, &site.alt_alleles[0], af);
+            let dr2_val = site.allele_dr2.first().copied().unwrap_or(site.dr2);
+            return self.write_biallelic_record(site, 1, &site.alt_alleles[0], af, dr2_val);
         }
 
         // Multiallelic site
@@ -1313,7 +1317,8 @@ impl ImputedWriter for PlinkBedWriter {
                         self.skipped_qc += 1;
                         continue;
                     }
-                    self.write_biallelic_record(site, k + 1, alt, af)?;
+                    let dr2_val = site.allele_dr2.get(k).copied().unwrap_or(site.dr2);
+                    self.write_biallelic_record(site, k + 1, alt, af, dr2_val)?;
                 }
                 Ok(())
             }
@@ -1426,14 +1431,16 @@ mod tests {
             chrom_idx: 0,
             chrom: "22".into(),
             pos: 1000,
+            end_pos: -1,
             id: "rs_multi".into(),
             ref_allele: "A".into(),
             alt_alleles: vec!["C".into(), "G".into()],
             af: vec![0.1, 0.4],
             dr2: 0.88,
+            allele_dr2: vec![0.88, 0.88],
             imputed: true,
             hap_alleles: vec![0, 2, 0, 1],
-            dosages: Some(vec![0.0, 0.5]),
+            dosages: Some(vec![0.04, 0.98, 0.9, 0.1]),
             hap_allele_probs: Some(vec![
                 0.96, 0.02, 0.02, // S1 h1: REF=0.96
                 0.02, 0.02, 0.96, // S1 h2: ALT2=0.96

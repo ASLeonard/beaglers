@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 /// Reusable per-thread Li & Stephens diploid phase-updating HMM (`PhaseBaum2.java`).
 pub struct PhaseBaum2<'a> {
+    exact: bool,
     burnin: bool,
     lr_threshold: f32,
     mask_trailing_hets: bool,
@@ -57,6 +58,7 @@ impl<'a> PhaseBaum2<'a> {
         let states = BasicPhaseStates::new(phase_ibs, max_states);
 
         Self {
+            exact: fpd.config.exact,
             burnin,
             lr_threshold,
             mask_trailing_hets,
@@ -189,27 +191,51 @@ impl<'a> PhaseBaum2<'a> {
         self.em_probs[1] = clust_em;
         self.em_probs[0] = 1.0f32 - clust_em;
         let off = c_p1 * self.max_states;
-        hmm::bwd_update(
-            &mut self.bwd[0],
-            p_rec,
-            &self.em_probs,
-            &self.mismatches_0[off..],
-            self.n_states,
-        );
-        hmm::bwd_update(
-            &mut self.bwd[1],
-            p_rec,
-            &self.em_probs,
-            &self.mismatches_1[off..],
-            self.n_states,
-        );
-        hmm::bwd_update(
-            &mut self.bwd[2],
-            p_rec,
-            &self.em_probs,
-            &self.mismatches_2[off..],
-            self.n_states,
-        );
+        if self.exact {
+            hmm::bwd_update_exact(
+                &mut self.bwd[0],
+                p_rec,
+                &self.em_probs,
+                &self.mismatches_0[off..],
+                self.n_states,
+            );
+            hmm::bwd_update_exact(
+                &mut self.bwd[1],
+                p_rec,
+                &self.em_probs,
+                &self.mismatches_1[off..],
+                self.n_states,
+            );
+            hmm::bwd_update_exact(
+                &mut self.bwd[2],
+                p_rec,
+                &self.em_probs,
+                &self.mismatches_2[off..],
+                self.n_states,
+            );
+        } else {
+            hmm::bwd_update(
+                &mut self.bwd[0],
+                p_rec,
+                &self.em_probs,
+                &self.mismatches_0[off..],
+                self.n_states,
+            );
+            hmm::bwd_update(
+                &mut self.bwd[1],
+                p_rec,
+                &self.em_probs,
+                &self.mismatches_1[off..],
+                self.n_states,
+            );
+            hmm::bwd_update(
+                &mut self.bwd[2],
+                p_rec,
+                &self.em_probs,
+                &self.mismatches_2[off..],
+                self.n_states,
+            );
+        }
     }
 
     fn fwd_alg(&mut self, mc: &MarkerCluster, sample_phase: &mut SamplePhase) {
@@ -262,30 +288,57 @@ impl<'a> PhaseBaum2<'a> {
         self.em_probs[1] = clust_em;
         self.em_probs[0] = 1.0f32 - clust_em;
         let off = cluster * self.max_states;
-        self.fwd_sums[0] = hmm::fwd_update(
-            &mut self.fwd[0],
-            self.fwd_sums[0],
-            p_rec,
-            &self.em_probs,
-            &self.mismatches_0[off..],
-            self.n_states,
-        );
-        self.fwd_sums[1] = hmm::fwd_update(
-            &mut self.fwd[1],
-            self.fwd_sums[1],
-            p_rec,
-            &self.em_probs,
-            &self.mismatches_1[off..],
-            self.n_states,
-        );
-        self.fwd_sums[2] = hmm::fwd_update(
-            &mut self.fwd[2],
-            self.fwd_sums[2],
-            p_rec,
-            &self.em_probs,
-            &self.mismatches_2[off..],
-            self.n_states,
-        );
+        if self.exact {
+            self.fwd_sums[0] = hmm::fwd_update_exact(
+                &mut self.fwd[0],
+                self.fwd_sums[0],
+                p_rec,
+                &self.em_probs,
+                &self.mismatches_0[off..],
+                self.n_states,
+            );
+            self.fwd_sums[1] = hmm::fwd_update_exact(
+                &mut self.fwd[1],
+                self.fwd_sums[1],
+                p_rec,
+                &self.em_probs,
+                &self.mismatches_1[off..],
+                self.n_states,
+            );
+            self.fwd_sums[2] = hmm::fwd_update_exact(
+                &mut self.fwd[2],
+                self.fwd_sums[2],
+                p_rec,
+                &self.em_probs,
+                &self.mismatches_2[off..],
+                self.n_states,
+            );
+        } else {
+            self.fwd_sums[0] = hmm::fwd_update(
+                &mut self.fwd[0],
+                self.fwd_sums[0],
+                p_rec,
+                &self.em_probs,
+                &self.mismatches_0[off..],
+                self.n_states,
+            );
+            self.fwd_sums[1] = hmm::fwd_update(
+                &mut self.fwd[1],
+                self.fwd_sums[1],
+                p_rec,
+                &self.em_probs,
+                &self.mismatches_1[off..],
+                self.n_states,
+            );
+            self.fwd_sums[2] = hmm::fwd_update(
+                &mut self.fwd[2],
+                self.fwd_sums[2],
+                p_rec,
+                &self.em_probs,
+                &self.mismatches_2[off..],
+                self.n_states,
+            );
+        }
     }
 
     fn swap_hap_range(
@@ -370,12 +423,21 @@ impl<'a> PhaseBaum2<'a> {
     fn phase_het(&mut self, sample_phase: &mut SamplePhase, unph_het_idx: usize, cluster: usize) {
         let b1 = &self.bwd_het1[unph_het_idx];
         let b2 = &self.bwd_het2[unph_het_idx];
-        let (p11, p12, p21, p22) = hmm::dot4(
-            &self.fwd[1][..self.n_states],
-            &self.fwd[2][..self.n_states],
-            &b1[..self.n_states],
-            &b2[..self.n_states],
-        );
+        let (p11, p12, p21, p22) = if self.exact {
+            hmm::dot4_exact(
+                &self.fwd[1][..self.n_states],
+                &self.fwd[2][..self.n_states],
+                &b1[..self.n_states],
+                &b2[..self.n_states],
+            )
+        } else {
+            hmm::dot4(
+                &self.fwd[1][..self.n_states],
+                &self.fwd[2][..self.n_states],
+                &b1[..self.n_states],
+                &b2[..self.n_states],
+            )
+        };
         let num = p11 * p22;
         let den = p12 * p21;
         let last_swap_haps = self.swap_haps;

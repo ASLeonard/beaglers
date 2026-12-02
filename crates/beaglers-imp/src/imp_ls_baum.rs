@@ -71,28 +71,52 @@ impl ImpLSBaum {
         scratch.fwd_val.resize(needed, 0.0);
         scratch.bwd_val.resize(n_states, 0.0);
 
-        set_fwd_values(
-            imp_data,
-            n_clusters,
-            n_states,
-            &scratch.alleles_match,
-            &mut scratch.fwd_val,
-        );
+        let exact = imp_data.config().exact;
+        if exact {
+            set_fwd_values_exact(
+                imp_data,
+                n_clusters,
+                n_states,
+                &scratch.alleles_match,
+                &mut scratch.fwd_val,
+            );
+        } else {
+            set_fwd_values(
+                imp_data,
+                n_clusters,
+                n_states,
+                &scratch.alleles_match,
+                &mut scratch.fwd_val,
+            );
+        }
 
         let inv_n_states = 1.0_f32 / (n_states as f32);
         scratch.bwd_val[..n_states].fill(inv_n_states);
         let mut last_sum = 1.0_f32;
         for m in (0..n_clusters).rev() {
-            last_sum = set_bwd_value(
-                imp_data,
-                m,
-                n_clusters,
-                n_states,
-                last_sum,
-                &scratch.alleles_match,
-                &mut scratch.fwd_val,
-                &mut scratch.bwd_val,
-            );
+            last_sum = if exact {
+                set_bwd_value_exact(
+                    imp_data,
+                    m,
+                    n_clusters,
+                    n_states,
+                    last_sum,
+                    &scratch.alleles_match,
+                    &mut scratch.fwd_val,
+                    &mut scratch.bwd_val,
+                )
+            } else {
+                set_bwd_value(
+                    imp_data,
+                    m,
+                    n_clusters,
+                    n_states,
+                    last_sum,
+                    &scratch.alleles_match,
+                    &mut scratch.fwd_val,
+                    &mut scratch.bwd_val,
+                )
+            };
         }
 
         CsrStateProbs::from_baum_buffers(
@@ -369,6 +393,109 @@ fn set_bwd_value_raw(
         fwd_row.fill(inv_n_states);
     }
 
+    if bwd_val_sum > 0.0 {
+        bwd_val_sum
+    } else {
+        1.0
+    }
+}
+
+fn set_fwd_values_exact(
+    imp_data: &ImpData<'_>,
+    n_clusters: usize,
+    n_states: usize,
+    alleles_match: &[u8],
+    fwd_val: &mut [f32],
+) {
+    let n_states_f = n_states as f32;
+    let mut last_sum = 1.0_f32;
+
+    // m == 0
+    {
+        let p_err = imp_data.err_prob(0);
+        let p_no_err = 1.0_f32 - p_err;
+        let match_row = &alleles_match[..n_states];
+        let fwd_row = &mut fwd_val[..n_states];
+        let mut sum = 0.0_f32;
+        for j in 0..n_states {
+            let em = if match_row[j] != 0 { p_no_err } else { p_err };
+            fwd_row[j] = em;
+            sum += em;
+        }
+        if sum > 0.0 {
+            last_sum = sum;
+        }
+    }
+
+    for m in 1..n_clusters {
+        let p_recomb = imp_data.p_recomb(m);
+        let p_err = imp_data.err_prob(m);
+        let p_no_err = 1.0_f32 - p_err;
+        let shift = p_recomb / n_states_f;
+        let scale = (1.0_f32 - p_recomb) / last_sum;
+        let match_row = &alleles_match[m * n_states..(m + 1) * n_states];
+        let (prev_slice, cur_slice) = fwd_val.split_at_mut(m * n_states);
+        let prev_row = &prev_slice[(m - 1) * n_states..m * n_states];
+        let cur_row = &mut cur_slice[..n_states];
+        let mut sum = 0.0_f32;
+        for j in 0..n_states {
+            let em = if match_row[j] != 0 { p_no_err } else { p_err };
+            let v = em * (scale * prev_row[j] + shift);
+            cur_row[j] = v;
+            sum += v;
+        }
+        if sum == 0.0 {
+            cur_row.fill(1.0_f32 / n_states_f);
+            last_sum = 1.0_f32;
+        } else {
+            last_sum = sum;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn set_bwd_value_exact(
+    imp_data: &ImpData<'_>,
+    m: usize,
+    n_clusters: usize,
+    n_states: usize,
+    last_sum: f32,
+    alleles_match: &[u8],
+    fwd_val: &mut [f32],
+    bwd_val: &mut [f32],
+) -> f32 {
+    let m_p1 = m + 1;
+    let p_recomb = if m_p1 < n_clusters {
+        imp_data.p_recomb(m_p1)
+    } else {
+        0.0_f32
+    };
+    let p_err = imp_data.err_prob(m);
+    let p_no_err = 1.0_f32 - p_err;
+    let n_states_f = n_states as f32;
+    let scale = (1.0_f32 - p_recomb) / last_sum;
+    let shift = p_recomb / n_states_f;
+    let match_row = &alleles_match[m * n_states..(m + 1) * n_states];
+    let fwd_row = &mut fwd_val[m * n_states..(m + 1) * n_states];
+    let mut bwd_val_sum = 0.0_f32;
+    let mut state_sum = 0.0_f32;
+    for j in 0..n_states {
+        let b = scale * bwd_val[j] + shift;
+        let post = fwd_row[j] * b;
+        fwd_row[j] = post;
+        state_sum += post;
+        let em = if match_row[j] != 0 { p_no_err } else { p_err };
+        let b_em = b * em;
+        bwd_val[j] = b_em;
+        bwd_val_sum += b_em;
+    }
+    if state_sum > 0.0 {
+        for v in fwd_row[..n_states].iter_mut() {
+            *v /= state_sum;
+        }
+    } else {
+        fwd_row[..n_states].fill(1.0_f32 / n_states_f);
+    }
     if bwd_val_sum > 0.0 {
         bwd_val_sum
     } else {

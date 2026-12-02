@@ -10,11 +10,10 @@ use crate::phase_ibs::{CodedSteps, PbwtIbsData};
 use crate::phase_states::CompHapSegment;
 use anyhow::Result;
 use beaglers_core::{
-    BitArray, CarrierList, HaplotypeMatrix, JavaRng, RefPanel, Steps, TargetGT,
+    BitArray, CarrierList, HaplotypeMatrix, JavaMinHeap, JavaRng, RefPanel, Steps, TargetGT,
 };
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use std::collections::BinaryHeap;
 use std::sync::{Arc, Mutex};
 
 /// Low-frequency-enriched forward and backward PBWT IBS haplotype pairs
@@ -553,7 +552,7 @@ pub struct LowFreqPhaseStates<'a> {
     max_states: usize,
     min_steps: usize,
     hap_to_last_ibs_step: FxHashMap<usize, usize>,
-    q: BinaryHeap<CompHapSegment>,
+    q: JavaMinHeap<CompHapSegment>,
     comp_hap_hap: Vec<Vec<usize>>,
     comp_hap_end: Vec<Vec<usize>>,
     segment_index: Vec<usize>,
@@ -585,7 +584,7 @@ impl<'a> LowFreqPhaseStates<'a> {
                 max_states * 2,
                 Default::default(),
             ),
-            q: BinaryHeap::with_capacity(max_states),
+            q: JavaMinHeap::with_capacity(max_states),
             comp_hap_hap: vec![Vec::new(); max_states],
             comp_hap_end: vec![Vec::new(); max_states],
             segment_index: vec![0; max_states],
@@ -647,7 +646,7 @@ impl<'a> LowFreqPhaseStates<'a> {
                     .is_some_and(|head| step.saturating_sub(head.last_ibs_step) >= self.min_steps);
 
             if should_evict {
-                let mut head = self.q.pop().unwrap();
+                let mut head = self.q.poll().unwrap();
                 let index = head.comp_hap_index;
                 let prev_hap = head.hap;
                 let next_start = self.steps.start((head.last_ibs_step + step) >> 1);
@@ -658,11 +657,11 @@ impl<'a> LowFreqPhaseStates<'a> {
                 head.hap = ibs_hap;
                 head.start_marker = next_start;
                 head.last_ibs_step = step;
-                self.q.push(head);
+                self.q.offer(head);
             } else {
                 let index = self.q.len();
                 self.comp_hap_hap[index].push(ibs_hap);
-                self.q.push(CompHapSegment {
+                self.q.offer(CompHapSegment {
                     hap: ibs_hap,
                     start_marker: 0,
                     last_ibs_step: step,
@@ -682,15 +681,15 @@ impl<'a> LowFreqPhaseStates<'a> {
             if head.last_ibs_step == last_ibs_step {
                 break;
             }
-            let mut popped = self.q.pop().unwrap();
+            let mut popped = self.q.poll().unwrap();
             popped.last_ibs_step = last_ibs_step;
-            self.q.push(popped);
+            self.q.offer(popped);
         }
     }
 
     fn set_final_ref_segs(&mut self) -> usize {
         let n_comp_haps = self.q.len();
-        while let Some(head) = self.q.pop() {
+        while let Some(head) = self.q.poll() {
             let comp_hap = head.comp_hap_index;
             self.comp_hap_end[comp_hap].push(self.n_markers);
             self.segment_index[comp_hap] = 0;
@@ -740,7 +739,7 @@ impl<'a> LowFreqPhaseStates<'a> {
             }
             let idx = self.q.len();
             self.comp_hap_hap[idx].push(h);
-            self.q.push(CompHapSegment {
+            self.q.offer(CompHapSegment {
                 hap: h,
                 start_marker: 0,
                 last_ibs_step: 0,
@@ -754,6 +753,7 @@ impl<'a> LowFreqPhaseStates<'a> {
 /// (`beagle5/phase/HmmStateProbs.java`).
 pub struct HmmStateProbs<'a> {
     n_markers: usize,
+    exact: bool,
     states: LowFreqPhaseStates<'a>,
     p_recomb: &'a [f32],
     mismatch: Vec<u8>,
@@ -770,6 +770,7 @@ impl<'a> HmmStateProbs<'a> {
         let p_miss = phase_data.p_mismatch();
         Self {
             n_markers,
+            exact: fpd.config.exact,
             states,
             p_recomb: phase_data.p_recomb(),
             mismatch: vec![0u8; n_markers * max_states],
@@ -857,9 +858,15 @@ impl<'a> HmmStateProbs<'a> {
                 probs[cur_off + j] *= self.bwd[j];
                 sum += probs[cur_off + j];
             }
-            let inv_sum = 1.0f32 / sum;
-            for j in 0..n_states {
-                probs[cur_off + j] *= inv_sum;
+            if self.exact {
+                for j in 0..n_states {
+                    probs[cur_off + j] /= sum;
+                }
+            } else {
+                let inv_sum = 1.0f32 / sum;
+                for j in 0..n_states {
+                    probs[cur_off + j] *= inv_sum;
+                }
             }
         }
     }
@@ -1240,13 +1247,30 @@ impl<'a> Stage2Baum<'a> {
                     let is_rare1 = self.fpd.is_low_freq(m, ub1);
                     let is_rare2 = self.fpd.is_low_freq(m, ub2);
                     if is_rare1 ^ is_rare2 {
-                        if is_rare1 {
+                        if self.fpd.config.exact {
+                            if is_rare1 {
+                                self.al_probs_1[ub1] =
+                                    ((self.al_probs_1[ub1] as f64) + 0.55_f64 * (prob as f64)) as f32;
+                                self.al_probs_1[ub2] =
+                                    ((self.al_probs_1[ub2] as f64) + 0.45_f64 * (prob as f64)) as f32;
+                            } else {
+                                self.al_probs_1[ub1] =
+                                    ((self.al_probs_1[ub1] as f64) + 0.45_f64 * (prob as f64)) as f32;
+                                self.al_probs_1[ub2] =
+                                    ((self.al_probs_1[ub2] as f64) + 0.55_f64 * (prob as f64)) as f32;
+                            }
+                        } else if is_rare1 {
                             self.al_probs_1[ub1] += 0.55 * prob;
                             self.al_probs_1[ub2] += 0.45 * prob;
                         } else {
                             self.al_probs_1[ub1] += 0.45 * prob;
                             self.al_probs_1[ub2] += 0.55 * prob;
                         }
+                    } else if self.fpd.config.exact {
+                        self.al_probs_1[ub1] =
+                            ((self.al_probs_1[ub1] as f64) + 0.5_f64 * (prob as f64)) as f32;
+                        self.al_probs_1[ub2] =
+                            ((self.al_probs_1[ub2] as f64) + 0.5_f64 * (prob as f64)) as f32;
                     } else {
                         self.al_probs_1[ub1] += 0.5 * prob;
                         self.al_probs_1[ub2] += 0.5 * prob;

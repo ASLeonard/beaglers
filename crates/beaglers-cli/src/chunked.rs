@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result};
 use beaglers_core::{
-    BedMultiallelic, BitArray, ChromIds, Config, GeneticMap, HaplotypeMatrix, JavaRng, Pedigree,
+    BedMultiallelic, BitArray, ChromIds, Config, GeneticMap, HaplotypeMatrix, Pedigree,
     SampleTable, TargetGT, Window,
 };
 use beaglers_gl::gl_phase_window;
@@ -136,6 +136,7 @@ struct WindowSiteMeta {
     chrom_idx: u16,
     chrom: String,
     pos: u32,
+    end_pos: i32,
     id: String,
     ref_allele: String,
     alt_alleles: Vec<String>,
@@ -175,13 +176,10 @@ pub fn run_ref_targ_chunked(
 
     let tmp_dir = TempDir::new().context("failed to create temporary directory for sample chunks")?;
     let mut summary = crate::RunSummary::default();
-    let mut imp_rng = JavaRng::new(cfg.seed);
     let mut chunk_overlaps: Vec<Option<Arc<HaplotypeMatrix>>> = vec![None; n_chunks];
 
     while let Some(mut window) = sw.next_window()? {
         summary.windows += 1;
-        let mut imp_cfg = cfg.clone();
-        imp_cfg.seed = imp_rng.next_long();
         let do_impute =
             cfg.impute && window.indices.n_markers() > window.indices.n_targ_markers();
 
@@ -246,13 +244,13 @@ pub fn run_ref_targ_chunked(
                     .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
                 if do_impute {
                     let imp_data = ImpData::new_with_total_targ_haps(
-                        &imp_cfg,
+                        cfg,
                         &chunk_window,
                         &phased_targ,
                         total_targ_haps,
                     )?;
                     let state_probs = ImpLS::state_probs(&imp_data);
-                    let options = EmitOptions::from_config(&imp_cfg);
+                    let options = EmitOptions::from_config(cfg);
                     let mut site_cursor = 0usize;
                     let mut row_buf = Vec::new();
                     let mut cell_buf = Vec::new();
@@ -356,7 +354,6 @@ pub fn run_ref_gl_chunked(
 
     let tmp_dir = TempDir::new().context("failed to create temporary directory for GL chunks")?;
     let mut summary = crate::RunSummary::default();
-    let mut imp_rng = JavaRng::new(cfg.seed);
     let mut overlap_haps: Option<HaplotypeMatrix> = None;
 
     while let Some(mut window) = sw.next_window()? {
@@ -364,9 +361,6 @@ pub fn run_ref_gl_chunked(
         let (phased_targ, gv, next_overlap) =
             gl_phase_window(cfg, &ped_owned, &window, overlap_haps.as_ref())?;
         overlap_haps = next_overlap;
-
-        let mut imp_cfg = cfg.clone();
-        imp_cfg.seed = imp_rng.next_long();
 
         let do_impute =
             cfg.impute && window.indices.n_markers() > window.indices.n_targ_markers();
@@ -376,13 +370,13 @@ pub fn run_ref_gl_chunked(
                 .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
             let w_stats = match out_writer {
                 ChunkAssemblyWriter::Vcf { ref mut writer, .. } => {
-                    crate::emit_gv_window(&imp_cfg, &window, &phased_targ, &gv, &ids, writer)?
+                    crate::emit_gv_window(cfg, &window, &phased_targ, &gv, &ids, writer)?
                 }
                 ChunkAssemblyWriter::Bed { ref mut writer, .. } => {
-                    crate::emit_gv_window(&imp_cfg, &window, &phased_targ, &gv, &ids, writer)?
+                    crate::emit_gv_window(cfg, &window, &phased_targ, &gv, &ids, writer)?
                 }
                 ChunkAssemblyWriter::Pgen { ref mut writer, .. } => {
-                    crate::emit_gv_window(&imp_cfg, &window, &phased_targ, &gv, &ids, writer)?
+                    crate::emit_gv_window(cfg, &window, &phased_targ, &gv, &ids, writer)?
                 }
             };
             summary.stats.merge(&w_stats);
@@ -422,13 +416,13 @@ pub fn run_ref_gl_chunked(
                     .read()
                     .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
                 let imp_data = ImpData::new_with_total_targ_haps(
-                    &imp_cfg,
+                    cfg,
                     &chunk_window,
                     &chunk_phased,
                     total_targ_haps,
                 )?;
                 let state_probs = ImpLS::state_probs(&imp_data);
-                let options = EmitOptions::from_config(&imp_cfg);
+                let options = EmitOptions::from_config(cfg);
                 let mut site_cursor = 0usize;
                 let mut row_buf = Vec::new();
                 let mut cell_buf = Vec::new();
@@ -540,11 +534,13 @@ fn emit_phased_chunk_to_shard(
             chrom_idx,
             chrom,
             pos,
+            end_pos: mt.end_pos(m),
             id,
             ref_allele,
-            alt_alleles,
+            alt_alleles: alt_alleles.clone(),
             af,
             dr2: 1.0,
+            allele_dr2: vec![1.0; alt_alleles.len()],
             imputed: false,
             hap_alleles,
             dosages: None,
@@ -578,6 +574,7 @@ fn record_or_accum_site_meta(
             chrom_idx: site.chrom_idx,
             chrom: site.chrom.clone(),
             pos: site.pos,
+            end_pos: site.end_pos,
             id: site.id.clone(),
             ref_allele: site.ref_allele.clone(),
             alt_alleles: site.alt_alleles.clone(),
@@ -913,7 +910,8 @@ fn assemble_open_shards(
 
             for meta in site_metas {
                 stats.total_sites += 1;
-                let (dr2, max_maf, af) = finalize_site_stats(meta, n_input_targ_haps_total);
+                let (dr2, max_maf, af, allele_dr2) =
+                    finalize_site_stats(meta, n_input_targ_haps_total);
                 let pass_dr2 = dr2 >= *min_dr2;
                 let pass_maf = max_maf >= *min_maf;
                 let n_shard_rows = if meta.alt_alleles.len() <= 1 {
@@ -976,7 +974,7 @@ fn assemble_open_shards(
                         &meta.ref_allele,
                         &meta.alt_alleles[0],
                         af_val,
-                        dr2,
+                        allele_dr2[0],
                         meta.imputed,
                         &merged_row,
                     )?;
@@ -999,7 +997,7 @@ fn assemble_open_shards(
                             &meta.ref_allele,
                             alt,
                             af_val,
-                            dr2,
+                            allele_dr2[k],
                             meta.imputed,
                             &merged_row,
                         )?;
@@ -1025,7 +1023,8 @@ fn assemble_open_shards(
 
             for meta in site_metas {
                 stats.total_sites += 1;
-                let (dr2, max_maf, af) = finalize_site_stats(meta, n_input_targ_haps_total);
+                let (dr2, max_maf, af, allele_dr2) =
+                    finalize_site_stats(meta, n_input_targ_haps_total);
                 let pass_dr2 = dr2 >= *min_dr2;
                 let pass_maf = max_maf >= *min_maf;
                 let n_shard_rows = if meta.alt_alleles.len() <= 1 {
@@ -1119,7 +1118,7 @@ fn assemble_open_shards(
                         &meta.ref_allele,
                         &meta.alt_alleles[0],
                         af_val,
-                        dr2,
+                        allele_dr2[0],
                         meta.imputed,
                         &merged_gt,
                         if has_ds { Some(&merged_ds) } else { None },
@@ -1144,7 +1143,7 @@ fn assemble_open_shards(
                             &meta.ref_allele,
                             alt,
                             af_val,
-                            dr2,
+                            allele_dr2[k],
                             meta.imputed,
                             &merged_gt,
                             if has_ds { Some(&merged_ds) } else { None },
@@ -1168,7 +1167,8 @@ fn assemble_open_shards(
 
             for meta in site_metas {
                 stats.total_sites += 1;
-                let (dr2, max_maf, af) = finalize_site_stats(meta, n_input_targ_haps_total);
+                let (dr2, max_maf, af, allele_dr2) =
+                    finalize_site_stats(meta, n_input_targ_haps_total);
                 let pass_dr2 = dr2 >= *min_dr2;
                 let pass_maf = max_maf >= *min_maf;
 
@@ -1193,11 +1193,13 @@ fn assemble_open_shards(
                     chrom_idx: meta.chrom_idx,
                     chrom: meta.chrom.clone(),
                     pos: meta.pos,
+                    end_pos: meta.end_pos,
                     id: meta.id.clone(),
                     ref_allele: meta.ref_allele.clone(),
                     alt_alleles: meta.alt_alleles.clone(),
                     af,
                     dr2,
+                    allele_dr2,
                     imputed: meta.imputed,
                     hap_alleles: Vec::new(),
                     dosages: if meta.has_dosage { Some(Vec::new()) } else { None },
@@ -1233,10 +1235,18 @@ fn assemble_open_shards(
     Ok(stats)
 }
 
-fn finalize_site_stats(meta: &WindowSiteMeta, n_input_targ_haps_total: f32) -> (f32, f32, Vec<f32>) {
+fn finalize_site_stats(
+    meta: &WindowSiteMeta,
+    n_input_targ_haps_total: f32,
+) -> (f32, f32, Vec<f32>, Vec<f32>) {
     let na = 1 + meta.alt_alleles.len();
     if na <= 1 {
-        return (if meta.imputed { 0.0 } else { 1.0 }, 0.0, Vec::new());
+        return (
+            if meta.imputed { 0.0 } else { 1.0 },
+            0.0,
+            Vec::new(),
+            Vec::new(),
+        );
     }
     if !meta.imputed && !meta.has_dosage {
         let mut af = Vec::with_capacity(na - 1);
@@ -1266,7 +1276,7 @@ fn finalize_site_stats(meta: &WindowSiteMeta, n_input_targ_haps_total: f32) -> (
         } else {
             second
         };
-        return (1.0, maf, af);
+        return (1.0, maf, af, vec![1.0; na - 1]);
     }
 
     let (dr2, maf) = compute_site_dr2_and_maf(
@@ -1275,7 +1285,7 @@ fn finalize_site_stats(meta: &WindowSiteMeta, n_input_targ_haps_total: f32) -> (
         n_input_targ_haps_total,
     );
     let mut af = Vec::with_capacity(na - 1);
-    let mut max_dr2 = 0.0f32;
+    let mut allele_dr2 = Vec::with_capacity(na - 1);
     for a in 1..na {
         af.push(meta.sum_al_probs[a] / n_input_targ_haps_total);
         let d = beagle_dr2(
@@ -1283,12 +1293,9 @@ fn finalize_site_stats(meta: &WindowSiteMeta, n_input_targ_haps_total: f32) -> (
             meta.sum_al_probs2[a],
             n_input_targ_haps_total,
         );
-        if d > max_dr2 {
-            max_dr2 = d;
-        }
+        allele_dr2.push(d);
     }
-    let _ = max_dr2;
-    (dr2, maf, af)
+    (dr2, maf, af, allele_dr2)
 }
 
 fn slice_target_gt_samples(gt: &TargetGT, start: usize, end: usize) -> Result<TargetGT> {

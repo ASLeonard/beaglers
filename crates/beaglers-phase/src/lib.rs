@@ -66,7 +66,7 @@ fn phase_window_inner(
 
     let mut window_rng = JavaRng::new(config.seed);
     let mut window_seed = 0i64;
-    for _ in 0..=window.window_index {
+    for _ in 0..window.window_index.max(1) {
         window_seed = window_rng.next_long();
     }
 

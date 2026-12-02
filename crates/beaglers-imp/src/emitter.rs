@@ -907,8 +907,7 @@ fn set_hap_al_probs(
                 let off = al_offsets[mm];
                 let idx = off + (alleles_buf[mm] as usize);
                 al_probs[idx] = ((al_probs[idx] as f64)
-                    + wt * (prob as f64)
-                    + (1.0 - wt) * (prob_p1 as f64)) as f32;
+                    + (wt * (prob as f64) + (1.0 - wt) * (prob_p1 as f64))) as f32;
             }
         }
     }
@@ -946,15 +945,17 @@ fn allocate_site_summaries(
             chrom_idx,
             chrom,
             pos,
+            end_pos: ref_markers.end_pos(m),
             id,
             ref_allele,
             alt_alleles,
             af: vec![0.0; na.saturating_sub(1)],
             dr2: 0.0,
+            allele_dr2: vec![0.0; na.saturating_sub(1)],
             imputed: targ_m[mm] < 0,
             hap_alleles: vec![0u8; n_haps],
             dosages: if options.include_ds && na >= 2 {
-                Some(vec![0.0; n_samples])
+                Some(vec![0.0; n_samples * (na - 1)])
             } else {
                 None
             },
@@ -999,11 +1000,15 @@ fn record_diploid_sample(
 
     site.hap_alleles[h] = max_index(a1);
     site.hap_alleles[h + 1] = max_index(a2);
+    let n_alt = n_alleles.saturating_sub(1);
     if options.include_ds
-        && n_alleles >= 2
+        && n_alt >= 1
         && let Some(ref mut ds) = site.dosages
     {
-        ds[s] = a1[1] + a2[1];
+        let base = s * n_alt;
+        for a in 1..n_alleles {
+            ds[base + (a - 1)] = a1[a] + a2[a];
+        }
     }
     if let Some(ref mut ap) = site.hap_allele_probs {
         let base1 = h * n_alleles;
@@ -1038,11 +1043,15 @@ fn record_haploid_sample(
     let call = max_index(a1);
     site.hap_alleles[h] = call;
     site.hap_alleles[h + 1] = call;
+    let n_alt = n_alleles.saturating_sub(1);
     if options.include_ds
-        && n_alleles >= 2
+        && n_alt >= 1
         && let Some(ref mut ds) = site.dosages
     {
-        ds[s] = a1[1];
+        let base = s * n_alt;
+        for a in 1..n_alleles {
+            ds[base + (a - 1)] = a1[a];
+        }
     }
     if let Some(ref mut ap) = site.hap_allele_probs {
         let base1 = h * n_alleles;
@@ -1061,9 +1070,8 @@ fn record_haploid_sample(
 fn scale_probs(fa: &mut [f32]) {
     let sum: f32 = fa.iter().sum();
     if sum > 0.0 {
-        let inv = 1.0_f32 / sum;
         for v in fa.iter_mut() {
-            *v *= inv;
+            *v /= sum;
         }
     } else if !fa.is_empty() {
         fa[0] = 1.0;
@@ -1152,6 +1160,7 @@ fn finalize_site_qc(
     for a in 1..na {
         site.af[a - 1] = sum_al_probs[a] / n_input_targ_haps;
         let dr2 = beagle_dr2(sum_al_probs[a], sum_al_probs2[a], n_input_targ_haps);
+        site.allele_dr2[a - 1] = dr2;
         if dr2 > max_dr2 {
             max_dr2 = dr2;
         }
