@@ -317,33 +317,260 @@ fn bed_to_bed_and_dr2_tsv_with_reconciliation_and_qc() {
 }
 
 #[test]
-fn rejects_unphased_vcf_and_invalid_window_overlap() {
+fn unphased_vcf_phase_and_impute_single_and_multi_window() {
+    let tmp = TempDir::new().unwrap();
+    let gt = fixture("targ_chr22_unphased.vcf.gz");
+    let bref = fixture("ref_chr22.bref3");
+    let map = fixture("plink_chr22.map");
+    let truth = fixture("targ_chr22_truth.vcf.gz");
+
+    let out_single = tmp.path().join("unphased_single");
+    let out_mw = tmp.path().join("unphased_mw");
+
+    let r1 = run_beaglers(&[
+        "--gt",
+        gt.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out",
+        out_single.to_str().unwrap(),
+        "--out-format",
+        "vcf",
+        "--nthreads",
+        "2",
+    ]);
+    assert!(
+        r1.status.success(),
+        "unphased single-window failed: {}",
+        String::from_utf8_lossy(&r1.stderr)
+    );
+
+    let r2 = run_beaglers(&[
+        "--gt",
+        gt.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out",
+        out_mw.to_str().unwrap(),
+        "--out-format",
+        "vcf",
+        "window=1.5",
+        "overlap=0.4",
+        "--nthreads",
+        "2",
+    ]);
+    assert!(
+        r2.status.success(),
+        "unphased multi-window failed: {}",
+        String::from_utf8_lossy(&r2.stderr)
+    );
+
+    let (m_s, d_s) = read_vcf_positions_and_dosages(&tmp.path().join("unphased_single.vcf.gz"));
+    let (m_mw, d_mw) = read_vcf_positions_and_dosages(&tmp.path().join("unphased_mw.vcf.gz"));
+    let (m_t, d_t) = read_vcf_positions_and_dosages(&truth);
+
+    assert_eq!(m_s.len(), 600);
+    assert_eq!(m_mw.len(), 600);
+    assert_eq!(m_s, m_t);
+    assert_eq!(m_mw, m_t);
+
+    let r2_s = pearson_r2(&d_s, &d_t);
+    let r2_mw = pearson_r2(&d_mw, &d_t);
+    assert!(r2_s > 0.80, "unphased single-window truth r2 too low: {r2_s}");
+    assert!(r2_mw > 0.80, "unphased multi-window truth r2 too low: {r2_mw}");
+}
+
+#[test]
+fn unphased_bed_phase_and_impute_to_vcf_and_bed_qc() {
+    let tmp = TempDir::new().unwrap();
+    let bed_in = fixture("targ_chr22_plink");
+    let bref = fixture("ref_chr22.bref3");
+    let map = fixture("plink_chr22.map");
+    let truth = fixture("targ_chr22_truth.vcf.gz");
+
+    let out_vcf = tmp.path().join("bed_to_vcf");
+    let out_bed = tmp.path().join("bed_to_bed_qc");
+    let out_flip = tmp.path().join("bed_to_bed_flip");
+
+    let r_vcf = run_beaglers(&[
+        "--bed",
+        bed_in.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out",
+        out_vcf.to_str().unwrap(),
+        "--out-format",
+        "vcf",
+        "--nthreads",
+        "2",
+    ]);
+    assert!(
+        r_vcf.status.success(),
+        "BED -> VCF failed: {}",
+        String::from_utf8_lossy(&r_vcf.stderr)
+    );
+
+    let (m_v, d_v) = read_vcf_positions_and_dosages(&tmp.path().join("bed_to_vcf.vcf.gz"));
+    let (m_t, d_t) = read_vcf_positions_and_dosages(&truth);
+    assert_eq!(m_v.len(), 600);
+    assert_eq!(m_v, m_t);
+    let r2 = pearson_r2(&d_v, &d_t);
+    assert!(r2 > 0.80, "BED -> VCF truth r2 too low: {r2}");
+
+    let r_bed = run_beaglers(&[
+        "--bed",
+        bed_in.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out",
+        out_bed.to_str().unwrap(),
+        "--out-format",
+        "bed",
+        "--min-dr2",
+        "0.3",
+        "--min-maf",
+        "0.01",
+        "--hardcall-thresh",
+        "0.9",
+        "--nthreads",
+        "2",
+    ]);
+    assert!(
+        r_bed.status.success(),
+        "BED -> BED QC failed: {}",
+        String::from_utf8_lossy(&r_bed.stderr)
+    );
+
+    let mut reader = PlinkBedReader::open(&out_bed).unwrap();
+    let gt = reader.read_all().unwrap();
+    let dr2_tsv = fs::read_to_string(tmp.path().join("bed_to_bed_qc.dr2.tsv")).unwrap();
+    let rows: Vec<&str> = dr2_tsv.lines().skip(1).collect();
+    assert_eq!(rows.len(), gt.n_markers());
+    assert!(gt.n_markers() > 300 && gt.n_markers() < 588);
+    for row in rows {
+        let cols: Vec<&str> = row.split('\t').collect();
+        let af: f32 = cols[5].parse().unwrap();
+        let dr2: f32 = cols[6].parse().unwrap();
+        assert!(dr2 >= 0.3);
+        assert!(af.min(1.0 - af) >= 0.01 - 1e-4);
+    }
+
+    // Exercise --allow-strand-flip reconciliation + BED output
+    let r_flip = run_beaglers(&[
+        "--bed",
+        bed_in.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--allow-strand-flip",
+        "--out",
+        out_flip.to_str().unwrap(),
+        "--out-format",
+        "bed",
+        "--nthreads",
+        "2",
+    ]);
+    assert!(
+        r_flip.status.success(),
+        "BED -> BED (allow-strand-flip) failed: {}",
+        String::from_utf8_lossy(&r_flip.stderr)
+    );
+    let flip_reader = PlinkBedReader::open(&out_flip).unwrap();
+    assert_eq!(flip_reader.n_markers(), 588);
+}
+
+#[test]
+fn reference_free_and_impute_false_phasing() {
     let tmp = TempDir::new().unwrap();
     let unphased = fixture("targ_chr22_unphased.vcf.gz");
+    let bref = fixture("ref_chr22.bref3");
+    let map = fixture("plink_chr22.map");
+
+    let out_reffree = tmp.path().join("ref_free_mw");
+    let r1 = run_beaglers(&[
+        "--gt",
+        unphased.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out",
+        out_reffree.to_str().unwrap(),
+        "window=1.5",
+        "overlap=0.4",
+        "--nthreads",
+        "2",
+    ]);
+    assert!(
+        r1.status.success(),
+        "ref-free phasing failed: {}",
+        String::from_utf8_lossy(&r1.stderr)
+    );
+    let (m1, _) = read_vcf_positions_and_dosages(&tmp.path().join("ref_free_mw.vcf.gz"));
+    assert_eq!(m1.len(), 200);
+
+    let out_noimp = tmp.path().join("ref_guided_noimp");
+    let r2 = run_beaglers(&[
+        "--gt",
+        unphased.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--impute",
+        "false",
+        "--out",
+        out_noimp.to_str().unwrap(),
+        "--nthreads",
+        "2",
+    ]);
+    assert!(
+        r2.status.success(),
+        "ref-guided impute=false failed: {}",
+        String::from_utf8_lossy(&r2.stderr)
+    );
+    let (m2, _) = read_vcf_positions_and_dosages(&tmp.path().join("ref_guided_noimp.vcf.gz"));
+    assert_eq!(m2.len(), 200);
+}
+
+#[test]
+fn rejects_invalid_cli_arguments() {
+    let tmp = TempDir::new().unwrap();
     let phased = fixture("targ_chr22_phased.vcf.gz");
+    let bed = fixture("targ_chr22_plink");
     let bref = fixture("ref_chr22.bref3");
 
     let out1 = tmp.path().join("bad1");
     let r1 = run_beaglers(&[
         "--gt",
-        unphased.to_str().unwrap(),
-        "--ref",
-        bref.to_str().unwrap(),
-        "--out",
-        out1.to_str().unwrap(),
-    ]);
-    assert!(!r1.status.success(), "expected unphased VCF to fail in Stage 2");
-
-    let out2 = tmp.path().join("bad2");
-    let r2 = run_beaglers(&[
-        "--gt",
         phased.to_str().unwrap(),
         "--ref",
         bref.to_str().unwrap(),
         "--out",
-        out2.to_str().unwrap(),
+        out1.to_str().unwrap(),
         "window=1.0",
         "overlap=1.0",
     ]);
-    assert!(!r2.status.success(), "expected invalid window/overlap ratio to fail");
+    assert!(!r1.status.success(), "expected invalid window/overlap ratio to fail");
+
+    let r2 = run_beaglers(&["--gt", phased.to_str().unwrap()]);
+    assert!(!r2.status.success(), "expected missing out= to fail");
+
+    let out3 = tmp.path().join("bad3");
+    let r3 = run_beaglers(&[
+        "--gt",
+        phased.to_str().unwrap(),
+        "--bed",
+        bed.to_str().unwrap(),
+        "--out",
+        out3.to_str().unwrap(),
+    ]);
+    assert!(!r3.status.success(), "expected both gt= and bed= to fail");
 }

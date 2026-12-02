@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 beaglers-core.workspace = true
 beaglers-io.workspace = true
+beaglers-phase.workspace = true
 beaglers-imp.workspace = true
 anyhow.workspace = true
 rayon.workspace = true

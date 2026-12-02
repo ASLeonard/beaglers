@@ -1,0 +1,400 @@
+//! Diploid 4-way haplotype phase updating and missing-allele imputation
+//! (`beagle5/phase/PhaseBaum2.java`).
+
+use crate::hmm;
+use crate::phase_data::{ClustType, MarkerCluster, SamplePhase, SwapRate};
+use crate::phase_ibs::PbwtPhaseIbs;
+use crate::phase_states::BasicPhaseStates;
+use beaglers_core::MarkerTable;
+use std::sync::Arc;
+
+/// Reusable per-thread Li & Stephens diploid phase-updating HMM (`PhaseBaum2.java`).
+pub struct PhaseBaum2<'a> {
+    burnin: bool,
+    lr_threshold: f32,
+    mask_trailing_hets: bool,
+    markers: Arc<MarkerTable>,
+    p_recomb: &'a [f32],
+    p_mismatch: f32,
+    em_probs: [f32; 2],
+
+    max_states: usize,
+    states: BasicPhaseStates<'a>,
+    n_states: usize,
+
+    ref_alleles: Vec<Vec<u8>>,
+    mismatches_0: Vec<u8>,
+    mismatches_1: Vec<u8>,
+    mismatches_2: Vec<u8>,
+
+    fwd: [Vec<f32>; 3],
+    bwd: [Vec<f32>; 3],
+    fwd_sums: [f32; 3],
+    bwd_miss1: Vec<Vec<f32>>,
+    bwd_miss2: Vec<Vec<f32>>,
+    bwd_het1: Vec<Vec<f32>>,
+    bwd_het2: Vec<Vec<f32>>,
+    al_freq1: Vec<f32>,
+    al_freq2: Vec<f32>,
+
+    swap_haps: bool,
+    n_swaps: usize,
+}
+
+impl<'a> PhaseBaum2<'a> {
+    pub fn new(
+        phase_ibs: &'a PbwtPhaseIbs,
+        p_recomb: &'a [f32],
+        p_mismatch: f32,
+        lr_threshold: f32,
+    ) -> Self {
+        let fpd = phase_ibs.fpd();
+        let burnin = phase_ibs.it() < fpd.config.burnin;
+        let mask_trailing_hets = lr_threshold < 50.0f32;
+        let markers = fpd.stage1_targ_gt.markers_arc().clone();
+        let n_markers = markers.len();
+        let max_states = fpd.config.phase_states;
+        let states = BasicPhaseStates::new(phase_ibs, max_states);
+
+        Self {
+            burnin,
+            lr_threshold,
+            mask_trailing_hets,
+            markers,
+            p_recomb,
+            p_mismatch,
+            em_probs: [1.0f32 - p_mismatch, p_mismatch],
+            max_states,
+            states,
+            n_states: 0,
+            ref_alleles: Vec::new(),
+            mismatches_0: vec![0u8; n_markers * max_states],
+            mismatches_1: vec![0u8; n_markers * max_states],
+            mismatches_2: vec![0u8; n_markers * max_states],
+            fwd: [
+                vec![0.0f32; max_states],
+                vec![0.0f32; max_states],
+                vec![0.0f32; max_states],
+            ],
+            bwd: [
+                vec![0.0f32; max_states],
+                vec![0.0f32; max_states],
+                vec![0.0f32; max_states],
+            ],
+            fwd_sums: [0.0f32; 3],
+            bwd_miss1: Vec::new(),
+            bwd_miss2: Vec::new(),
+            bwd_het1: Vec::new(),
+            bwd_het2: Vec::new(),
+            al_freq1: Vec::with_capacity(8),
+            al_freq2: Vec::with_capacity(8),
+            swap_haps: false,
+            n_swaps: 0,
+        }
+    }
+
+    pub fn phase(&mut self, sample_phase: &mut SamplePhase, swap_rate: &SwapRate) {
+        if self.mask_trailing_hets {
+            sample_phase.mask_trailing_unphased_hets();
+        }
+        let n_unph_hets = sample_phase.n_unphased();
+        let n_masked_hets = sample_phase.n_masked();
+        let n_missing_or_masked = sample_phase.n_missing() + n_masked_hets;
+        if n_missing_or_masked > 0 || n_unph_hets > 0 {
+            self.n_swaps = 0;
+            self.swap_haps = false;
+            let mc = MarkerCluster::new(sample_phase, self.p_recomb);
+            self.ensure_capacity(n_unph_hets, n_missing_or_masked);
+            self.n_states = self.states.ibs_states_for_baum(
+                &mc,
+                sample_phase,
+                &mut self.ref_alleles,
+                &mut self.mismatches_0,
+                &mut self.mismatches_1,
+                &mut self.mismatches_2,
+                self.max_states,
+            );
+            if self.n_states == 0 {
+                return;
+            }
+            self.bwd_alg(&mc, sample_phase);
+            self.fwd_alg(&mc, sample_phase);
+            swap_rate.increment(n_unph_hets, self.n_swaps);
+        }
+    }
+
+    fn ensure_capacity(&mut self, n_unph: usize, n_miss: usize) {
+        while self.ref_alleles.len() < n_miss {
+            self.ref_alleles.push(vec![0u8; self.max_states]);
+            self.bwd_miss1.push(vec![0.0f32; self.max_states]);
+            self.bwd_miss2.push(vec![0.0f32; self.max_states]);
+        }
+        while self.bwd_het1.len() < n_unph {
+            self.bwd_het1.push(vec![0.0f32; self.max_states]);
+            self.bwd_het2.push(vec![0.0f32; self.max_states]);
+        }
+    }
+
+    fn bwd_alg(&mut self, mc: &MarkerCluster, sample_phase: &SamplePhase) {
+        let mut miss_idx = sample_phase.n_missing() + sample_phase.n_masked();
+        let mut unph_idx = sample_phase.n_unphased();
+        self.initialize_bwd_fields();
+        let last_cluster = mc.n_clusters() - 1;
+        let last_ctype = sample_phase.clust_type(last_cluster);
+        if last_ctype == ClustType::MissingGt || last_ctype == ClustType::MaskedHet {
+            miss_idx -= 1;
+            self.bwd_miss1[miss_idx][..self.n_states]
+                .copy_from_slice(&self.bwd[0][..self.n_states]);
+            self.bwd_miss2[miss_idx][..self.n_states]
+                .copy_from_slice(&self.bwd[0][..self.n_states]);
+        }
+        for c in (0..last_cluster).rev() {
+            self.bwd_step(mc, c);
+            let ctype = sample_phase.clust_type(c);
+            if ctype == ClustType::MissingGt || ctype == ClustType::MaskedHet {
+                miss_idx -= 1;
+                self.bwd_miss1[miss_idx][..self.n_states]
+                    .copy_from_slice(&self.bwd[1][..self.n_states]);
+                self.bwd_miss2[miss_idx][..self.n_states]
+                    .copy_from_slice(&self.bwd[2][..self.n_states]);
+            }
+            if sample_phase.clust_type(c + 1) == ClustType::UnphasedHet {
+                unph_idx -= 1;
+                self.bwd_het1[unph_idx][..self.n_states]
+                    .copy_from_slice(&self.bwd[1][..self.n_states]);
+                self.bwd_het2[unph_idx][..self.n_states]
+                    .copy_from_slice(&self.bwd[2][..self.n_states]);
+                let (b0, rest) = self.bwd.split_at_mut(1);
+                rest[0][..self.n_states].copy_from_slice(&b0[0][..self.n_states]);
+                rest[1][..self.n_states].copy_from_slice(&b0[0][..self.n_states]);
+            }
+        }
+        debug_assert_eq!(miss_idx, 0);
+        debug_assert_eq!(unph_idx, 0);
+    }
+
+    fn initialize_bwd_fields(&mut self) {
+        let init = 1.0f32 / (self.n_states as f32);
+        self.bwd[0][..self.n_states].fill(init);
+        let (b0, rest) = self.bwd.split_at_mut(1);
+        rest[0][..self.n_states].copy_from_slice(&b0[0][..self.n_states]);
+        rest[1][..self.n_states].copy_from_slice(&b0[0][..self.n_states]);
+    }
+
+    fn bwd_step(&mut self, mc: &MarkerCluster, cluster: usize) {
+        let c_p1 = cluster + 1;
+        let p_rec = mc.p_recomb()[c_p1];
+        let clust_len = (mc.cluster_end(c_p1) - mc.cluster_start(c_p1)) as f32;
+        let clust_em = (clust_len * self.p_mismatch).min(0.5f32);
+        self.em_probs[1] = clust_em;
+        self.em_probs[0] = 1.0f32 - clust_em;
+        let off = c_p1 * self.max_states;
+        hmm::bwd_update(
+            &mut self.bwd[0],
+            p_rec,
+            &self.em_probs,
+            &self.mismatches_0[off..],
+            self.n_states,
+        );
+        hmm::bwd_update(
+            &mut self.bwd[1],
+            p_rec,
+            &self.em_probs,
+            &self.mismatches_1[off..],
+            self.n_states,
+        );
+        hmm::bwd_update(
+            &mut self.bwd[2],
+            p_rec,
+            &self.em_probs,
+            &self.mismatches_2[off..],
+            self.n_states,
+        );
+    }
+
+    fn fwd_alg(&mut self, mc: &MarkerCluster, sample_phase: &mut SamplePhase) {
+        let mut miss_idx = 0usize;
+        let mut unph_het_idx = 0usize;
+        self.initialize_fwd_fields();
+        let unph_clusters = mc.unphased_het_clusters();
+        let n_clusters = mc.n_clusters();
+
+        for c in 0..n_clusters {
+            if sample_phase.clust_type(c) == ClustType::UnphasedHet {
+                self.phase_het(sample_phase, unph_het_idx, c);
+                unph_het_idx += 1;
+                if self.swap_haps {
+                    let swap_end = if unph_het_idx < unph_clusters.len() {
+                        unph_clusters[unph_het_idx]
+                    } else {
+                        n_clusters
+                    };
+                    self.swap_hap_range(mc, sample_phase, c, swap_end);
+                }
+                let (f0, rest) = self.fwd.split_at_mut(1);
+                rest[0][..self.n_states].copy_from_slice(&f0[0][..self.n_states]);
+                rest[1][..self.n_states].copy_from_slice(&f0[0][..self.n_states]);
+                self.fwd_sums[1] = self.fwd_sums[0];
+                self.fwd_sums[2] = self.fwd_sums[0];
+            }
+            self.fwd_step(mc, c);
+            let ctype = sample_phase.clust_type(c);
+            if ctype == ClustType::MissingGt || ctype == ClustType::MaskedHet {
+                self.impute_alleles(mc, sample_phase, c, miss_idx);
+                miss_idx += 1;
+            }
+        }
+    }
+
+    fn initialize_fwd_fields(&mut self) {
+        let init = 1.0f32 / (self.n_states as f32);
+        self.fwd[0][..self.n_states].fill(init);
+        let (f0, rest) = self.fwd.split_at_mut(1);
+        rest[0][..self.n_states].copy_from_slice(&f0[0][..self.n_states]);
+        rest[1][..self.n_states].copy_from_slice(&f0[0][..self.n_states]);
+        self.fwd_sums = [1.0f32, 1.0f32, 1.0f32];
+    }
+
+    fn fwd_step(&mut self, mc: &MarkerCluster, cluster: usize) {
+        let p_rec = mc.p_recomb()[cluster];
+        let clust_len = (mc.cluster_end(cluster) - mc.cluster_start(cluster)) as f32;
+        let clust_em = (clust_len * self.p_mismatch).min(0.5f32);
+        self.em_probs[1] = clust_em;
+        self.em_probs[0] = 1.0f32 - clust_em;
+        let off = cluster * self.max_states;
+        self.fwd_sums[0] = hmm::fwd_update(
+            &mut self.fwd[0],
+            self.fwd_sums[0],
+            p_rec,
+            &self.em_probs,
+            &self.mismatches_0[off..],
+            self.n_states,
+        );
+        self.fwd_sums[1] = hmm::fwd_update(
+            &mut self.fwd[1],
+            self.fwd_sums[1],
+            p_rec,
+            &self.em_probs,
+            &self.mismatches_1[off..],
+            self.n_states,
+        );
+        self.fwd_sums[2] = hmm::fwd_update(
+            &mut self.fwd[2],
+            self.fwd_sums[2],
+            p_rec,
+            &self.em_probs,
+            &self.mismatches_2[off..],
+            self.n_states,
+        );
+    }
+
+    fn swap_hap_range(
+        &mut self,
+        mc: &MarkerCluster,
+        sample_phase: &mut SamplePhase,
+        start_clust: usize,
+        end_clust: usize,
+    ) {
+        for c in start_clust..end_clust {
+            let off = c * self.max_states;
+            self.mismatches_1[off..off + self.n_states]
+                .swap_with_slice(&mut self.mismatches_2[off..off + self.n_states]);
+        }
+        sample_phase.swap_haps(mc.cluster_start(start_clust), mc.cluster_end(end_clust - 1));
+    }
+
+    fn impute_alleles(
+        &mut self,
+        mc: &MarkerCluster,
+        sample_phase: &mut SamplePhase,
+        cluster: usize,
+        miss_idx: usize,
+    ) {
+        debug_assert_eq!(mc.cluster_end(cluster) - mc.cluster_start(cluster), 1);
+        let (state_probs1, state_probs2) = if self.swap_haps {
+            (&mut self.bwd_miss2[miss_idx], &mut self.bwd_miss1[miss_idx])
+        } else {
+            (&mut self.bwd_miss1[miss_idx], &mut self.bwd_miss2[miss_idx])
+        };
+        let ref_al = &self.ref_alleles[miss_idx];
+        let marker = mc.cluster_start(cluster);
+        let n_alleles = self.markers.n_alleles(marker) as usize;
+        self.al_freq1.clear();
+        self.al_freq1.resize(n_alleles, 0.0f32);
+        self.al_freq2.clear();
+        self.al_freq2.resize(n_alleles, 0.0f32);
+
+        for k in 0..self.n_states {
+            let p1 = state_probs1[k] * self.fwd[1][k];
+            let p2 = state_probs2[k] * self.fwd[2][k];
+            let al = ref_al[k] as usize;
+            self.al_freq1[al] += p1;
+            self.al_freq2[al] += p2;
+        }
+
+        match sample_phase.clust_type(cluster) {
+            ClustType::MissingGt => {
+                let mut a1 = 0usize;
+                let mut a2 = 0usize;
+                for j in 1..n_alleles {
+                    if self.al_freq1[j] > self.al_freq1[a1] {
+                        a1 = j;
+                    }
+                    if self.al_freq2[j] > self.al_freq2[a2] {
+                        a2 = j;
+                    }
+                }
+                sample_phase.set_allele1(marker, a1 as u8);
+                sample_phase.set_allele2(marker, a2 as u8);
+            }
+            ClustType::MaskedHet => {
+                let a1 = sample_phase.allele1(marker);
+                let a2 = sample_phase.allele2(marker);
+                debug_assert_ne!(a1, a2);
+                let p_no_switch = self.al_freq1[a1 as usize] * self.al_freq2[a2 as usize];
+                let p_switch = self.al_freq1[a2 as usize] * self.al_freq2[a1 as usize];
+                if p_switch > p_no_switch {
+                    sample_phase.set_allele1(marker, a2);
+                    sample_phase.set_allele2(marker, a1);
+                    if p_switch >= self.lr_threshold * p_no_switch {
+                        sample_phase.mark_masked_het_cluster_as_phased(cluster);
+                    }
+                } else if p_no_switch >= self.lr_threshold * p_switch {
+                    sample_phase.mark_masked_het_cluster_as_phased(cluster);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn phase_het(&mut self, sample_phase: &mut SamplePhase, unph_het_idx: usize, cluster: usize) {
+        let b1 = &self.bwd_het1[unph_het_idx];
+        let b2 = &self.bwd_het2[unph_het_idx];
+        let mut p11 = 0.0f32;
+        let mut p12 = 0.0f32;
+        let mut p21 = 0.0f32;
+        let mut p22 = 0.0f32;
+        for k in 0..self.n_states {
+            let f1 = self.fwd[1][k];
+            let f2 = self.fwd[2][k];
+            let b1k = b1[k];
+            let b2k = b2[k];
+            p11 += f1 * b1k;
+            p12 += f1 * b2k;
+            p21 += f2 * b1k;
+            p22 += f2 * b2k;
+        }
+        let num = p11 * p22;
+        let den = p12 * p21;
+        let last_swap_haps = self.swap_haps;
+        self.swap_haps = num < den;
+        if self.swap_haps != last_swap_haps {
+            self.n_swaps += 1;
+        }
+        if !self.burnin
+            && (num >= den * self.lr_threshold || (self.swap_haps && den >= num * self.lr_threshold))
+        {
+            sample_phase.mark_unphased_het_cluster_as_phased(cluster);
+        }
+    }
+}

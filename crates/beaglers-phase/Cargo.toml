@@ -5,4 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+anyhow.workspace = true
 beaglers-core.workspace = true
+log.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
