@@ -7,3 +7,16 @@ license.workspace = true
 [dependencies]
 beaglers-core.workspace = true
 anyhow.workspace = true
+crossbeam-channel.workspace = true
+memmap2.workspace = true
+flate2.workspace = true
+libdeflater.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+memchr.workspace = true
+itoa.workspace = true
+lexical-core.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

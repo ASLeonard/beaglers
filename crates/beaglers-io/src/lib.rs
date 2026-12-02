@@ -1,10 +1,38 @@
-//! Format-agnostic I/O traits for `beaglers` (`TargetReader`, `RefReader`,
-//! `GlReader`, `ImputedWriter`, and `ImputedSiteSummary`).
+//! Format-agnostic I/O traits and readers/writers for `beaglers`
+//! (`.bed`/`.bim`/`.fam`, `.bref3`, `.vcf`/`.vcf.gz`, BGZIP, and sliding windows).
 
-use anyhow::Result;
+pub mod bgzip;
+pub mod bref3;
+pub mod plink_bed;
+pub mod sliding_window;
+pub mod vcf;
+
+use anyhow::{Result, bail};
 use beaglers_core::{
-    ChromIds, GeneticMap, GlMatrix, Pedigree, RefPanel, SampleTable, TargetGT,
+    BitArray, ChromIds, ChromInterval, GeneticMap, GlMatrix, MarkerTable, Pedigree, RefPanel,
+    RefRecord, SampleTable, TargetGT,
 };
+use rustc_hash::FxHashSet;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::sync::{Arc, RwLock};
+
+pub use bref3::Bref3Reader;
+pub use plink_bed::{
+    AlleleMatch, PlinkBedReader, PlinkBedWriter, ReconcileStats, reconcile_biallelic_alleles,
+    reconcile_target_gt,
+};
+pub use sliding_window::{GlSlidingWindow, RefTargSlidingWindow, TargSlidingWindow};
+pub use vcf::{VcfGlReader, VcfImputedWriter, VcfRefReader, VcfTargetReader};
+
+/// Thread-safe shared chromosome interner across readers, genetic maps, and writers.
+pub type SharedChromIds = Arc<RwLock<ChromIds>>;
+
+/// Creates a new `SharedChromIds`.
+pub fn new_shared_chrom_ids() -> SharedChromIds {
+    Arc::new(RwLock::new(ChromIds::new()))
+}
 
 /// Summary and per-sample posterior/genotype payload for a single output site.
 #[derive(Debug, Clone)]
@@ -21,7 +49,7 @@ pub struct ImputedSiteSummary {
     pub dr2: f32,
     /// `true` if site was imputed from reference panel (`IMP`), `false` if genotyped.
     pub imputed: bool,
-    /// Per-haplotype called alleles (`len == 2 * n_samples`, `0` = REF, `1..` = ALT).
+    /// Per-haplotype called alleles (`len == 2 * n_samples`, `0` = REF, `1..` = ALT, `u8::MAX` = missing).
     pub hap_alleles: Vec<u8>,
     /// Optional per-sample diploid dosage (`DS`) for the first ALT allele (`len == n_samples`).
     pub dosages: Option<Vec<f32>>,
@@ -80,4 +108,301 @@ pub trait ImputedWriter: Send {
     fn write_site(&mut self, site: &ImputedSiteSummary) -> Result<()>;
 
     fn finish(&mut self) -> Result<()>;
+}
+
+/// Marker metadata extracted by a streaming reader before inserting into `MarkerTable`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkerMeta {
+    pub chrom_idx: u16,
+    pub pos: u32,
+    pub end_pos: i32,
+    pub id: String,
+    /// Tab-separated `REF\tALT1,ALT2` (or `REF\t.`).
+    pub alleles: String,
+    pub n_alleles: u16,
+    /// Optional `QUAL\tFILTER\tINFO`.
+    pub meta: Option<String>,
+}
+
+impl MarkerMeta {
+    /// Returns the REF allele slice.
+    #[inline]
+    pub fn ref_allele(&self) -> &str {
+        match self.alleles.find('\t') {
+            Some(i) => &self.alleles[..i],
+            None => &self.alleles,
+        }
+    }
+
+    /// Returns the ALT field (`ALT1,ALT2` or `.`).
+    #[inline]
+    pub fn alt_raw(&self) -> &str {
+        match self.alleles.find('\t') {
+            Some(i) => &self.alleles[i + 1..],
+            None => ".",
+        }
+    }
+
+    /// Returns `true` if `self` and `other` have identical `(chrom_idx, pos, alleles, end_pos)`.
+    #[inline]
+    pub fn same_marker(&self, other: &Self) -> bool {
+        self.chrom_idx == other.chrom_idx
+            && self.pos == other.pos
+            && self.alleles == other.alleles
+            && self.end_pos == other.end_pos
+    }
+}
+
+/// A single parsed target genotype record.
+#[derive(Debug, Clone)]
+pub struct TargetRecord {
+    pub marker: MarkerMeta,
+    /// `2 * n_samples` alleles (`-1` if missing).
+    pub alleles: Vec<i16>,
+    /// `n_samples` phase flags.
+    pub phased: Vec<bool>,
+}
+
+/// A single parsed reference panel marker record.
+#[derive(Debug, Clone)]
+pub struct RefMarkerRecord {
+    pub marker: MarkerMeta,
+    pub record: RefRecord,
+}
+
+/// A single parsed genotype-likelihood marker record.
+#[derive(Debug, Clone)]
+pub struct GlMarkerRecord {
+    pub marker: MarkerMeta,
+    /// Quantized PL bytes (`n_samples * n_genotypes`), or `None` for GT-only records in `gtgl=`.
+    pub pls: Option<Vec<u8>>,
+    /// Optional per-sample GT calls (`(a1, a2)`, `-1` if missing) for `gtgl=` mode.
+    pub gt_alleles: Option<Vec<(i16, i16)>>,
+    /// Optional per-sample GT phase flags for `gtgl=` mode.
+    pub gt_phased: Option<Vec<bool>>,
+}
+
+/// Streaming record-level iterator for target genotype datasets.
+pub trait TargetRecordIter: Send {
+    fn samples(&self) -> &Arc<SampleTable>;
+
+    fn pedigree(&self) -> Option<&Pedigree> {
+        None
+    }
+
+    fn chrom_ids(&self) -> &SharedChromIds;
+
+    fn is_plink_bed(&self) -> bool {
+        false
+    }
+
+    fn genetic_map_fallback(&self) -> Option<GeneticMap> {
+        None
+    }
+
+    fn next_record(&mut self) -> Result<Option<TargetRecord>>;
+}
+
+/// Streaming record-level iterator for phased reference panels.
+pub trait RefRecordIter: Send {
+    fn samples(&self) -> &Arc<SampleTable>;
+
+    fn chrom_ids(&self) -> &SharedChromIds;
+
+    fn next_record(&mut self) -> Result<Option<RefMarkerRecord>>;
+}
+
+/// Streaming record-level iterator for genotype likelihood datasets.
+pub trait GlRecordIter: Send {
+    fn samples(&self) -> &Arc<SampleTable>;
+
+    fn pedigree(&self) -> Option<&Pedigree> {
+        None
+    }
+
+    fn chrom_ids(&self) -> &SharedChromIds;
+
+    fn has_gt(&self) -> bool;
+
+    fn next_record(&mut self) -> Result<Option<GlMarkerRecord>>;
+}
+
+/// Sample and marker exclusion filters matching Beagle `FilterUtil.java`.
+#[derive(Debug, Clone, Default)]
+pub struct ExcludeFilters {
+    pub exclude_samples: FxHashSet<String>,
+    pub exclude_markers: FxHashSet<String>,
+    pub chrom_int: Option<ChromInterval>,
+}
+
+impl ExcludeFilters {
+    pub fn from_paths(
+        exclude_samples_path: Option<&Path>,
+        exclude_markers_path: Option<&Path>,
+        chrom_int: Option<ChromInterval>,
+    ) -> Result<Self> {
+        let exclude_samples = match exclude_samples_path {
+            Some(p) => read_id_set(p)?,
+            None => FxHashSet::default(),
+        };
+        let exclude_markers = match exclude_markers_path {
+            Some(p) => read_id_set(p)?,
+            None => FxHashSet::default(),
+        };
+        Ok(Self {
+            exclude_samples,
+            exclude_markers,
+            chrom_int,
+        })
+    }
+
+    #[inline]
+    pub fn accept_sample(&self, id: &str) -> bool {
+        !self.exclude_samples.contains(id)
+    }
+
+    #[inline]
+    pub fn accept_marker(&self, chrom: &str, chrom_idx: u16, pos: u32, id: &str) -> bool {
+        if let Some(ci) = self.chrom_int
+            && !ci.contains(chrom_idx, pos)
+        {
+            return false;
+        }
+        if !self.exclude_markers.is_empty() {
+            for sub_id in id.split(';') {
+                if !sub_id.is_empty() && self.exclude_markers.contains(sub_id) {
+                    return false;
+                }
+            }
+            let coord = format!("{chrom}:{pos}");
+            if self.exclude_markers.contains(&coord) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Reads whitespace-free identifiers (one per non-empty line) from `path`.
+pub fn read_id_set(path: &Path) -> Result<FxHashSet<String>> {
+    let file = File::open(path)?;
+    let reader = BufReader::new(file);
+    let mut set = FxHashSet::default();
+    for (idx, line_res) in reader.lines().enumerate() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().any(char::is_whitespace) {
+            bail!(
+                "invalid whitespace in exclusion file {} line {}: {:?}",
+                path.display(),
+                idx + 1,
+                trimmed
+            );
+        }
+        set.insert(trimmed.to_owned());
+    }
+    Ok(set)
+}
+
+/// Builds a `TargetGT` from a slice of `TargetRecord`s.
+pub fn build_target_gt(records: &[TargetRecord], samples: Arc<SampleTable>) -> Result<TargetGT> {
+    let n_markers = records.len();
+    let n_samples = samples.len();
+    let n_haps = 2 * n_samples;
+    let mut mt = MarkerTable::with_capacity(n_markers);
+    let mut alleles = Vec::with_capacity(n_markers * n_haps);
+    let mut phased = BitArray::new(n_markers * n_samples);
+
+    for (m, rec) in records.iter().enumerate() {
+        let mm = &rec.marker;
+        mt.push_raw_alleles(
+            mm.chrom_idx,
+            mm.pos,
+            mm.end_pos,
+            &mm.id,
+            &mm.alleles,
+            mm.n_alleles,
+            mm.meta.as_deref(),
+        )?;
+        alleles.extend_from_slice(&rec.alleles);
+        let base = m * n_samples;
+        for (s, &is_p) in rec.phased.iter().enumerate() {
+            if is_p {
+                phased.set(base + s);
+            }
+        }
+    }
+    TargetGT::new(Arc::new(mt), samples, alleles, phased)
+}
+
+/// Builds a `RefPanel` from a slice of `RefMarkerRecord`s.
+pub fn build_ref_panel(records: &[RefMarkerRecord], samples: Arc<SampleTable>) -> Result<RefPanel> {
+    let mut mt = MarkerTable::with_capacity(records.len());
+    let mut ref_recs = Vec::with_capacity(records.len());
+    for rec in records {
+        let mm = &rec.marker;
+        mt.push_raw_alleles(
+            mm.chrom_idx,
+            mm.pos,
+            mm.end_pos,
+            &mm.id,
+            &mm.alleles,
+            mm.n_alleles,
+            mm.meta.as_deref(),
+        )?;
+        ref_recs.push(rec.record.clone());
+    }
+    RefPanel::new(Arc::new(mt), samples, ref_recs)
+}
+
+/// Builds a `GlMatrix` from a slice of `GlMarkerRecord`s.
+pub fn build_gl_matrix(
+    records: &[GlMarkerRecord],
+    samples: Arc<SampleTable>,
+    with_gt: bool,
+) -> Result<GlMatrix> {
+    let mut mt = MarkerTable::with_capacity(records.len());
+    for rec in records {
+        let mm = &rec.marker;
+        mt.push_raw_alleles(
+            mm.chrom_idx,
+            mm.pos,
+            mm.end_pos,
+            &mm.id,
+            &mm.alleles,
+            mm.n_alleles,
+            mm.meta.as_deref(),
+        )?;
+    }
+    let mut builder = GlMatrix::builder(Arc::new(mt), samples.clone(), with_gt);
+    for (m, rec) in records.iter().enumerate() {
+        builder.push_marker_pls(rec.pls.as_deref())?;
+        if with_gt
+            && let (Some(gt_al), Some(gt_ph)) = (&rec.gt_alleles, &rec.gt_phased)
+        {
+            for s in 0..samples.len() {
+                let (a1, a2) = gt_al[s];
+                builder.set_gt(m, s, a1, a2, gt_ph[s]);
+            }
+        }
+    }
+    builder.build()
+}
+
+/// Helper to intern or look up a chromosome name via `SharedChromIds`.
+#[inline]
+pub(crate) fn intern_chrom(chrom_ids: &SharedChromIds, chrom: &str) -> Result<u16> {
+    {
+        let r = chrom_ids.read().map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
+        if let Some(idx) = r.get(chrom) {
+            return Ok(idx);
+        }
+    }
+    let mut w = chrom_ids
+        .write()
+        .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
+    w.get_or_insert(chrom)
 }

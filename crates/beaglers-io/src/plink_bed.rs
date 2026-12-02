@@ -1,0 +1,1360 @@
+//! Pure-Rust PLINK1 `.bed`/`.bim`/`.fam` reader (`memmap2` + 256-entry LUT),
+//! allele reconciliation against `RefPanel`, and `.bed`/`.bim`/`.fam` + `.dr2.tsv` writer.
+
+use crate::bref3::find_overlap_start_pos;
+use crate::{
+    ExcludeFilters, ImputedSiteSummary, ImputedWriter, MarkerMeta, SharedChromIds, TargetRecord,
+    TargetRecordIter, TargetReader, build_target_gt, intern_chrom, new_shared_chrom_ids,
+};
+use anyhow::{Context, Result, bail};
+use beaglers_core::{
+    BedMultiallelic, BitArray, ChromIds, GeneticMap, MarkerTable, Pedigree, PlinkGenMap, RefPanel,
+    SampleTable, TargetGT,
+};
+use memmap2::Mmap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Cursor, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const BED_MAGIC: [u8; 3] = [0x6c, 0x1b, 0x01];
+const BED_INDIV_MAJOR_MAGIC: [u8; 3] = [0x6c, 0x1b, 0x00];
+
+/// 256-entry LUT decoding 1 BED byte (4 samples, LSB-first) into `(a1, a2)` pairs
+/// assuming PLINK `A2 = REF (0)` and `A1 = ALT (1)`.
+/// - `0b00`: `A1/A1` -> `(1, 1)`
+/// - `0b01`: missing -> `(-1, -1)`
+/// - `0b10`: `A1/A2` -> `(0, 1)`
+/// - `0b11`: `A2/A2` -> `(0, 0)`
+pub static BED_LUT: [[(i16, i16); 4]; 256] = build_bed_lut(false);
+
+/// 256-entry LUT for swapped alleles (`A1 = REF (0)` and `A2 = ALT (1)`).
+/// Flips `0 <-> 2` while keeping `1` and missing unchanged.
+pub static BED_SWAPPED_LUT: [[(i16, i16); 4]; 256] = build_bed_lut(true);
+
+const fn build_bed_lut(swapped: bool) -> [[(i16, i16); 4]; 256] {
+    let mut lut = [[(0i16, 0i16); 4]; 256];
+    let mut byte = 0usize;
+    while byte < 256 {
+        let mut s = 0usize;
+        while s < 4 {
+            let code = (byte >> (s * 2)) & 0b11;
+            lut[byte][s] = match code {
+                0b00 => {
+                    if swapped {
+                        (0, 0)
+                    } else {
+                        (1, 1)
+                    }
+                }
+                0b01 => (-1, -1),
+                0b10 => (0, 1),
+                0b11 => {
+                    if swapped {
+                        (1, 1)
+                    } else {
+                        (0, 0)
+                    }
+                }
+                _ => unreachable!(),
+            };
+            s += 1;
+        }
+        byte += 1;
+    }
+    lut
+}
+
+/// Resolves `(bed_path, bim_path, fam_path)` from either a PLINK prefix or `.bed` path.
+pub fn resolve_plink_input_paths(prefix_or_bed: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    if prefix_or_bed
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("bed"))
+        && (prefix_or_bed.exists() || prefix_or_bed.with_extension("bim").exists())
+    {
+        return (
+            prefix_or_bed.to_path_buf(),
+            prefix_or_bed.with_extension("bim"),
+            prefix_or_bed.with_extension("fam"),
+        );
+    }
+    let s = prefix_or_bed.as_os_str();
+    let mut bed = s.to_os_string();
+    bed.push(".bed");
+    let mut bim = s.to_os_string();
+    bim.push(".bim");
+    let mut fam = s.to_os_string();
+    fam.push(".fam");
+    (PathBuf::from(bed), PathBuf::from(bim), PathBuf::from(fam))
+}
+
+/// Resolves `(bed_path, bim_path, fam_path, dr2_tsv_path)` for PLINK output.
+pub fn resolve_plink_output_paths(out_prefix: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    let base = if out_prefix
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("bed"))
+    {
+        out_prefix.with_extension("")
+    } else {
+        out_prefix.to_path_buf()
+    };
+    let s = base.as_os_str();
+    let mut bed = s.to_os_string();
+    bed.push(".bed");
+    let mut bim = s.to_os_string();
+    bim.push(".bim");
+    let mut fam = s.to_os_string();
+    fam.push(".fam");
+    let mut dr2 = s.to_os_string();
+    dr2.push(".dr2.tsv");
+    (
+        PathBuf::from(bed),
+        PathBuf::from(bim),
+        PathBuf::from(fam),
+        PathBuf::from(dr2),
+    )
+}
+
+/// Outcome of reconciling a PLINK biallelic `.bim` marker `(A1, A2)` against reference `(REF, ALT)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlleleMatch {
+    /// `A1 == ALT && A2 == REF` (keep alleles as-is).
+    Exact,
+    /// `A1 == REF && A2 == ALT` (flip dosage `0 <-> 2`; `1` unchanged).
+    Swapped,
+    /// Complemented unambiguous SNP matches `Exact`.
+    StrandFlipExact,
+    /// Complemented unambiguous SNP matches `Swapped` (flip dosage `0 <-> 2`).
+    StrandFlipSwapped,
+    /// Strand-ambiguous `A/T` or `C/G` SNP dropped when `--allow-strand-flip` is active.
+    DropAmbiguous,
+    /// Alleles do not match reference alleles.
+    DropMismatch,
+}
+
+impl AlleleMatch {
+    #[inline]
+    pub fn is_kept(self) -> bool {
+        matches!(
+            self,
+            Self::Exact | Self::Swapped | Self::StrandFlipExact | Self::StrandFlipSwapped
+        )
+    }
+
+    #[inline]
+    pub fn needs_dosage_flip(self) -> bool {
+        matches!(self, Self::Swapped | Self::StrandFlipSwapped)
+    }
+}
+
+/// Summary counts from PLINK allele reconciliation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReconcileStats {
+    pub exact: usize,
+    pub swapped: usize,
+    pub strand_flipped: usize,
+    pub strand_flipped_swapped: usize,
+    pub dropped_ambiguous: usize,
+    pub dropped_mismatch: usize,
+    pub dropped_not_in_ref: usize,
+}
+
+impl ReconcileStats {
+    #[inline]
+    pub fn total_kept(&self) -> usize {
+        self.exact + self.swapped + self.strand_flipped + self.strand_flipped_swapped
+    }
+
+    #[inline]
+    pub fn total_dropped(&self) -> usize {
+        self.dropped_ambiguous + self.dropped_mismatch + self.dropped_not_in_ref
+    }
+
+    pub fn record(&mut self, m: AlleleMatch) {
+        match m {
+            AlleleMatch::Exact => self.exact += 1,
+            AlleleMatch::Swapped => self.swapped += 1,
+            AlleleMatch::StrandFlipExact => self.strand_flipped += 1,
+            AlleleMatch::StrandFlipSwapped => self.strand_flipped_swapped += 1,
+            AlleleMatch::DropAmbiguous => self.dropped_ambiguous += 1,
+            AlleleMatch::DropMismatch => self.dropped_mismatch += 1,
+        }
+    }
+
+    pub fn log_summary(&self) {
+        log::info!(
+            "PLINK allele reconciliation: kept={} (exact={}, swapped={}, strand_flip={}, strand_flip_swapped={}), dropped={} (ambiguous={}, mismatch={}, not_in_ref={})",
+            self.total_kept(),
+            self.exact,
+            self.swapped,
+            self.strand_flipped,
+            self.strand_flipped_swapped,
+            self.total_dropped(),
+            self.dropped_ambiguous,
+            self.dropped_mismatch,
+            self.dropped_not_in_ref
+        );
+    }
+}
+
+#[inline]
+fn complement_snv_base(s: &str) -> Option<&'static str> {
+    if s.len() != 1 {
+        return None;
+    }
+    match s.as_bytes()[0].to_ascii_uppercase() {
+        b'A' => Some("T"),
+        b'T' => Some("A"),
+        b'C' => Some("G"),
+        b'G' => Some("C"),
+        _ => None,
+    }
+}
+
+/// Returns `true` if `(a1, a2)` is a strand-ambiguous `A/T` or `C/G` SNP.
+#[inline]
+pub fn is_strand_ambiguous_snp(a1: &str, a2: &str) -> bool {
+    if a1.len() != 1 || a2.len() != 1 {
+        return false;
+    }
+    matches!(
+        (
+            a1.as_bytes()[0].to_ascii_uppercase(),
+            a2.as_bytes()[0].to_ascii_uppercase()
+        ),
+        (b'A', b'T') | (b'T', b'A') | (b'C', b'G') | (b'G', b'C')
+    )
+}
+
+/// Reconciles PLINK `.bim` alleles `(a1, a2)` against reference `(ref_al, alt_al)`.
+///
+/// When `allow_strand_flip` is `true`, strand-ambiguous `A/T` and `C/G` SNPs return
+/// `AlleleMatch::DropAmbiguous`, while unambiguous SNPs can complement via `A<->T`/`C<->G`.
+pub fn reconcile_biallelic_alleles(
+    a1: &str,
+    a2: &str,
+    ref_al: &str,
+    alt_al: &str,
+    allow_strand_flip: bool,
+) -> AlleleMatch {
+    if allow_strand_flip && is_strand_ambiguous_snp(a1, a2) {
+        return AlleleMatch::DropAmbiguous;
+    }
+    if a1.eq_ignore_ascii_case(alt_al) && a2.eq_ignore_ascii_case(ref_al) {
+        return AlleleMatch::Exact;
+    }
+    if a1.eq_ignore_ascii_case(ref_al) && a2.eq_ignore_ascii_case(alt_al) {
+        return AlleleMatch::Swapped;
+    }
+    if allow_strand_flip
+        && let (Some(ca1), Some(ca2)) = (complement_snv_base(a1), complement_snv_base(a2))
+    {
+        if ca1.eq_ignore_ascii_case(alt_al) && ca2.eq_ignore_ascii_case(ref_al) {
+            return AlleleMatch::StrandFlipExact;
+        }
+        if ca1.eq_ignore_ascii_case(ref_al) && ca2.eq_ignore_ascii_case(alt_al) {
+            return AlleleMatch::StrandFlipSwapped;
+        }
+    }
+    AlleleMatch::DropMismatch
+}
+
+/// Reconciles a `TargetGT` (loaded from PLINK `.bed`/`.bim`, where `REF=A2`, `ALT=A1`)
+/// against a reference `MarkerTable`, returning `(reconciled_target, matched_ref_indices, stats)`.
+pub fn reconcile_target_gt(
+    tgt: &TargetGT,
+    ref_markers: &MarkerTable,
+    allow_strand_flip: bool,
+) -> Result<(TargetGT, Vec<usize>, ReconcileStats)> {
+    let n_samples = tgt.n_samples();
+    let n_haps = tgt.n_haps();
+    let mut stats = ReconcileStats::default();
+    let mut out_markers = MarkerTable::new();
+    let mut out_alleles = Vec::new();
+    let mut matched_ref_indices = Vec::new();
+
+    let tm = tgt.markers();
+    for m in 0..tgt.n_markers() {
+        let chrom_idx = tm.chrom_idx(m);
+        let pos = tm.pos(m);
+        let a2_ref = tm.ref_allele(m); // .bim A2
+        let a1_alt = tm.alt_raw(m); // .bim A1
+
+        let range = ref_markers.find_pos_range(chrom_idx, pos);
+        if range.is_empty() {
+            stats.dropped_not_in_ref += 1;
+            continue;
+        }
+
+        let mut chosen: Option<(usize, AlleleMatch)> = None;
+        let mut saw_ambig = false;
+        for rm in range {
+            if ref_markers.n_alleles(rm) != 2 {
+                continue;
+            }
+            let r_ref = ref_markers.ref_allele(rm);
+            let r_alt = ref_markers.alt_raw(rm);
+            let match_res =
+                reconcile_biallelic_alleles(a1_alt, a2_ref, r_ref, r_alt, allow_strand_flip);
+            if match_res.is_kept() {
+                chosen = Some((rm, match_res));
+                break;
+            }
+            if match_res == AlleleMatch::DropAmbiguous {
+                saw_ambig = true;
+            }
+        }
+
+        let Some((rm, match_res)) = chosen else {
+            if saw_ambig {
+                stats.dropped_ambiguous += 1;
+            } else {
+                stats.dropped_mismatch += 1;
+            }
+            continue;
+        };
+
+        stats.record(match_res);
+        matched_ref_indices.push(rm);
+        out_markers.push_raw_alleles(
+            chrom_idx,
+            pos,
+            ref_markers.end_pos(rm),
+            ref_markers.id(rm),
+            ref_markers.alleles_raw(rm),
+            2,
+            ref_markers.meta_raw(rm),
+        )?;
+
+        let flip = match_res.needs_dosage_flip();
+        for h in 0..n_haps {
+            let a = tgt.allele(m, h);
+            let adj = if a < 0 {
+                -1
+            } else if flip {
+                1 - a
+            } else {
+                a
+            };
+            out_alleles.push(adj);
+        }
+    }
+
+    let out_m = out_markers.len();
+    let mut phased = BitArray::new(out_m * n_samples);
+    // Preserve phase if all markers happened to be phased (though PLINK .bed is unphased).
+    for (new_m, _) in matched_ref_indices.iter().enumerate() {
+        // Keep unphased for PLINK.
+        let _ = (new_m, &mut phased);
+    }
+    let reconciled = TargetGT::new(
+        Arc::new(out_markers),
+        tgt.samples_arc().clone(),
+        out_alleles,
+        phased,
+    )?;
+    stats.log_summary();
+    Ok((reconciled, matched_ref_indices, stats))
+}
+
+#[derive(Debug, Clone)]
+struct BimEntry {
+    chrom: String,
+    chrom_idx: u16,
+    id: String,
+    cm: f64,
+    pos: u32,
+    a1: String,
+    a2: String,
+    raw_snp_idx: usize,
+}
+
+/// Memory-mapped PLINK1 `.bed`/`.bim`/`.fam` target genotype reader.
+pub struct PlinkBedReader {
+    mmap: Mmap,
+    samples: Arc<SampleTable>,
+    pedigree: Pedigree,
+    chrom_ids: SharedChromIds,
+    bytes_per_snp: usize,
+    included_samples: Vec<usize>,
+    all_samples_included: bool,
+    entries: Vec<BimEntry>,
+    cursor: usize,
+    gen_map_fallback: GeneticMap,
+    // State for `TargetReader::read_next_window`
+    window_overlap: Vec<TargetRecord>,
+    window_next: Option<TargetRecord>,
+    window_started: bool,
+}
+
+impl PlinkBedReader {
+    /// Opens a PLINK1 `.bed`/`.bim`/`.fam` dataset from a prefix or `.bed` path.
+    pub fn open(prefix_or_bed: &Path) -> Result<Self> {
+        Self::open_with(
+            prefix_or_bed,
+            new_shared_chrom_ids(),
+            ExcludeFilters::default(),
+        )
+    }
+
+    /// Opens a PLINK1 `.bed`/`.bim`/`.fam` dataset with shared `ChromIds` and exclusion filters.
+    pub fn open_with(
+        prefix_or_bed: &Path,
+        chrom_ids: SharedChromIds,
+        filters: ExcludeFilters,
+    ) -> Result<Self> {
+        let (bed_path, bim_path, fam_path) = resolve_plink_input_paths(prefix_or_bed);
+
+        // 1. Parse .fam
+        let fam_bytes = std::fs::read(&fam_path)
+            .with_context(|| format!("failed to read .fam file: {}", fam_path.display()))?;
+        let mut unfiltered_n_samples = 0usize;
+        let mut filtered_ids = Vec::new();
+        let mut included_samples = Vec::new();
+
+        for (line_no, line_res) in Cursor::new(&fam_bytes).lines().enumerate() {
+            let line = line_res?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let fields: Vec<&str> = trimmed.split_whitespace().collect();
+            if fields.len() < 4 {
+                bail!(
+                    "invalid .fam line {} (expected >= 4 fields): {}",
+                    line_no + 1,
+                    trimmed
+                );
+            }
+            let iid = fields[1];
+            if filters.accept_sample(iid) {
+                included_samples.push(unfiltered_n_samples);
+                filtered_ids.push(iid.to_owned());
+            }
+            unfiltered_n_samples += 1;
+        }
+        if filtered_ids.is_empty() {
+            bail!("no samples remaining in .fam file {}", fam_path.display());
+        }
+        let all_samples_included = included_samples.len() == unfiltered_n_samples;
+        let samples = Arc::new(SampleTable::all_diploid(filtered_ids)?);
+        let pedigree = Pedigree::from_reader(&samples, Cursor::new(&fam_bytes))?;
+
+        // 2. Parse .bim
+        let bim_file = File::open(&bim_path)
+            .with_context(|| format!("failed to open .bim file: {}", bim_path.display()))?;
+        let bim_reader = BufReader::with_capacity(256 * 1024, bim_file);
+        let mut entries = Vec::new();
+        let mut total_bim_snps = 0usize;
+        let mut entered_interval = false;
+
+        for (line_no, line_res) in bim_reader.lines().enumerate() {
+            let line = line_res?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let fields: Vec<&str> = trimmed.split_whitespace().collect();
+            if fields.len() != 6 {
+                bail!(
+                    "invalid .bim line {} (expected 6 fields): {}",
+                    line_no + 1,
+                    trimmed
+                );
+            }
+            let raw_snp_idx = total_bim_snps;
+            total_bim_snps += 1;
+
+            let chrom = fields[0];
+            let id = fields[1];
+            let cm: f64 = fields[2].parse().with_context(|| {
+                format!("invalid cM on .bim line {}: {}", line_no + 1, fields[2])
+            })?;
+            let pos_i64: i64 = fields[3].parse().with_context(|| {
+                format!("invalid BP on .bim line {}: {}", line_no + 1, fields[3])
+            })?;
+            if pos_i64 < 0 || pos_i64 > u32::MAX as i64 {
+                bail!("BP out of u32 range on .bim line {}: {pos_i64}", line_no + 1);
+            }
+            let pos = pos_i64 as u32;
+            let a1 = fields[4];
+            let a2 = fields[5];
+            let chrom_idx = intern_chrom(&chrom_ids, chrom)?;
+
+            if let Some(ci) = filters.chrom_int {
+                if ci.contains(chrom_idx, pos) {
+                    entered_interval = true;
+                } else {
+                    if entered_interval {
+                        // Still count remaining SNPs? Actually we need `total_bim_snps` for .bed size check!
+                    }
+                    continue;
+                }
+            }
+
+            if !filters.accept_marker(chrom, chrom_idx, pos, id) {
+                continue;
+            }
+
+            entries.push(BimEntry {
+                chrom: chrom.to_owned(),
+                chrom_idx,
+                id: id.to_owned(),
+                cm,
+                pos,
+                a1: a1.to_owned(),
+                a2: a2.to_owned(),
+                raw_snp_idx,
+            });
+        }
+
+        // 3. Memory-map & validate .bed
+        let bed_file = File::open(&bed_path)
+            .with_context(|| format!("failed to open .bed file: {}", bed_path.display()))?;
+        // SAFETY: read-only mapping of static input file.
+        let mmap = unsafe { Mmap::map(&bed_file)? };
+        if mmap.len() < 3 {
+            bail!("truncated .bed file (< 3 bytes): {}", bed_path.display());
+        }
+        let magic = &mmap[0..3];
+        if magic == BED_INDIV_MAJOR_MAGIC {
+            bail!(
+                "individual-major .bed format (0x6C 0x1B 0x00) is not supported in {}; convert to SNP-major mode",
+                bed_path.display()
+            );
+        }
+        if magic != BED_MAGIC {
+            bail!(
+                "invalid PLINK .bed magic bytes {:02X?} in {}",
+                magic,
+                bed_path.display()
+            );
+        }
+        let bytes_per_snp = unfiltered_n_samples.div_ceil(4);
+        let expected_len = 3usize
+            .checked_add(total_bim_snps.checked_mul(bytes_per_snp).context(".bed size overflow")?)
+            .context(".bed size overflow")?;
+        if mmap.len() != expected_len {
+            bail!(
+                "PLINK .bed byte size mismatch: expected {expected_len} (3 + {total_bim_snps} * {bytes_per_snp}), got {}",
+                mmap.len()
+            );
+        }
+
+        let gen_map_fallback = build_bim_genetic_map(&entries, &chrom_ids)?;
+
+        Ok(Self {
+            mmap,
+            samples,
+            pedigree,
+            chrom_ids,
+            bytes_per_snp,
+            included_samples,
+            all_samples_included,
+            entries,
+            cursor: 0,
+            gen_map_fallback,
+            window_overlap: Vec::new(),
+            window_next: None,
+            window_started: false,
+        })
+    }
+
+    /// Returns the pedigree parsed from `.fam` columns 3–4 (`PAT`, `MAT`).
+    pub fn pedigree(&self) -> &Pedigree {
+        &self.pedigree
+    }
+
+    /// Returns the fallback `GeneticMap` constructed from `.bim` column 3 (`cM`),
+    /// or `PositionMap(1e-6)` if all `.bim` `cM` values are zero/constant.
+    pub fn bim_genetic_map(&self) -> &GeneticMap {
+        &self.gen_map_fallback
+    }
+
+    /// Returns the total number of filtered markers in the `.bim`.
+    pub fn n_markers(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Reads all remaining markers into a single `TargetGT` (with `A2 = REF, A1 = ALT`).
+    pub fn read_all(&mut self) -> Result<TargetGT> {
+        let mut recs = Vec::with_capacity(self.entries.len().saturating_sub(self.cursor));
+        while let Some(rec) = TargetRecordIter::next_record(self)? {
+            recs.push(rec);
+        }
+        if recs.is_empty() {
+            bail!("no markers found in PLINK dataset");
+        }
+        build_target_gt(&recs, Arc::clone(&self.samples))
+    }
+
+    /// Convenience helper: reads all markers and reconciles them against `ref_panel`.
+    pub fn read_all_reconciled(
+        &mut self,
+        ref_panel: &RefPanel,
+        allow_strand_flip: bool,
+    ) -> Result<(TargetGT, Vec<usize>, ReconcileStats)> {
+        let raw_gt = self.read_all()?;
+        reconcile_target_gt(&raw_gt, ref_panel.markers(), allow_strand_flip)
+    }
+
+    fn decode_row(&self, raw_snp_idx: usize) -> Vec<i16> {
+        let start = 3 + raw_snp_idx * self.bytes_per_snp;
+        let row = &self.mmap[start..start + self.bytes_per_snp];
+        let n_out = self.samples.len();
+        let mut alleles = Vec::with_capacity(n_out * 2);
+
+        if self.all_samples_included {
+            let full_bytes = n_out / 4;
+            for &b in &row[..full_bytes] {
+                let pairs = &BED_LUT[b as usize];
+                for &(a1, a2) in pairs {
+                    alleles.push(a1);
+                    alleles.push(a2);
+                }
+            }
+            let rem = n_out & 3;
+            if rem > 0 {
+                let pairs = &BED_LUT[row[full_bytes] as usize];
+                for &(a1, a2) in &pairs[..rem] {
+                    alleles.push(a1);
+                    alleles.push(a2);
+                }
+            }
+        } else {
+            for &orig_s in &self.included_samples {
+                let byte = row[orig_s >> 2];
+                let (a1, a2) = BED_LUT[byte as usize][orig_s & 3];
+                alleles.push(a1);
+                alleles.push(a2);
+            }
+        }
+        alleles
+    }
+}
+
+fn build_bim_genetic_map(entries: &[BimEntry], chrom_ids: &SharedChromIds) -> Result<GeneticMap> {
+    if entries.len() < 2 {
+        return Ok(GeneticMap::default());
+    }
+    let has_nonzero_cm = entries.iter().any(|e| e.cm != 0.0);
+    if !has_nonzero_cm {
+        return Ok(GeneticMap::default());
+    }
+
+    // Check per-chrom distinct positions and monotonic non-constant cM.
+    let mut buf = String::with_capacity(entries.len() * 32);
+    let mut prev_chrom: Option<u16> = None;
+    let mut prev_bp: Option<u32> = None;
+    let mut prev_cm = f64::NEG_INFINITY;
+    let mut chrom_first_cm: Option<f64> = None;
+    let mut chrom_last_cm = 0.0f64;
+    let mut chrom_pts = 0usize;
+    let mut any_valid_chrom = false;
+    let mut chrom_buf = String::new();
+
+    let flush_chrom = |out: &mut String,
+                       cbuf: &mut String,
+                       pts: usize,
+                       first_cm: Option<f64>,
+                       last_cm: f64,
+                       any_valid: &mut bool| {
+        if pts >= 2
+            && let Some(fc) = first_cm
+            && last_cm > fc
+        {
+            out.push_str(cbuf);
+            *any_valid = true;
+        }
+        cbuf.clear();
+    };
+
+    for e in entries {
+        if prev_chrom != Some(e.chrom_idx) {
+            flush_chrom(
+                &mut buf,
+                &mut chrom_buf,
+                chrom_pts,
+                chrom_first_cm,
+                chrom_last_cm,
+                &mut any_valid_chrom,
+            );
+            prev_chrom = Some(e.chrom_idx);
+            prev_bp = None;
+            prev_cm = f64::NEG_INFINITY;
+            chrom_first_cm = None;
+            chrom_pts = 0;
+        }
+        if prev_bp == Some(e.pos) {
+            continue;
+        }
+        if let Some(pb) = prev_bp
+            && (e.pos < pb || e.cm < prev_cm)
+        {
+            return Ok(GeneticMap::default());
+        }
+        if chrom_first_cm.is_none() {
+            chrom_first_cm = Some(e.cm);
+        }
+        chrom_last_cm = e.cm;
+        prev_bp = Some(e.pos);
+        prev_cm = e.cm;
+        chrom_pts += 1;
+        use std::fmt::Write as _;
+        let _ = writeln!(chrom_buf, "{}\t{}\t{}\t{}", e.chrom, e.id, e.cm, e.pos);
+    }
+    flush_chrom(
+        &mut buf,
+        &mut chrom_buf,
+        chrom_pts,
+        chrom_first_cm,
+        chrom_last_cm,
+        &mut any_valid_chrom,
+    );
+
+    if !any_valid_chrom {
+        return Ok(GeneticMap::default());
+    }
+
+    let mut ids_guard = chrom_ids
+        .write()
+        .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
+    match PlinkGenMap::from_reader(Cursor::new(buf.as_bytes()), &mut ids_guard, None) {
+        Ok(pm) => Ok(GeneticMap::Plink(pm)),
+        Err(_) => Ok(GeneticMap::default()),
+    }
+}
+
+impl TargetRecordIter for PlinkBedReader {
+    fn samples(&self) -> &Arc<SampleTable> {
+        &self.samples
+    }
+
+    fn pedigree(&self) -> Option<&Pedigree> {
+        Some(&self.pedigree)
+    }
+
+    fn chrom_ids(&self) -> &SharedChromIds {
+        &self.chrom_ids
+    }
+
+    fn is_plink_bed(&self) -> bool {
+        true
+    }
+
+    fn genetic_map_fallback(&self) -> Option<GeneticMap> {
+        Some(self.gen_map_fallback.clone())
+    }
+
+    fn next_record(&mut self) -> Result<Option<TargetRecord>> {
+        if self.cursor >= self.entries.len() {
+            return Ok(None);
+        }
+        let e = &self.entries[self.cursor];
+        self.cursor += 1;
+        let alleles = self.decode_row(e.raw_snp_idx);
+        let phased = vec![false; self.samples.len()];
+        let marker = MarkerMeta {
+            chrom_idx: e.chrom_idx,
+            pos: e.pos,
+            end_pos: -1,
+            id: e.id.clone(),
+            alleles: format!("{}\t{}", e.a2, e.a1),
+            n_alleles: 2,
+            meta: None,
+        };
+        Ok(Some(TargetRecord {
+            marker,
+            alleles,
+            phased,
+        }))
+    }
+}
+
+impl TargetReader for PlinkBedReader {
+    fn samples(&self) -> &SampleTable {
+        &self.samples
+    }
+
+    fn pedigree(&self) -> Option<&Pedigree> {
+        Some(&self.pedigree)
+    }
+
+    fn read_next_window(
+        &mut self,
+        gen_map: &GeneticMap,
+        window_cm: f32,
+        window_markers: usize,
+        overlap_cm: f32,
+    ) -> Result<Option<TargetGT>> {
+        if !self.window_started {
+            self.window_started = true;
+            self.window_next = TargetRecordIter::next_record(self)?;
+        }
+        let Some(first) = self.window_next.clone() else {
+            return Ok(None);
+        };
+        let chrom_idx = first.marker.chrom_idx;
+        let first_cm = gen_map.gen_pos(chrom_idx, first.marker.pos)?;
+        let end_cm = if self.window_overlap.is_empty() {
+            first_cm + window_cm as f64
+        } else {
+            first_cm + (window_cm - overlap_cm) as f64
+        };
+        let end_pos = gen_map.base_pos(chrom_idx, end_cm)? as i64;
+
+        let mut recs = std::mem::take(&mut self.window_overlap);
+        while let Some(ref cur) = self.window_next {
+            if cur.marker.chrom_idx != chrom_idx
+                || (cur.marker.pos as i64) >= end_pos
+                || recs.len() >= window_markers
+            {
+                break;
+            }
+            recs.push(self.window_next.take().unwrap());
+            self.window_next = TargetRecordIter::next_record(self)?;
+        }
+
+        let chrom_end = self
+            .window_next
+            .as_ref()
+            .is_none_or(|n| n.marker.chrom_idx != chrom_idx);
+        if !chrom_end && !recs.is_empty() {
+            let overlap_markers = window_markers >> 2;
+            let last_pos = recs.last().unwrap().marker.pos;
+            let last_cm = gen_map.gen_pos(chrom_idx, last_pos)?;
+            let start_cm = last_cm - overlap_cm as f64;
+            let key = gen_map.base_pos(chrom_idx, start_cm)? as i64;
+            let ov_start =
+                find_overlap_start_pos(&recs, |r| r.marker.pos, key, overlap_markers);
+            self.window_overlap = recs[ov_start..].to_vec();
+        }
+        let tgt = build_target_gt(&recs, Arc::clone(&self.samples))?;
+        Ok(Some(tgt))
+    }
+}
+
+/// Streaming PLINK1 `.bed`/`.bim`/`.fam` writer + `<out>.dr2.tsv` sidecar.
+pub struct PlinkBedWriter {
+    bed_path: PathBuf,
+    bim_path: PathBuf,
+    fam_path: PathBuf,
+    dr2_path: PathBuf,
+    bed_out: Option<BufWriter<File>>,
+    bim_out: Option<BufWriter<File>>,
+    dr2_out: Option<BufWriter<File>>,
+    n_samples: usize,
+    bytes_per_snp: usize,
+    hardcall_thresh: f32,
+    bed_multiallelic: BedMultiallelic,
+    min_dr2: f32,
+    min_maf: f32,
+    pedigree: Option<Pedigree>,
+    gen_map: Option<GeneticMap>,
+    row_buf: Vec<u8>,
+    written_sites: usize,
+    skipped_multiallelic: usize,
+    skipped_qc: usize,
+    finished: bool,
+}
+
+impl PlinkBedWriter {
+    /// Creates a `PlinkBedWriter` for `out_prefix` with default options.
+    pub fn new(out_prefix: &Path) -> Self {
+        Self::with_options(out_prefix, 0.0, BedMultiallelic::Skip, 0.0, 0.0)
+    }
+
+    /// Creates a `PlinkBedWriter` with explicit hardcall threshold, multiallelic policy, and QC filters.
+    pub fn with_options(
+        out_prefix: &Path,
+        hardcall_thresh: f32,
+        bed_multiallelic: BedMultiallelic,
+        min_dr2: f32,
+        min_maf: f32,
+    ) -> Self {
+        let (bed_path, bim_path, fam_path, dr2_path) = resolve_plink_output_paths(out_prefix);
+        Self {
+            bed_path,
+            bim_path,
+            fam_path,
+            dr2_path,
+            bed_out: None,
+            bim_out: None,
+            dr2_out: None,
+            n_samples: 0,
+            bytes_per_snp: 0,
+            hardcall_thresh,
+            bed_multiallelic,
+            min_dr2,
+            min_maf,
+            pedigree: None,
+            gen_map: None,
+            row_buf: Vec::new(),
+            written_sites: 0,
+            skipped_multiallelic: 0,
+            skipped_qc: 0,
+            finished: false,
+        }
+    }
+
+    /// Attaches a `Pedigree` so `.fam` preserves `PAT` and `MAT` columns.
+    pub fn with_pedigree(mut self, pedigree: Pedigree) -> Self {
+        self.pedigree = Some(pedigree);
+        self
+    }
+
+    /// Attaches a `GeneticMap` so `.bim` column 3 (`cM`) is populated accurately.
+    pub fn with_genetic_map(mut self, gen_map: GeneticMap) -> Self {
+        self.gen_map = Some(gen_map);
+        self
+    }
+
+    pub fn written_sites(&self) -> usize {
+        self.written_sites
+    }
+
+    pub fn skipped_multiallelic(&self) -> usize {
+        self.skipped_multiallelic
+    }
+
+    pub fn skipped_qc(&self) -> usize {
+        self.skipped_qc
+    }
+
+    /// Convenience helper: writes an entire `TargetGT` (useful for `VCF -> BED` round-trip).
+    pub fn write_target_gt(&mut self, gt: &TargetGT, chrom_ids: &ChromIds) -> Result<()> {
+        self.write_header(gt.samples(), chrom_ids)?;
+        let n_samples = gt.n_samples();
+        let n_haps = gt.n_haps();
+        for m in 0..gt.n_markers() {
+            let mt = gt.markers();
+            let chrom_idx = mt.chrom_idx(m);
+            let chrom = chrom_ids.id(chrom_idx).to_owned();
+            let pos = mt.pos(m);
+            let id = mt.id(m).to_owned();
+            let ref_allele = mt.ref_allele(m).to_owned();
+            let alt_raw = mt.alt_raw(m);
+            let alt_alleles: Vec<String> = if alt_raw == "." {
+                Vec::new()
+            } else {
+                alt_raw.split(',').map(str::to_owned).collect()
+            };
+            let n_al = 1 + alt_alleles.len();
+            let mut counts = vec![0usize; n_al];
+            let mut total_called = 0usize;
+            let mut hap_alleles = Vec::with_capacity(n_haps);
+            for h in 0..n_haps {
+                let a = gt.allele(m, h);
+                if a < 0 {
+                    hap_alleles.push(u8::MAX);
+                } else {
+                    let au = a as usize;
+                    if au < n_al {
+                        counts[au] += 1;
+                    }
+                    total_called += 1;
+                    hap_alleles.push(a as u8);
+                }
+            }
+            let af = if total_called == 0 {
+                vec![0.0; alt_alleles.len()]
+            } else {
+                (1..n_al)
+                    .map(|al| counts[al] as f32 / total_called as f32)
+                    .collect()
+            };
+            let site = ImputedSiteSummary {
+                chrom_idx,
+                chrom,
+                pos,
+                id,
+                ref_allele,
+                alt_alleles,
+                af,
+                dr2: 1.0,
+                imputed: false,
+                hap_alleles,
+                dosages: None,
+                hap_allele_probs: None,
+                genotype_probs: None,
+            };
+            self.write_site(&site)?;
+        }
+        let _ = n_samples;
+        self.finish()
+    }
+
+    fn write_biallelic_record(
+        &mut self,
+        site: &ImputedSiteSummary,
+        alt_idx: usize,
+        alt_str: &str,
+        af_val: f32,
+    ) -> Result<()> {
+        let cm = match &self.gen_map {
+            Some(gm) => gm.gen_pos(site.chrom_idx, site.pos).unwrap_or(0.0),
+            None => 0.0,
+        };
+        let bim = self
+            .bim_out
+            .as_mut()
+            .context("PlinkBedWriter::write_header must be called before write_site")?;
+        let id = if site.id.is_empty() { "." } else { &site.id };
+        writeln!(
+            bim,
+            "{}\t{}\t{:.6}\t{}\t{}\t{}",
+            site.chrom, id, cm, site.pos, alt_str, site.ref_allele
+        )?;
+
+        self.row_buf.fill(0);
+        let n_al = 1 + site.alt_alleles.len();
+        for s in 0..self.n_samples {
+            let code = self.sample_bed_code(site, s, alt_idx, n_al);
+            let byte_idx = s >> 2;
+            let shift = (s & 3) << 1;
+            self.row_buf[byte_idx] |= code << shift;
+        }
+        let bed = self.bed_out.as_mut().unwrap();
+        bed.write_all(&self.row_buf)?;
+
+        let dr2_out = self.dr2_out.as_mut().unwrap();
+        writeln!(
+            dr2_out,
+            "{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.2}\t{}",
+            site.chrom,
+            site.pos,
+            id,
+            site.ref_allele,
+            alt_str,
+            af_val,
+            site.dr2,
+            u8::from(site.imputed)
+        )?;
+        self.written_sites += 1;
+        Ok(())
+    }
+
+    #[inline]
+    fn sample_bed_code(
+        &self,
+        site: &ImputedSiteSummary,
+        sample: usize,
+        alt_idx: usize,
+        n_al: usize,
+    ) -> u8 {
+        let h1 = sample << 1;
+        let h2 = h1 | 1;
+
+        // 1. Prefer haplotype allele probabilities if available
+        if let Some(ref ap) = site.hap_allele_probs {
+            let base1 = h1 * n_al;
+            let base2 = h2 * n_al;
+            if alt_idx == 1 && n_al == 2 {
+                let a1_0 = ap[base1];
+                let a1_1 = ap[base1 + 1];
+                let a2_0 = ap[base2];
+                let a2_1 = ap[base2 + 1];
+                let p00 = a1_0 * a2_0; // A2/A2 (REF/REF) -> 0b11
+                let p01 = a1_0 * a2_1 + a1_1 * a2_0; // A1/A2 -> 0b10
+                let p11 = a1_1 * a2_1; // A1/A1 (ALT/ALT) -> 0b00
+                return probs_to_bed_code(p00, p01, p11, self.hardcall_thresh);
+            } else {
+                let p1 = ap[base1 + alt_idx];
+                let p2 = ap[base2 + alt_idx];
+                let q1 = 1.0 - p1;
+                let q2 = 1.0 - p2;
+                let p00 = q1 * q2;
+                let p01 = q1 * p2 + p1 * q2;
+                let p11 = p1 * p2;
+                return probs_to_bed_code(p00, p01, p11, self.hardcall_thresh);
+            }
+        }
+
+        // 2. Else use genotype_probs if available (biallelic)
+        if let Some(ref gp) = site.genotype_probs
+            && n_al == 2
+            && alt_idx == 1
+        {
+            let base = sample * 3;
+            return probs_to_bed_code(gp[base], gp[base + 1], gp[base + 2], self.hardcall_thresh);
+        }
+
+        // 3. Fall back to hard-called hap_alleles
+        let a1 = site.hap_alleles[h1];
+        let a2 = site.hap_alleles[h2];
+        if a1 == u8::MAX || a2 == u8::MAX {
+            return 0b01;
+        }
+        let d1 = u8::from(a1 as usize == alt_idx);
+        let d2 = u8::from(a2 as usize == alt_idx);
+        match d1 + d2 {
+            0 => 0b11, // REF/REF = A2/A2
+            1 => 0b10, // REF/ALT = A1/A2
+            2 => 0b00, // ALT/ALT = A1/A1
+            _ => 0b01,
+        }
+    }
+}
+
+#[inline]
+fn probs_to_bed_code(p00: f32, p01: f32, p11: f32, hardcall_thresh: f32) -> u8 {
+    let max_p = p00.max(p01).max(p11);
+    if !max_p.is_finite() || max_p < hardcall_thresh {
+        return 0b01; // missing
+    }
+    if p11 >= p00 && p11 >= p01 {
+        0b00 // A1/A1 (ALT/ALT)
+    } else if p01 >= p00 {
+        0b10 // A1/A2 (het)
+    } else {
+        0b11 // A2/A2 (REF/REF)
+    }
+}
+
+impl ImputedWriter for PlinkBedWriter {
+    fn write_header(&mut self, samples: &SampleTable, _chrom_ids: &ChromIds) -> Result<()> {
+        if let Some(parent) = self.bed_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        self.n_samples = samples.len();
+        self.bytes_per_snp = self.n_samples.div_ceil(4);
+        self.row_buf = vec![0u8; self.bytes_per_snp];
+
+        // Write .fam
+        {
+            let fam_file = File::create(&self.fam_path)?;
+            let mut fam = BufWriter::new(fam_file);
+            for (s, id) in samples.ids().iter().enumerate() {
+                let pat = self
+                    .pedigree
+                    .as_ref()
+                    .and_then(|p| p.father(s))
+                    .map_or("0", |f| samples.id(f));
+                let mat = self
+                    .pedigree
+                    .as_ref()
+                    .and_then(|p| p.mother(s))
+                    .map_or("0", |m| samples.id(m));
+                writeln!(fam, "{id}\t{id}\t{pat}\t{mat}\t0\t-9")?;
+            }
+            fam.flush()?;
+        }
+
+        // Open .bed and write 3-byte magic
+        let mut bed = BufWriter::with_capacity(256 * 1024, File::create(&self.bed_path)?);
+        bed.write_all(&BED_MAGIC)?;
+        self.bed_out = Some(bed);
+
+        // Open .bim
+        let bim = BufWriter::with_capacity(64 * 1024, File::create(&self.bim_path)?);
+        self.bim_out = Some(bim);
+
+        // Open .dr2.tsv and write header
+        let mut dr2 = BufWriter::with_capacity(64 * 1024, File::create(&self.dr2_path)?);
+        writeln!(dr2, "CHROM\tPOS\tID\tREF\tALT\tAF\tDR2\tIMP")?;
+        self.dr2_out = Some(dr2);
+
+        Ok(())
+    }
+
+    fn write_site(&mut self, site: &ImputedSiteSummary) -> Result<()> {
+        if site.hap_alleles.len() != 2 * self.n_samples {
+            bail!(
+                "site {}:{}: expected {} hap alleles, got {}",
+                site.chrom,
+                site.pos,
+                2 * self.n_samples,
+                site.hap_alleles.len()
+            );
+        }
+
+        if site.dr2 < self.min_dr2 {
+            self.skipped_qc += 1;
+            return Ok(());
+        }
+
+        if site.alt_alleles.is_empty() {
+            if self.min_maf > 0.0 {
+                self.skipped_qc += 1;
+                return Ok(());
+            }
+            return self.write_biallelic_record(site, 1, ".", 0.0);
+        }
+
+        if site.alt_alleles.len() == 1 {
+            let af = site.af.first().copied().unwrap_or(0.0);
+            let maf = af.min(1.0 - af);
+            if maf < self.min_maf {
+                self.skipped_qc += 1;
+                return Ok(());
+            }
+            return self.write_biallelic_record(site, 1, &site.alt_alleles[0], af);
+        }
+
+        // Multiallelic site
+        match self.bed_multiallelic {
+            BedMultiallelic::Skip => {
+                self.skipped_multiallelic += 1;
+                Ok(())
+            }
+            BedMultiallelic::Split => {
+                for (k, alt) in site.alt_alleles.iter().enumerate() {
+                    let af = site.af.get(k).copied().unwrap_or(0.0);
+                    let maf = af.min(1.0 - af);
+                    if maf < self.min_maf {
+                        self.skipped_qc += 1;
+                        continue;
+                    }
+                    self.write_biallelic_record(site, k + 1, alt, af)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        if self.finished {
+            return Ok(());
+        }
+        if let Some(ref mut bed) = self.bed_out {
+            bed.flush()?;
+        }
+        if let Some(ref mut bim) = self.bim_out {
+            bim.flush()?;
+        }
+        if let Some(ref mut dr2) = self.dr2_out {
+            dr2.flush()?;
+        }
+        self.finished = true;
+        if self.skipped_multiallelic > 0 || self.skipped_qc > 0 {
+            log::info!(
+                "PlinkBedWriter finished: written={}, skipped_multiallelic={}, skipped_qc={}",
+                self.written_sites,
+                self.skipped_multiallelic,
+                self.skipped_qc
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn bed_lut_roundtrip_all_genotypes() {
+        // S0: 0/0 (11), S1: 0/1 (10), S2: 1/1 (00), S3: ./. (01)
+        let byte = 0b01_00_10_11u8;
+        let decoded = BED_LUT[byte as usize];
+        assert_eq!(decoded, [(0, 0), (0, 1), (1, 1), (-1, -1)]);
+
+        // Wait: LSB sample 0 is bits 0..1 = 0b11 -> (0,0)
+        // Sample 1 is bits 2..3 = 0b10 -> (0,1)
+        // Sample 2 is bits 4..5 = 0b00 -> (1,1)
+        // Sample 3 is bits 6..7 = 0b01 -> (-1,-1)
+        let swapped = BED_SWAPPED_LUT[byte as usize];
+        assert_eq!(swapped, [(1, 1), (0, 1), (0, 0), (-1, -1)]);
+    }
+
+    #[test]
+    fn rejects_individual_major_bed() {
+        let dir = tempdir().unwrap();
+        let prefix = dir.path().join("indiv");
+        std::fs::write(prefix.with_extension("fam"), "S1 S1 0 0 1 -9\n").unwrap();
+        std::fs::write(prefix.with_extension("bim"), "22 rs1 0 100 G A\n").unwrap();
+        std::fs::write(prefix.with_extension("bed"), [0x6c, 0x1b, 0x00, 0x00]).unwrap();
+        let err = PlinkBedReader::open(&prefix).err().unwrap();
+        assert!(err.to_string().contains("individual-major"));
+    }
+
+    #[test]
+    fn allele_reconciliation_cases() {
+        assert_eq!(
+            reconcile_biallelic_alleles("G", "A", "A", "G", false),
+            AlleleMatch::Exact
+        );
+        assert_eq!(
+            reconcile_biallelic_alleles("A", "G", "A", "G", false),
+            AlleleMatch::Swapped
+        );
+        assert_eq!(
+            reconcile_biallelic_alleles("C", "T", "A", "G", false),
+            AlleleMatch::DropMismatch
+        );
+        assert_eq!(
+            reconcile_biallelic_alleles("C", "T", "A", "G", true),
+            AlleleMatch::StrandFlipExact
+        );
+        assert_eq!(
+            reconcile_biallelic_alleles("T", "C", "A", "G", true),
+            AlleleMatch::StrandFlipSwapped
+        );
+        assert_eq!(
+            reconcile_biallelic_alleles("T", "A", "A", "T", true),
+            AlleleMatch::DropAmbiguous
+        );
+        assert_eq!(
+            reconcile_biallelic_alleles("C", "G", "C", "G", true),
+            AlleleMatch::DropAmbiguous
+        );
+    }
+
+    #[test]
+    fn writer_hardcall_thresh_and_multiallelic_split() {
+        let dir = tempdir().unwrap();
+        let prefix = dir.path().join("out");
+        let samples = SampleTable::all_diploid(vec!["S1".into(), "S2".into()]).unwrap();
+        let chrom_ids = ChromIds::new();
+
+        let mut writer =
+            PlinkBedWriter::with_options(&prefix, 0.9, BedMultiallelic::Split, 0.0, 0.0);
+        writer.write_header(&samples, &chrom_ids).unwrap();
+
+        // Triallelic site: S1 has confident (0, 2) (prob 0.95*0.95 = 0.9025 >= 0.9),
+        // S2 has uncertain (0.5, 0.5) -> missing on both split alleles!
+        let site = ImputedSiteSummary {
+            chrom_idx: 0,
+            chrom: "22".into(),
+            pos: 1000,
+            id: "rs_multi".into(),
+            ref_allele: "A".into(),
+            alt_alleles: vec!["C".into(), "G".into()],
+            af: vec![0.1, 0.4],
+            dr2: 0.88,
+            imputed: true,
+            hap_alleles: vec![0, 2, 0, 1],
+            dosages: Some(vec![0.0, 0.5]),
+            hap_allele_probs: Some(vec![
+                0.96, 0.02, 0.02, // S1 h1: REF=0.96
+                0.02, 0.02, 0.96, // S1 h2: ALT2=0.96
+                0.50, 0.45, 0.05, // S2 h1: uncertain between REF and C
+                0.50, 0.45, 0.05, // S2 h2: uncertain between REF and C
+            ]),
+            genotype_probs: None,
+        };
+        writer.write_site(&site).unwrap();
+        writer.finish().unwrap();
+        assert_eq!(writer.written_sites(), 2);
+
+        let mut reader = PlinkBedReader::open(&prefix).unwrap();
+        let gt = reader.read_all().unwrap();
+        assert_eq!(gt.n_markers(), 2);
+        // Split 1 (A vs C): S1 is REF/REF (0,0), S2 is missing (-1,-1) because max prob 0.495 < 0.9
+        assert_eq!((gt.allele(0, 0), gt.allele(0, 1)), (0, 0));
+        assert_eq!((gt.allele(0, 2), gt.allele(0, 3)), (-1, -1));
+        // Split 2 (A vs G): S1 is REF/G (0,1), S2 is confident non-G (0,0) because 0.95^2 = 0.9025 >= 0.9
+        assert_eq!((gt.allele(1, 0), gt.allele(1, 1)), (0, 1));
+        assert_eq!((gt.allele(1, 2), gt.allele(1, 3)), (0, 0));
+
+        let dr2_text = std::fs::read_to_string(prefix.with_extension("dr2.tsv")).unwrap();
+        assert!(dr2_text.contains("CHROM\tPOS\tID\tREF\tALT\tAF\tDR2\tIMP"));
+        assert!(dr2_text.contains("22\t1000\trs_multi\tA\tG\t0.4000\t0.88\t1"));
+    }
+}
