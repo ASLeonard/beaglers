@@ -79,9 +79,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "beaglers-core",
+ "beaglers-imp",
+ "beaglers-io",
  "env_logger",
  "log",
  "mimalloc",
+ "rayon",
+ "tempfile",
 ]
 
 [[package]]
@@ -105,7 +109,12 @@ dependencies = [
 name = "beaglers-imp"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "beaglers-core",
+ "beaglers-io",
+ "log",
+ "rayon",
+ "rustc-hash",
 ]
 
 [[package]]
