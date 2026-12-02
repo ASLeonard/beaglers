@@ -795,3 +795,212 @@ fn gtgl_hybrid_input_calling() {
     let (m_out, _) = read_vcf_positions_and_dosages(&tmp.path().join("gtgl_out.vcf.gz"));
     assert_eq!(m_out.len(), 250);
 }
+
+#[test]
+fn sample_chunk_15_bed_byte_identical_to_unchunked() {
+    let tmp = TempDir::new().unwrap();
+    let gt = fixture("targ_chr22_phased.vcf.gz");
+    let bref = fixture("ref_chr22.bref3");
+    let map = fixture("plink_chr22.map");
+
+    let out_full = tmp.path().join("full");
+    let out_chunk = tmp.path().join("chunk15");
+
+    let r_full = run_beaglers(&[
+        "--gt",
+        gt.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out",
+        out_full.to_str().unwrap(),
+        "--out-format",
+        "bed",
+        "--nthreads",
+        "2",
+    ]);
+    assert!(
+        r_full.status.success(),
+        "unchunked BED failed: {}",
+        String::from_utf8_lossy(&r_full.stderr)
+    );
+
+    let r_chunk = run_beaglers(&[
+        "--gt",
+        gt.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out",
+        out_chunk.to_str().unwrap(),
+        "--out-format",
+        "bed",
+        "--sample-chunk",
+        "15",
+        "--nthreads",
+        "2",
+    ]);
+    assert!(
+        r_chunk.status.success(),
+        "chunked BED failed: {}",
+        String::from_utf8_lossy(&r_chunk.stderr)
+    );
+
+    assert_eq!(
+        fs::read(tmp.path().join("full.bed")).unwrap(),
+        fs::read(tmp.path().join("chunk15.bed")).unwrap(),
+        ".bed must be byte-identical under --sample-chunk 15"
+    );
+    assert_eq!(
+        fs::read(tmp.path().join("full.bim")).unwrap(),
+        fs::read(tmp.path().join("chunk15.bim")).unwrap(),
+        ".bim must be byte-identical under --sample-chunk 15"
+    );
+    assert_eq!(
+        fs::read(tmp.path().join("full.fam")).unwrap(),
+        fs::read(tmp.path().join("chunk15.fam")).unwrap(),
+        ".fam must be byte-identical under --sample-chunk 15"
+    );
+    assert_eq!(
+        fs::read(tmp.path().join("full.dr2.tsv")).unwrap(),
+        fs::read(tmp.path().join("chunk15.dr2.tsv")).unwrap(),
+        ".dr2.tsv must be byte-identical under --sample-chunk 15"
+    );
+}
+
+#[test]
+fn sample_chunk_15_qc_bed_vcf_and_pgen_integration() {
+    let tmp = TempDir::new().unwrap();
+    let gt = fixture("targ_chr22_phased.vcf.gz");
+    let bref = fixture("ref_chr22.bref3");
+    let map = fixture("plink_chr22.map");
+
+    // 1. BED with QC filters + hardcall_thresh
+    let out_qc_full = tmp.path().join("qc_full");
+    let out_qc_chunk = tmp.path().join("qc_chunk15");
+    for (out, chunk) in [(&out_qc_full, None), (&out_qc_chunk, Some("15"))] {
+        let mut args = vec![
+            "--gt",
+            gt.to_str().unwrap(),
+            "--ref",
+            bref.to_str().unwrap(),
+            "--map",
+            map.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--out-format",
+            "bed",
+            "--min-dr2",
+            "0.2",
+            "--min-maf",
+            "0.01",
+            "--hardcall-thresh",
+            "0.9",
+            "--nthreads",
+            "2",
+        ];
+        if let Some(c) = chunk {
+            args.push("--sample-chunk");
+            args.push(c);
+        }
+        let r = run_beaglers(&args);
+        assert!(
+            r.status.success(),
+            "BED QC run failed: {}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+    }
+    assert_eq!(
+        fs::read(tmp.path().join("qc_full.bed")).unwrap(),
+        fs::read(tmp.path().join("qc_chunk15.bed")).unwrap()
+    );
+    assert_eq!(
+        fs::read(tmp.path().join("qc_full.bim")).unwrap(),
+        fs::read(tmp.path().join("qc_chunk15.bim")).unwrap()
+    );
+
+    // 2. VCF chunked vs unchunked
+    let out_vcf_full = tmp.path().join("vcf_full");
+    let out_vcf_chunk = tmp.path().join("vcf_chunk15");
+    for (out, chunk) in [(&out_vcf_full, None), (&out_vcf_chunk, Some("15"))] {
+        let mut args = vec![
+            "--gt",
+            gt.to_str().unwrap(),
+            "--ref",
+            bref.to_str().unwrap(),
+            "--map",
+            map.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--out-format",
+            "vcf",
+            "--nthreads",
+            "2",
+        ];
+        if let Some(c) = chunk {
+            args.push("--sample-chunk");
+            args.push(c);
+        }
+        let r = run_beaglers(&args);
+        assert!(
+            r.status.success(),
+            "VCF run failed: {}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+    }
+    let (m_vf, d_vf) = read_vcf_positions_and_dosages(&tmp.path().join("vcf_full.vcf.gz"));
+    let (m_vc, d_vc) = read_vcf_positions_and_dosages(&tmp.path().join("vcf_chunk15.vcf.gz"));
+    assert_eq!(m_vf, m_vc);
+    assert_eq!(d_vf, d_vc);
+
+    // 3. PGEN chunked vs unchunked
+    let out_pgen_full = tmp.path().join("pgen_full");
+    let out_pgen_chunk = tmp.path().join("pgen_chunk15");
+    for (out, chunk) in [(&out_pgen_full, None), (&out_pgen_chunk, Some("15"))] {
+        let mut args = vec![
+            "--gt",
+            gt.to_str().unwrap(),
+            "--ref",
+            bref.to_str().unwrap(),
+            "--map",
+            map.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--out-format",
+            "pgen",
+            "--nthreads",
+            "2",
+        ];
+        if let Some(c) = chunk {
+            args.push("--sample-chunk");
+            args.push(c);
+        }
+        let r = run_beaglers(&args);
+        assert!(
+            r.status.success(),
+            "PGEN run failed: {}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+    }
+    let pgen_bytes = fs::read(tmp.path().join("pgen_full.pgen")).unwrap();
+    assert_eq!(&pgen_bytes[0..3], &[0x6c, 0x1b, 0x10]);
+    let n_vars = u32::from_le_bytes(pgen_bytes[3..7].try_into().unwrap());
+    let n_samp = u32::from_le_bytes(pgen_bytes[7..11].try_into().unwrap());
+    assert_eq!(n_samp, 40);
+    assert!(n_vars > 500 && n_vars <= 600);
+    assert_eq!(
+        pgen_bytes,
+        fs::read(tmp.path().join("pgen_chunk15.pgen")).unwrap(),
+        ".pgen must be byte-identical under --sample-chunk 15"
+    );
+    assert_eq!(
+        fs::read(tmp.path().join("pgen_full.pvar")).unwrap(),
+        fs::read(tmp.path().join("pgen_chunk15.pvar")).unwrap()
+    );
+    assert_eq!(
+        fs::read(tmp.path().join("pgen_full.psam")).unwrap(),
+        fs::read(tmp.path().join("pgen_chunk15.psam")).unwrap()
+    );
+}

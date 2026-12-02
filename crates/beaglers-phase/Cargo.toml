@@ -10,3 +10,4 @@ beaglers-core.workspace = true
 log.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true
+wide.workspace = true

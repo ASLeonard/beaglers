@@ -17,6 +17,9 @@ memchr.workspace = true
 itoa.workspace = true
 lexical-core.workspace = true
 log.workspace = true
+noodles-bcf.workspace = true
+noodles-bgzf.workspace = true
+noodles-vcf.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true

@@ -72,6 +72,17 @@ pub struct ImputedCluster {
     pub stats: EmitStats,
 }
 
+/// Unfiltered per-chunk cluster emission plus additive per-allele sufficient statistics
+/// (`sum_al_probs`, `sum_al_probs2`) for exact cross-chunk `AF`/`DR2` aggregation.
+#[derive(Debug, Clone)]
+pub struct ClusterRawEmit {
+    pub cluster_idx: usize,
+    pub sites: Vec<ImputedSiteSummary>,
+    pub sum_al_probs: Vec<f32>,
+    pub sum_al_probs2: Vec<f32>,
+    pub al_spans: Vec<(usize, usize)>,
+}
+
 /// Sparse haplotype sequence index & hash table over `[start, end)` for reference haplotypes
 /// present in `state_probs` at `targ_cluster` (`beagle5/imp/RefHapHash.java`).
 #[derive(Debug, Default)]
@@ -743,6 +754,88 @@ pub fn stream_imputed_window(
     Ok(total_stats)
 }
 
+/// Computes all sites in `targ_cluster` within `[win_ref_start, win_ref_end)` without
+/// inline QC filtering, returning per-site payloads and additive allele-probability sums
+/// (`sum_al_probs`, `sum_al_probs2`) for chunked `--sample-chunk` aggregation.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_cluster_raw(
+    imp_data: &ImpData<'_>,
+    state_probs: &[CsrStateProbs],
+    chrom_ids: &ChromIds,
+    win_ref_start: usize,
+    win_ref_end: usize,
+    targ_cluster: usize,
+    options: EmitOptions,
+    scratch: &mut EmitterScratch,
+) -> ClusterRawEmit {
+    let raw_opts = EmitOptions {
+        min_dr2: 0.0,
+        min_maf: 0.0,
+        ..options
+    };
+    let cluster = emit_cluster(
+        imp_data,
+        state_probs,
+        chrom_ids,
+        win_ref_start,
+        win_ref_end,
+        targ_cluster,
+        raw_opts,
+        scratch,
+    );
+    let n_m = cluster.sites.len();
+    let mut al_spans = Vec::with_capacity(n_m);
+    for mm in 0..n_m {
+        al_spans.push((scratch.al_offsets[mm], scratch.n_alleles[mm]));
+    }
+    ClusterRawEmit {
+        cluster_idx: targ_cluster,
+        sites: cluster.sites,
+        sum_al_probs: scratch.sum_al_probs.clone(),
+        sum_al_probs2: scratch.sum_al_probs2.clone(),
+        al_spans,
+    }
+}
+
+/// Streams unfiltered `ClusterRawEmit` batches in cluster order for `--sample-chunk` execution.
+pub fn stream_imputed_window_raw<F>(
+    imp_data: &ImpData<'_>,
+    state_probs: &[CsrStateProbs],
+    chrom_ids: &ChromIds,
+    win_ref_start: usize,
+    win_ref_end: usize,
+    options: EmitOptions,
+    mut on_cluster: F,
+) -> Result<()>
+where
+    F: FnMut(ClusterRawEmit) -> Result<()>,
+{
+    let n_clusters = imp_data.n_clusters();
+    let batch_size = (imp_data.config().nthreads * 2).max(4);
+    for batch_start in (0..n_clusters).step_by(batch_size) {
+        let batch_end = (batch_start + batch_size).min(n_clusters);
+        let clusters: Vec<ClusterRawEmit> = (batch_start..batch_end)
+            .into_par_iter()
+            .map_init(EmitterScratch::default, |scratch, c| {
+                emit_cluster_raw(
+                    imp_data,
+                    state_probs,
+                    chrom_ids,
+                    win_ref_start,
+                    win_ref_end,
+                    c,
+                    options,
+                    scratch,
+                )
+            })
+            .collect();
+        for cluster in clusters {
+            on_cluster(cluster)?;
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn set_hap_al_probs(
     imp_data: &ImpData<'_>,
@@ -1006,7 +1099,7 @@ pub fn beagle_dr2(sum_al_prob: f32, sum_al_prob2: f32, n_input_targ_haps: f32) -
     }
 }
 
-fn compute_site_dr2_and_maf(
+pub fn compute_site_dr2_and_maf(
     sum_al_probs: &[f32],
     sum_al_probs2: &[f32],
     n_input_targ_haps: f32,

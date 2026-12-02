@@ -11,3 +11,4 @@ anyhow.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true
 log.workspace = true
+wide.workspace = true
