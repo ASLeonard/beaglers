@@ -1,12 +1,53 @@
-//! Beagle 5.5 imputation engine (`ImpLS`: `ImpData`, `ImpIbs`, `ImpStates`, `ImpLSBaum`).
+//! Beagle 5.5 imputation engine (`ImpLS`: `ImpData`, `HaplotypeCoder`, `CodedSteps`,
+//! `ImpIbs`, `ImpStates`, `ImpLSBaum`, CSR `CsrStateProbs`, and streaming QC `emitter`).
 
-use beaglers_core::{Config, Window};
+pub mod coded_steps;
+pub mod emitter;
+pub mod haplotype_coder;
+pub mod imp_data;
+pub mod imp_ibs;
+pub mod imp_ls_baum;
+pub mod imp_states;
+pub mod state_probs;
 
-/// Placeholder imputation engine descriptor for Milestone 2.
-pub struct ImpEngine;
+pub use coded_steps::{CodedSteps, StepSeqs};
+pub use emitter::{
+    EmitOptions, EmitStats, EmitterScratch, ImputedCluster, RefHapHash, beagle_dr2,
+    cluster_ref_bounds, emit_cluster, emit_window_clusters, stream_imputed_window,
+};
+pub use haplotype_coder::{ClusterSeqs, HaplotypeCoder, HaplotypeCoderScratch, PackedSeqs};
+pub use imp_data::ImpData;
+pub use imp_ibs::ImpIbs;
+pub use imp_ls_baum::{ImpLS, ImpLSBaum, ImpWorkerScratch};
+pub use imp_states::ImpStates;
+pub use state_probs::CsrStateProbs;
 
-impl ImpEngine {
-    pub fn describe(_cfg: &Config, _win: &Window) -> &'static str {
-        "beaglers-imp"
-    }
+use anyhow::Result;
+use beaglers_core::{ChromIds, Config, HaplotypeMatrix, Window};
+use beaglers_io::ImputedWriter;
+
+/// Runs full Beagle 5.5 `ImpLS` imputation on `window` using phased target haplotypes
+/// `phased_targ`, streaming ordered QC-filtered sites in `[prev_splice, next_splice)`
+/// to `writer`.
+pub fn impute_window(
+    config: &Config,
+    window: &Window,
+    phased_targ: &HaplotypeMatrix,
+    chrom_ids: &ChromIds,
+    writer: &mut dyn ImputedWriter,
+) -> Result<EmitStats> {
+    let imp_data = ImpData::new(config, window, phased_targ)?;
+    let state_probs = ImpLS::state_probs(&imp_data);
+    let win_start = window.indices.prev_splice;
+    let win_end = window.indices.next_splice;
+    let options = EmitOptions::from_config(config);
+    stream_imputed_window(
+        &imp_data,
+        &state_probs,
+        chrom_ids,
+        win_start,
+        win_end,
+        options,
+        writer,
+    )
 }
