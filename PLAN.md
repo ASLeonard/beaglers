@@ -165,10 +165,10 @@ HotSpot C2 JIT already optimizes simple scalar loops well, so achieving **2×–
 - [x] Curate small/medium test fixtures (e.g., 1000 Genomes chr22 subsets: phased `.vcf.gz`/`.bref3` ref, unphased `.bed`/`.bim`/`.fam` target, low-coverage `PL`/`GL` `.vcf.gz` target, genetic map, `.ped`).
 - [x] Add automated test harness scripts invoking existing Java `beagle5/` and `beagle4/` JARs as ground-truth oracles for parity comparisons.
 
-### Milestone 1: Core Data Structures & I/O Layer
-- Implement `MarkerTable`, `SampleTable`, `Pedigree`, `GeneticMap`, `HaplotypeMatrix` (`BitArray` words), `RefPanel`, and `SlidingWindow` channel.
-- Implement pure-Rust `.bed`/`.bim`/`.fam` reader & writer (with allele reconciliation tests), `.bref3` reader (round-trip tested against Java Beagle 5), and `&[u8]` + `libdeflate` VCF/VCF.GZ reader & writer.
-- **Deliverable:** Round-trip `BED <-> VCF` and `.bref3` decoding tests passing with exact marker/genotype identity.
+### Milestone 1: Core Data Structures & I/O Layer `[x]`
+- [x] Implement `MarkerTable`, `SampleTable`, `Pedigree`, `GeneticMap`, `HaplotypeMatrix` (`BitArray` words), `RefPanel`, and `SlidingWindow` channel.
+- [x] Implement pure-Rust `.bed`/`.bim`/`.fam` reader & writer (with allele reconciliation tests), `.bref3` reader (round-trip tested against Java Beagle 5), and `&[u8]` + `libdeflate` VCF/VCF.GZ reader & writer.
+- [x] **Deliverable:** Round-trip `BED <-> VCF` and `.bref3` decoding tests passing with exact marker/genotype identity.
 
 ### Milestone 2: Beagle 5 Imputation Engine (`ImpLS`)
 - Port `ImpData`, `ImpIbs` (+ `CodedSteps`), `ImpStates`, `ImpLSBaum`, CSR-flattened `StateProbs`, and streaming `ImputedClusterEmitter` (computing `DR2`, `AF`, `DS`, `GP` and writing `.bed`/`.bim`/`.fam` + `.dr2.tsv` or `.vcf.gz`).
@@ -230,3 +230,4 @@ HotSpot C2 JIT already optimizes simple scalar loops well, so achieving **2×–
 ## 9. Progress & Commit Log
 
 - **Stage 0 (Milestone 0 — Workspace & Oracle Harness):** Initialized 6-crate Cargo workspace (`edition = "2024"`, offline dependencies pinned), GPLv3 `LICENSE`, `.gitignore`, complete unit-tested `crates/beaglers-core` (25 tests passing), `beaglers-io` traits + crate stubs, Java 27 oracle build script (`scripts/build_oracles.sh` -> `oracle_jars/{beagle5,bref3,unbref3,beagle4}.jar`), seeded chr22 fixture generator (`scripts/gen_fixtures.py` -> `tests/fixtures/`), and parity comparison tool (`scripts/compare_parity.py`).
+- **Stage 1 (Milestone 1 — `beaglers-io`):** Implemented pure-Rust `memmap2` `.bed`/`.bim`/`.fam` reader/writer with allele reconciliation & `.dr2.tsv` sidecar (`plink_bed.rs`), big-endian `.bref3` reader (`bref3.rs`), zero-copy `&[u8]` VCF reader/writer + parallel `libdeflater` BGZIP (`vcf.rs`, `bgzip.rs`), and bounded `crossbeam-channel` sliding windows (`sliding_window.rs`). Workspace tests: 40 passed, 0 failed (25 `beaglers-core` unit + 10 `beaglers-io` unit + 5 `beaglers-io` integration tests verifying 600x240 `ref_chr22.bref3` vs `ref_chr22.vcf.gz` exact parity, `BED <-> VCF` round-trip & reconciliation, multi-window sliding windows, and `GL`/`PL`/`gtgl` + `.fam` pedigree). `beaglers-io` clippy clean (`-D warnings`).
