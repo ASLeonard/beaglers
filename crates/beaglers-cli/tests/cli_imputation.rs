@@ -1,0 +1,349 @@
+use beaglers_io::{PlinkBedReader, TargetRecordIter, VcfTargetReader};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use tempfile::TempDir;
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn fixture(name: &str) -> PathBuf {
+    workspace_root().join("tests").join("fixtures").join(name)
+}
+
+fn beaglers_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_beaglers")
+}
+
+fn run_beaglers(args: &[&str]) -> std::process::Output {
+    Command::new(beaglers_bin())
+        .args(args)
+        .output()
+        .expect("failed to spawn beaglers binary")
+}
+
+fn read_vcf_positions_and_dosages(path: &Path) -> (Vec<(u32, String)>, Vec<f64>) {
+    let mut reader = VcfTargetReader::open(path).expect("open output vcf");
+    let gt = reader.read_all().expect("read_all output vcf");
+    let n_markers = gt.n_markers();
+    let n_samples = gt.n_samples();
+    let mut markers = Vec::with_capacity(n_markers);
+    let mut dosages = Vec::with_capacity(n_markers * n_samples);
+    for m in 0..n_markers {
+        markers.push((gt.markers().pos(m), gt.markers().id(m).to_owned()));
+        for s in 0..n_samples {
+            assert!(gt.is_phased(m, s), "expected phased genotype at m={m}, s={s}");
+            let a1 = gt.allele(m, 2 * s);
+            let a2 = gt.allele(m, 2 * s + 1);
+            assert!(a1 >= 0 && a2 >= 0, "unexpected missing allele at m={m}, s={s}");
+            let d1 = if a1 > 0 { 1.0 } else { 0.0 };
+            let d2 = if a2 > 0 { 1.0 } else { 0.0 };
+            dosages.push(d1 + d2);
+        }
+    }
+    (markers, dosages)
+}
+
+fn pearson_r2(xs: &[f64], ys: &[f64]) -> f64 {
+    assert_eq!(xs.len(), ys.len());
+    let n = xs.len() as f64;
+    let mean_x = xs.iter().sum::<f64>() / n;
+    let mean_y = ys.iter().sum::<f64>() / n;
+    let mut num = 0.0;
+    let mut vx = 0.0;
+    let mut vy = 0.0;
+    for (&x, &y) in xs.iter().zip(ys.iter()) {
+        let dx = x - mean_x;
+        let dy = y - mean_y;
+        num += dx * dy;
+        vx += dx * dx;
+        vy += dy * dy;
+    }
+    let r = num / (vx.sqrt() * vy.sqrt());
+    r * r
+}
+
+#[test]
+fn vcf_to_vcf_single_and_multi_window_imputation() {
+    let tmp = TempDir::new().unwrap();
+    let gt = fixture("targ_chr22_phased.vcf.gz");
+    let bref = fixture("ref_chr22.bref3");
+    let map = fixture("plink_chr22.map");
+    let truth = fixture("targ_chr22_truth.vcf.gz");
+
+    let out_single = tmp.path().join("single");
+    let out_mw = tmp.path().join("multi");
+
+    let res1 = run_beaglers(&[
+        "--gt",
+        gt.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out",
+        out_single.to_str().unwrap(),
+        "--out-format",
+        "vcf",
+        "--ap",
+        "--gp",
+        "--nthreads",
+        "2",
+        "--java-rng",
+    ]);
+    assert!(
+        res1.status.success(),
+        "single-window failed: {}",
+        String::from_utf8_lossy(&res1.stderr)
+    );
+
+    let res2 = run_beaglers(&[
+        &format!("gt={}", gt.display()),
+        &format!("ref={}", bref.display()),
+        &format!("map={}", map.display()),
+        &format!("out={}", out_mw.display()),
+        "window=1.5",
+        "overlap=0.4",
+        "nthreads=2",
+    ]);
+    assert!(
+        res2.status.success(),
+        "multi-window failed: {}",
+        String::from_utf8_lossy(&res2.stderr)
+    );
+
+    let vcf_single = tmp.path().join("single.vcf.gz");
+    let vcf_mw = tmp.path().join("multi.vcf.gz");
+    assert!(vcf_single.exists());
+    assert!(vcf_mw.exists());
+
+    let (m_single, d_single) = read_vcf_positions_and_dosages(&vcf_single);
+    let (m_mw, d_mw) = read_vcf_positions_and_dosages(&vcf_mw);
+    let (m_truth, d_truth) = read_vcf_positions_and_dosages(&truth);
+
+    assert_eq!(m_single.len(), 600);
+    assert_eq!(m_mw.len(), 600);
+    assert_eq!(m_single, m_truth);
+    assert_eq!(m_mw, m_truth);
+
+    let r2_single_vs_truth = pearson_r2(&d_single, &d_truth);
+    let r2_mw_vs_truth = pearson_r2(&d_mw, &d_truth);
+    let r2_single_vs_mw = pearson_r2(&d_single, &d_mw);
+    assert!(
+        r2_single_vs_truth > 0.80,
+        "unexpectedly low truth r2: {r2_single_vs_truth}"
+    );
+    assert!(
+        r2_mw_vs_truth > 0.80,
+        "unexpectedly low multi-window truth r2: {r2_mw_vs_truth}"
+    );
+    assert!(
+        r2_single_vs_mw > 0.97,
+        "single vs multi-window splice divergence: {r2_single_vs_mw}"
+    );
+}
+
+#[test]
+fn vcf_to_bed_qc_filtering_and_hardcall_thresh_and_multiallelic_split() {
+    let tmp = TempDir::new().unwrap();
+    let gt = fixture("targ_chr22_phased.vcf.gz");
+    let bref = fixture("ref_chr22.bref3");
+    let map = fixture("plink_chr22.map");
+
+    let out_raw = tmp.path().join("bed_raw");
+    let out_qc = tmp.path().join("bed_qc");
+    let out_split = tmp.path().join("bed_split");
+
+    let r_raw = run_beaglers(&[
+        "--gt",
+        gt.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out",
+        out_raw.to_str().unwrap(),
+        "--out-format",
+        "bed",
+        "--nthreads",
+        "2",
+    ]);
+    assert!(
+        r_raw.status.success(),
+        "bed raw failed: {}",
+        String::from_utf8_lossy(&r_raw.stderr)
+    );
+
+    let r_qc = run_beaglers(&[
+        "--gt",
+        gt.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out",
+        out_qc.to_str().unwrap(),
+        "--out-format",
+        "bed",
+        "--min-dr2",
+        "0.3",
+        "--min-maf",
+        "0.01",
+        "--hardcall-thresh",
+        "0.9",
+        "--nthreads",
+        "2",
+    ]);
+    assert!(
+        r_qc.status.success(),
+        "bed qc failed: {}",
+        String::from_utf8_lossy(&r_qc.stderr)
+    );
+
+    let r_split = run_beaglers(&[
+        "--gt",
+        gt.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out",
+        out_split.to_str().unwrap(),
+        "--out-format",
+        "bed",
+        "--bed-multiallelic",
+        "split",
+        "--nthreads",
+        "2",
+    ]);
+    assert!(
+        r_split.status.success(),
+        "bed split failed: {}",
+        String::from_utf8_lossy(&r_split.stderr)
+    );
+
+    let raw_reader = PlinkBedReader::open(&out_raw).unwrap();
+    assert_eq!(raw_reader.n_markers(), 588);
+
+    let split_reader = PlinkBedReader::open(&out_split).unwrap();
+    assert_eq!(split_reader.n_markers(), 612);
+
+    let mut qc_reader = PlinkBedReader::open(&out_qc).unwrap();
+    let qc_gt = qc_reader.read_all().unwrap();
+    let dr2_tsv = fs::read_to_string(tmp.path().join("bed_qc.dr2.tsv")).unwrap();
+    let dr2_lines: Vec<&str> = dr2_tsv.lines().collect();
+    assert_eq!(dr2_lines[0], "CHROM\tPOS\tID\tREF\tALT\tAF\tDR2\tIMP");
+    let n_qc_sites = dr2_lines.len() - 1;
+    assert!(n_qc_sites < 588 && n_qc_sites > 400);
+    assert_eq!(qc_gt.n_markers(), n_qc_sites);
+
+    for line in &dr2_lines[1..] {
+        let cols: Vec<&str> = line.split('\t').collect();
+        assert_eq!(cols.len(), 8);
+        let af: f32 = cols[5].parse().unwrap();
+        let dr2: f32 = cols[6].parse().unwrap();
+        let maf = af.min(1.0 - af);
+        assert!(dr2 >= 0.3, "DR2 below threshold: {dr2}");
+        assert!(maf >= 0.01 - 1e-4, "MAF below threshold: {maf}");
+    }
+
+    // Verify --hardcall-thresh 0.9 introduced missing calls (allele == -1)
+    let mut missing_calls = 0usize;
+    for m in 0..qc_gt.n_markers() {
+        for h in 0..qc_gt.n_haps() {
+            if qc_gt.allele(m, h) < 0 {
+                missing_calls += 1;
+            }
+        }
+    }
+    assert!(
+        missing_calls > 0,
+        "expected missing hardcalls under --hardcall-thresh 0.9"
+    );
+}
+
+#[test]
+fn bed_to_bed_and_dr2_tsv_with_reconciliation_and_qc() {
+    let tmp = TempDir::new().unwrap();
+    let bed_in = fixture("targ_chr22_plink");
+    let bref = fixture("ref_chr22.bref3");
+    let out_bed = tmp.path().join("from_bed");
+
+    // Omit --map so PlinkBedReader's .bim genetic map fallback is exercised too.
+    let res = run_beaglers(&[
+        "--bed",
+        bed_in.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--allow-strand-flip",
+        "--out",
+        out_bed.to_str().unwrap(),
+        "--out-format",
+        "bed",
+        "--min-dr2",
+        "0.2",
+        "--nthreads",
+        "2",
+    ]);
+    assert!(
+        res.status.success(),
+        "BED -> BED failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+
+    assert!(tmp.path().join("from_bed.bed").exists());
+    assert!(tmp.path().join("from_bed.bim").exists());
+    assert!(tmp.path().join("from_bed.fam").exists());
+    assert!(tmp.path().join("from_bed.dr2.tsv").exists());
+
+    let reader = PlinkBedReader::open(&out_bed).unwrap();
+    assert_eq!(reader.samples().len(), 40);
+    assert!(reader.n_markers() > 0 && reader.n_markers() <= 588);
+
+    let dr2_tsv = fs::read_to_string(tmp.path().join("from_bed.dr2.tsv")).unwrap();
+    let rows: Vec<&str> = dr2_tsv.lines().skip(1).collect();
+    assert_eq!(rows.len(), reader.n_markers());
+    for row in rows {
+        let cols: Vec<&str> = row.split('\t').collect();
+        let dr2: f32 = cols[6].parse().unwrap();
+        assert!(dr2 >= 0.2, "expected DR2 >= 0.2, got {dr2}");
+    }
+}
+
+#[test]
+fn rejects_unphased_vcf_and_invalid_window_overlap() {
+    let tmp = TempDir::new().unwrap();
+    let unphased = fixture("targ_chr22_unphased.vcf.gz");
+    let phased = fixture("targ_chr22_phased.vcf.gz");
+    let bref = fixture("ref_chr22.bref3");
+
+    let out1 = tmp.path().join("bad1");
+    let r1 = run_beaglers(&[
+        "--gt",
+        unphased.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--out",
+        out1.to_str().unwrap(),
+    ]);
+    assert!(!r1.status.success(), "expected unphased VCF to fail in Stage 2");
+
+    let out2 = tmp.path().join("bad2");
+    let r2 = run_beaglers(&[
+        "--gt",
+        phased.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--out",
+        out2.to_str().unwrap(),
+        "window=1.0",
+        "overlap=1.0",
+    ]);
+    assert!(!r2.status.success(), "expected invalid window/overlap ratio to fail");
+}

@@ -1,27 +1,57 @@
-use anyhow::Result;
-use beaglers_core::{ChromIds, Config};
+use anyhow::{Context, Result};
 use mimalloc::MiMalloc;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
+fn print_usage() {
+    println!(
+        "beaglers 0.1.0 (Beagle 5.5 GT + Beagle 4.1 GL + Native BED)\n\
+         Usage: beaglers [key=value | --flag value]...\n\
+         \n\
+         Common options:\n\
+           gt=<vcf/vcf.gz> | --gt <path>          Phased target genotypes\n\
+           bed=<prefix/.bed> | --bed <path>       PLINK1 .bed/.bim/.fam target genotypes\n\
+           ref=<bref3/vcf.gz> | --ref <path>      Phased reference panel\n\
+           map=<plink.map> | --map <path>         PLINK genetic map (cM)\n\
+           chrom=<chrom[:start-end]>              Chromosome/interval filter\n\
+           out=<prefix> | --out <prefix>          Output prefix\n\
+           --out-format <vcf|bed>                 Output format (default: vcf, or bed with --bed)\n\
+           --min-dr2 <float>                      Minimum DR2 filter (default: 0.0)\n\
+           --min-maf <float>                      Minimum MAF filter (default: 0.0)\n\
+           --hardcall-thresh <float>              Minimum posterior GP for BED calls (default: 0.0)\n\
+           --allow-strand-flip                    Allow strand flips during BED reconciliation\n\
+           --bed-multiallelic <skip|split>        Multiallelic handling for BED output (default: skip)\n\
+           --ap / ap=<bool>                       Emit AP1/AP2 in VCF\n\
+           --gp / gp=<bool>                       Emit GP in VCF\n\
+           nthreads=<int> | --nthreads <int>      Worker threads"
+    );
+}
+
 fn main() -> Result<()> {
     env_logger::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
-        println!(
-            "beaglers 0.1.0 (Beagle 5.5 GT + Beagle 4.1 GL + Native BED)\n\
-             Usage: beaglers [key=value | --flag value]..."
-        );
+        print_usage();
         return Ok(());
     }
-    let mut chrom_ids = ChromIds::new();
-    let cfg = Config::parse_args(&args, &mut chrom_ids)?;
+
+    let (cfg, chrom_ids) = beaglers_cli::parse_cli_args(&args)?;
+
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(cfg.nthreads)
+        .build_global()
+        .context("failed to initialize global rayon thread pool")?;
+
     log::info!(
-        "Initialized beaglers config: out='{}', nthreads={}, window={} cM",
+        "Starting beaglers: out='{}', format={:?}, nthreads={}, window={} cM, overlap={} cM",
         cfg.out,
+        cfg.out_format,
         cfg.nthreads,
-        cfg.window
+        cfg.window,
+        cfg.overlap
     );
+
+    beaglers_cli::run_with_config(cfg, chrom_ids)?;
     Ok(())
 }

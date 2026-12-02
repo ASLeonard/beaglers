@@ -10,7 +10,13 @@ path = "src/main.rs"
 
 [dependencies]
 beaglers-core.workspace = true
+beaglers-io.workspace = true
+beaglers-imp.workspace = true
 anyhow.workspace = true
+rayon.workspace = true
 mimalloc.workspace = true
 log.workspace = true
 env_logger.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

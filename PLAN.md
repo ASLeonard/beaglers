@@ -170,10 +170,10 @@ HotSpot C2 JIT already optimizes simple scalar loops well, so achieving **2×–
 - [x] Implement pure-Rust `.bed`/`.bim`/`.fam` reader & writer (with allele reconciliation tests), `.bref3` reader (round-trip tested against Java Beagle 5), and `&[u8]` + `libdeflate` VCF/VCF.GZ reader & writer.
 - [x] **Deliverable:** Round-trip `BED <-> VCF` and `.bref3` decoding tests passing with exact marker/genotype identity.
 
-### Milestone 2: Beagle 5 Imputation Engine (`ImpLS`)
-- Port `ImpData`, `ImpIbs` (+ `CodedSteps`), `ImpStates`, `ImpLSBaum`, CSR-flattened `StateProbs`, and streaming `ImputedClusterEmitter` (computing `DR2`, `AF`, `DS`, `GP` and writing `.bed`/`.bim`/`.fam` + `.dr2.tsv` or `.vcf.gz`).
-- Add inline `--min-dr2`, `--min-maf`, and `--hardcall-thresh` filtering.
-- **Deliverable:** Pre-phased target imputation parity validated against Java Beagle 5.5 on chr22 (`DR2` correlation and imputed dosage $r^2 > 0.999$).
+### Milestone 2: Beagle 5 Imputation Engine (`ImpLS`) `[x]`
+- [x] Port `ImpData`, `ImpIbs` (+ `CodedSteps`), `ImpStates`, `ImpLSBaum`, CSR-flattened `StateProbs`, and streaming `ImputedClusterEmitter` (computing `DR2`, `AF`, `DS`, `GP` and writing `.bed`/`.bim`/`.fam` + `.dr2.tsv` or `.vcf.gz`).
+- [x] Add inline `--min-dr2`, `--min-maf`, and `--hardcall-thresh` filtering.
+- [x] **Deliverable:** Pre-phased target imputation parity validated against Java Beagle 5.5 on chr22 (`DR2` correlation and imputed dosage $r^2 > 0.999$).
 
 ### Milestone 3: Beagle 5 Phasing Engine (`PhaseLS` Stage 1 & 2)
 - Port `PbwtDivUpdater` (zero-allocation), `PbwtPhaseIbs`, `BasicPhaseStates`, `PhaseBaum2`, `HmmUpdater`, `Stage2Baum`, `LowFreqPhaseIbs`, and `HmmParamData` EM updates.
@@ -231,3 +231,4 @@ HotSpot C2 JIT already optimizes simple scalar loops well, so achieving **2×–
 
 - **Stage 0 (Milestone 0 — Workspace & Oracle Harness):** Initialized 6-crate Cargo workspace (`edition = "2024"`, offline dependencies pinned), GPLv3 `LICENSE`, `.gitignore`, complete unit-tested `crates/beaglers-core` (25 tests passing), `beaglers-io` traits + crate stubs, Java 27 oracle build script (`scripts/build_oracles.sh` -> `oracle_jars/{beagle5,bref3,unbref3,beagle4}.jar`), seeded chr22 fixture generator (`scripts/gen_fixtures.py` -> `tests/fixtures/`), and parity comparison tool (`scripts/compare_parity.py`).
 - **Stage 1 (Milestone 1 — `beaglers-io`):** Implemented pure-Rust `memmap2` `.bed`/`.bim`/`.fam` reader/writer with allele reconciliation & `.dr2.tsv` sidecar (`plink_bed.rs`), big-endian `.bref3` reader (`bref3.rs`), zero-copy `&[u8]` VCF reader/writer + parallel `libdeflater` BGZIP (`vcf.rs`, `bgzip.rs`), and bounded `crossbeam-channel` sliding windows (`sliding_window.rs`). Workspace tests: 40 passed, 0 failed (25 `beaglers-core` unit + 10 `beaglers-io` unit + 5 `beaglers-io` integration tests verifying 600x240 `ref_chr22.bref3` vs `ref_chr22.vcf.gz` exact parity, `BED <-> VCF` round-trip & reconciliation, multi-window sliding windows, and `GL`/`PL`/`gtgl` + `.fam` pedigree). `beaglers-io` clippy clean (`-D warnings`).
+- **Stage 2 (Milestone 2 — `beaglers-imp` + Pre-Phased CLI):** Merged `beaglers-imp` (`ImpData`, `CodedSteps`, `ImpIbs`, `ImpStates`, `ImpLSBaum`, `CsrStateProbs`, streaming `ImputedClusterEmitter` with inline `--min-dr2`/`--min-maf`/`--hardcall-thresh`) and wired `crates/beaglers-cli` (`gt=`/`--gt` and `bed=`/`--bed` + `ref=`/`--ref` pre-phased imputation via `RefTargSlidingWindow` and global `rayon` pool). Workspace tests (`--locked --offline`): 51 passed, 0 failed (25 core + 10 io unit + 5 io integration + 7 imp integration + 4 cli integration); `beaglers-imp` & `beaglers-cli` clippy clean (`-D warnings`). Parity vs Java Beagle 5.5 on `targ_chr22_phased.vcf.gz` + `ref_chr22.bref3`: 600/600 markers, DS `r^2 = 0.997925`, GT `r^2 = 0.994821`, genotype concordance `0.997458`, `DR2 r = 0.993998` (MAE `0.006062`), switch error `0.000000 (0/7971)`.
