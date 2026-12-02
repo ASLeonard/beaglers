@@ -79,6 +79,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "beaglers-core",
+ "beaglers-gl",
  "beaglers-imp",
  "beaglers-io",
  "beaglers-phase",
@@ -103,7 +104,12 @@ dependencies = [
 name = "beaglers-gl"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "beaglers-core",
+ "flate2",
+ "log",
+ "rayon",
+ "rustc-hash",
 ]
 
 [[package]]

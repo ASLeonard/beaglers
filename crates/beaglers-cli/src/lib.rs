@@ -1,16 +1,21 @@
 //! CLI pipeline orchestration for `beaglers`.
 
+pub mod ref_gl_window;
+
 use anyhow::{Context, Result, bail};
 use beaglers_core::{
     ChromIds, Config, GeneticMap, HaplotypeMatrix, JavaRng, OutFormat, Pedigree, TargetGT, Window,
 };
+use beaglers_gl::{GenotypeValues, gl_phase_window};
 use beaglers_imp::{EmitStats, impute_window};
 use beaglers_io::{
-    Bref3Reader, ExcludeFilters, ImputedSiteSummary, ImputedWriter, PlinkBedReader, PlinkBedWriter,
-    RefRecordIter, RefTargSlidingWindow, SharedChromIds, TargSlidingWindow, TargetRecordIter,
-    VcfImputedWriter, VcfRefReader, VcfTargetReader, new_shared_chrom_ids,
+    Bref3Reader, ExcludeFilters, GlRecordIter, GlSlidingWindow, ImputedSiteSummary, ImputedWriter,
+    PlinkBedReader, PlinkBedWriter, RefRecordIter, RefTargSlidingWindow, SharedChromIds,
+    TargSlidingWindow, TargetRecordIter, VcfGlReader, VcfImputedWriter, VcfRefReader,
+    VcfTargetReader, new_shared_chrom_ids,
 };
 use beaglers_phase::phase_window;
+use ref_gl_window::RefGlSlidingWindow;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -64,7 +69,7 @@ pub fn run_with_config(cfg: Config, chrom_ids: SharedChromIds) -> Result<RunSumm
         )?;
         let gen_map = Arc::new(explicit_map.unwrap_or_default());
         let ped = targ_it.pedigree().cloned();
-        dispatch_ref_and_run(&cfg, chrom_ids, filters, gen_map, ped, targ_it)
+        dispatch_ref_and_run_gt(&cfg, chrom_ids, filters, gen_map, ped, targ_it)
     } else if let Some(ref bed_path) = cfg.bed {
         let targ_it = PlinkBedReader::open_with(bed_path, Arc::clone(&chrom_ids), filters.clone())?;
         let gen_map = Arc::new(match explicit_map {
@@ -80,7 +85,33 @@ pub fn run_with_config(cfg: Config, chrom_ids: SharedChromIds) -> Result<RunSumm
             }
             None => Some(targ_it.pedigree().clone()),
         };
-        dispatch_ref_and_run(&cfg, chrom_ids, filters, gen_map, ped, targ_it)
+        dispatch_ref_and_run_gt(&cfg, chrom_ids, filters, gen_map, ped, targ_it)
+    } else if let Some(ref gl_path) = cfg.gl {
+        let gl_it = VcfGlReader::open_with(
+            gl_path,
+            Arc::clone(&chrom_ids),
+            filters.clone(),
+            cfg.ped.as_deref(),
+            false,
+            true,
+            cfg.maxlr,
+        )?;
+        let gen_map = Arc::new(explicit_map.unwrap_or_default());
+        let ped = gl_it.pedigree().cloned();
+        dispatch_ref_and_run_gl(&cfg, chrom_ids, filters, gen_map, ped, gl_it)
+    } else if let Some(ref gtgl_path) = cfg.gtgl {
+        let gl_it = VcfGlReader::open_with(
+            gtgl_path,
+            Arc::clone(&chrom_ids),
+            filters.clone(),
+            cfg.ped.as_deref(),
+            true,
+            true,
+            cfg.maxlr,
+        )?;
+        let gen_map = Arc::new(explicit_map.unwrap_or_default());
+        let ped = gl_it.pedigree().cloned();
+        dispatch_ref_and_run_gl(&cfg, chrom_ids, filters, gen_map, ped, gl_it)
     } else {
         unreachable!("validated in validate_config")
     }
@@ -94,13 +125,15 @@ fn validate_config(cfg: &Config) -> Result<()> {
     if out_path.is_dir() {
         bail!("out parameter cannot be a directory: '{}'", cfg.out);
     }
-    if cfg.gl.is_some() || cfg.gtgl.is_some() {
-        bail!("GL/PL calling (gl=/gtgl=) is not yet wired in Stage 3 (planned for Stage 4)");
+    let n_inputs = usize::from(cfg.gt.is_some())
+        + usize::from(cfg.bed.is_some())
+        + usize::from(cfg.gl.is_some())
+        + usize::from(cfg.gtgl.is_some());
+    if n_inputs == 0 {
+        bail!("missing target input: specify gt=/--gt, bed=/--bed, gl=/--gl, or gtgl=/--gtgl");
     }
-    match (&cfg.gt, &cfg.bed) {
-        (None, None) => bail!("missing target input: specify gt=/--gt or bed=/--bed"),
-        (Some(_), Some(_)) => bail!("cannot specify both gt= and bed= simultaneously"),
-        _ => {}
+    if n_inputs > 1 {
+        bail!("specify only one target input among gt=, bed=, gl=, and gtgl=");
     }
     if cfg.window < 1.1 * cfg.overlap {
         bail!(
@@ -112,11 +145,18 @@ fn validate_config(cfg: &Config) -> Result<()> {
     match cfg.out_format {
         OutFormat::Vcf => {
             let vcf_out = vcf_output_path(&cfg.out);
-            if cfg.gt.as_deref() == Some(vcf_out.as_path()) {
-                bail!("VCF output file equals input gt file: {}", vcf_out.display());
-            }
-            if cfg.ref_panel.as_deref() == Some(vcf_out.as_path()) {
-                bail!("VCF output file equals input ref file: {}", vcf_out.display());
+            for input in [
+                cfg.gt.as_deref(),
+                cfg.gl.as_deref(),
+                cfg.gtgl.as_deref(),
+                cfg.ref_panel.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if input == vcf_out.as_path() {
+                    bail!("VCF output file equals input file: {}", vcf_out.display());
+                }
             }
         }
         OutFormat::Bed => {
@@ -151,7 +191,13 @@ fn load_explicit_genetic_map(
     Ok(Some(gm))
 }
 
-fn dispatch_ref_and_run<T: TargetRecordIter + 'static>(
+fn is_bref3_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("bref3"))
+}
+
+fn dispatch_ref_and_run_gt<T: TargetRecordIter + 'static>(
     cfg: &Config,
     chrom_ids: SharedChromIds,
     filters: ExcludeFilters,
@@ -160,11 +206,7 @@ fn dispatch_ref_and_run<T: TargetRecordIter + 'static>(
     targ_it: T,
 ) -> Result<RunSummary> {
     if let Some(ref ref_path) = cfg.ref_panel {
-        let is_bref3 = ref_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("bref3"));
-        if is_bref3 {
+        if is_bref3_path(ref_path) {
             let ref_it = Bref3Reader::open_with(ref_path, Arc::clone(&chrom_ids), filters)?;
             run_ref_targ_pipeline(cfg, chrom_ids, gen_map, ped, ref_it, targ_it)
         } else {
@@ -173,6 +215,27 @@ fn dispatch_ref_and_run<T: TargetRecordIter + 'static>(
         }
     } else {
         run_targ_only_pipeline(cfg, chrom_ids, gen_map, ped, targ_it)
+    }
+}
+
+fn dispatch_ref_and_run_gl<G: GlRecordIter + 'static>(
+    cfg: &Config,
+    chrom_ids: SharedChromIds,
+    filters: ExcludeFilters,
+    gen_map: Arc<GeneticMap>,
+    ped: Option<Pedigree>,
+    gl_it: G,
+) -> Result<RunSummary> {
+    if let Some(ref ref_path) = cfg.ref_panel {
+        if is_bref3_path(ref_path) {
+            let ref_it = Bref3Reader::open_with(ref_path, Arc::clone(&chrom_ids), filters)?;
+            run_ref_gl_pipeline(cfg, chrom_ids, gen_map, ped, ref_it, gl_it)
+        } else {
+            let ref_it = VcfRefReader::open_with(ref_path, Arc::clone(&chrom_ids), filters)?;
+            run_ref_gl_pipeline(cfg, chrom_ids, gen_map, ped, ref_it, gl_it)
+        }
+    } else {
+        run_gl_only_pipeline(cfg, chrom_ids, gen_map, ped, gl_it)
     }
 }
 
@@ -197,7 +260,7 @@ fn run_ref_targ_pipeline<R: RefRecordIter + 'static, T: TargetRecordIter + 'stat
     )?;
 
     let ped_owned = sw.ped().clone();
-    let mut writer = create_writer(cfg, &ped_owned, &gen_map)?;
+    let mut writer = create_writer(cfg, &ped_owned, &gen_map, false)?;
     {
         let ids = chrom_ids
             .read()
@@ -263,7 +326,7 @@ fn run_targ_only_pipeline<T: TargetRecordIter + 'static>(
     )?;
 
     let ped_owned = sw.ped().clone();
-    let mut writer = create_writer(cfg, &ped_owned, &gen_map)?;
+    let mut writer = create_writer(cfg, &ped_owned, &gen_map, false)?;
     {
         let ids = chrom_ids
             .read()
@@ -291,8 +354,124 @@ fn run_targ_only_pipeline<T: TargetRecordIter + 'static>(
     writer.finish()?;
     summary.cum_targ_markers = sw.cum_targ_markers();
     summary.cum_ref_markers = sw.cum_markers();
+    Ok(summary)
+}
+
+fn run_ref_gl_pipeline<R: RefRecordIter + 'static, G: GlRecordIter + 'static>(
+    cfg: &Config,
+    chrom_ids: SharedChromIds,
+    gen_map: Arc<GeneticMap>,
+    ped: Option<Pedigree>,
+    ref_it: R,
+    gl_it: G,
+) -> Result<RunSummary> {
+    let mut sw = RefGlSlidingWindow::new(
+        ref_it,
+        gl_it,
+        Arc::clone(&gen_map),
+        ped,
+        cfg.window,
+        cfg.window_markers,
+        cfg.overlap,
+        cfg.impute,
+    )?;
+
+    let ped_owned = sw.ped().clone();
+    let mut writer = create_writer(cfg, &ped_owned, &gen_map, !cfg.impute)?;
+    {
+        let ids = chrom_ids
+            .read()
+            .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
+        writer.write_header(sw.targ_samples(), &ids)?;
+    }
+
+    let mut summary = RunSummary::default();
+    let mut imp_rng = JavaRng::new(cfg.seed);
+    let mut overlap_haps: Option<HaplotypeMatrix> = None;
+
+    while let Some(window) = sw.next_window()? {
+        summary.windows += 1;
+        let (phased_targ, gv, next_overlap) =
+            gl_phase_window(cfg, &ped_owned, &window, overlap_haps.as_ref())?;
+        overlap_haps = next_overlap;
+
+        let mut imp_cfg = cfg.clone();
+        imp_cfg.seed = imp_rng.next_long();
+
+        let ids = chrom_ids
+            .read()
+            .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
+
+        let do_impute =
+            cfg.impute && window.indices.n_markers() > window.indices.n_targ_markers();
+        let w_stats = if do_impute {
+            impute_window(&imp_cfg, &window, &phased_targ, &ids, writer.as_mut())?
+        } else {
+            emit_gv_window(&imp_cfg, &window, &phased_targ, &gv, &ids, writer.as_mut())?
+        };
+        summary.stats.merge(&w_stats);
+    }
+
+    writer.finish()?;
+    summary.cum_targ_markers = sw.cum_targ_markers();
+    summary.cum_ref_markers = sw.cum_markers();
     log::info!(
-        "Completed {} window(s) (target-only phasing): {} target markers, {} emitted / {} total sites",
+        "Completed {} GL window(s): {} target markers, {} ref markers, {} emitted / {} total sites",
+        summary.windows,
+        summary.cum_targ_markers,
+        summary.cum_ref_markers,
+        summary.stats.emitted_sites,
+        summary.stats.total_sites
+    );
+    Ok(summary)
+}
+
+fn run_gl_only_pipeline<G: GlRecordIter + 'static>(
+    cfg: &Config,
+    chrom_ids: SharedChromIds,
+    gen_map: Arc<GeneticMap>,
+    ped: Option<Pedigree>,
+    gl_it: G,
+) -> Result<RunSummary> {
+    let mut sw = GlSlidingWindow::new(
+        gl_it,
+        Arc::clone(&gen_map),
+        ped,
+        cfg.gl_window,
+        cfg.gl_overlap,
+    )?;
+
+    let ped_owned = sw.ped().clone();
+    let mut writer = create_writer(cfg, &ped_owned, &gen_map, true)?;
+    {
+        let ids = chrom_ids
+            .read()
+            .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
+        writer.write_header(sw.targ_samples(), &ids)?;
+    }
+
+    let mut summary = RunSummary::default();
+    let mut overlap_haps: Option<HaplotypeMatrix> = None;
+
+    while let Some(window) = sw.next_window()? {
+        summary.windows += 1;
+        let (phased_targ, gv, next_overlap) =
+            gl_phase_window(cfg, &ped_owned, &window, overlap_haps.as_ref())?;
+        overlap_haps = next_overlap;
+
+        let ids = chrom_ids
+            .read()
+            .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
+        let w_stats =
+            emit_gv_window(cfg, &window, &phased_targ, &gv, &ids, writer.as_mut())?;
+        summary.stats.merge(&w_stats);
+    }
+
+    writer.finish()?;
+    summary.cum_targ_markers = sw.cum_markers();
+    summary.cum_ref_markers = sw.cum_markers();
+    log::info!(
+        "Completed {} ref-free GL window(s): {} markers, {} emitted / {} total sites",
         summary.windows,
         summary.cum_targ_markers,
         summary.stats.emitted_sites,
@@ -339,6 +518,163 @@ fn has_missing_alleles(gt: &TargetGT) -> bool {
         }
     }
     false
+}
+
+fn emit_gv_window(
+    cfg: &Config,
+    window: &Window,
+    phased_targ: &HaplotypeMatrix,
+    gv: &GenotypeValues,
+    chrom_ids: &ChromIds,
+    writer: &mut dyn ImputedWriter,
+) -> Result<EmitStats> {
+    let start = window.indices.targ_prev_splice;
+    let end = window.indices.targ_next_splice;
+    let mt = gv.markers();
+    let n_samples = gv.n_samples();
+    let n_haps = 2 * n_samples;
+    let mut stats = EmitStats::default();
+    let include_gp = cfg.gp || cfg.gprobs || cfg.hardcall_thresh > 0.0 || cfg.out_format == OutFormat::Vcf;
+
+    let mut gp_buf = Vec::new();
+    let mut dose_buf = Vec::new();
+
+    for m in start..end {
+        stats.total_sites += 1;
+        let chrom_idx = mt.chrom_idx(m);
+        let chrom = chrom_ids.id(chrom_idx).to_owned();
+        let pos = mt.pos(m);
+        let id = mt.id(m).to_owned();
+        let ref_allele = mt.ref_allele(m).to_owned();
+        let alt_raw = mt.alt_raw(m);
+        let alt_alleles: Vec<String> = if alt_raw == "." {
+            Vec::new()
+        } else {
+            alt_raw.split(',').map(str::to_owned).collect()
+        };
+        let n_al = 1 + alt_alleles.len();
+        let n_gt = mt.n_genotypes(m) as usize;
+        gp_buf.resize(n_gt, 0.0);
+        dose_buf.resize(n_al, 0.0);
+
+        let mut af_sums = vec![0.0f64; n_al];
+        let mut sum_expected = 0.0f64;
+        let mut sum_expected_sq = 0.0f64;
+        let mut sum_sq_expected = 0.0f64;
+
+        let mut hap_alleles = Vec::with_capacity(n_haps);
+        let mut dosages = Vec::with_capacity(n_samples);
+        let mut all_gp = if include_gp {
+            Vec::with_capacity(n_samples * n_gt)
+        } else {
+            Vec::new()
+        };
+
+        for s in 0..n_samples {
+            gv.gp(m, s, &mut gp_buf[..n_gt]);
+            gv.all_dosages(m, s, &mut dose_buf[..n_al]);
+
+            for a in 0..n_al {
+                af_sums[a] += dose_buf[a];
+            }
+
+            let mut gt3_1 = 0.0f64;
+            let mut gt3_2 = 0.0f64;
+            let mut gt = 0usize;
+            for a2 in 0..n_al {
+                for a1 in 0..=a2 {
+                    let p = gp_buf[gt];
+                    if a2 > 0 {
+                        if a1 == 0 {
+                            gt3_1 += p;
+                        } else {
+                            gt3_2 += p;
+                        }
+                    }
+                    if include_gp {
+                        all_gp.push(p as f32);
+                    }
+                    gt += 1;
+                }
+            }
+            let exp = gt3_1 + 2.0 * gt3_2;
+            let exp2 = gt3_1 + 4.0 * gt3_2;
+            sum_expected += exp;
+            sum_expected_sq += exp2;
+            sum_sq_expected += exp * exp;
+
+            dosages.push(if n_al > 1 { dose_buf[1] as f32 } else { 0.0 });
+
+            let pa1 = phased_targ.allele(m, 2 * s);
+            let pa2 = phased_targ.allele(m, 2 * s + 1);
+            let (ba1, ba2) = gv.best_gt(m, s);
+            // Preserve ConsensusPhaser's phase orientation when genotype matches best_gt;
+            // otherwise use best_gt so GT matches GP/DS calls.
+            if (pa1 == ba1 && pa2 == ba2) || (pa1 == ba2 && pa2 == ba1) {
+                hap_alleles.push(pa1);
+                hap_alleles.push(pa2);
+            } else {
+                hap_alleles.push(ba1);
+                hap_alleles.push(ba2);
+            }
+        }
+
+        let af: Vec<f32> = if n_haps == 0 {
+            vec![0.0; alt_alleles.len()]
+        } else {
+            (1..n_al)
+                .map(|a| (af_sums[a] / (n_haps as f64)) as f32)
+                .collect()
+        };
+
+        let dr2 = if n_samples == 0 || alt_alleles.is_empty() {
+            0.0
+        } else {
+            let f = 1.0 / (n_samples as f64);
+            let num = (sum_sq_expected - sum_expected * sum_expected * f).max(0.0);
+            let den = sum_expected_sq - sum_expected * sum_expected * f;
+            if den < 1e-8 {
+                0.0
+            } else {
+                (num / den).clamp(0.0, 1.0) as f32
+            }
+        };
+
+        if dr2 < cfg.min_dr2 {
+            stats.filtered_dr2 += 1;
+            continue;
+        }
+        if cfg.min_maf > 0.0 {
+            let max_maf = af
+                .iter()
+                .map(|&f| f.min(1.0 - f))
+                .fold(0.0f32, f32::max);
+            if alt_alleles.is_empty() || max_maf < cfg.min_maf {
+                stats.filtered_maf += 1;
+                continue;
+            }
+        }
+
+        let site = ImputedSiteSummary {
+            chrom_idx,
+            chrom,
+            pos,
+            id,
+            ref_allele,
+            alt_alleles,
+            af,
+            dr2,
+            imputed: false,
+            hap_alleles,
+            dosages: Some(dosages),
+            hap_allele_probs: None,
+            genotype_probs: if include_gp { Some(all_gp) } else { None },
+        };
+        writer.write_site(&site)?;
+        stats.emitted_sites += 1;
+    }
+
+    Ok(stats)
 }
 
 fn emit_phased_target_window(
@@ -424,15 +760,17 @@ fn create_writer(
     cfg: &Config,
     pedigree: &Pedigree,
     gen_map: &GeneticMap,
+    default_write_gp: bool,
 ) -> Result<Box<dyn ImputedWriter>> {
     match cfg.out_format {
         OutFormat::Vcf => {
             let out_path = vcf_output_path(&cfg.out);
+            let write_gp = cfg.gp || cfg.gprobs || default_write_gp;
             Ok(Box::new(VcfImputedWriter::with_options(
                 &out_path,
                 true,
                 cfg.ap,
-                cfg.gp,
+                write_gp,
                 cfg.min_dr2,
                 cfg.min_maf,
                 cfg.nthreads,

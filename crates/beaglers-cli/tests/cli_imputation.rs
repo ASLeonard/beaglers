@@ -574,3 +574,224 @@ fn rejects_invalid_cli_arguments() {
     ]);
     assert!(!r3.status.success(), "expected both gt= and bed= to fail");
 }
+
+#[test]
+fn gl_reference_free_and_multi_window_calling() {
+    let tmp = TempDir::new().unwrap();
+    let gl = fixture("targ_chr22_gl.vcf.gz");
+    let map = fixture("plink_chr22.map");
+    let truth = fixture("targ_chr22_truth.vcf.gz");
+
+    let out_single = tmp.path().join("gl_reffree");
+    let out_mw = tmp.path().join("gl_reffree_mw");
+
+    let r1 = run_beaglers(&[
+        "--gl",
+        gl.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out",
+        out_single.to_str().unwrap(),
+        "--nthreads",
+        "2",
+    ]);
+    assert!(
+        r1.status.success(),
+        "ref-free GL failed: {}",
+        String::from_utf8_lossy(&r1.stderr)
+    );
+
+    let r2 = run_beaglers(&[
+        "--gl",
+        gl.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--gl-window",
+        "140",
+        "--gl-overlap",
+        "25",
+        "--out",
+        out_mw.to_str().unwrap(),
+        "--nthreads",
+        "2",
+    ]);
+    assert!(
+        r2.status.success(),
+        "multi-window ref-free GL failed: {}",
+        String::from_utf8_lossy(&r2.stderr)
+    );
+
+    let (m1, d1) = read_vcf_positions_and_dosages(&tmp.path().join("gl_reffree.vcf.gz"));
+    let (m2, d2) = read_vcf_positions_and_dosages(&tmp.path().join("gl_reffree_mw.vcf.gz"));
+    assert_eq!(m1.len(), 250);
+    assert_eq!(m2, m1);
+
+    // Compare overlapping 250 markers against truth
+    let (m_t, d_t) = read_vcf_positions_and_dosages(&truth);
+    let mut truth_sub = Vec::with_capacity(d1.len());
+    let n_samples = 40usize;
+    let mut ti = 0usize;
+    for &(pos, _) in &m1 {
+        while m_t[ti].0 != pos {
+            ti += 1;
+        }
+        truth_sub.extend_from_slice(&d_t[ti * n_samples..(ti + 1) * n_samples]);
+    }
+    let r2_single = pearson_r2(&d1, &truth_sub);
+    let r2_mw = pearson_r2(&d2, &truth_sub);
+    assert!(r2_single > 0.88, "ref-free GL truth r2 too low: {r2_single}");
+    assert!(r2_mw > 0.85, "multi-window ref-free GL truth r2 too low: {r2_mw}");
+}
+
+#[test]
+fn gl_ref_guided_no_impute_and_impute_to_vcf_and_bed() {
+    let tmp = TempDir::new().unwrap();
+    let gl = fixture("targ_chr22_gl.vcf.gz");
+    let ref_vcf = fixture("ref_chr22.vcf.gz");
+    let bref = fixture("ref_chr22.bref3");
+    let map = fixture("plink_chr22.map");
+    let truth = fixture("targ_chr22_truth.vcf.gz");
+
+    let out_noimp = tmp.path().join("gl_ref_noimp");
+    let r_noimp = run_beaglers(&[
+        "--gl",
+        gl.to_str().unwrap(),
+        "--ref",
+        ref_vcf.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--impute",
+        "false",
+        "--out",
+        out_noimp.to_str().unwrap(),
+        "--nthreads",
+        "2",
+    ]);
+    assert!(
+        r_noimp.status.success(),
+        "ref-guided GL impute=false failed: {}",
+        String::from_utf8_lossy(&r_noimp.stderr)
+    );
+    let (m_noimp, _) = read_vcf_positions_and_dosages(&tmp.path().join("gl_ref_noimp.vcf.gz"));
+    assert_eq!(m_noimp.len(), 250);
+
+    let out_imp_vcf = tmp.path().join("gl_ref_imp_vcf");
+    let r_imp_vcf = run_beaglers(&[
+        "--gl",
+        gl.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--impute",
+        "true",
+        "--out",
+        out_imp_vcf.to_str().unwrap(),
+        "--out-format",
+        "vcf",
+        "--nthreads",
+        "2",
+    ]);
+    assert!(
+        r_imp_vcf.status.success(),
+        "ref-guided GL impute=true VCF failed: {}",
+        String::from_utf8_lossy(&r_imp_vcf.stderr)
+    );
+    let (m_vcf, d_vcf) = read_vcf_positions_and_dosages(&tmp.path().join("gl_ref_imp_vcf.vcf.gz"));
+    let (m_t, d_t) = read_vcf_positions_and_dosages(&truth);
+    assert_eq!(m_vcf.len(), 600);
+    assert_eq!(m_vcf, m_t);
+    let r2_vcf = pearson_r2(&d_vcf, &d_t);
+    assert!(r2_vcf > 0.80, "GL+ImpLS VCF truth r2 too low: {r2_vcf}");
+
+    let out_imp_bed = tmp.path().join("gl_ref_imp_bed");
+    let r_imp_bed = run_beaglers(&[
+        "--gl",
+        gl.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--impute",
+        "true",
+        "--out",
+        out_imp_bed.to_str().unwrap(),
+        "--out-format",
+        "bed",
+        "--min-dr2",
+        "0.3",
+        "--min-maf",
+        "0.01",
+        "--hardcall-thresh",
+        "0.9",
+        "--nthreads",
+        "2",
+    ]);
+    assert!(
+        r_imp_bed.status.success(),
+        "ref-guided GL impute=true BED failed: {}",
+        String::from_utf8_lossy(&r_imp_bed.stderr)
+    );
+    let bed_reader = PlinkBedReader::open(&out_imp_bed).unwrap();
+    let dr2_tsv = fs::read_to_string(tmp.path().join("gl_ref_imp_bed.dr2.tsv")).unwrap();
+    let rows: Vec<&str> = dr2_tsv.lines().skip(1).collect();
+    assert_eq!(rows.len(), bed_reader.n_markers());
+    assert!(bed_reader.n_markers() > 300 && bed_reader.n_markers() < 588);
+
+    let out_dag = tmp.path().join("gl_ref_dag");
+    let r_dag = run_beaglers(&[
+        "--gl",
+        gl.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--impute",
+        "true",
+        "--gl-ref-dag",
+        "--sample-chunk",
+        "20",
+        "--out",
+        out_dag.to_str().unwrap(),
+        "--nthreads",
+        "2",
+    ]);
+    assert!(
+        r_dag.status.success(),
+        "--gl-ref-dag failed: {}",
+        String::from_utf8_lossy(&r_dag.stderr)
+    );
+    let (m_dag, _) = read_vcf_positions_and_dosages(&tmp.path().join("gl_ref_dag.vcf.gz"));
+    assert_eq!(m_dag.len(), 600);
+}
+
+#[test]
+fn gtgl_hybrid_input_calling() {
+    let tmp = TempDir::new().unwrap();
+    let gl = fixture("targ_chr22_gl.vcf.gz");
+    let bref = fixture("ref_chr22.bref3");
+    let map = fixture("plink_chr22.map");
+
+    let out_gtgl = tmp.path().join("gtgl_out");
+    let res = run_beaglers(&[
+        "--gtgl",
+        gl.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--impute",
+        "false",
+        "--out",
+        out_gtgl.to_str().unwrap(),
+        "--nthreads",
+        "2",
+    ]);
+    assert!(
+        res.status.success(),
+        "--gtgl calling failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let (m_out, _) = read_vcf_positions_and_dosages(&tmp.path().join("gtgl_out.vcf.gz"));
+    assert_eq!(m_out.len(), 250);
+}
