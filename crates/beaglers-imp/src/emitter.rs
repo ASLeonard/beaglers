@@ -6,7 +6,9 @@
 use crate::imp_data::ImpData;
 use crate::state_probs::CsrStateProbs;
 use anyhow::Result;
-use beaglers_core::{ChromIds, Config, JavaRng, RefPanel, RefRecord, genotype_index, n_genotypes};
+use beaglers_core::{
+    ChromIds, Config, JavaRng, RefPanel, RefRecord, genotype_index, n_genotypes, profiler,
+};
 use beaglers_io::{ImputedSiteSummary, ImputedWriter};
 use rayon::prelude::*;
 
@@ -692,6 +694,7 @@ pub fn emit_window_clusters(
     win_ref_end: usize,
     options: EmitOptions,
 ) -> Vec<ImputedCluster> {
+    let _prof = profiler::guard_imp_emit();
     let n_clusters = imp_data.n_clusters();
     (0..n_clusters)
         .into_par_iter()
@@ -727,21 +730,24 @@ pub fn stream_imputed_window(
 
     for batch_start in (0..n_clusters).step_by(batch_size) {
         let batch_end = (batch_start + batch_size).min(n_clusters);
-        let clusters: Vec<ImputedCluster> = (batch_start..batch_end)
-            .into_par_iter()
-            .map_init(EmitterScratch::default, |scratch, c| {
-                emit_cluster(
-                    imp_data,
-                    state_probs,
-                    chrom_ids,
-                    win_ref_start,
-                    win_ref_end,
-                    c,
-                    options,
-                    scratch,
-                )
-            })
-            .collect();
+        let clusters: Vec<ImputedCluster> = {
+            let _prof = profiler::guard_imp_emit();
+            (batch_start..batch_end)
+                .into_par_iter()
+                .map_init(EmitterScratch::default, |scratch, c| {
+                    emit_cluster(
+                        imp_data,
+                        state_probs,
+                        chrom_ids,
+                        win_ref_start,
+                        win_ref_end,
+                        c,
+                        options,
+                        scratch,
+                    )
+                })
+                .collect()
+        };
 
         for cluster in clusters {
             total_stats.merge(&cluster.stats);
@@ -814,21 +820,24 @@ where
     let batch_size = (imp_data.config().nthreads * 2).max(4);
     for batch_start in (0..n_clusters).step_by(batch_size) {
         let batch_end = (batch_start + batch_size).min(n_clusters);
-        let clusters: Vec<ClusterRawEmit> = (batch_start..batch_end)
-            .into_par_iter()
-            .map_init(EmitterScratch::default, |scratch, c| {
-                emit_cluster_raw(
-                    imp_data,
-                    state_probs,
-                    chrom_ids,
-                    win_ref_start,
-                    win_ref_end,
-                    c,
-                    options,
-                    scratch,
-                )
-            })
-            .collect();
+        let clusters: Vec<ClusterRawEmit> = {
+            let _prof = profiler::guard_imp_emit();
+            (batch_start..batch_end)
+                .into_par_iter()
+                .map_init(EmitterScratch::default, |scratch, c| {
+                    emit_cluster_raw(
+                        imp_data,
+                        state_probs,
+                        chrom_ids,
+                        win_ref_start,
+                        win_ref_end,
+                        c,
+                        options,
+                        scratch,
+                    )
+                })
+                .collect()
+        };
         for cluster in clusters {
             on_cluster(cluster)?;
         }

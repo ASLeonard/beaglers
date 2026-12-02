@@ -5,6 +5,7 @@ use crate::imp_data::ImpData;
 use crate::imp_ibs::ImpIbs;
 use crate::imp_states::ImpStates;
 use crate::state_probs::CsrStateProbs;
+use beaglers_core::profiler;
 use rayon::prelude::*;
 use wide::{f32x8, u32x8};
 
@@ -510,11 +511,15 @@ impl ImpLS {
     /// Computes CSR-compacted HMM state probabilities for all target haplotypes in parallel
     /// using `rayon`.
     pub fn state_probs(imp_data: &ImpData<'_>) -> Vec<CsrStateProbs> {
-        let ibs_haps = ImpIbs::new(imp_data);
+        let ibs_haps = {
+            let _prof = profiler::guard_imp_setup();
+            ImpIbs::new(imp_data)
+        };
         let n_targ_haps = imp_data.n_targ_haps();
         let n_clusters = imp_data.n_clusters();
         let max_states = imp_data.config().imp_states;
 
+        let _prof = profiler::guard_imp_baum();
         (0..n_targ_haps)
             .into_par_iter()
             .map_init(

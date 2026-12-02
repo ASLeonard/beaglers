@@ -24,7 +24,7 @@ pub use stage2::{
 };
 
 use anyhow::{Result, bail};
-use beaglers_core::{Config, HaplotypeMatrix, JavaRng, Pedigree, Window};
+use beaglers_core::{Config, HaplotypeMatrix, JavaRng, Pedigree, Window, profiler};
 use std::sync::Arc;
 
 /// High-level Beagle 5.5 phasing entrypoint for a single sliding window.
@@ -71,17 +71,26 @@ fn phase_window_inner(
     }
 
     let phased_targ = if n_markers == 1 {
+        let _prof = profiler::guard_phase_init();
         phase_single_marker(base_targ_gt, phased_overlap)?
     } else {
-        let fpd = Arc::new(FixedPhaseData::new(config, ped, window, phased_overlap)?);
+        let fpd = {
+            let _prof = profiler::guard_phase_init();
+            Arc::new(FixedPhaseData::new(config, ped, window, phased_overlap)?)
+        };
         if fpd.is_targ_fully_phased() {
+            let _prof = profiler::guard_phase_init();
             HaplotypeMatrix::from_unphased_or_phased(&fpd.targ_gt)?
         } else {
-            let mut pd = PhaseData::new(fpd.clone(), window_seed)?;
+            let mut pd = {
+                let _prof = profiler::guard_phase_init();
+                PhaseData::new(fpd.clone(), window_seed)?
+            };
             PhaseLS::phase_stage1_variants(&mut pd)?;
             if fpd.stage1_targ_gt.n_markers() == fpd.targ_gt.n_markers() {
                 pd.est_phase().phased_haps()?
             } else {
+                let _prof = profiler::guard_phase_stage2();
                 let stage2_haps = PhaseLS::run_stage2(&pd)?;
                 stage2_haps.to_haplotype_matrix(pd.est_phase())?
             }

@@ -84,9 +84,13 @@ dependencies = [
  "beaglers-io",
  "beaglers-phase",
  "env_logger",
+ "lexical-core",
  "log",
+ "memchr",
+ "memmap2",
  "mimalloc",
  "rayon",
+ "rustc-hash",
  "tempfile",
 ]
 

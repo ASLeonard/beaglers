@@ -2,7 +2,7 @@
 //! target genotype likelihoods (`GlRecordIter`).
 
 use anyhow::{Result, bail};
-use beaglers_core::{GeneticMap, MarkerIndices, Pedigree, SampleTable, Window};
+use beaglers_core::{GeneticMap, MarkerIndices, Pedigree, SampleTable, Window, profiler};
 use beaglers_io::{
     GlMarkerRecord, GlRecordIter, RefMarkerRecord, RefRecordIter, build_gl_matrix, build_ref_panel,
 };
@@ -111,6 +111,7 @@ impl RefGlSlidingWindow {
     }
 
     pub fn next_window(&mut self) -> Result<Option<Window>> {
+        let _prof = profiler::guard_window_read();
         if self.no_more_windows {
             return Ok(None);
         }

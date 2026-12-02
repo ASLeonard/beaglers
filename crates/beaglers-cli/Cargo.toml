@@ -12,6 +12,10 @@ path = "src/main.rs"
 name = "gen_synth_cohort"
 path = "src/bin/gen_synth_cohort.rs"
 
+[[bin]]
+name = "fast_parity"
+path = "src/bin/fast_parity.rs"
+
 [dependencies]
 beaglers-core.workspace = true
 beaglers-io.workspace = true
@@ -24,5 +28,9 @@ mimalloc.workspace = true
 log.workspace = true
 env_logger.workspace = true
 tempfile.workspace = true
+memchr.workspace = true
+memmap2.workspace = true
+rustc-hash.workspace = true
+lexical-core.workspace = true
 
 [dev-dependencies]

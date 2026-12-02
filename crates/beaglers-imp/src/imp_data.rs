@@ -5,7 +5,7 @@ use crate::haplotype_coder::{ClusterSeqs, HaplotypeCoder, HaplotypeCoderScratch}
 use anyhow::{Result, bail};
 use beaglers_core::{
     Config, GeneticMap, HaplotypeMatrix, MarkerIndices, MarkerTable, RefPanel, RefRecord,
-    SampleTable, Window,
+    SampleTable, Window, profiler,
 };
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -51,6 +51,7 @@ impl<'a> ImpData<'a> {
         phased_targ: &'a HaplotypeMatrix,
         total_targ_haps: usize,
     ) -> Result<Self> {
+        let _prof = profiler::guard_imp_setup();
         let ref_gt = window
             .ref_gt
             .as_ref()

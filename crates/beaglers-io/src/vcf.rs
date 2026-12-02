@@ -12,7 +12,7 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use beaglers_core::gl::quantize_likelihoods;
 use beaglers_core::{
-    ChromIds, GeneticMap, GlMatrix, Pedigree, RefPanel, RefRecord, SampleTable, TargetGT,
+    ChromIds, GeneticMap, GlMatrix, Pedigree, RefPanel, RefRecord, SampleTable, TargetGT, profiler,
 };
 use memchr::memchr;
 use rayon::prelude::*;
@@ -1370,6 +1370,7 @@ impl VcfImputedWriter {
 
     /// Writes already-formatted VCF lines (each ending with `\n`) in parallel BGZF chunks.
     pub fn write_raw_lines_batch(&mut self, lines: &[&[u8]]) -> Result<()> {
+        let _prof = profiler::guard_output_write();
         if lines.is_empty() {
             return Ok(());
         }
@@ -1496,6 +1497,7 @@ impl VcfImputedWriter {
 
 impl ImputedWriter for VcfImputedWriter {
     fn write_header(&mut self, samples: &SampleTable, _chrom_ids: &ChromIds) -> Result<()> {
+        let _prof = profiler::guard_output_write();
         if let Some(parent) = self.out_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -1559,6 +1561,7 @@ impl ImputedWriter for VcfImputedWriter {
     }
 
     fn write_site(&mut self, site: &ImputedSiteSummary) -> Result<()> {
+        let _prof = profiler::guard_output_write();
         let samples = self
             .samples
             .as_ref()
@@ -1582,6 +1585,7 @@ impl ImputedWriter for VcfImputedWriter {
     }
 
     fn finish(&mut self) -> Result<()> {
+        let _prof = profiler::guard_output_write();
         if self.finished {
             return Ok(());
         }

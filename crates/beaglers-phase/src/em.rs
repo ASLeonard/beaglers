@@ -8,10 +8,10 @@ use crate::phase_ibs::{CodedSteps, PbwtPhaseIbs};
 use crate::phase_states::BasicPhaseStates;
 use crate::stage2::{LowFreqPhaseIbs, Stage2Baum, Stage2Haps};
 use anyhow::Result;
-use beaglers_core::JavaRng;
+use beaglers_core::{JavaRng, profiler};
 use rayon::prelude::*;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Thread-safe accumulator for EM estimates of `p_mismatch` and `recomb_intensity`
 /// (`beagle5/phase/ParamEstimates.java`).
@@ -280,11 +280,15 @@ impl PhaseLS {
         let it = pd.it();
         let n_burnin = pd.fpd().config.burnin;
         let em = pd.fpd().config.em;
-        let coded_steps = CodedSteps::new(pd)?;
-        let use_bwd = (it & 1) == 0;
-        let phase_ibs = PbwtPhaseIbs::new(pd, &coded_steps, use_bwd);
+        let phase_ibs = {
+            let _prof = profiler::guard_phase_pbwt_ibs();
+            let coded_steps = CodedSteps::new(pd)?;
+            let use_bwd = (it & 1) == 0;
+            PbwtPhaseIbs::new(pd, &coded_steps, use_bwd)
+        };
 
         if em {
+            let _prof = profiler::guard_phase_em();
             let mut rng = JavaRng::new(pd.seed());
             if it == 0 {
                 Self::initialize_parameters(pd, &phase_ibs, &mut rng)?;
@@ -294,10 +298,41 @@ impl PhaseLS {
         }
 
         let (samples, swap_rate, p_recomb, p_mismatch, lr_threshold) = pd.split_for_baum();
-        samples.par_iter_mut().for_each_init(
-            || PhaseBaum2::new(&phase_ibs, p_recomb, p_mismatch, lr_threshold),
-            |baum, sp| baum.phase(sp, swap_rate),
-        );
+        if profiler::is_enabled() {
+            let states_cpu_ns = AtomicU64::new(0);
+            let baum_cpu_ns = AtomicU64::new(0);
+            let par_t0 = std::time::Instant::now();
+            samples.par_iter_mut().for_each_init(
+                || {
+                    PhaseBaum2::new_with_sinks(
+                        &phase_ibs,
+                        p_recomb,
+                        p_mismatch,
+                        lr_threshold,
+                        &states_cpu_ns,
+                        &baum_cpu_ns,
+                    )
+                },
+                |baum, sp| baum.phase(sp, swap_rate),
+            );
+            let wall_ns = par_t0.elapsed().as_nanos() as u64;
+            let s_cpu = states_cpu_ns.load(Ordering::Relaxed);
+            let b_cpu = baum_cpu_ns.load(Ordering::Relaxed);
+            let tot = s_cpu + b_cpu;
+            if tot > 0 {
+                let s_wall = ((wall_ns as u128 * s_cpu as u128) / (tot as u128)) as u64;
+                let b_wall = wall_ns.saturating_sub(s_wall);
+                profiler::add_phase_states_ns(s_wall);
+                profiler::add_phase_baum_ns(b_wall);
+            } else {
+                profiler::add_phase_baum_ns(wall_ns);
+            }
+        } else {
+            samples.par_iter_mut().for_each_init(
+                || PhaseBaum2::new(&phase_ibs, p_recomb, p_mismatch, lr_threshold),
+                |baum, sp| baum.phase(sp, swap_rate),
+            );
+        }
         Ok(())
     }
 

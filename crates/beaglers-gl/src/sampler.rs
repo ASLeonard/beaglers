@@ -8,7 +8,7 @@ use crate::gl_view::GlView;
 use crate::recomb_baum::{RecombSingleBaum, RestrictedDag};
 use crate::single_baum::SingleBaum;
 use anyhow::Result;
-use beaglers_core::{Config, GeneticMap, JavaRng, MarkerTable, Pedigree, RefPanel};
+use beaglers_core::{Config, GeneticMap, JavaRng, MarkerTable, Pedigree, RefPanel, profiler};
 use rayon::prelude::*;
 
 const DEFAULT_N_INIT_LEVELS: usize = 500;
@@ -101,7 +101,10 @@ pub struct HapPairSampler;
 impl HapPairSampler {
     /// Initial haplotype sampling under a `LinkageEquilibriumDag`.
     pub fn initial_haps(config: &Config, gl: &GlView<'_>, iter_seed: i64) -> Result<Vec<HapPair>> {
-        let dag = LinkageEquilibriumDag::new(gl, LINKAGE_EQ_MIN_FREQ)?;
+        let dag = {
+            let _prof = profiler::guard_gl_dag();
+            LinkageEquilibriumDag::new(gl, LINKAGE_EQ_MIN_FREQ)?
+        };
         Ok(Self::sample_with_dag(
             &dag,
             gl,
@@ -126,17 +129,20 @@ impl HapPairSampler {
         gv: Option<&mut GenotypeValues>,
         iter_seed: i64,
     ) -> Result<Vec<HapPair>> {
-        let n_ref_haps = ref_panel.map_or(0, |r| r.n_haps());
-        let weights = compute_weights(ped, hap_pairs, n_ref_haps);
-        let dag = MergeableDag::from_hap_pairs(
-            gl_fwd.base().markers_arc().clone(),
-            hap_pairs,
-            ref_panel,
-            &weights,
-            config.modelscale,
-            DEFAULT_N_INIT_LEVELS,
-            use_rev_dag,
-        )?;
+        let dag = {
+            let _prof = profiler::guard_gl_dag();
+            let n_ref_haps = ref_panel.map_or(0, |r| r.n_haps());
+            let weights = compute_weights(ped, hap_pairs, n_ref_haps);
+            MergeableDag::from_hap_pairs(
+                gl_fwd.base().markers_arc().clone(),
+                hap_pairs,
+                ref_panel,
+                &weights,
+                config.modelscale,
+                DEFAULT_N_INIT_LEVELS,
+                use_rev_dag,
+            )?
+        };
         let gl = gl_fwd.with_reversed(use_rev_dag);
         Ok(Self::sample_with_dag(
             &dag,
@@ -159,6 +165,7 @@ impl HapPairSampler {
         sample_range: std::ops::Range<usize>,
         gv: Option<&mut GenotypeValues>,
     ) -> Vec<HapPair> {
+        let _prof = profiler::guard_gl_baum();
         let n_total_samples = gl.n_samples();
         let seeds = per_sample_seeds(iter_seed, n_total_samples);
         let reversed = gl.is_reversed();
@@ -225,28 +232,33 @@ impl RecombHapPairSampler {
         iter_seed: i64,
     ) -> Result<Vec<HapPair>> {
         let markers = gl_fwd.base().markers_arc();
-        let consensus = ConsensusPhaser::run(markers, hap_pairs);
-        let n_ref_haps = ref_panel.map_or(0, |r| r.n_haps());
-        let weights = compute_weights(ped, &consensus, n_ref_haps);
-        let dag = MergeableDag::from_hap_pairs(
-            markers.clone(),
-            &consensus,
-            ref_panel,
-            &weights,
-            config.modelscale,
-            DEFAULT_N_INIT_LEVELS,
-            use_rev_dag,
-        )?;
-        let p_recomb =
-            compute_recomb_rate(markers, gen_map, config.mapscale, &dag, use_rev_dag)?;
-        let rdag = RestrictedDag::new(
-            dag,
-            &consensus,
-            ref_panel,
-            use_rev_dag,
-            IBD_LENGTH,
-            IBD_EXTEND,
-        );
+        let (p_recomb, rdag) = {
+            let _prof = profiler::guard_gl_dag();
+            let consensus = ConsensusPhaser::run(markers, hap_pairs);
+            let n_ref_haps = ref_panel.map_or(0, |r| r.n_haps());
+            let weights = compute_weights(ped, &consensus, n_ref_haps);
+            let dag = MergeableDag::from_hap_pairs(
+                markers.clone(),
+                &consensus,
+                ref_panel,
+                &weights,
+                config.modelscale,
+                DEFAULT_N_INIT_LEVELS,
+                use_rev_dag,
+            )?;
+            let p_recomb =
+                compute_recomb_rate(markers, gen_map, config.mapscale, &dag, use_rev_dag)?;
+            let rdag = RestrictedDag::new(
+                dag,
+                &consensus,
+                ref_panel,
+                use_rev_dag,
+                IBD_LENGTH,
+                IBD_EXTEND,
+            );
+            (p_recomb, rdag)
+        };
+        let _prof_baum = profiler::guard_gl_baum();
         let gl = gl_fwd.with_fuzzy_err(config.gl_err).with_reversed(use_rev_dag);
         let n_samples = gl.n_samples();
         let seeds = per_sample_seeds(iter_seed, n_samples);
@@ -324,6 +336,7 @@ impl RecombHapPairSampler {
         sample_range: std::ops::Range<usize>,
         gv: Option<&mut GenotypeValues>,
     ) -> Vec<HapPair> {
+        let _prof = profiler::guard_gl_baum();
         let reversed = gl.is_reversed();
         let n_markers = gl.n_markers();
         let n_total_samples = gl.n_samples();

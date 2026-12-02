@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use beaglers_core::{
     BedMultiallelic, BitArray, ChromIds, GeneticMap, MarkerTable, Pedigree, PlinkGenMap, RefPanel,
-    SampleTable, TargetGT,
+    SampleTable, TargetGT, profiler,
 };
 use memmap2::Mmap;
 use std::fs::File;
@@ -1004,6 +1004,7 @@ impl PlinkBedWriter {
         imputed: bool,
         bed_row: &[u8],
     ) -> Result<()> {
+        let _prof = profiler::guard_output_write();
         if bed_row.len() != self.bytes_per_snp {
             bail!(
                 "BED row byte length mismatch: expected {}, got {}",
@@ -1221,6 +1222,7 @@ fn probs_to_bed_code(p00: f32, p01: f32, p11: f32, hardcall_thresh: f32) -> u8 {
 
 impl ImputedWriter for PlinkBedWriter {
     fn write_header(&mut self, samples: &SampleTable, _chrom_ids: &ChromIds) -> Result<()> {
+        let _prof = profiler::guard_output_write();
         if let Some(parent) = self.bed_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -1269,6 +1271,7 @@ impl ImputedWriter for PlinkBedWriter {
     }
 
     fn write_site(&mut self, site: &ImputedSiteSummary) -> Result<()> {
+        let _prof = profiler::guard_output_write();
         if site.hap_alleles.len() != 2 * self.n_samples {
             bail!(
                 "site {}:{}: expected {} hap alleles, got {}",
@@ -1326,6 +1329,7 @@ impl ImputedWriter for PlinkBedWriter {
     }
 
     fn finish(&mut self) -> Result<()> {
+        let _prof = profiler::guard_output_write();
         if self.finished {
             return Ok(());
         }

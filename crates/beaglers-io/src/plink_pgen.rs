@@ -4,7 +4,7 @@
 
 use crate::{ImputedSiteSummary, ImputedWriter};
 use anyhow::{Context, Result, bail};
-use beaglers_core::{BedMultiallelic, ChromIds, GeneticMap, Pedigree, SampleTable};
+use beaglers_core::{BedMultiallelic, ChromIds, GeneticMap, Pedigree, SampleTable, profiler};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -282,6 +282,7 @@ impl PlinkPgenWriter {
         gt_2bit_row: &[u8],
         ds_u16_le_bytes: Option<&[u8]>,
     ) -> Result<()> {
+        let _prof = profiler::guard_output_write();
         if gt_2bit_row.len() != self.bytes_per_gt_row {
             bail!(
                 "PGEN GT row byte length mismatch: expected {}, got {}",
@@ -423,6 +424,7 @@ impl PlinkPgenWriter {
 
 impl ImputedWriter for PlinkPgenWriter {
     fn write_header(&mut self, samples: &SampleTable, _chrom_ids: &ChromIds) -> Result<()> {
+        let _prof = profiler::guard_output_write();
         if let Some(parent) = self.pgen_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -495,6 +497,7 @@ impl ImputedWriter for PlinkPgenWriter {
     }
 
     fn write_site(&mut self, site: &ImputedSiteSummary) -> Result<()> {
+        let _prof = profiler::guard_output_write();
         if site.hap_alleles.len() != 2 * self.n_samples {
             bail!(
                 "site {}:{}: expected {} hap alleles, got {}",
@@ -549,6 +552,7 @@ impl ImputedWriter for PlinkPgenWriter {
     }
 
     fn finish(&mut self) -> Result<()> {
+        let _prof = profiler::guard_output_write();
         if self.finished {
             return Ok(());
         }

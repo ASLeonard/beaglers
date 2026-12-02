@@ -2,7 +2,7 @@
 
 use anyhow::{Result, bail};
 use flate2::read::MultiGzDecoder;
-use libdeflater::{CompressionLvl, Compressor, crc32};
+use libdeflater::{CompressionLvl, Compressor, Decompressor, crc32};
 use rayon::prelude::*;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -39,6 +39,124 @@ pub fn open_maybe_gzip(path: &Path) -> Result<Box<dyn BufRead + Send>> {
     } else {
         Ok(Box::new(BufReader::with_capacity(256 * 1024, file)))
     }
+}
+
+/// Byte span and uncompressed size of a single BGZF block inside a mapped file.
+#[derive(Debug, Clone, Copy)]
+pub struct BgzfBlockSpan {
+    pub start: usize,
+    pub end: usize,
+    pub isize: usize,
+}
+
+/// Scans `data` for BGZF block boundaries (`BC` FEXTRA subfield).
+/// Returns `None` if `data` is not a valid BGZF stream (e.g., plain VCF or non-BGZF gzip).
+pub fn index_bgzf_blocks(data: &[u8]) -> Option<Vec<BgzfBlockSpan>> {
+    if data.len() < 18 || data[0..3] != [0x1f, 0x8b, 0x08] {
+        return None;
+    }
+    let mut spans = Vec::with_capacity((data.len() / 16_384).max(16));
+    let mut pos = 0usize;
+    while pos < data.len() {
+        if pos + 18 > data.len() {
+            return None;
+        }
+        if data[pos] != 0x1f || data[pos + 1] != 0x8b || data[pos + 2] != 0x08 {
+            return None;
+        }
+        let flg = data[pos + 3];
+        if (flg & 0x04) == 0 {
+            return None;
+        }
+        let xlen = u16::from_le_bytes([data[pos + 10], data[pos + 11]]) as usize;
+        let extra_start = pos + 12;
+        let extra_end = extra_start + xlen;
+        if extra_end + 8 > data.len() {
+            return None;
+        }
+        let mut p = extra_start;
+        let mut bsize_opt = None;
+        while p + 4 <= extra_end {
+            let si1 = data[p];
+            let si2 = data[p + 1];
+            let slen = u16::from_le_bytes([data[p + 2], data[p + 3]]) as usize;
+            let val_start = p + 4;
+            let val_end = val_start + slen;
+            if val_end > extra_end {
+                return None;
+            }
+            if si1 == b'B' && si2 == b'C' && slen == 2 {
+                bsize_opt = Some(u16::from_le_bytes([data[val_start], data[val_start + 1]]) as usize);
+                break;
+            }
+            p = val_end;
+        }
+        let bsize = bsize_opt?;
+        let block_len = bsize + 1;
+        let end = pos + block_len;
+        if block_len < 26 || end > data.len() {
+            return None;
+        }
+        let isize = u32::from_le_bytes([
+            data[end - 4],
+            data[end - 3],
+            data[end - 2],
+            data[end - 1],
+        ]) as usize;
+        if isize > BGZF_MAX_BLOCK_SIZE {
+            return None;
+        }
+        if isize > 0 {
+            spans.push(BgzfBlockSpan {
+                start: pos,
+                end,
+                isize,
+            });
+        }
+        pos = end;
+    }
+    Some(spans)
+}
+
+/// Decompresses a slice of BGZF blocks in parallel using `libdeflater` and `rayon`,
+/// returning a single concatenated byte buffer.
+pub fn decompress_bgzf_batch(
+    data: &[u8],
+    spans: &[BgzfBlockSpan],
+    prefix: &[u8],
+) -> Result<Vec<u8>> {
+    let total_uncomp: usize = spans.iter().map(|s| s.isize).sum();
+    let mut out = vec![0u8; prefix.len() + total_uncomp];
+    out[..prefix.len()].copy_from_slice(prefix);
+
+    let chunk_size = (spans.len() / rayon::current_num_threads().max(1)).clamp(4, 32);
+    let mut slices: Vec<(usize, &mut [u8])> = Vec::new();
+    let mut rest = &mut out[prefix.len()..];
+    for (idx, span_chunk) in spans.chunks(chunk_size).enumerate() {
+        let bytes: usize = span_chunk.iter().map(|s| s.isize).sum();
+        let (head, tail) = rest.split_at_mut(bytes);
+        slices.push((idx * chunk_size, head));
+        rest = tail;
+    }
+
+    slices
+        .into_par_iter()
+        .try_for_each_init(Decompressor::new, |dec, (span_base, dst)| -> Result<()> {
+            let count = (spans.len() - span_base).min(chunk_size);
+            let mut off = 0usize;
+            for span in &spans[span_base..span_base + count] {
+                let n = dec
+                    .gzip_decompress(&data[span.start..span.end], &mut dst[off..off + span.isize])
+                    .map_err(|e| anyhow::anyhow!("BGZF decompress failed: {e:?}"))?;
+                if n != span.isize {
+                    bail!("BGZF block size mismatch: expected {}, got {n}", span.isize);
+                }
+                off += n;
+            }
+            Ok(())
+        })?;
+
+    Ok(out)
 }
 
 /// Compresses a single `<= BGZF_MAX_BLOCK_SIZE` slice into a complete BGZF block in `out_block`.
@@ -324,5 +442,24 @@ mod tests {
         let mut expected = c1;
         expected.extend_from_slice(&c2);
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn bgzip_index_and_parallel_decompress_roundtrip() {
+        let mut payload = Vec::new();
+        for i in 0..8_000 {
+            payload.extend_from_slice(format!("22\t{}\t.\tA\tG\t.\tPASS\t.\tGT\t0|1\n", i + 1).as_bytes());
+        }
+        let mut compressed = Vec::new();
+        {
+            let mut writer = BgzipWriter::with_options(&mut compressed, 6, 4);
+            writer.write_all(&payload).unwrap();
+            writer.finish_in_place().unwrap();
+        }
+        let spans = index_bgzf_blocks(&compressed).expect("valid BGZF");
+        assert!(spans.len() >= 2);
+        let decompressed = decompress_bgzf_batch(&compressed, &spans, b"").unwrap();
+        assert_eq!(decompressed, payload);
+        assert!(index_bgzf_blocks(b"not a gzip").is_none());
     }
 }

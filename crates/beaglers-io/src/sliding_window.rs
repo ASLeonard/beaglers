@@ -9,7 +9,7 @@ use crate::{
 };
 use anyhow::{Result, bail};
 use beaglers_core::{
-    GeneticMap, MarkerIndices, Pedigree, SampleTable, Window,
+    GeneticMap, MarkerIndices, Pedigree, SampleTable, Window, profiler,
 };
 use crossbeam_channel::{Receiver, bounded};
 use std::sync::Arc;
@@ -106,6 +106,7 @@ impl TargSlidingWindow {
     }
 
     pub fn next_window(&mut self) -> Result<Option<Window>> {
+        let _prof = profiler::guard_window_read();
         if self.no_more_windows {
             return Ok(None);
         }
@@ -333,6 +334,7 @@ impl RefTargSlidingWindow {
     }
 
     pub fn next_window(&mut self) -> Result<Option<Window>> {
+        let _prof = profiler::guard_window_read();
         if self.no_more_windows {
             return Ok(None);
         }
@@ -765,6 +767,7 @@ impl GlSlidingWindow {
     }
 
     pub fn next_window(&mut self) -> Result<Option<Window>> {
+        let _prof = profiler::guard_window_read();
         if self.no_more_windows {
             return Ok(None);
         }

@@ -6,6 +6,7 @@ pub mod gl;
 pub mod gt;
 pub mod heap;
 pub mod marker;
+pub mod profiler;
 pub mod rng;
 pub mod sample;
 pub mod window;

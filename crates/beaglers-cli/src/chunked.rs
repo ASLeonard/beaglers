@@ -4,7 +4,7 @@
 use anyhow::{Context, Result};
 use beaglers_core::{
     BedMultiallelic, BitArray, ChromIds, Config, GeneticMap, HaplotypeMatrix, Pedigree,
-    SampleTable, TargetGT, Window,
+    SampleTable, TargetGT, Window, profiler,
 };
 use beaglers_gl::gl_phase_window;
 use beaglers_imp::{
@@ -199,10 +199,14 @@ pub fn run_ref_targ_chunked(
             let n_c = end - start;
             chunk_counts.push(n_c);
 
-            let chunk_targ_gt = slice_target_gt_samples(&full_targ_gt, start, end)?;
-            let chunk_samples = chunk_targ_gt.samples_arc().clone();
-            let chunk_ped =
-                slice_pedigree_samples(&ped_owned, &full_samples, &chunk_samples, start, end)?;
+            let (chunk_targ_gt, chunk_samples, chunk_ped) = {
+                let _prof = profiler::guard_phase_init();
+                let chunk_targ_gt = slice_target_gt_samples(&full_targ_gt, start, end)?;
+                let chunk_samples = chunk_targ_gt.samples_arc().clone();
+                let chunk_ped =
+                    slice_pedigree_samples(&ped_owned, &full_samples, &chunk_samples, start, end)?;
+                (chunk_targ_gt, chunk_samples, chunk_ped)
+            };
 
             let mut chunk_window = Window {
                 gen_map: Arc::clone(&window.gen_map),
@@ -216,6 +220,7 @@ pub fn run_ref_targ_chunked(
             };
 
             let (phased_targ, next_ov) = if all_phased {
+                let _prof = profiler::guard_phase_init();
                 let mi = &chunk_window.indices;
                 let hm = HaplotypeMatrix::from_unphased_or_phased(
                     chunk_window.targ_gt.as_ref().unwrap(),
@@ -393,8 +398,12 @@ pub fn run_ref_gl_chunked(
             let n_c = end - start;
             chunk_counts.push(n_c);
 
-            let chunk_phased = slice_haplotype_matrix_samples(&phased_targ, start, end)?;
-            let chunk_samples = chunk_phased.samples_arc().clone();
+            let (chunk_phased, chunk_samples) = {
+                let _prof = profiler::guard_imp_setup();
+                let chunk_phased = slice_haplotype_matrix_samples(&phased_targ, start, end)?;
+                let chunk_samples = chunk_phased.samples_arc().clone();
+                (chunk_phased, chunk_samples)
+            };
             let mut chunk_window = Window {
                 gen_map: Arc::clone(&window.gen_map),
                 window_index: window.window_index,
@@ -495,6 +504,7 @@ fn emit_phased_chunk_to_shard(
     site_metas: &mut Vec<WindowSiteMeta>,
     shard_w: &mut BufWriter<File>,
 ) -> Result<()> {
+    let _prof = profiler::guard_output_write();
     let start = window.indices.targ_prev_splice;
     let end = window.indices.targ_next_splice;
     let n_samples = phased_targ.n_samples();
@@ -605,6 +615,7 @@ fn write_site_to_shard(
     cell_buf: &mut Vec<u8>,
     shard_w: &mut BufWriter<File>,
 ) -> Result<()> {
+    let _prof = profiler::guard_output_write();
     match out_writer {
         ChunkAssemblyWriter::Bed {
             hardcall_thresh,
@@ -716,6 +727,7 @@ fn assemble_window_shards(
     site_metas: &[WindowSiteMeta],
     out_writer: &mut ChunkAssemblyWriter,
 ) -> Result<EmitStats> {
+    let _prof = profiler::guard_output_write();
     if shard_paths.len() > MAX_OPEN_SHARDS {
         let (coalesced_paths, coalesced_counts) = coalesce_shards(
             tmp_dir,

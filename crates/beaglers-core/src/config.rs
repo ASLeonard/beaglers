@@ -119,6 +119,7 @@ pub struct Config {
     pub sample_chunk: Option<usize>,
     pub java_rng: bool,
     pub exact: bool,
+    pub profile: bool,
 }
 
 /// Alias matching Beagle Java's `Par` class name.
@@ -198,6 +199,7 @@ impl Default for Config {
             sample_chunk: None,
             java_rng: true,
             exact: false,
+            profile: false,
         }
     }
 }
@@ -280,6 +282,7 @@ impl Config {
                 | "java-rng"
                 | "java_rng"
                 | "exact"
+                | "profile"
         );
         if !is_bool_key {
             return false;
@@ -414,6 +417,7 @@ impl Config {
             }
             "java-rng" | "java_rng" => self.java_rng = parse_bool(key, val)?,
             "exact" => self.exact = parse_bool(key, val)?,
+            "profile" => self.profile = parse_bool(key, val)?,
 
             other => bail!("unknown parameter: {other}"),
         }
@@ -537,8 +541,13 @@ mod tests {
         assert_eq!(cfg.bed_multiallelic, BedMultiallelic::Split);
         assert_eq!(cfg.chrom_int.unwrap().start, 100);
 
-        let exact_cfg = Config::parse_args(&["--java-rng", "false", "--exact"], &mut chrom_ids).unwrap();
+        let exact_cfg = Config::parse_args(&["--java-rng", "false", "--exact", "--profile"], &mut chrom_ids).unwrap();
         assert!(exact_cfg.exact);
         assert!(exact_cfg.java_rng);
+        assert!(exact_cfg.profile);
+        let prof_kv = Config::parse_args(&["profile=true"], &mut chrom_ids).unwrap();
+        assert!(prof_kv.profile);
+        let prof_false = Config::parse_args(&["--profile", "false"], &mut chrom_ids).unwrap();
+        assert!(!prof_false.profile);
     }
 }
