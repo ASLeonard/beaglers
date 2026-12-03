@@ -74,71 +74,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
-name = "beaglers-cli"
+name = "beaglers"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "beaglers-core",
- "beaglers-gl",
- "beaglers-imp",
- "beaglers-io",
- "beaglers-phase",
  "clap",
+ "crossbeam-channel",
  "env_logger",
- "lexical-core",
- "log",
- "memchr",
- "memmap2",
- "mimalloc",
- "rayon",
- "rustc-hash",
- "tempfile",
-]
-
-[[package]]
-name = "beaglers-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "flate2",
- "libc",
- "log",
- "rustc-hash",
-]
-
-[[package]]
-name = "beaglers-gl"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "beaglers-core",
- "flate2",
- "log",
- "rayon",
- "rustc-hash",
-]
-
-[[package]]
-name = "beaglers-imp"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "beaglers-core",
- "beaglers-io",
- "crossbeam-channel",
- "log",
- "rayon",
- "rustc-hash",
- "wide",
-]
-
-[[package]]
-name = "beaglers-io"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "beaglers-core",
- "crossbeam-channel",
  "flate2",
  "itoa",
  "lexical-core",
@@ -146,24 +88,14 @@ dependencies = [
  "libdeflater",
  "log",
  "memchr",
+ "memmap2",
+ "mimalloc",
  "noodles-bcf",
  "noodles-bgzf",
  "noodles-vcf",
  "rayon",
  "rustc-hash",
  "tempfile",
- "wide",
-]
-
-[[package]]
-name = "beaglers-phase"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "beaglers-core",
- "log",
- "rayon",
- "rustc-hash",
  "wide",
 ]
 

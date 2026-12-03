@@ -231,14 +231,9 @@ def build_binaries(smoke: bool, bin_dir: Path) -> tuple[Path, Path, Path]:
             "-j",
             jobs,
             "--offline",
-            "-p",
-            "beaglers-cli",
             "--bin",
             "beaglers",
-            "--bin",
-            "gen_synth_cohort",
-            "--bin",
-            "fast_parity",
+            "--examples",
         ],
         cwd=REPO_ROOT,
         env=env,
@@ -246,8 +241,8 @@ def build_binaries(smoke: bool, bin_dir: Path) -> tuple[Path, Path, Path]:
     )
     return (
         bin_dir / "beaglers",
-        bin_dir / "gen_synth_cohort",
-        bin_dir / "fast_parity",
+        bin_dir / "examples" / "gen_synth_cohort",
+        bin_dir / "examples" / "fast_parity",
     )
 
 
@@ -471,8 +466,16 @@ def main() -> None:
         beaglers_bin, gen_bin, fast_parity_bin = build_binaries(smoke, bin_dir)
     else:
         beaglers_bin = bin_dir / "beaglers"
-        gen_bin = bin_dir / "gen_synth_cohort"
-        fast_parity_bin = bin_dir / "fast_parity"
+        gen_bin = (
+            bin_dir / "examples" / "gen_synth_cohort"
+            if (bin_dir / "examples" / "gen_synth_cohort").exists()
+            else bin_dir / "gen_synth_cohort"
+        )
+        fast_parity_bin = (
+            bin_dir / "examples" / "fast_parity"
+            if (bin_dir / "examples" / "fast_parity").exists()
+            else bin_dir / "fast_parity"
+        )
 
     max_threads = 2 if smoke else 10
     bench_env = dict(os.environ, RAYON_NUM_THREADS=str(max_threads))

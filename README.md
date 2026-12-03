@@ -38,23 +38,24 @@
 - **No general-purpose PLINK replacement:** Native `.bed`/`.bim`/`.fam` and `.pgen` support is scoped to phasing/imputation I/O.
 - **No arbitrary non-core VCF `INFO`/`FORMAT` preservation:** Output emission focuses on core phasing and imputation tags (`GT`, `DS`, `AP1`/`AP2`, `GP`, `DR2`, `AF`, `IMP`, `END`).
 
-## Workspace Structure
+## Module Structure
 
-| Crate | Responsibility | Upstream Counterpart |
+| Module | Responsibility | Upstream Counterpart |
 | :--- | :--- | :--- |
-| [`crates/beaglers-core`](crates/beaglers-core) | `MarkerTable`, `SampleTable`, `Pedigree`, `GeneticMap`, bit-packed `HaplotypeMatrix`, `RefPanel`, quantized `GlMatrix`, `Config` | `beagle5/vcf`, `beagle5/blbutil`, `beagle5/main`, `beagle4/vcf` |
-| [`crates/beaglers-io`](crates/beaglers-io) | `.bref3` reader, `&[u8]` VCF + `libdeflate` BGZIP, BCF (`noodles-bcf`), native PLINK1 BED & PLINK2 PGEN I/O, sliding windows | `beagle5/bref`, `beagle5/vcf`, `beagle5/main/WindowWriter` |
-| [`crates/beaglers-phase`](crates/beaglers-phase) | Two-stage PBWT + Li & Stephens phasing (`PhaseBaum2`, `Stage2Baum`, EM updates) | `beagle5/phase`, `beagle5/beagleutil` |
-| [`crates/beaglers-gl`](crates/beaglers-gl) | Arena-flattened haplotype-cluster DAG, `SingleBaum`, `RecombSingleBaum`, consensus phasing & genotype calling | `beagle4/dag`, `beagle4/sample`, `beagle4/main` |
-| [`crates/beaglers-imp`](crates/beaglers-imp) | `ImpLS` imputation (`ImpIbs`, `ImpStates`, `ImpLSBaum`), CSR `StateProbs`, streaming QC emission | `beagle5/imp` |
-| [`crates/beaglers-cli`](crates/beaglers-cli) | `beaglers` CLI binary (`clap` v4 derive parser) and `--sample-chunk` orchestration | `beagle5/main/Main`, `beagle4/main/Par` |
+| [`src/core`](src/core) | `MarkerTable`, `SampleTable`, `Pedigree`, `GeneticMap`, bit-packed `HaplotypeMatrix`, `RefPanel`, quantized `GlMatrix`, `Config` | `beagle5/vcf`, `beagle5/blbutil`, `beagle5/main`, `beagle4/vcf` |
+| [`src/io`](src/io) | `.bref3` reader, `&[u8]` VCF + `libdeflate` BGZIP, BCF (`noodles-bcf`), native PLINK1 BED & PLINK2 PGEN I/O, sliding windows | `beagle5/bref`, `beagle5/vcf`, `beagle5/main/WindowWriter` |
+| [`src/phase`](src/phase) | Two-stage PBWT + Li & Stephens phasing (`PhaseBaum2`, `Stage2Baum`, EM updates) | `beagle5/phase`, `beagle5/beagleutil` |
+| [`src/gl`](src/gl) | Arena-flattened haplotype-cluster DAG, `SingleBaum`, `RecombSingleBaum`, consensus phasing & genotype calling | `beagle4/dag`, `beagle4/sample`, `beagle4/main` |
+| [`src/imp`](src/imp) | `ImpLS` imputation (`ImpIbs`, `ImpStates`, `ImpLSBaum`), CSR `StateProbs`, streaming QC emission | `beagle5/imp` |
+| [`src/cli`](src/cli) | `beaglers` CLI binary (`clap` v4 derive parser) and `--sample-chunk` orchestration | `beagle5/main/Main`, `beagle4/main/Par` |
 
 ## Building & Basic Usage
 
-Build the release binary with Cargo:
+Build or install the release binary with Cargo:
 
 ```bash
-cargo build --release --bin beaglers
+cargo build --release
+# or: cargo install --path .
 ```
 
 Run `target/release/beaglers --help` for the grouped option list:

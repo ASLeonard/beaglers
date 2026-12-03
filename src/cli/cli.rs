@@ -1,0 +1,975 @@
+//! Structured `clap` v4 derive CLI definition and validation for `beaglers`.
+
+use anyhow::Result;
+use crate::core::{BedMultiallelic, ChromIds, ChromInterval, Config, OutFormat};
+use clap::{Parser, ValueEnum};
+use std::path::PathBuf;
+
+/// CLI output format choices.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliOutFormat {
+    /// BGZF-compressed VCF (`<out>.vcf.gz`).
+    #[value(name = "vcf", alias = "vcf.gz")]
+    Vcf,
+    /// Uncompressed PLINK1 binary `.bed` + `.bim` + `.fam` + `.dr2.tsv`.
+    #[value(name = "bed")]
+    Bed,
+    /// Uncompressed PLINK2 `.pgen` (auto `0x02`/`0x10`) + `.pvar` + `.psam`.
+    #[value(name = "pgen")]
+    Pgen,
+    /// Uncompressed PLINK2 mode `0x02` hardcall-only `.pgen` + `.pvar` + `.psam`.
+    #[value(name = "pgen-gt", aliases = ["pgen-hardcall", "pgen-hc"])]
+    PgenGt,
+}
+
+impl From<CliOutFormat> for OutFormat {
+    fn from(fmt: CliOutFormat) -> Self {
+        match fmt {
+            CliOutFormat::Vcf => OutFormat::Vcf,
+            CliOutFormat::Bed => OutFormat::Bed,
+            CliOutFormat::Pgen => OutFormat::Pgen,
+            CliOutFormat::PgenGt => OutFormat::PgenHardcall,
+        }
+    }
+}
+
+/// Multiallelic site policy for PLINK1 `.bed` and `.pgen` output.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliBedMultiallelic {
+    /// Skip sites with more than one ALT allele.
+    Skip,
+    /// Split multiallelic sites into one biallelic record per ALT allele.
+    Split,
+}
+
+impl From<CliBedMultiallelic> for BedMultiallelic {
+    fn from(policy: CliBedMultiallelic) -> Self {
+        match policy {
+            CliBedMultiallelic::Skip => BedMultiallelic::Skip,
+            CliBedMultiallelic::Split => BedMultiallelic::Split,
+        }
+    }
+}
+
+fn parse_pos_f32(s: &str) -> std::result::Result<f32, String> {
+    let v: f32 = s
+        .parse()
+        .map_err(|_| format!("invalid floating-point number '{s}'"))?;
+    if !v.is_finite() || v <= 0.0 {
+        return Err(format!("value must be > 0, got {v}"));
+    }
+    Ok(v)
+}
+
+fn parse_nonneg_f32(s: &str) -> std::result::Result<f32, String> {
+    let v: f32 = s
+        .parse()
+        .map_err(|_| format!("invalid floating-point number '{s}'"))?;
+    if !v.is_finite() || v < 0.0 {
+        return Err(format!("value must be >= 0, got {v}"));
+    }
+    Ok(v)
+}
+
+fn parse_prob_f32(s: &str) -> std::result::Result<f32, String> {
+    let v: f32 = s
+        .parse()
+        .map_err(|_| format!("invalid floating-point number '{s}'"))?;
+    if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+        return Err(format!("value must be in [0.0, 1.0], got {v}"));
+    }
+    Ok(v)
+}
+
+fn parse_maf_f32(s: &str) -> std::result::Result<f32, String> {
+    let v: f32 = s
+        .parse()
+        .map_err(|_| format!("invalid floating-point number '{s}'"))?;
+    if !v.is_finite() || !(0.0..=0.5).contains(&v) {
+        return Err(format!("value must be in [0.0, 0.5], got {v}"));
+    }
+    Ok(v)
+}
+
+fn parse_rare_f32(s: &str) -> std::result::Result<f32, String> {
+    let v: f32 = s
+        .parse()
+        .map_err(|_| format!("invalid floating-point number '{s}'"))?;
+    if !v.is_finite() || v <= 0.0 || v > 0.5 {
+        return Err(format!("value must be in (0.0, 0.5], got {v}"));
+    }
+    Ok(v)
+}
+
+fn parse_ge_1_f32(s: &str) -> std::result::Result<f32, String> {
+    let v: f32 = s
+        .parse()
+        .map_err(|_| format!("invalid floating-point number '{s}'"))?;
+    if !v.is_finite() || v < 1.0 {
+        return Err(format!("value must be >= 1.0, got {v}"));
+    }
+    Ok(v)
+}
+
+fn parse_maxlr_f32(s: &str) -> std::result::Result<f32, String> {
+    let v: f32 = s
+        .parse()
+        .map_err(|_| format!("invalid floating-point number '{s}'"))?;
+    if !v.is_finite() || v < 1.1 {
+        return Err(format!("value must be >= 1.1, got {v}"));
+    }
+    Ok(v)
+}
+
+fn parse_pos_usize(s: &str) -> std::result::Result<usize, String> {
+    let v: usize = s.parse().map_err(|_| format!("invalid integer '{s}'"))?;
+    if v < 1 {
+        return Err(format!("value must be >= 1, got {v}"));
+    }
+    Ok(v)
+}
+
+fn parse_window_markers(s: &str) -> std::result::Result<usize, String> {
+    let v: usize = s.parse().map_err(|_| format!("invalid integer '{s}'"))?;
+    if v < 100_000 {
+        return Err(format!("window-markers must be >= 100000, got {v}"));
+    }
+    Ok(v)
+}
+
+fn parse_io_buffer_mb(s: &str) -> std::result::Result<usize, String> {
+    let v: usize = s.parse().map_err(|_| format!("invalid integer '{s}'"))?;
+    if !(1..=256).contains(&v) {
+        return Err(format!("io-buffer-mb must be in [1, 256], got {v}"));
+    }
+    Ok(v)
+}
+
+fn parse_bgzf_level(s: &str) -> std::result::Result<u8, String> {
+    let v: u8 = s.parse().map_err(|_| format!("invalid integer '{s}'"))?;
+    if !(1..=12).contains(&v) {
+        return Err(format!("bgzf-level must be in [1, 12], got {v}"));
+    }
+    Ok(v)
+}
+
+/// High-throughput Rust genotype phasing, GL calling, and imputation engine.
+#[derive(Parser, Debug, Clone)]
+#[command(
+    name = "beaglers",
+    version,
+    about = "High-throughput Rust genotype phasing, calling, and imputation",
+    arg_required_else_help = true,
+    group(
+        clap::ArgGroup::new("target_input")
+            .required(true)
+            .multiple(false)
+            .args(["gt", "bed", "gl", "gtgl"])
+    )
+)]
+pub struct CliArgs {
+    // ── Input / Output ───────────────────────────────────────────────────────
+    /// Target hard-call genotypes (.vcf, .vcf.gz, or .bcf)
+    #[arg(long, value_name = "PATH", help_heading = "Input / Output")]
+    pub gt: Option<PathBuf>,
+
+    /// Target PLINK1 binary genotypes (.bed or prefix)
+    #[arg(long, value_name = "PATH", help_heading = "Input / Output")]
+    pub bed: Option<PathBuf>,
+
+    /// Target genotype likelihoods (GL/PL in .vcf/.vcf.gz/.bcf)
+    #[arg(long, value_name = "PATH", help_heading = "Input / Output")]
+    pub gl: Option<PathBuf>,
+
+    /// Hybrid hard-call + GL/PL target genotypes (.vcf/.vcf.gz/.bcf)
+    #[arg(long, value_name = "PATH", help_heading = "Input / Output")]
+    pub gtgl: Option<PathBuf>,
+
+    /// Phased reference panel (.bref3, .vcf, .vcf.gz, or .bcf)
+    #[arg(
+        short = 'r',
+        long = "ref",
+        value_name = "PATH",
+        help_heading = "Input / Output"
+    )]
+    pub ref_panel: Option<PathBuf>,
+
+    /// PLINK genetic map file (cM)
+    #[arg(short = 'm', long, value_name = "PATH", help_heading = "Input / Output")]
+    pub map: Option<PathBuf>,
+
+    /// Output file prefix
+    #[arg(
+        short = 'o',
+        long,
+        required = true,
+        value_name = "PREFIX",
+        help_heading = "Input / Output"
+    )]
+    pub out: String,
+
+    /// Output format (inferred from --out extension if present; else `bed` with --bed, `vcf` otherwise)
+    #[arg(
+        short = 'F',
+        long,
+        value_enum,
+        value_name = "FORMAT",
+        help_heading = "Input / Output"
+    )]
+    pub out_format: Option<CliOutFormat>,
+
+    /// Force mode 0x02 hardcall-only PLINK2 .pgen without temp-body staging
+    #[arg(long, help_heading = "Input / Output")]
+    pub pgen_hardcall: bool,
+
+    /// Pedigree file for duos/trios and output .fam/.psam parent IDs
+    #[arg(long, value_name = "PATH", help_heading = "Input / Output")]
+    pub ped: Option<PathBuf>,
+
+    /// Restrict analysis to a chromosome or 1-based closed interval (chrom[:start-end])
+    #[arg(long, value_name = "CHROM[:START-END]", help_heading = "Input / Output")]
+    pub chrom: Option<String>,
+
+    /// File of sample IDs to exclude (one ID per line)
+    #[arg(long, value_name = "PATH", help_heading = "Input / Output")]
+    pub exclude_samples: Option<PathBuf>,
+
+    /// File of markers or rsIDs to exclude
+    #[arg(long, value_name = "PATH", help_heading = "Input / Output")]
+    pub exclude_markers: Option<PathBuf>,
+
+    /// Emit haplotype allele probabilities (AP1, AP2) in VCF output
+    #[arg(long, help_heading = "Input / Output")]
+    pub ap: bool,
+
+    /// Emit genotype posterior probabilities (GP) in VCF output
+    #[arg(
+        long,
+        visible_alias = "gprobs",
+        help_heading = "Input / Output"
+    )]
+    pub gp: bool,
+
+    // ── Population & Model ───────────────────────────────────────────────────
+    /// Effective population size Ne (e.g. 100000 for outbred humans, 100-1000 for cattle)
+    #[arg(
+        long,
+        default_value_t = 100_000.0,
+        value_parser = parse_pos_f32,
+        value_name = "FLOAT",
+        help_heading = "Population & Model"
+    )]
+    pub ne: f32,
+
+    /// Allele mismatch error probability (defaults to data-driven Li & Stephens formula)
+    #[arg(
+        long,
+        value_parser = parse_nonneg_f32,
+        value_name = "FLOAT",
+        help_heading = "Population & Model"
+    )]
+    pub err: Option<f32>,
+
+    /// Disable EM parameter estimation across phasing iterations
+    #[arg(long, help_heading = "Population & Model")]
+    pub no_em: bool,
+
+    /// Sliding window length in cM
+    #[arg(
+        short = 'w',
+        long,
+        default_value_t = 40.0,
+        value_parser = parse_pos_f32,
+        value_name = "cM",
+        help_heading = "Population & Model"
+    )]
+    pub window: f32,
+
+    /// Window overlap length in cM
+    #[arg(
+        long,
+        default_value_t = 2.0,
+        value_parser = parse_pos_f32,
+        value_name = "cM",
+        help_heading = "Population & Model"
+    )]
+    pub overlap: f32,
+
+    /// Maximum markers loaded into a single sliding window
+    #[arg(
+        long,
+        default_value_t = 4_000_000,
+        value_parser = parse_window_markers,
+        value_name = "INT",
+        hide_short_help = true,
+        help_heading = "Population & Model"
+    )]
+    pub window_markers: usize,
+
+    /// IBD overlap buffer length in cM
+    #[arg(
+        long,
+        default_value_t = 1.0,
+        value_parser = parse_pos_f32,
+        value_name = "cM",
+        hide_short_help = true,
+        help_heading = "Population & Model"
+    )]
+    pub buffer: f32,
+
+    /// Random seed for phasing/sampling RNG
+    #[arg(
+        long,
+        default_value_t = -99999,
+        allow_hyphen_values = true,
+        value_name = "INT",
+        help_heading = "Population & Model"
+    )]
+    pub seed: i64,
+
+    // ── Phasing ──────────────────────────────────────────────────────────────
+    /// Number of burn-in phasing iterations
+    #[arg(
+        long,
+        default_value_t = 3,
+        value_parser = parse_pos_usize,
+        value_name = "INT",
+        hide_short_help = true,
+        help_heading = "Phasing"
+    )]
+    pub burnin: usize,
+
+    /// Number of main phasing iterations after burn-in
+    #[arg(
+        long,
+        default_value_t = 12,
+        value_parser = parse_pos_usize,
+        value_name = "INT",
+        hide_short_help = true,
+        help_heading = "Phasing"
+    )]
+    pub iterations: usize,
+
+    /// Number of reference model states per target haplotype during phasing
+    #[arg(
+        long,
+        default_value_t = 280,
+        value_parser = parse_pos_usize,
+        value_name = "INT",
+        hide_short_help = true,
+        help_heading = "Phasing"
+    )]
+    pub phase_states: usize,
+
+    /// Minor allele frequency threshold separating Stage 1 common and Stage 2 rare variants
+    #[arg(
+        long,
+        default_value_t = 0.002,
+        value_parser = parse_rare_f32,
+        value_name = "FLOAT",
+        hide_short_help = true,
+        help_heading = "Phasing"
+    )]
+    pub rare: f32,
+
+    /// Step scale factor for PBWT IBS phasing intervals
+    #[arg(
+        long,
+        default_value_t = 3.0,
+        value_parser = parse_pos_f32,
+        value_name = "FLOAT",
+        hide_short_help = true,
+        help_heading = "Phasing"
+    )]
+    pub step_scale: f32,
+
+    /// Initial learning rate weight scale in early burn-in phasing iterations
+    #[arg(
+        long,
+        default_value_t = 100_000.0,
+        value_parser = parse_ge_1_f32,
+        value_name = "FLOAT",
+        hide_short_help = true,
+        help_heading = "Phasing"
+    )]
+    pub initial_lr: f32,
+
+    // ── Imputation ───────────────────────────────────────────────────────────
+    /// Disable imputation of ungenotyped reference markers (phase target sites only)
+    #[arg(long, help_heading = "Imputation")]
+    pub no_impute: bool,
+
+    /// Maximum model states per haplotype for Li & Stephens imputation
+    #[arg(
+        long,
+        default_value_t = 1600,
+        value_parser = parse_pos_usize,
+        value_name = "INT",
+        hide_short_help = true,
+        help_heading = "Imputation"
+    )]
+    pub imp_states: usize,
+
+    /// Minimum IBS segment length in cM for imputation state selection
+    #[arg(
+        long,
+        default_value_t = 6.0,
+        value_parser = parse_pos_f32,
+        value_name = "cM",
+        hide_short_help = true,
+        help_heading = "Imputation"
+    )]
+    pub imp_segment: f32,
+
+    /// Step length in cM between imputation state selection checkpoints
+    #[arg(
+        long,
+        default_value_t = 0.1,
+        value_parser = parse_pos_f32,
+        value_name = "cM",
+        hide_short_help = true,
+        help_heading = "Imputation"
+    )]
+    pub imp_step: f32,
+
+    /// Number of consecutive steps sharing identical imputation reference segments
+    #[arg(
+        long,
+        default_value_t = 7,
+        value_parser = parse_pos_usize,
+        value_name = "INT",
+        hide_short_help = true,
+        help_heading = "Imputation"
+    )]
+    pub imp_nsteps: usize,
+
+    /// Maximum cluster diameter in cM for reference marker clustering
+    #[arg(
+        long,
+        default_value_t = 0.005,
+        value_parser = parse_nonneg_f32,
+        value_name = "cM",
+        hide_short_help = true,
+        help_heading = "Imputation"
+    )]
+    pub cluster: f32,
+
+    // ── Genotype Likelihoods (GL) ────────────────────────────────────────────
+    /// Build reference-guided haplotype-cluster DAG in --gl/--gtgl mode
+    #[arg(long, help_heading = "Genotype Likelihoods (GL)")]
+    pub gl_ref_dag: bool,
+
+    /// Allele miscall error rate for GL HMM emission probabilities
+    #[arg(
+        long,
+        default_value_t = 0.0001,
+        value_parser = parse_nonneg_f32,
+        value_name = "FLOAT",
+        hide_short_help = true,
+        help_heading = "Genotype Likelihoods (GL)"
+    )]
+    pub gl_err: f32,
+
+    /// Maximum genotype likelihood ratio clamp for input PL/GL fields
+    #[arg(
+        long,
+        default_value_t = 5000.0,
+        value_parser = parse_maxlr_f32,
+        value_name = "FLOAT",
+        hide_short_help = true,
+        help_heading = "Genotype Likelihoods (GL)"
+    )]
+    pub maxlr: f32,
+
+    /// Disable low-memory checkpointing in Beagle 4.1 GL Baum-Welch
+    #[arg(long, hide_short_help = true, help_heading = "Genotype Likelihoods (GL)")]
+    pub no_lowmem: bool,
+
+    /// GL sliding window length in markers
+    #[arg(
+        long,
+        default_value_t = 50_000,
+        value_parser = parse_pos_usize,
+        value_name = "INT",
+        hide_short_help = true,
+        help_heading = "Genotype Likelihoods (GL)"
+    )]
+    pub gl_window: usize,
+
+    /// GL window overlap length in markers
+    #[arg(
+        long,
+        default_value_t = 3_000,
+        value_name = "INT",
+        hide_short_help = true,
+        help_heading = "Genotype Likelihoods (GL)"
+    )]
+    pub gl_overlap: usize,
+
+    /// Number of GL DAG burn-in iterations
+    #[arg(
+        long,
+        default_value_t = 5,
+        value_parser = parse_pos_usize,
+        value_name = "INT",
+        hide_short_help = true,
+        help_heading = "Genotype Likelihoods (GL)"
+    )]
+    pub gl_burnin_its: usize,
+
+    /// Number of GL DAG phasing iterations
+    #[arg(
+        long,
+        default_value_t = 5,
+        value_parser = parse_pos_usize,
+        value_name = "INT",
+        hide_short_help = true,
+        help_heading = "Genotype Likelihoods (GL)"
+    )]
+    pub gl_phase_its: usize,
+
+    /// Number of GL recombination HMM iterations
+    #[arg(
+        long,
+        alias = "niterations",
+        default_value_t = 5,
+        value_name = "INT",
+        hide_short_help = true,
+        help_heading = "Genotype Likelihoods (GL)"
+    )]
+    pub gl_niterations: usize,
+
+    /// Number of haplotype pairs sampled per GL iteration
+    #[arg(
+        long,
+        default_value_t = 4,
+        value_parser = parse_pos_usize,
+        value_name = "INT",
+        hide_short_help = true,
+        help_heading = "Genotype Likelihoods (GL)"
+    )]
+    pub nsamples: usize,
+
+    /// Haplotype-cluster DAG merge scale parameter
+    #[arg(
+        long,
+        default_value_t = 0.8,
+        value_parser = parse_pos_f32,
+        value_name = "FLOAT",
+        hide_short_help = true,
+        help_heading = "Genotype Likelihoods (GL)"
+    )]
+    pub modelscale: f32,
+
+    /// Genetic map scale factor for GL recombination rate
+    #[arg(
+        long,
+        default_value_t = 1.0,
+        value_parser = parse_pos_f32,
+        value_name = "FLOAT",
+        hide_short_help = true,
+        help_heading = "Genotype Likelihoods (GL)"
+    )]
+    pub mapscale: f32,
+
+    // ── Filtering & PLINK ────────────────────────────────────────────────────
+    /// Minimum dosage R-squared (DR2) filter for output sites
+    #[arg(
+        long,
+        default_value_t = 0.0,
+        value_parser = parse_prob_f32,
+        value_name = "FLOAT",
+        help_heading = "Filtering & PLINK"
+    )]
+    pub min_dr2: f32,
+
+    /// Minimum minor allele frequency (MAF) filter for output sites
+    #[arg(
+        long,
+        default_value_t = 0.0,
+        value_parser = parse_maf_f32,
+        value_name = "FLOAT",
+        help_heading = "Filtering & PLINK"
+    )]
+    pub min_maf: f32,
+
+    /// Minimum posterior genotype probability for PLINK hardcalls (below -> missing)
+    #[arg(
+        long,
+        default_value_t = 0.0,
+        value_parser = parse_prob_f32,
+        value_name = "FLOAT",
+        help_heading = "Filtering & PLINK"
+    )]
+    pub hardcall_thresh: f32,
+
+    /// Allow unambiguous strand flips during PLINK .bim allele reconciliation
+    #[arg(long, help_heading = "Filtering & PLINK")]
+    pub allow_strand_flip: bool,
+
+    /// Multiallelic marker policy when emitting PLINK .bed/.pgen output
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = CliBedMultiallelic::Skip,
+        value_name = "POLICY",
+        help_heading = "Filtering & PLINK"
+    )]
+    pub bed_multiallelic: CliBedMultiallelic,
+
+    // ── Performance & HPC I/O ────────────────────────────────────────────────
+    /// Worker thread count (defaults to available logical cores)
+    #[arg(
+        short = 't',
+        long,
+        visible_alias = "nthreads",
+        value_parser = parse_pos_usize,
+        value_name = "INT",
+        help_heading = "Performance & HPC I/O"
+    )]
+    pub threads: Option<usize>,
+
+    /// Process target samples in chunks of N for bounded memory at biobank scale
+    #[arg(
+        long,
+        value_parser = parse_pos_usize,
+        value_name = "INT",
+        help_heading = "Performance & HPC I/O"
+    )]
+    pub sample_chunk: Option<usize>,
+
+    /// Node-local scratch directory (e.g. $TMPDIR) for chunk shards and PGEN staging
+    #[arg(long, value_name = "DIR", help_heading = "Performance & HPC I/O")]
+    pub tmp_dir: Option<PathBuf>,
+
+    /// Use Linux O_DIRECT (macOS F_NOCACHE) for large sequential/positional I/O
+    #[arg(long, help_heading = "Performance & HPC I/O")]
+    pub direct_io: bool,
+
+    /// Page/stripe-aligned I/O buffer size in MiB (1..=256)
+    #[arg(
+        long,
+        default_value_t = 4,
+        value_parser = parse_io_buffer_mb,
+        value_name = "MiB",
+        help_heading = "Performance & HPC I/O"
+    )]
+    pub io_buffer_mb: usize,
+
+    /// BGZF compression level (1..=12) for .vcf.gz output
+    #[arg(
+        long,
+        default_value_t = 3,
+        value_parser = parse_bgzf_level,
+        value_name = "INT",
+        help_heading = "Performance & HPC I/O"
+    )]
+    pub bgzf_level: u8,
+
+    /// Optional per-cluster retained state cap in CsrStateProbs (0 = uncapped)
+    #[arg(long, value_name = "INT", help_heading = "Performance & HPC I/O")]
+    pub max_state_probs: Option<usize>,
+
+    // ── Diagnostics ──────────────────────────────────────────────────────────
+    /// Enable verbose debug logging (per-chunk, seek, and I/O details)
+    #[arg(short = 'v', long, conflicts_with = "quiet", help_heading = "Diagnostics")]
+    pub verbose: bool,
+
+    /// Suppress informational progress logs (warnings and errors only)
+    #[arg(short = 'q', long, conflicts_with = "verbose", help_heading = "Diagnostics")]
+    pub quiet: bool,
+
+    /// Force strict IEEE-754 scalar Beagle 5.5 parity mode
+    #[arg(long, help_heading = "Diagnostics")]
+    pub exact: bool,
+
+    /// Emit subsystem wall-clock profile JSON and summary to stderr
+    #[arg(long, help_heading = "Diagnostics")]
+    pub profile: bool,
+
+    /// Disable Beagle/Java 48-bit LCG RNG compatibility (use native RNG where applicable)
+    #[arg(long, hide_short_help = true, help_heading = "Diagnostics")]
+    pub no_java_rng: bool,
+}
+
+impl CliArgs {
+    /// Converts parsed `CliArgs` into a validated [`Config`], interning `--chrom` if present.
+    pub fn into_config(self, chrom_ids: &mut ChromIds) -> Result<Config> {
+        let mut cfg = Config::default();
+
+        if let Some(t) = self.threads {
+            cfg.nthreads = t;
+            cfg.no_nthreads = false;
+        }
+
+        cfg.gt = self.gt;
+        cfg.bed = self.bed;
+        cfg.gl = self.gl;
+        cfg.gtgl = self.gtgl;
+        cfg.ref_panel = self.ref_panel;
+        cfg.map = self.map;
+        cfg.out = self.out;
+        cfg.out_format = match self.out_format {
+            Some(fmt) => fmt.into(),
+            None => {
+                let lower = cfg.out.to_ascii_lowercase();
+                if lower.ends_with(".pgen") {
+                    OutFormat::Pgen
+                } else if lower.ends_with(".bed") {
+                    OutFormat::Bed
+                } else if lower.ends_with(".vcf.gz")
+                    || lower.ends_with(".vcf.bgz")
+                    || lower.ends_with(".vcf")
+                {
+                    OutFormat::Vcf
+                } else if cfg.bed.is_some() {
+                    OutFormat::Bed
+                } else {
+                    OutFormat::Vcf
+                }
+            }
+        };
+        cfg.pgen_hardcall = self.pgen_hardcall || cfg.out_format == OutFormat::PgenHardcall;
+        if cfg.pgen_hardcall && cfg.out_format == OutFormat::Pgen {
+            cfg.out_format = OutFormat::PgenHardcall;
+        }
+
+        cfg.ped = self.ped;
+        if let Some(chrom_str) = self.chrom {
+            cfg.chrom_int = Some(ChromInterval::parse(&chrom_str, chrom_ids)?);
+            cfg.chrom = Some(chrom_str);
+        }
+        cfg.exclude_samples = self.exclude_samples;
+        cfg.exclude_markers = self.exclude_markers;
+        cfg.ap = self.ap;
+        cfg.gp = self.gp;
+        cfg.gprobs = self.gp;
+
+        cfg.ne = self.ne;
+        cfg.err = self.err;
+        cfg.em = !self.no_em;
+        cfg.window = self.window;
+        cfg.overlap = self.overlap;
+        cfg.window_markers = self.window_markers;
+        cfg.buffer = self.buffer;
+        cfg.seed = self.seed;
+
+        cfg.burnin = self.burnin;
+        cfg.iterations = self.iterations;
+        cfg.phase_states = self.phase_states;
+        cfg.rare = self.rare;
+        cfg.step_scale = self.step_scale;
+        cfg.initial_lr = self.initial_lr;
+
+        cfg.impute = !self.no_impute;
+        cfg.imp_states = self.imp_states;
+        cfg.imp_segment = self.imp_segment;
+        cfg.imp_step = self.imp_step;
+        cfg.imp_nsteps = self.imp_nsteps;
+        cfg.cluster = self.cluster;
+
+        cfg.gl_ref_dag = self.gl_ref_dag;
+        cfg.gl_err = self.gl_err;
+        cfg.maxlr = self.maxlr;
+        cfg.lowmem = !self.no_lowmem;
+        cfg.gl_window = self.gl_window;
+        cfg.gl_overlap = self.gl_overlap;
+        cfg.gl_burnin_its = self.gl_burnin_its;
+        cfg.gl_phase_its = self.gl_phase_its;
+        cfg.gl_niterations = self.gl_niterations;
+        cfg.nsamples = self.nsamples;
+        cfg.modelscale = self.modelscale;
+        cfg.mapscale = self.mapscale;
+
+        cfg.min_dr2 = self.min_dr2;
+        cfg.min_maf = self.min_maf;
+        cfg.hardcall_thresh = self.hardcall_thresh;
+        cfg.allow_strand_flip = self.allow_strand_flip;
+        cfg.bed_multiallelic = self.bed_multiallelic.into();
+
+        cfg.sample_chunk = self.sample_chunk;
+        cfg.tmp_dir = self.tmp_dir;
+        cfg.direct_io = self.direct_io;
+        cfg.io_buffer_mb = self.io_buffer_mb;
+        cfg.bgzf_level = self.bgzf_level;
+        cfg.max_state_probs = self.max_state_probs.filter(|&v| v > 0);
+
+        cfg.exact = self.exact;
+        cfg.profile = self.profile;
+        cfg.java_rng = !self.no_java_rng || self.exact;
+
+        Ok(cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    fn parse(args: &[&str]) -> Result<Config> {
+        let mut chrom_ids = ChromIds::new();
+        let parsed = CliArgs::try_parse_from(std::iter::once("beaglers").chain(args.iter().copied()))?;
+        parsed.into_config(&mut chrom_ids)
+    }
+
+    #[test]
+    fn verify_cli_command_invariants() {
+        CliArgs::command().debug_assert();
+    }
+
+    #[test]
+    fn parses_core_and_hpc_flags_including_ne() {
+        let cfg = parse(&[
+            "--bed",
+            "cohort",
+            "--ref",
+            "panel.bref3",
+            "-o",
+            "imputed",
+            "--ne",
+            "500",
+            "-w",
+            "1.5",
+            "--overlap",
+            "0.4",
+            "-t",
+            "8",
+            "--seed",
+            "-12345",
+            "--min-dr2",
+            "0.8",
+            "--allow-strand-flip",
+            "--sample-chunk",
+            "10000",
+            "--bed-multiallelic",
+            "split",
+            "--chrom",
+            "22:100-5000",
+            "--direct-io",
+            "--io-buffer-mb",
+            "16",
+            "--max-state-probs",
+            "64",
+            "--no-impute",
+            "--no-em",
+            "--no-lowmem",
+            "--no-java-rng",
+            "--profile",
+        ])
+        .unwrap();
+
+        assert_eq!(cfg.bed.as_deref(), Some(std::path::Path::new("cohort")));
+        assert_eq!(
+            cfg.ref_panel.as_deref(),
+            Some(std::path::Path::new("panel.bref3"))
+        );
+        assert_eq!(cfg.out, "imputed");
+        assert_eq!(cfg.out_format, OutFormat::Bed);
+        assert_eq!(cfg.ne, 500.0);
+        assert_eq!(cfg.window, 1.5);
+        assert_eq!(cfg.overlap, 0.4);
+        assert_eq!(cfg.nthreads, 8);
+        assert!(!cfg.no_nthreads);
+        assert_eq!(cfg.seed, -12345);
+        assert_eq!(cfg.min_dr2, 0.8);
+        assert!(cfg.allow_strand_flip);
+        assert_eq!(cfg.sample_chunk, Some(10000));
+        assert_eq!(cfg.bed_multiallelic, BedMultiallelic::Split);
+        assert_eq!(cfg.chrom_int.unwrap().start, 100);
+        assert!(cfg.direct_io);
+        assert_eq!(cfg.io_buffer_mb, 16);
+        assert_eq!(cfg.max_state_probs, Some(64));
+        assert!(!cfg.impute);
+        assert!(!cfg.em);
+        assert!(!cfg.lowmem);
+        assert!(!cfg.java_rng);
+        assert!(cfg.profile);
+
+        let exact_cfg = parse(&[
+            "--gt",
+            "in.vcf.gz",
+            "--out",
+            "out",
+            "--no-java-rng",
+            "--exact",
+            "--max-state-probs",
+            "0",
+        ])
+        .unwrap();
+        assert!(exact_cfg.exact);
+        assert!(exact_cfg.java_rng);
+        assert_eq!(exact_cfg.max_state_probs, None);
+    }
+
+    #[test]
+    fn logging_flags_and_out_extension_inference() {
+        let mut chrom_ids = ChromIds::new();
+
+        let v = CliArgs::try_parse_from([
+            "beaglers", "--gt", "in.vcf", "-o", "out.bed", "--verbose",
+        ])
+        .unwrap();
+        assert!(v.verbose);
+        assert!(!v.quiet);
+        assert_eq!(v.into_config(&mut chrom_ids).unwrap().out_format, OutFormat::Bed);
+
+        let q = CliArgs::try_parse_from([
+            "beaglers", "--bed", "in", "-o", "out.pgen", "--quiet",
+        ])
+        .unwrap();
+        assert!(q.quiet);
+        assert!(!q.verbose);
+        assert_eq!(q.into_config(&mut chrom_ids).unwrap().out_format, OutFormat::Pgen);
+
+        let pgen_hc = CliArgs::try_parse_from([
+            "beaglers", "--bed", "in", "-o", "out.pgen", "--pgen-hardcall",
+        ])
+        .unwrap();
+        assert_eq!(
+            pgen_hc.into_config(&mut chrom_ids).unwrap().out_format,
+            OutFormat::PgenHardcall
+        );
+
+        let vcf_gz = parse(&["--bed", "in", "-o", "out.vcf.gz"]).unwrap();
+        assert_eq!(vcf_gz.out_format, OutFormat::Vcf);
+        let vcf_plain = parse(&["--bed", "in", "-o", "out.vcf"]).unwrap();
+        assert_eq!(vcf_plain.out_format, OutFormat::Vcf);
+
+        assert_eq!(
+            crate::cli::vcf_output_path("out"),
+            std::path::PathBuf::from("out.vcf.gz")
+        );
+        assert_eq!(
+            crate::cli::vcf_output_path("out.vcf.gz"),
+            std::path::PathBuf::from("out.vcf.gz")
+        );
+        assert_eq!(
+            crate::cli::vcf_output_path("out.vcf"),
+            std::path::PathBuf::from("out.vcf")
+        );
+
+        assert!(parse(&["--gt", "in.vcf", "-o", "out", "-v", "-q"]).is_err());
+    }
+
+    #[test]
+    fn rejects_missing_or_conflicting_inputs() {
+        assert!(parse(&["--gt", "in.vcf.gz"]).is_err());
+        assert!(parse(&["--out", "imputed"]).is_err());
+        assert!(parse(&["--gt", "in.vcf.gz", "--bed", "cohort", "--out", "imputed"]).is_err());
+        assert!(parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--ne", "0"]).is_err());
+        assert!(parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--io-buffer-mb", "512"]).is_err());
+        assert!(parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--bgzf-level", "0"]).is_err());
+        assert!(parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--bgzf-level", "13"]).is_err());
+    }
+
+    #[test]
+    fn bgzf_level_defaults_and_bounds() {
+        let def = parse(&["--gt", "in.vcf.gz", "--out", "imputed"]).unwrap();
+        assert_eq!(def.bgzf_level, 3);
+        let low = parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--bgzf-level", "1"]).unwrap();
+        assert_eq!(low.bgzf_level, 1);
+        let high = parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--bgzf-level", "12"]).unwrap();
+        assert_eq!(high.bgzf_level, 12);
+    }
+}
