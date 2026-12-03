@@ -114,6 +114,7 @@ impl ChunkAssemblyWriter {
                 )
                 .with_pedigree(pedigree.clone())
                 .with_genetic_map(gen_map.clone())
+                .with_tmp_dir(cfg.tmp_dir.clone())
                 .with_io_options(io_opts),
                 hardcall_only: false,
                 hardcall_thresh: cfg.hardcall_thresh,
@@ -132,6 +133,7 @@ impl ChunkAssemblyWriter {
                 )
                 .with_pedigree(pedigree.clone())
                 .with_genetic_map(gen_map.clone())
+                .with_tmp_dir(cfg.tmp_dir.clone())
                 .with_io_options(io_opts),
                 hardcall_only: true,
                 hardcall_thresh: cfg.hardcall_thresh,
@@ -811,7 +813,6 @@ fn coalesce_shards(
     let mut cur_paths = shard_paths.to_vec();
     let mut cur_counts = chunk_counts.to_vec();
     let mut level = 0usize;
-    let mut temp_to_delete: Vec<PathBuf> = Vec::new();
 
     while cur_paths.len() > MAX_OPEN_SHARDS {
         let mut next_paths = Vec::new();
@@ -913,9 +914,8 @@ fn coalesce_shards(
                 }
             }
             super_w.flush()?;
-            next_paths.push(super_path.clone());
+            next_paths.push(super_path);
             next_counts.push(total_c);
-            temp_to_delete.push(super_path);
         }
         if level > 0 {
             for p in cur_paths {

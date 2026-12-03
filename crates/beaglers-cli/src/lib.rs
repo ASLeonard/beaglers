@@ -53,7 +53,7 @@ pub fn run_from_args<S: AsRef<str>>(args: &[S]) -> Result<RunSummary> {
 
 #[inline]
 fn io_options_from_config(cfg: &Config) -> IoOptions {
-    IoOptions::new(cfg.direct_io, cfg.io_buffer_mb * 1024 * 1024)
+    IoOptions::new(cfg.direct_io, cfg.io_buffer_mb * 1024 * 1024).with_io_threads(cfg.nthreads)
 }
 
 /// Executes the `beaglers` pipeline for a parsed `Config` and shared `ChromIds`.
@@ -946,6 +946,7 @@ fn create_writer(
             )
             .with_pedigree(pedigree.clone())
             .with_genetic_map(gen_map.clone())
+            .with_tmp_dir(cfg.tmp_dir.clone())
             .with_io_options(io_opts),
         )),
         OutFormat::PgenHardcall => Ok(Box::new(
@@ -959,6 +960,7 @@ fn create_writer(
             )
             .with_pedigree(pedigree.clone())
             .with_genetic_map(gen_map.clone())
+            .with_tmp_dir(cfg.tmp_dir.clone())
             .with_io_options(io_opts),
         )),
     }

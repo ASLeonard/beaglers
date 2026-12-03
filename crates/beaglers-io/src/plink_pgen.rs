@@ -8,7 +8,7 @@ use beaglers_core::{BedMultiallelic, ChromIds, GeneticMap, Pedigree, SampleTable
 use rayon::prelude::*;
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 use wide::f32x8;
@@ -318,6 +318,7 @@ pub struct PlinkPgenWriter {
     min_maf: f32,
     pedigree: Option<Pedigree>,
     gen_map: Option<GeneticMap>,
+    tmp_dir: Option<PathBuf>,
     io_opts: IoOptions,
     n_samples: usize,
     bytes_per_gt_row: usize,
@@ -369,6 +370,7 @@ impl PlinkPgenWriter {
             min_maf,
             pedigree: None,
             gen_map: None,
+            tmp_dir: None,
             io_opts: IoOptions::default(),
             n_samples: 0,
             bytes_per_gt_row: 0,
@@ -396,6 +398,12 @@ impl PlinkPgenWriter {
     /// Attaches a `GeneticMap` (kept for API symmetry with `PlinkBedWriter`).
     pub fn with_genetic_map(mut self, gen_map: GeneticMap) -> Self {
         self.gen_map = Some(gen_map);
+        self
+    }
+
+    /// Sets an optional node-local scratch directory (e.g. `$TMPDIR`) for temporary body staging.
+    pub fn with_tmp_dir(mut self, tmp_dir: Option<PathBuf>) -> Self {
+        self.tmp_dir = tmp_dir;
         self
     }
 
@@ -571,7 +579,7 @@ impl ImputedWriter for PlinkPgenWriter {
         // 1. Write .psam
         {
             let psam_file = File::create(&self.psam_path)?;
-            let mut psam = BufWriter::new(psam_file);
+            let mut psam = BufWriter::with_capacity(1024 * 1024, psam_file);
             writeln!(psam, "#FID\tIID\tPAT\tMAT\tSEX")?;
             for (s, id) in samples.ids().iter().enumerate() {
                 let pat = self
@@ -591,7 +599,8 @@ impl ImputedWriter for PlinkPgenWriter {
 
         // 2. Open .pvar and write metadata header
         {
-            let mut pvar = BufWriter::with_capacity(256 * 1024, File::create(&self.pvar_path)?);
+            let sidecar_cap = self.io_opts.buffer_bytes.clamp(1024 * 1024, 4 * 1024 * 1024);
+            let mut pvar = BufWriter::with_capacity(sidecar_cap, File::create(&self.pvar_path)?);
             writeln!(pvar, "##fileformat=PVARv4.2")?;
             writeln!(
                 pvar,
@@ -615,14 +624,23 @@ impl ImputedWriter for PlinkPgenWriter {
             pgen.write_all(&[0u8; 12])?;
             self.direct_pgen_out = Some(pgen);
         } else {
-            let parent_dir = self
-                .pgen_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let tmp = NamedTempFile::new_in(parent_dir)
+            let scratch_dir = if let Some(ref d) = self.tmp_dir {
+                std::fs::create_dir_all(d).with_context(|| {
+                    format!("failed to create PGEN scratch directory: {}", d.display())
+                })?;
+                d.as_path()
+            } else {
+                self.pgen_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+            };
+            let tmp = NamedTempFile::new_in(scratch_dir)
                 .context("failed to create temporary PGEN body file")?;
-            let tmp_cap = self.io_opts.buffer_bytes.min(4 * 1024 * 1024);
+            let tmp_cap = self
+                .io_opts
+                .buffer_bytes
+                .clamp(1024 * 1024, 16 * 1024 * 1024);
             self.body_tmp = Some(BufWriter::with_capacity(tmp_cap, tmp));
         }
 
@@ -902,11 +920,26 @@ impl ImputedWriter for PlinkPgenWriter {
                 }
             }
 
-            let copy_cap = self.io_opts.buffer_bytes.min(4 * 1024 * 1024);
-            let mut reader = BufReader::with_capacity(copy_cap, tmp_file.as_file());
-            std::io::copy(&mut reader, &mut pgen)?;
+            crate::direct_io::advise_sequential(tmp_file.as_file());
+            let copy_cap = self
+                .io_opts
+                .buffer_bytes
+                .clamp(1024 * 1024, 16 * 1024 * 1024);
+            let mut copy_buf = vec![0u8; copy_cap];
+            let mut src_file = tmp_file.as_file();
+            let mut off = 0u64;
+            loop {
+                let n = match src_file.read(&mut copy_buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                pgen.write_all(&copy_buf[..n])?;
+                crate::direct_io::advise_dontneed(src_file, off, n);
+                off += n as u64;
+            }
             pgen.finish()?;
-            drop(reader);
             drop(tmp_file);
         }
 

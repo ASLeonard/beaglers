@@ -23,7 +23,10 @@ use std::sync::{Arc, RwLock};
 
 pub use bcf::{BcfGlReader, BcfRefReader, BcfTargetReader, is_bcf_path};
 pub use bref3::Bref3Reader;
-pub use direct_io::{DirectBufReader, DirectBufWriter, DirectPositionalReader, IoOptions};
+pub use direct_io::{
+    DirectBufReader, DirectBufWriter, DirectPositionalReader, IoOptions, advise_dontneed,
+    advise_sequential, direct_align,
+};
 pub use plink_bed::{
     AlleleMatch, PlinkBedReader, PlinkBedWriter, ReconcileStats, bit_interleave_2bit_rows,
     reconcile_biallelic_alleles, reconcile_target_gt,

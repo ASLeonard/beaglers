@@ -7,6 +7,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 use std::ptr::NonNull;
+use std::sync::OnceLock;
 
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
@@ -15,8 +16,11 @@ use std::os::unix::io::AsRawFd;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
 
-/// Alignment required by Linux `O_DIRECT` (bytes).
+/// Minimum alignment floor required by Linux `O_DIRECT` (bytes).
 pub const DIRECT_ALIGN: usize = 4096;
+
+/// Preferred Lustre stripe alignment (1 MiB) for large sequential/positional I/O.
+const LUSTRE_STRIPE_ALIGN: usize = 1024 * 1024;
 
 /// Default Lustre-friendly I/O buffer size (4 MiB).
 pub const DEFAULT_IO_BUFFER_BYTES: usize = 4 * 1024 * 1024;
@@ -25,11 +29,32 @@ const MIN_IO_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_PARALLEL_SLAB_BYTES: usize = 64 * 1024 * 1024;
 const PARALLEL_PREAD_MAX_THREADS: usize = 8;
 
+/// Returns the runtime OS page size (at least [`DIRECT_ALIGN`]) cached across calls.
+#[inline]
+pub fn direct_align() -> usize {
+    static ALIGN: OnceLock<usize> = OnceLock::new();
+    *ALIGN.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            // SAFETY: `sysconf(_SC_PAGESIZE)` is always safe to call.
+            let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if ps > 0 {
+                let ps_u = ps as usize;
+                if ps_u.is_power_of_two() {
+                    return ps_u.max(DIRECT_ALIGN);
+                }
+            }
+        }
+        DIRECT_ALIGN
+    })
+}
+
 /// I/O configuration shared across `beaglers-io` readers and writers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IoOptions {
     pub direct_io: bool,
     pub buffer_bytes: usize,
+    pub io_threads: usize,
 }
 
 impl Default for IoOptions {
@@ -37,26 +62,36 @@ impl Default for IoOptions {
         Self {
             direct_io: false,
             buffer_bytes: DEFAULT_IO_BUFFER_BYTES,
+            io_threads: PARALLEL_PREAD_MAX_THREADS,
         }
     }
 }
 
 impl IoOptions {
-    /// Constructs aligned `IoOptions`, clamping `buffer_bytes` to a 4 KiB multiple `>= 64 KiB`.
+    /// Constructs page-aligned `IoOptions`, clamping `buffer_bytes` to a page multiple `>= 64 KiB`.
     pub fn new(direct_io: bool, buffer_bytes: usize) -> Self {
+        let align = direct_align();
         let clamped = buffer_bytes.max(MIN_IO_BUFFER_BYTES);
-        let aligned = clamped.next_multiple_of(DIRECT_ALIGN);
+        let aligned = clamped.next_multiple_of(align);
         Self {
             direct_io,
             buffer_bytes: aligned,
+            io_threads: PARALLEL_PREAD_MAX_THREADS,
         }
+    }
+
+    /// Sets the parallel positional-I/O thread limit (clamped to `1..=8`).
+    pub fn with_io_threads(mut self, threads: usize) -> Self {
+        self.io_threads = threads.clamp(1, PARALLEL_PREAD_MAX_THREADS);
+        self
     }
 }
 
-/// 4 KiB-aligned owned byte buffer for `O_DIRECT` transfers.
+/// 4 KiB / page-aligned owned byte buffer for `O_DIRECT` transfers.
 struct AlignedBuf {
     ptr: NonNull<u8>,
     len: usize,
+    align: usize,
 }
 
 // SAFETY: `AlignedBuf` uniquely owns its heap allocation cleanly across threads.
@@ -65,10 +100,11 @@ unsafe impl Send for AlignedBuf {}
 unsafe impl Sync for AlignedBuf {}
 
 impl AlignedBuf {
-    fn new(len: usize) -> Self {
-        let alloc_len = len.max(DIRECT_ALIGN).next_multiple_of(DIRECT_ALIGN);
-        let layout = Layout::from_size_align(alloc_len, DIRECT_ALIGN)
-            .expect("valid 4096-aligned Layout");
+    fn new(len: usize, align: usize) -> Self {
+        let align = align.max(DIRECT_ALIGN);
+        let alloc_len = len.max(align).next_multiple_of(align);
+        let layout =
+            Layout::from_size_align(alloc_len, align).expect("valid page-aligned Layout");
         // SAFETY: `alloc_len >= DIRECT_ALIGN > 0`.
         let raw = unsafe { alloc(layout) };
         let Some(ptr) = NonNull::new(raw) else {
@@ -77,6 +113,7 @@ impl AlignedBuf {
         Self {
             ptr,
             len: alloc_len,
+            align,
         }
     }
 
@@ -100,25 +137,56 @@ impl AlignedBuf {
 
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
-        let layout = Layout::from_size_align(self.len, DIRECT_ALIGN)
-            .expect("valid 4096-aligned Layout");
+        let layout = Layout::from_size_align(self.len, self.align)
+            .expect("valid page-aligned Layout");
         // SAFETY: allocated cleanly with the identical `layout` in `AlignedBuf::new`.
         unsafe { dealloc(self.ptr.as_ptr(), layout) };
     }
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+/// Best-effort hint to read ahead sequentially on Linux page-cached files.
+#[inline]
+pub fn advise_sequential(file: &File) {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: valid open file descriptor.
+        let _ = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = file;
+}
+
+/// Best-effort hint to drop already-consumed `[offset, offset + len)` pages on Linux.
+#[inline]
+pub fn advise_dontneed(file: &File, offset: u64, len: usize) {
+    #[cfg(target_os = "linux")]
+    {
+        if len > 0 && offset <= i64::MAX as u64 {
+            let max_len = (i64::MAX as u64).saturating_sub(offset);
+            let clamped = (len as u64).min(max_len);
+            if clamped > 0 {
+                // SAFETY: valid open file descriptor with non-negative `off_t` range.
+                let _ = unsafe {
+                    libc::posix_fadvise(
+                        file.as_raw_fd(),
+                        offset as libc::off_t,
+                        clamped as libc::off_t,
+                        libc::POSIX_FADV_DONTNEED,
+                    )
+                };
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, offset, len);
+}
+
 #[inline]
 fn is_direct_unsupported(err: &io::Error) -> bool {
     matches!(
         err.raw_os_error(),
         Some(libc::EINVAL | libc::EOPNOTSUPP | libc::EPERM)
     )
-}
-
-#[inline]
-fn is_direct_einval(err: &io::Error) -> bool {
-    err.raw_os_error() == Some(libc::EINVAL)
 }
 
 fn open_read(path: &Path, direct_io: bool) -> Result<(File, bool)> {
@@ -148,19 +216,15 @@ fn open_read(path: &Path, direct_io: bool) -> Result<(File, bool)> {
 
     #[cfg(target_os = "macos")]
     if direct_io {
-        // Best-effort uncached I/O on macOS (does not require 4 KiB transfer alignment).
+        // Best-effort uncached I/O on macOS (does not require page-aligned transfers).
         // SAFETY: valid open file descriptor.
         let _ = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) };
     }
 
-    #[cfg(target_os = "linux")]
     if !direct_io {
-        // Best-effort sequential hint for large reads.
-        // SAFETY: valid open file descriptor.
-        let _ = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
+        advise_sequential(&file);
     }
 
-    let _ = direct_io;
     Ok((file, false))
 }
 
@@ -223,7 +287,7 @@ fn disable_direct_io(file: &File) -> io::Result<()> {
     Ok(())
 }
 
-/// 4 KiB-aligned buffered sequential reader supporting Linux `O_DIRECT` with automatic fallback.
+/// Page-aligned buffered sequential reader supporting Linux `O_DIRECT` with automatic fallback.
 pub struct DirectBufReader {
     file: File,
     file_len: u64,
@@ -231,26 +295,40 @@ pub struct DirectBufReader {
     buf: AlignedBuf,
     pos: usize,
     len: usize,
+    align: usize,
+    is_regular_file: bool,
     active_direct: bool,
+    prev_read_off: u64,
+    prev_read_len: usize,
 }
 
 impl DirectBufReader {
     /// Opens `path` with the specified `IoOptions`.
     pub fn open(path: &Path, opts: IoOptions) -> Result<Self> {
+        let align = direct_align();
         let opts = IoOptions::new(opts.direct_io, opts.buffer_bytes);
-        let (file, active_direct) = open_read(path, opts.direct_io)?;
-        let file_len = file
+        let (file, mut active_direct) = open_read(path, opts.direct_io)?;
+        let meta = file
             .metadata()
-            .with_context(|| format!("failed to stat {}", path.display()))?
-            .len();
+            .with_context(|| format!("failed to stat {}", path.display()))?;
+        let is_regular_file = meta.is_file();
+        let file_len = meta.len();
+        if !is_regular_file && active_direct {
+            disable_direct_io(&file)?;
+            active_direct = false;
+        }
         Ok(Self {
             file,
             file_len,
             file_pos: 0,
-            buf: AlignedBuf::new(opts.buffer_bytes),
+            buf: AlignedBuf::new(opts.buffer_bytes, align),
             pos: 0,
             len: 0,
+            align,
+            is_regular_file,
             active_direct,
+            prev_read_off: 0,
+            prev_read_len: 0,
         })
     }
 
@@ -263,10 +341,19 @@ impl DirectBufReader {
         if self.pos < self.len {
             return Ok(&self.buf.as_slice()[self.pos..self.len]);
         }
-        if self.file_pos >= self.file_len {
+        if self.is_regular_file && self.file_pos >= self.file_len {
+            if !self.active_direct && self.prev_read_len > 0 {
+                advise_dontneed(&self.file, self.prev_read_off, self.prev_read_len);
+                self.prev_read_len = 0;
+            }
             self.pos = 0;
             self.len = 0;
             return Ok(&[]);
+        }
+
+        if !self.active_direct && self.is_regular_file && self.prev_read_len > 0 {
+            advise_dontneed(&self.file, self.prev_read_off, self.prev_read_len);
+            self.prev_read_len = 0;
         }
 
         let buf_cap = self.buf.len();
@@ -274,9 +361,9 @@ impl DirectBufReader {
             let n = match self.file.read(&mut self.buf.as_mut_slice()[..buf_cap]) {
                 Ok(n) => n,
                 Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if self.active_direct && is_direct_einval(&e) => {
+                Err(e) if self.active_direct && is_direct_unsupported(&e) => {
                     log::warn!(
-                        "O_DIRECT read returned EINVAL at offset {}; switching to buffered I/O",
+                        "O_DIRECT read unsupported at offset {} ({e}); switching to buffered I/O",
                         self.file_pos
                     );
                     disable_direct_io(&self.file)?;
@@ -285,12 +372,15 @@ impl DirectBufReader {
                 }
                 Err(e) => return Err(e),
             };
+            let read_start = self.file_pos;
             self.file_pos += n as u64;
             self.pos = 0;
             self.len = n;
+            self.prev_read_off = read_start;
+            self.prev_read_len = n;
             if self.active_direct
-                && (n & (DIRECT_ALIGN - 1)) != 0
-                && self.file_pos < self.file_len
+                && (n & (self.align - 1)) != 0
+                && (!self.is_regular_file || self.file_pos < self.file_len)
             {
                 disable_direct_io(&self.file)?;
                 self.active_direct = false;
@@ -326,7 +416,7 @@ impl BufRead for DirectBufReader {
     }
 }
 
-/// Zero-`mmap` positional reader with a 4 KiB-aligned slab and parallel `pread` waves
+/// Zero-`mmap` positional reader with a page-aligned slab and parallel `pread` waves
 /// across striped Lustre OSTs.
 pub struct DirectPositionalReader {
     file: File,
@@ -336,13 +426,17 @@ pub struct DirectPositionalReader {
     slab_len: usize,
     chunk_bytes: usize,
     max_slab_bytes: usize,
+    align: usize,
+    max_io_threads: usize,
     active_direct: bool,
 }
 
 impl DirectPositionalReader {
     /// Opens `path` for aligned positional reads with optional Linux `O_DIRECT`.
     pub fn open(path: &Path, opts: IoOptions) -> Result<Self> {
-        let opts = IoOptions::new(opts.direct_io, opts.buffer_bytes);
+        let align = direct_align();
+        let max_io_threads = opts.io_threads.clamp(1, PARALLEL_PREAD_MAX_THREADS);
+        let opts = IoOptions::new(opts.direct_io, opts.buffer_bytes).with_io_threads(max_io_threads);
         let (file, active_direct) = open_read(path, opts.direct_io)?;
         let file_len = file
             .metadata()
@@ -350,19 +444,22 @@ impl DirectPositionalReader {
             .len();
         let chunk_bytes = opts.buffer_bytes;
         let max_slab_bytes = chunk_bytes
-            .saturating_mul(PARALLEL_PREAD_MAX_THREADS)
-            .min(MAX_PARALLEL_SLAB_BYTES)
+            .saturating_mul(max_io_threads)
+            .min(MAX_PARALLEL_SLAB_BYTES.max(chunk_bytes))
             .max(chunk_bytes);
-        let file_aligned = (file_len as usize).next_multiple_of(DIRECT_ALIGN).max(DIRECT_ALIGN);
-        let init_slab = chunk_bytes.min(file_aligned).max(DIRECT_ALIGN);
+        let init_slab = (file_len.min(chunk_bytes as u64) as usize)
+            .next_multiple_of(align)
+            .max(align);
         Ok(Self {
             file,
             file_len,
-            slab: AlignedBuf::new(init_slab),
+            slab: AlignedBuf::new(init_slab, align),
             slab_off: 0,
             slab_len: 0,
             chunk_bytes,
             max_slab_bytes,
+            align,
+            max_io_threads,
             active_direct,
         })
     }
@@ -374,7 +471,7 @@ impl DirectPositionalReader {
     }
 
     /// Reads `dst.len()` bytes starting at `offset`, prefetching forward up to
-    /// `hint_end_offset` (capped by `max_slab_bytes`) via parallel 4 KiB-aligned `pread`s.
+    /// `hint_end_offset` (capped by `max_slab_bytes`) via parallel page/stripe-aligned `pread`s.
     pub fn read_exact_at(
         &mut self,
         offset: u64,
@@ -410,26 +507,56 @@ impl DirectPositionalReader {
     }
 
     fn refill_slab(&mut self, cur_off: u64, min_need: usize, hint_end_offset: u64) -> Result<()> {
-        let aligned_off = cur_off & !(DIRECT_ALIGN as u64 - 1);
-        let req_end = cur_off + (min_need as u64);
-        let want_end = hint_end_offset.max(req_end).min(self.file_len);
-        let rem_file_u64 = self.file_len.saturating_sub(aligned_off);
-        let rem_file = usize::try_from(rem_file_u64).unwrap_or(self.max_slab_bytes);
-        let max_file_aligned = rem_file.next_multiple_of(DIRECT_ALIGN).max(DIRECT_ALIGN);
+        if !self.active_direct
+            && self.slab_len > 0
+            && cur_off >= self.slab_off.saturating_add(self.slab_len as u64)
+        {
+            advise_dontneed(&self.file, self.slab_off, self.slab_len);
+        }
 
-        let min_span = ((req_end - aligned_off) as usize)
-            .next_multiple_of(DIRECT_ALIGN)
-            .max(DIRECT_ALIGN);
-        let want_span = ((want_end - aligned_off) as usize)
-            .next_multiple_of(DIRECT_ALIGN)
-            .max(min_span);
+        let off_align = if self.chunk_bytes >= LUSTRE_STRIPE_ALIGN
+            && self.max_slab_bytes >= 2 * LUSTRE_STRIPE_ALIGN
+            && hint_end_offset.saturating_sub(cur_off) >= LUSTRE_STRIPE_ALIGN as u64
+        {
+            LUSTRE_STRIPE_ALIGN as u64
+        } else {
+            self.align as u64
+        };
+        let aligned_off = cur_off & !(off_align - 1);
+
+        let rem_file_u64 = self.file_len.saturating_sub(aligned_off);
+        let capped_rem = rem_file_u64.min(self.max_slab_bytes as u64) as usize;
+        let max_file_aligned = capped_rem
+            .next_multiple_of(self.align)
+            .max(self.align)
+            .min(self.max_slab_bytes);
+
+        let req_end = cur_off.saturating_add(min_need as u64).min(self.file_len);
+        let want_end = hint_end_offset.max(req_end).min(self.file_len);
+
+        let min_span_u64 = req_end
+            .saturating_sub(aligned_off)
+            .min(self.max_slab_bytes as u64);
+        let min_span = (min_span_u64 as usize)
+            .next_multiple_of(self.align)
+            .max(self.align)
+            .min(self.max_slab_bytes);
+
+        let want_span_u64 = want_end
+            .saturating_sub(aligned_off)
+            .min(self.max_slab_bytes as u64);
+        let want_span = (want_span_u64 as usize)
+            .next_multiple_of(self.align)
+            .max(min_span)
+            .min(self.max_slab_bytes);
+
         let target_len = want_span
             .max(self.chunk_bytes.min(max_file_aligned))
-            .min(self.max_slab_bytes.max(min_span))
+            .min(self.max_slab_bytes)
             .min(max_file_aligned);
 
         if self.slab.len() < target_len {
-            self.slab = AlignedBuf::new(target_len);
+            self.slab = AlignedBuf::new(target_len, self.align);
         }
 
         let valid_total = rem_file_u64.min(target_len as u64) as usize;
@@ -446,7 +573,7 @@ impl DirectPositionalReader {
         valid_total: usize,
     ) -> Result<()> {
         let n_chunks = target_len.div_ceil(self.chunk_bytes);
-        if n_chunks <= 1 || !cfg!(unix) {
+        if n_chunks <= 1 || self.max_io_threads <= 1 || !cfg!(unix) {
             let res = pread_exact_or_eof(
                 &self.file,
                 &mut self.slab.as_mut_slice()[..target_len],
@@ -455,9 +582,9 @@ impl DirectPositionalReader {
             );
             match res {
                 Ok(()) => return Ok(()),
-                Err(e) if self.active_direct && is_direct_einval(&e) => {
+                Err(e) if self.active_direct && is_direct_unsupported(&e) => {
                     log::warn!(
-                        "O_DIRECT positional read returned EINVAL at offset {aligned_off}; falling back to buffered I/O"
+                        "O_DIRECT positional read unsupported at offset {aligned_off} ({e}); falling back to buffered I/O"
                     );
                     disable_direct_io(&self.file)?;
                     self.active_direct = false;
@@ -476,7 +603,7 @@ impl DirectPositionalReader {
         let file = &self.file;
         let chunk_bytes = self.chunk_bytes;
         let slab_slice = &mut self.slab.as_mut_slice()[..target_len];
-        let mut saw_einval = false;
+        let mut saw_unsupported = false;
         let mut first_err: Option<io::Error> = None;
 
         std::thread::scope(|scope| {
@@ -485,14 +612,15 @@ impl DirectPositionalReader {
                 let rel_start = idx * chunk_bytes;
                 let expected = valid_total.saturating_sub(rel_start).min(chunk.len());
                 let chunk_off = aligned_off + rel_start as u64;
-                handles.push(scope.spawn(move || pread_exact_or_eof(file, chunk, chunk_off, expected)));
+                handles
+                    .push(scope.spawn(move || pread_exact_or_eof(file, chunk, chunk_off, expected)));
             }
             for h in handles {
                 match h.join() {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
-                        if is_direct_einval(&e) {
-                            saw_einval = true;
+                        if is_direct_unsupported(&e) {
+                            saw_unsupported = true;
                         }
                         if first_err.is_none() {
                             first_err = Some(e);
@@ -507,9 +635,9 @@ impl DirectPositionalReader {
             }
         });
 
-        if saw_einval && self.active_direct {
+        if saw_unsupported && self.active_direct {
             log::warn!(
-                "O_DIRECT parallel pread returned EINVAL at offset {aligned_off}; falling back to buffered I/O"
+                "O_DIRECT parallel pread unsupported at offset {aligned_off}; falling back to buffered I/O"
             );
             disable_direct_io(&self.file)?;
             self.active_direct = false;
@@ -568,12 +696,13 @@ fn pread_exact_or_eof(
     }
 }
 
-/// 4 KiB-aligned buffered sequential writer supporting Linux `O_DIRECT` with tail unaligned
+/// Page-aligned buffered sequential writer supporting Linux `O_DIRECT` with tail unaligned
 /// flush via `F_SETFL & !O_DIRECT`.
 pub struct DirectBufWriter {
     file: Option<File>,
     buf: AlignedBuf,
     len: usize,
+    align: usize,
     active_direct: bool,
     finished: bool,
 }
@@ -581,12 +710,14 @@ pub struct DirectBufWriter {
 impl DirectBufWriter {
     /// Creates or truncates `path` with the given `IoOptions`.
     pub fn create(path: &Path, opts: IoOptions) -> Result<Self> {
+        let align = direct_align();
         let opts = IoOptions::new(opts.direct_io, opts.buffer_bytes);
         let (file, active_direct) = open_write_create(path, opts.direct_io)?;
         Ok(Self {
             file: Some(file),
-            buf: AlignedBuf::new(opts.buffer_bytes),
+            buf: AlignedBuf::new(opts.buffer_bytes, align),
             len: 0,
+            align,
             active_direct,
             finished: false,
         })
@@ -607,8 +738,8 @@ impl DirectBufWriter {
                 }
                 Ok(n) => slice = &slice[n..],
                 Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if self.active_direct && is_direct_einval(&e) => {
-                    log::warn!("O_DIRECT write returned EINVAL; disabling O_DIRECT fallback");
+                Err(e) if self.active_direct && is_direct_unsupported(&e) => {
+                    log::warn!("O_DIRECT write unsupported ({e}); disabling O_DIRECT fallback");
                     disable_direct_io(file)?;
                     self.active_direct = false;
                     continue;
@@ -624,14 +755,13 @@ impl DirectBufWriter {
             return Ok(());
         }
         let to_write = if self.active_direct {
-            self.len & !(DIRECT_ALIGN - 1)
+            self.len & !(self.align - 1)
         } else {
             self.len
         };
         if to_write == 0 {
             return Ok(());
         }
-        // Temporarily copy to bypass split borrow against `&mut self` in `write_all_aware`.
         let file = self
             .file
             .as_mut()
@@ -646,10 +776,19 @@ impl DirectBufWriter {
                         "failed to write whole buffer",
                     ));
                 }
-                Ok(n) => written += n,
+                Ok(n) => {
+                    written += n;
+                    if self.active_direct && written < to_write && (n & (self.align - 1)) != 0 {
+                        log::warn!(
+                            "O_DIRECT write returned unaligned short count ({n}); disabling O_DIRECT fallback"
+                        );
+                        disable_direct_io(file)?;
+                        self.active_direct = false;
+                    }
+                }
                 Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if self.active_direct && is_direct_einval(&e) => {
-                    log::warn!("O_DIRECT write returned EINVAL; disabling O_DIRECT fallback");
+                Err(e) if self.active_direct && is_direct_unsupported(&e) => {
+                    log::warn!("O_DIRECT write unsupported ({e}); disabling O_DIRECT fallback");
                     disable_direct_io(file)?;
                     self.active_direct = false;
                     continue;
@@ -665,14 +804,19 @@ impl DirectBufWriter {
         Ok(())
     }
 
-    /// Flushes all buffered bytes (disabling `O_DIRECT` if needed for any `< 4 KiB` tail)
-    /// and returns the flushed `File`.
+    /// Flushes all buffered bytes, clears `O_DIRECT` if still active so subsequent
+    /// unaligned header patches work cleanly, and returns the flushed `File`.
     pub fn finish_into_file(mut self) -> Result<File> {
         self.finish_in_place()?;
-        Ok(self.file.take().expect("file present before finish"))
+        let file = self.file.take().expect("file present before finish");
+        if self.active_direct {
+            disable_direct_io(&file)?;
+            self.active_direct = false;
+        }
+        Ok(file)
     }
 
-    /// Flushes all buffered bytes (including any unaligned `< 4 KiB` tail) and closes cleanly.
+    /// Flushes all buffered bytes (including any unaligned tail) and closes cleanly.
     pub fn finish(mut self) -> Result<()> {
         self.finish_in_place()?;
         Ok(())
@@ -684,13 +828,13 @@ impl DirectBufWriter {
             return Ok(());
         }
         self.flush_aligned_blocks()?;
-        if self.active_direct {
+        if self.active_direct && self.len > 0 {
             if let Some(ref file) = self.file {
                 disable_direct_io(file)?;
             }
             self.active_direct = false;
+            self.flush_aligned_blocks()?;
         }
-        self.flush_aligned_blocks()?;
         if let Some(ref mut file) = self.file {
             file.flush()?;
         }
@@ -707,8 +851,11 @@ impl Write for DirectBufWriter {
                 self.flush_aligned_blocks()?;
             }
             if !self.active_direct && self.len == 0 && src.len() >= self.buf.len() {
-                self.write_all_aware(src)?;
-                return Ok(total);
+                // Keep buffered writes stripe/buffer-aligned and hold any remainder in `self.buf`.
+                let aligned_len = (src.len() / self.buf.len()) * self.buf.len();
+                self.write_all_aware(&src[..aligned_len])?;
+                src = &src[aligned_len..];
+                continue;
             }
             let space = self.buf.len() - self.len;
             let take = space.min(src.len());
@@ -747,8 +894,20 @@ mod tests {
     #[test]
     fn direct_buf_writer_and_reader_roundtrip_unaligned_and_header_patch() {
         let dir = tempdir().unwrap();
+        let align = direct_align();
+        let sizes = [
+            3usize,
+            4095,
+            4096,
+            4097,
+            align - 1,
+            align,
+            align + 1,
+            2 * align,
+            150_003,
+        ];
         for &direct in &[false, true] {
-            for &size in &[3usize, 4095, 4096, 4097, 150_003] {
+            for &size in &sizes {
                 let p = dir.path().join(format!("rw_{direct}_{size}.bin"));
                 let opts = IoOptions::new(direct, 64 * 1024);
                 let payload: Vec<u8> = (0..size).map(|i| ((i * 31 + 7) % 251) as u8).collect();
@@ -758,7 +917,6 @@ mod tests {
                 if size > 12 {
                     w.write_all(&payload[12..]).unwrap();
                 } else {
-                    // Re-test plain exact payload for tiny files
                     drop(w);
                     let mut w2 = DirectBufWriter::create(&p, opts).unwrap();
                     w2.write_all(&payload).unwrap();
@@ -784,6 +942,34 @@ mod tests {
     }
 
     #[test]
+    fn direct_buf_writer_large_unaligned_chunks_and_followups() {
+        let dir = tempdir().unwrap();
+        for &direct in &[false, true] {
+            let p = dir.path().join(format!("big_unaligned_{direct}.bin"));
+            let opts = IoOptions::new(direct, 64 * 1024);
+            let mut expected = Vec::new();
+            let c1: Vec<u8> = (0..100_000).map(|i| ((i * 13 + 5) % 251) as u8).collect();
+            let c2: Vec<u8> = (0..70_005).map(|i| ((i * 7 + 11) % 241) as u8).collect();
+            let c3 = b"tail_bytes".to_vec();
+
+            let mut w = DirectBufWriter::create(&p, opts).unwrap();
+            w.write_all(&c1).unwrap();
+            w.write_all(&c2).unwrap();
+            w.write_all(&c3).unwrap();
+            w.finish().unwrap();
+
+            expected.extend_from_slice(&c1);
+            expected.extend_from_slice(&c2);
+            expected.extend_from_slice(&c3);
+
+            let mut r = DirectBufReader::open(&p, opts).unwrap();
+            let mut got = Vec::new();
+            r.read_to_end(&mut got).unwrap();
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
     fn direct_positional_reader_parallel_pread_and_boundary_reads() {
         let dir = tempdir().unwrap();
         let p = dir.path().join("pos_500k.bin");
@@ -792,16 +978,39 @@ mod tests {
         std::fs::write(&p, &data).unwrap();
 
         for &direct in &[false, true] {
-            let opts = IoOptions::new(direct, 64 * 1024);
-            let mut pr = DirectPositionalReader::open(&p, opts).unwrap();
-            assert_eq!(pr.file_len(), len as u64);
+            for &io_threads in &[1usize, 8usize] {
+                let opts = IoOptions::new(direct, 64 * 1024).with_io_threads(io_threads);
+                let mut pr = DirectPositionalReader::open(&p, opts).unwrap();
+                assert_eq!(pr.file_len(), len as u64);
 
-            // Cross chunk boundaries, sparse offsets, and full-wave prefetch hint
-            let mut row = vec![0u8; 321];
-            for off in [0usize, 3, 4093, 65_530, 131_070, 262_140, 499_680] {
-                pr.read_exact_at(off as u64, &mut row, len as u64).unwrap();
-                assert_eq!(&row[..], &data[off..off + 321], "off={off} direct={direct}");
+                let mut row = vec![0u8; 321];
+                for off in [0usize, 3, 4093, 65_530, 131_070, 262_140, 499_680] {
+                    pr.read_exact_at(off as u64, &mut row, len as u64).unwrap();
+                    assert_eq!(
+                        &row[..],
+                        &data[off..off + 321],
+                        "off={off} direct={direct} io_threads={io_threads}"
+                    );
+                }
             }
+
+            // Multi-slab read larger than `max_slab_bytes` (64 KiB * 1 thread = 64 KiB).
+            let single_opts = IoOptions::new(direct, 64 * 1024).with_io_threads(1);
+            let mut pr = DirectPositionalReader::open(&p, single_opts).unwrap();
+            let mut big = vec![0u8; 150_000];
+            pr.read_exact_at(12_345, &mut big, len as u64).unwrap();
+            assert_eq!(&big[..], &data[12_345..12_345 + 150_000]);
         }
+
+        // 1 MiB Lustre stripe-aligned jump (> 2.5 MiB file).
+        let big_p = dir.path().join("pos_stripe.bin");
+        let big_len = 2_600_007usize;
+        let big_data: Vec<u8> = (0..big_len).map(|i| ((i * 29 + 1) % 247) as u8).collect();
+        std::fs::write(&big_p, &big_data).unwrap();
+        let stripe_opts = IoOptions::new(true, LUSTRE_STRIPE_ALIGN).with_io_threads(2);
+        let mut pr = DirectPositionalReader::open(&big_p, stripe_opts).unwrap();
+        let mut buf = vec![0u8; 4099];
+        pr.read_exact_at(1_100_000, &mut buf, big_len as u64).unwrap();
+        assert_eq!(&buf[..], &big_data[1_100_000..1_100_000 + 4099]);
     }
 }

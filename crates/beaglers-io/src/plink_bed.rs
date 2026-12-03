@@ -486,7 +486,8 @@ impl PlinkBedReader {
         // 2. Parse .bim
         let bim_file = File::open(&bim_path)
             .with_context(|| format!("failed to open .bim file: {}", bim_path.display()))?;
-        let bim_reader = BufReader::with_capacity(256 * 1024, bim_file);
+        crate::direct_io::advise_sequential(&bim_file);
+        let bim_reader = BufReader::with_capacity(1024 * 1024, bim_file);
         let mut entries = Vec::new();
         let mut total_bim_snps = 0usize;
         let mut entered_interval = false;
@@ -1337,7 +1338,7 @@ impl ImputedWriter for PlinkBedWriter {
         // Write .fam
         {
             let fam_file = File::create(&self.fam_path)?;
-            let mut fam = BufWriter::new(fam_file);
+            let mut fam = BufWriter::with_capacity(1024 * 1024, fam_file);
             for (s, id) in samples.ids().iter().enumerate() {
                 let pat = self
                     .pedigree
@@ -1359,12 +1360,14 @@ impl ImputedWriter for PlinkBedWriter {
         bed.write_all(&BED_MAGIC)?;
         self.bed_out = Some(bed);
 
+        let sidecar_cap = self.io_opts.buffer_bytes.clamp(1024 * 1024, 4 * 1024 * 1024);
+
         // Open .bim
-        let bim = BufWriter::with_capacity(256 * 1024, File::create(&self.bim_path)?);
+        let bim = BufWriter::with_capacity(sidecar_cap, File::create(&self.bim_path)?);
         self.bim_out = Some(bim);
 
         // Open .dr2.tsv and write header
-        let mut dr2 = BufWriter::with_capacity(256 * 1024, File::create(&self.dr2_path)?);
+        let mut dr2 = BufWriter::with_capacity(sidecar_cap, File::create(&self.dr2_path)?);
         writeln!(dr2, "CHROM\tPOS\tID\tREF\tALT\tAF\tDR2\tIMP")?;
         self.dr2_out = Some(dr2);
 

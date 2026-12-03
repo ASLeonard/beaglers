@@ -1,7 +1,7 @@
 //! BGZF / multi-member gzip reader and parallel `libdeflater`-accelerated BGZF writer.
 
 use anyhow::{Result, bail};
-use flate2::read::MultiGzDecoder;
+use flate2::bufread::MultiGzDecoder;
 use libdeflater::{CompressionLvl, Compressor, Decompressor, crc32};
 use rayon::prelude::*;
 use std::io::{self, BufRead, BufReader, Write};
@@ -36,7 +36,7 @@ pub fn open_maybe_gzip_with_io(
     let prefix = reader.fill_buf()?;
     if prefix.len() >= 2 && prefix[0..2] == [0x1f, 0x8b] {
         Ok(Box::new(BufReader::with_capacity(
-            256 * 1024,
+            1024 * 1024,
             MultiGzDecoder::new(reader),
         )))
     } else {
