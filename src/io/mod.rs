@@ -38,8 +38,8 @@ pub use plink_pgen::{
 };
 pub use sliding_window::{GlSlidingWindow, RefTargSlidingWindow, TargSlidingWindow};
 pub use vcf::{
-    VcfGlReader, VcfImputedWriter, VcfRefReader, VcfTargetReader, format_vcf_record_prefix,
-    format_vcf_sample_cells,
+    RawSiteMeta, VcfFusedEncoder, VcfGlReader, VcfImputedWriter, VcfRefReader, VcfTargetReader,
+    VcfWorkerBufs, format_raw_vcf_prefix, format_vcf_record_prefix, format_vcf_sample_cells,
 };
 
 /// Thread-safe shared chromosome interner across readers, genetic maps, and writers.
@@ -132,6 +132,23 @@ pub trait ImputedWriter: Send {
             self.write_site(site)?;
         }
         Ok(())
+    }
+
+    /// Returns a shareable fused VCF+BGZF encoder if this writer supports zero-barrier
+    /// pre-encoded chunk streaming.
+    fn vcf_fused_encoder(&self) -> Option<VcfFusedEncoder> {
+        None
+    }
+
+    /// Writes a pre-formatted / pre-compressed byte chunk produced by [`Self::vcf_fused_encoder`].
+    fn write_preencoded_vcf_chunk(
+        &mut self,
+        _chunk: Vec<u8>,
+        _written_sites: usize,
+        _skipped_qc: usize,
+        _uncomp_bytes: u64,
+    ) -> Result<()> {
+        bail!("write_preencoded_vcf_chunk is not supported by this ImputedWriter")
     }
 
     fn finish(&mut self) -> Result<()>;

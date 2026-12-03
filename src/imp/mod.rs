@@ -29,6 +29,7 @@ pub use state_probs::{
 use anyhow::Result;
 use crate::core::{ChromIds, Config, HaplotypeMatrix, Window};
 use crate::io::ImputedWriter;
+use rayon::prelude::*;
 
 /// Runs full Beagle 5.5 `ImpLS` imputation on `window` using phased target haplotypes
 /// `phased_targ`, streaming ordered QC-filtered sites in `[prev_splice, next_splice)`
@@ -45,7 +46,7 @@ pub fn impute_window(
     let win_start = window.indices.prev_splice;
     let win_end = window.indices.next_splice;
     let options = EmitOptions::from_config(config);
-    stream_imputed_window(
+    let res = stream_imputed_window(
         &imp_data,
         &state_probs,
         chrom_ids,
@@ -53,5 +54,9 @@ pub fn impute_window(
         win_end,
         options,
         writer,
-    )
+    );
+    if state_probs.len() >= 1024 {
+        state_probs.into_par_iter().for_each(drop);
+    }
+    res
 }

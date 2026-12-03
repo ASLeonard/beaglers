@@ -34,6 +34,8 @@ pub static EMIT_BATCHES: AtomicU64 = AtomicU64::new(0);
 pub static EMIT_CLUSTERS: AtomicU64 = AtomicU64::new(0);
 pub static EMIT_SPARSE_VISITED: AtomicU64 = AtomicU64::new(0);
 pub static EMIT_SPARSE_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub static FUSED_EMIT_CPU_NS: AtomicU64 = AtomicU64::new(0);
+pub static FUSED_VCF_CPU_NS: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static WINDOW_READ_DEPTH: Cell<u32> = const { Cell::new(0) };
@@ -76,6 +78,8 @@ pub fn reset() {
     EMIT_CLUSTERS.store(0, Ordering::Relaxed);
     EMIT_SPARSE_VISITED.store(0, Ordering::Relaxed);
     EMIT_SPARSE_TOTAL.store(0, Ordering::Relaxed);
+    FUSED_EMIT_CPU_NS.store(0, Ordering::Relaxed);
+    FUSED_VCF_CPU_NS.store(0, Ordering::Relaxed);
 }
 
 /// Enables or disables profiling globally for the current run.
@@ -130,11 +134,47 @@ pub fn add_emit_batch(clusters: usize) {
 }
 
 #[inline(always)]
+pub fn add_emit_tasks(tasks: usize, clusters: usize) {
+    if is_enabled() {
+        EMIT_BATCHES.fetch_add(tasks as u64, Ordering::Relaxed);
+        EMIT_CLUSTERS.fetch_add(clusters as u64, Ordering::Relaxed);
+    }
+}
+
+#[inline(always)]
+pub fn add_emit_queue_wait_ns(ns: u64) {
+    if is_enabled() && ns > 0 {
+        EMIT_QUEUE_WAIT_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+}
+
+#[inline(always)]
 pub fn add_emit_sparse_counts(visited: u64, total: u64) {
     if is_enabled() {
         EMIT_SPARSE_VISITED.fetch_add(visited, Ordering::Relaxed);
         EMIT_SPARSE_TOTAL.fetch_add(total, Ordering::Relaxed);
     }
+}
+
+/// Records raw worker CPU nanoseconds and apportions the fused window's wall-clock duration
+/// proportionally across `IMP_EMIT_NS`, `VCF_FMT_BGZF_NS`, and `PIPE_OUTPUT_WRITE_NS`.
+#[inline]
+pub fn record_fused_window_timings(wall_ns: u64, emit_cpu_ns: u64, vcf_cpu_ns: u64) {
+    if !is_enabled() {
+        return;
+    }
+    FUSED_EMIT_CPU_NS.fetch_add(emit_cpu_ns, Ordering::Relaxed);
+    FUSED_VCF_CPU_NS.fetch_add(vcf_cpu_ns, Ordering::Relaxed);
+    let tot_cpu = emit_cpu_ns.saturating_add(vcf_cpu_ns);
+    let (emit_share, vcf_share) = if tot_cpu > 0 {
+        let e = ((u128::from(wall_ns) * u128::from(emit_cpu_ns)) / u128::from(tot_cpu)) as u64;
+        (e, wall_ns.saturating_sub(e))
+    } else {
+        (wall_ns, 0)
+    };
+    IMP_EMIT_NS.fetch_add(emit_share, Ordering::Relaxed);
+    VCF_FMT_BGZF_NS.fetch_add(vcf_share, Ordering::Relaxed);
+    PIPE_OUTPUT_WRITE_NS.fetch_add(vcf_share, Ordering::Relaxed);
 }
 
 /// Non-reentrant RAII scope timer adding elapsed nanoseconds to `slot` when profiling is enabled.
@@ -389,6 +429,8 @@ pub struct ProfileSnapshot {
     pub emit_clusters: u64,
     pub sparse_visited: u64,
     pub sparse_total: u64,
+    pub fused_emit_cpu_s: f64,
+    pub fused_vcf_cpu_s: f64,
     pub cpu_time_s: f64,
     pub avg_cores: f64,
     pub threads_hint: usize,
@@ -446,6 +488,8 @@ impl ProfileSnapshot {
             emit_clusters: EMIT_CLUSTERS.load(Ordering::Relaxed),
             sparse_visited: EMIT_SPARSE_VISITED.load(Ordering::Relaxed),
             sparse_total: EMIT_SPARSE_TOTAL.load(Ordering::Relaxed),
+            fused_emit_cpu_s: to_s(FUSED_EMIT_CPU_NS.load(Ordering::Relaxed)),
+            fused_vcf_cpu_s: to_s(FUSED_VCF_CPU_NS.load(Ordering::Relaxed)),
             cpu_time_s,
             avg_cores,
             threads_hint: threads_hint.max(1),
@@ -476,7 +520,7 @@ impl ProfileSnapshot {
     pub fn to_json_line(&self) -> String {
         let other_s = (self.total_s - self.tracked_sum_s()).max(0.0);
         format!(
-            "[PROFILE] {{\"window_read_s\":{:.6},\"phase_init_s\":{:.6},\"phase_pbwt_ibs_s\":{:.6},\"phase_em_s\":{:.6},\"phase_states_s\":{:.6},\"phase_baum_s\":{:.6},\"phase_stage2_s\":{:.6},\"imp_setup_s\":{:.6},\"imp_baum_s\":{:.6},\"imp_emit_s\":{:.6},\"output_write_s\":{:.6},\"gl_dag_s\":{:.6},\"gl_baum_s\":{:.6},\"other_s\":{:.6},\"total_s\":{:.6},\"emit_write_wall_s\":{:.6},\"emit_wait_s\":{:.6},\"write_wait_s\":{:.6},\"vcf_fmt_bgzf_s\":{:.6},\"io_wait_s\":{:.6},\"io_write_s\":{:.6},\"uncomp_bytes_out\":{},\"disk_bytes_out\":{},\"emit_batches\":{},\"emit_clusters\":{},\"sparse_visited\":{},\"sparse_total\":{},\"cpu_time_s\":{:.6},\"avg_cores\":{:.3},\"peak_rss_mib\":{:.2}}}",
+            "[PROFILE] {{\"window_read_s\":{:.6},\"phase_init_s\":{:.6},\"phase_pbwt_ibs_s\":{:.6},\"phase_em_s\":{:.6},\"phase_states_s\":{:.6},\"phase_baum_s\":{:.6},\"phase_stage2_s\":{:.6},\"imp_setup_s\":{:.6},\"imp_baum_s\":{:.6},\"imp_emit_s\":{:.6},\"output_write_s\":{:.6},\"gl_dag_s\":{:.6},\"gl_baum_s\":{:.6},\"other_s\":{:.6},\"total_s\":{:.6},\"emit_write_wall_s\":{:.6},\"emit_wait_s\":{:.6},\"write_wait_s\":{:.6},\"vcf_fmt_bgzf_s\":{:.6},\"io_wait_s\":{:.6},\"io_write_s\":{:.6},\"uncomp_bytes_out\":{},\"disk_bytes_out\":{},\"emit_batches\":{},\"emit_clusters\":{},\"sparse_visited\":{},\"sparse_total\":{},\"fused_emit_cpu_s\":{:.6},\"fused_vcf_cpu_s\":{:.6},\"cpu_time_s\":{:.6},\"avg_cores\":{:.3},\"peak_rss_mib\":{:.2}}}",
             self.window_read_s,
             self.phase_init_s,
             self.phase_pbwt_ibs_s,
@@ -504,6 +548,8 @@ impl ProfileSnapshot {
             self.emit_clusters,
             self.sparse_visited,
             self.sparse_total,
+            self.fused_emit_cpu_s,
+            self.fused_vcf_cpu_s,
             self.cpu_time_s,
             self.avg_cores,
             self.peak_rss_mib,
@@ -577,7 +623,7 @@ impl ProfileSnapshot {
             0.0
         };
         format!(
-            "[PROFILE_DETAIL] cpu={:.2}s ({:.2}/{threads} cores, {:.1}% util) | peak_rss={:.1} MiB | pipe_wall={:.2}s emit={:.2}s pipe_write={:.2}s emit_wait={:.2}s write_wait={:.2}s batches={} clusters={} | vcf_bgzf={:.2}s ({:.1} MiB, {:.1} MiB/s) | io_wait={:.2}s io_write={:.2}s ({:.1} MiB, {:.1} MiB/s, ratio={:.2}x) | sparse_active={:.2}% ({}/{})",
+            "[PROFILE_DETAIL] cpu={:.2}s ({:.2}/{threads} cores, {:.1}% util) | peak_rss={:.1} MiB | pipe_wall={:.2}s emit={:.2}s pipe_write={:.2}s emit_cpu={:.2}s vcf_cpu={:.2}s emit_wait={:.2}s write_wait={:.2}s tasks={} clusters={} | vcf_bgzf={:.2}s ({:.1} MiB, {:.1} MiB/s) | io_wait={:.2}s io_write={:.2}s ({:.1} MiB, {:.1} MiB/s, ratio={:.2}x) | sparse_active={:.2}% ({}/{})",
             self.cpu_time_s,
             self.avg_cores,
             cpu_util_pct,
@@ -585,6 +631,8 @@ impl ProfileSnapshot {
             self.emit_write_wall_s,
             self.imp_emit_s,
             self.pipe_output_write_s,
+            self.fused_emit_cpu_s,
+            self.fused_vcf_cpu_s,
             self.emit_wait_s,
             self.write_wait_s,
             self.emit_batches,

@@ -670,7 +670,8 @@ pub(crate) fn phase_or_extract_haps(
         .as_ref()
         .context("sliding window missing targ_gt")?;
 
-    if targ_gt.is_all_phased() && !has_missing_alleles(targ_gt) {
+    if targ_gt.is_all_phased() && !targ_gt.has_missing_alleles() {
+        let _prof = profiler::guard_phase_init();
         let phased_targ = HaplotypeMatrix::from_unphased_or_phased(targ_gt)?;
         let mi = &window.indices;
         let next_overlap = if mi.targ_next_splice > mi.targ_overlap_start {
@@ -687,16 +688,7 @@ pub(crate) fn phase_or_extract_haps(
 }
 
 pub(crate) fn has_missing_alleles(gt: &TargetGT) -> bool {
-    let n_markers = gt.n_markers();
-    let n_haps = gt.n_haps();
-    for m in 0..n_markers {
-        for h in 0..n_haps {
-            if gt.allele(m, h) < 0 {
-                return true;
-            }
-        }
-    }
-    false
+    gt.has_missing_alleles()
 }
 
 pub(crate) fn emit_gv_window(

@@ -7,6 +7,7 @@
 use crate::core::marker::MarkerTable;
 use crate::core::sample::SampleTable;
 use anyhow::{Result, bail};
+use rayon::prelude::*;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -103,6 +104,19 @@ impl BitArray {
     #[inline]
     pub fn clear_all(&mut self) {
         self.words.fill(0);
+    }
+
+    /// Returns `true` if every bit in `0..self.size` is `1`.
+    pub fn is_all_set(&self) -> bool {
+        if self.size == 0 {
+            return true;
+        }
+        let last = self.words.len() - 1;
+        if !self.words[..last].iter().all(|&w| w == u64::MAX) {
+            return false;
+        }
+        let tail_mask = end_mask(self.size);
+        (self.words[last] & tail_mask) == tail_mask
     }
 
     /// Returns a new `BitArray` of length `to - from` copying bits `[from, to)`,
@@ -325,37 +339,119 @@ impl HaplotypeMatrix {
         })
     }
 
-    /// Packs phased, non-missing `TargetGT` into a `HaplotypeMatrix`.
+    /// Packs phased, non-missing `TargetGT` into a `HaplotypeMatrix` in parallel.
     ///
     /// Returns an error if `gt` contains any unphased sample or missing allele (`< 0`).
     pub fn from_unphased_or_phased(gt: &TargetGT) -> Result<Self> {
         let n_markers = gt.n_markers();
         let n_samples = gt.n_samples();
         let n_haps = 2 * n_samples;
-        let total_bits = gt.markers().total_hap_bits() as usize;
-        let mut haps = vec![BitArray::new(total_bits); n_haps];
+        let markers = gt.markers();
+        let total_bits = markers.total_hap_bits() as usize;
+        let ov = gt.spliced.as_ref().map_or(0, |sp| sp.overlap_markers).min(n_markers);
 
-        for m in 0..n_markers {
-            for s in 0..n_samples {
-                if !gt.is_phased(m, s) {
-                    bail!("cannot pack unphased genotype at marker {m}, sample {s}");
-                }
-            }
-            let start_bit = gt.markers().cum_hap_bits(m) as usize;
-            let bpa = gt.markers().bits_per_allele(m) as usize;
-            for (h, ba) in haps.iter_mut().enumerate() {
-                let a = gt.allele(m, h);
-                if a < 0 {
-                    bail!("cannot pack missing allele at marker {m}, hap {h}");
-                }
-                let a = a as u16;
-                for bit in 0..bpa {
-                    if ((a >> bit) & 1) == 1 {
-                        ba.set(start_bit + bit);
+        if !gt.is_all_phased() {
+            for m in ov..n_markers {
+                for s in 0..n_samples {
+                    if !gt.is_phased(m, s) {
+                        bail!("cannot pack unphased genotype at marker {m}, sample {s}");
                     }
                 }
             }
         }
+
+        let mut haps: Vec<BitArray> = if n_haps >= 1024 {
+            (0..n_haps)
+                .into_par_iter()
+                .map(|_| BitArray::new(total_bits))
+                .collect()
+        } else {
+            vec![BitArray::new(total_bits); n_haps]
+        };
+
+        let fill_hap_chunk = |h0: usize, hap_chunk: &mut [BitArray]| -> Result<()> {
+            if let Some(ref sp) = gt.spliced
+                && ov > 0
+            {
+                let ov_bits = markers.cum_hap_bits(ov) as usize;
+                for (local_h, ba) in hap_chunk.iter_mut().enumerate() {
+                    ba.copy_from(&sp.phased_overlap.haps[h0 + local_h], 0, ov_bits)?;
+                }
+            }
+            match &gt.storage {
+                TargetStorage::Dense { alleles, .. } => {
+                    let h1 = h0 + hap_chunk.len();
+                    for m in ov..n_markers {
+                        let start_bit = markers.cum_hap_bits(m) as usize;
+                        let bpa = markers.bits_per_allele(m) as usize;
+                        let base = m * n_haps;
+                        let row = &alleles[base + h0..base + h1];
+                        if bpa == 1 {
+                            for (local_h, (ba, &a)) in
+                                hap_chunk.iter_mut().zip(row.iter()).enumerate()
+                            {
+                                if a < 0 {
+                                    bail!(
+                                        "cannot pack missing allele at marker {m}, hap {}",
+                                        h0 + local_h
+                                    );
+                                }
+                                if (a & 1) == 1 {
+                                    ba.set(start_bit);
+                                }
+                            }
+                        } else {
+                            for (local_h, (ba, &a)) in
+                                hap_chunk.iter_mut().zip(row.iter()).enumerate()
+                            {
+                                if a < 0 {
+                                    bail!(
+                                        "cannot pack missing allele at marker {m}, hap {}",
+                                        h0 + local_h
+                                    );
+                                }
+                                let au = a as u16;
+                                for bit in 0..bpa {
+                                    if ((au >> bit) & 1) == 1 {
+                                        ba.set(start_bit + bit);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                TargetStorage::PackedBed { .. } => {
+                    for m in ov..n_markers {
+                        let start_bit = markers.cum_hap_bits(m) as usize;
+                        let bpa = markers.bits_per_allele(m) as usize;
+                        for (local_h, ba) in hap_chunk.iter_mut().enumerate() {
+                            let h = h0 + local_h;
+                            let a = gt.allele(m, h);
+                            if a < 0 {
+                                bail!("cannot pack missing allele at marker {m}, hap {h}");
+                            }
+                            let au = a as u16;
+                            for bit in 0..bpa {
+                                if ((au >> bit) & 1) == 1 {
+                                    ba.set(start_bit + bit);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        const H_BLOCK: usize = 64;
+        if n_markers.saturating_mul(n_haps) >= 65_536 && n_haps > H_BLOCK {
+            haps.par_chunks_mut(H_BLOCK)
+                .enumerate()
+                .try_for_each(|(chunk_idx, hap_chunk)| fill_hap_chunk(chunk_idx * H_BLOCK, hap_chunk))?;
+        } else if !haps.is_empty() {
+            fill_hap_chunk(0, &mut haps)?;
+        }
+
         Ok(Self {
             markers: gt.markers_arc().clone(),
             samples: gt.samples_arc().clone(),
@@ -492,14 +588,21 @@ impl HaplotypeMatrix {
         let restrict_markers = Arc::new(self.markers.restrict_range(range.clone())?);
         let start_bit = self.markers.cum_hap_bits(range.start) as usize;
         let end_bit = self.markers.cum_hap_bits(range.end) as usize;
-        let mut restrict_haps = Vec::with_capacity(self.haps.len());
-        for h in &self.haps {
-            restrict_haps.push(h.restrict(start_bit, end_bit)?);
-        }
+        let restrict_haps: Result<Vec<BitArray>> = if self.haps.len() >= 1024 {
+            self.haps
+                .par_iter()
+                .map(|h| h.restrict(start_bit, end_bit))
+                .collect()
+        } else {
+            self.haps
+                .iter()
+                .map(|h| h.restrict(start_bit, end_bit))
+                .collect()
+        };
         Ok(Self {
             markers: restrict_markers,
             samples: self.samples.clone(),
-            haps: restrict_haps,
+            haps: restrict_haps?,
         })
     }
 
@@ -626,13 +729,7 @@ impl TargetGT {
                 n_markers * n_samples
             );
         }
-        let mut all_phased = true;
-        for i in 0..phased.len() {
-            if !phased.get(i) {
-                all_phased = false;
-                break;
-            }
-        }
+        let all_phased = phased.is_all_set();
         Ok(Self {
             markers,
             samples,
@@ -747,6 +844,33 @@ impl TargetGT {
     #[inline]
     pub fn is_all_phased(&self) -> bool {
         self.all_phased
+    }
+
+    /// Returns `true` if any active (post-spliced-overlap) haplotype allele is missing (`< 0`).
+    pub fn has_missing_alleles(&self) -> bool {
+        let n_markers = self.n_markers();
+        let n_haps = self.n_haps();
+        let start_m = self
+            .spliced
+            .as_ref()
+            .map_or(0, |sp| sp.overlap_markers)
+            .min(n_markers);
+        if start_m >= n_markers || n_haps == 0 {
+            return false;
+        }
+        match &self.storage {
+            TargetStorage::Dense { alleles, .. } => {
+                let tail = &alleles[start_m * n_haps..];
+                if tail.len() >= (1 << 20) {
+                    tail.par_chunks(1 << 20).any(|c| c.iter().any(|&a| a < 0))
+                } else {
+                    tail.iter().any(|&a| a < 0)
+                }
+            }
+            TargetStorage::PackedBed { .. } => (start_m..n_markers)
+                .into_par_iter()
+                .any(|m| (0..n_haps).any(|h| self.allele(m, h) < 0)),
+        }
     }
 
     /// Returns whether `sample` is phased at `marker`.

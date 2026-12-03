@@ -1322,9 +1322,9 @@ fn ds_lut() -> &'static [String; 201] {
 
 /// Precomputed 804-entry byte-token LUT for biallelic diploid `\tGT:DS` cells:
 /// `gt_code = (a1 << 1) | a2` in `0..4` (`"\t0|0:"`, `"\t0|1:"`, `"\t1|0:"`, `"\t1|1:"`),
-/// `ds_idx` in `0..=200`, stored as `([u8; 9], len)`.
-fn diploid_biallelic_ds_lut() -> &'static [([u8; 9], u8); 804] {
-    static LUT: OnceLock<[([u8; 9], u8); 804]> = OnceLock::new();
+/// `ds_idx` in `0..=200`, stored as zero-padded `([u8; 16], len)`.
+fn diploid_biallelic_ds_lut() -> &'static [([u8; 16], u8); 804] {
+    static LUT: OnceLock<[([u8; 16], u8); 804]> = OnceLock::new();
     LUT.get_or_init(|| {
         let ds_vals = ds_lut();
         let prefixes: [&[u8; 5]; 4] = [b"\t0|0:", b"\t0|1:", b"\t1|0:", b"\t1|1:"];
@@ -1332,12 +1332,220 @@ fn diploid_biallelic_ds_lut() -> &'static [([u8; 9], u8); 804] {
             let gt_code = idx / 201;
             let ds_idx = idx % 201;
             let ds_bytes = ds_vals[ds_idx].as_bytes();
-            let mut buf = [0u8; 9];
+            let mut buf = [0u8; 16];
             buf[..5].copy_from_slice(prefixes[gt_code]);
             buf[5..5 + ds_bytes.len()].copy_from_slice(ds_bytes);
             (buf, (5 + ds_bytes.len()) as u8)
         })
     })
+}
+
+/// Metadata slice for zero-allocation VCF prefix formatting in the fused emitter/writer pipeline.
+#[derive(Debug, Clone, Copy)]
+pub struct RawSiteMeta<'a> {
+    pub chrom: &'a str,
+    pub pos: u32,
+    pub end_pos: i32,
+    pub id: &'a str,
+    pub ref_allele: &'a str,
+    pub alt_raw: &'a str,
+    pub n_alleles: usize,
+    pub af: &'a [f32],
+    pub dr2: f32,
+    pub allele_dr2: &'a [f32],
+    pub imputed: bool,
+}
+
+/// Thread-local reusable buffers for fused VCF formatting + BGZF compression.
+pub struct VcfWorkerBufs {
+    line_buf: Vec<u8>,
+    sample_scratch: Vec<u8>,
+    stage: Vec<u8>,
+    comp: Compressor,
+}
+
+impl VcfWorkerBufs {
+    fn new(is_bgzip: bool, level: CompressionLvl, n_samples: usize) -> Self {
+        let stage_cap = if is_bgzip { BGZF_MAX_BLOCK_SIZE } else { 0 };
+        let scratch_len = n_samples.saturating_mul(9).saturating_add(32);
+        Self {
+            line_buf: Vec::with_capacity(128 + n_samples.min(4096) * 10),
+            sample_scratch: vec![0u8; scratch_len],
+            stage: Vec::with_capacity(stage_cap),
+            comp: Compressor::new(level),
+        }
+    }
+}
+
+/// Shareable VCF formatting, QC, and BGZF compression descriptor used by worker threads
+/// in the fused `emit -> format -> BGZF compress` pipeline.
+#[derive(Clone)]
+pub struct VcfFusedEncoder {
+    samples: Arc<SampleTable>,
+    write_ds: bool,
+    write_ap: bool,
+    write_gp: bool,
+    min_dr2: f32,
+    min_maf: f32,
+    is_bgzip: bool,
+    level: CompressionLvl,
+}
+
+impl VcfFusedEncoder {
+    /// Allocates reusable formatting and BGZF staging buffers sized for one worker thread.
+    pub fn new_worker_bufs(&self) -> VcfWorkerBufs {
+        VcfWorkerBufs::new(self.is_bgzip, self.level, self.samples.len())
+    }
+
+    #[inline]
+    pub fn passes_raw_qc(&self, has_alt: bool, dr2: f32, af: &[f32]) -> bool {
+        if dr2 < self.min_dr2 {
+            return false;
+        }
+        if self.min_maf > 0.0 {
+            if !has_alt {
+                return false;
+            }
+            let max_maf = af
+                .iter()
+                .map(|&f| f.min(1.0 - f))
+                .fold(0.0f32, f32::max);
+            if max_maf < self.min_maf {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Formats and BGZF-compresses (or appends plain) a raw emitted site from flat worker slabs.
+    /// Returns `Some(uncompressed_bytes)` if written, or `None` if filtered by writer QC.
+    pub fn encode_raw_site(
+        &self,
+        meta: &RawSiteMeta<'_>,
+        hap_alleles: &[u8],
+        dosages: Option<&[f32]>,
+        bufs: &mut VcfWorkerBufs,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<u64>> {
+        let has_alt = meta.n_alleles > 1 && meta.alt_raw != ".";
+        if !self.passes_raw_qc(has_alt, meta.dr2, meta.af) {
+            return Ok(None);
+        }
+
+        let n_samples = self.samples.len();
+        if hap_alleles.len() != 2 * n_samples {
+            bail!(
+                "site {}:{}: expected {} hap alleles, got {}",
+                meta.chrom,
+                meta.pos,
+                2 * n_samples,
+                hap_alleles.len()
+            );
+        }
+
+        bufs.line_buf.clear();
+        format_raw_vcf_prefix(
+            meta,
+            self.write_ds,
+            self.write_ap,
+            self.write_gp,
+            dosages.is_some(),
+            false,
+            false,
+            &mut bufs.line_buf,
+        );
+
+        let emit_ds = self.write_ds && dosages.is_some() && has_alt;
+        if meta.n_alleles == 2
+            && has_alt
+            && self.samples.is_all_diploid()
+            && emit_ds
+            && !self.write_ap
+            && !self.write_gp
+        {
+            let sample_len = format_biallelic_diploid_ds_into_scratch(
+                hap_alleles,
+                dosages,
+                n_samples,
+                &mut bufs.sample_scratch,
+            );
+            let uncomp = (bufs.line_buf.len() + sample_len) as u64;
+            if self.is_bgzip {
+                append_slice_as_bgzf(&bufs.line_buf, &mut bufs.stage, &mut bufs.comp, out)?;
+                append_slice_as_bgzf(
+                    &bufs.sample_scratch[..sample_len],
+                    &mut bufs.stage,
+                    &mut bufs.comp,
+                    out,
+                )?;
+            } else {
+                out.extend_from_slice(&bufs.line_buf);
+                out.extend_from_slice(&bufs.sample_scratch[..sample_len]);
+            }
+            return Ok(Some(uncomp));
+        }
+
+        format_raw_sample_cells(
+            meta.chrom,
+            meta.pos,
+            meta.n_alleles,
+            has_alt,
+            &self.samples,
+            hap_alleles,
+            dosages,
+            None,
+            None,
+            self.write_ds,
+            self.write_ap,
+            self.write_gp,
+            &mut bufs.line_buf,
+        )?;
+        bufs.line_buf.push(b'\n');
+        let uncomp = bufs.line_buf.len() as u64;
+        if self.is_bgzip {
+            append_slice_as_bgzf(&bufs.line_buf, &mut bufs.stage, &mut bufs.comp, out)?;
+        } else {
+            out.extend_from_slice(&bufs.line_buf);
+        }
+        Ok(Some(uncomp))
+    }
+
+    /// Formats and compresses a general `ImputedSiteSummary` (used for `exact`, `AP`, `GP`, or haploid cohorts).
+    pub fn encode_site_summary(
+        &self,
+        site: &ImputedSiteSummary,
+        bufs: &mut VcfWorkerBufs,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<u64>> {
+        let has_alt = !site.alt_alleles.is_empty();
+        if !self.passes_raw_qc(has_alt, site.dr2, &site.af) {
+            return Ok(None);
+        }
+        bufs.line_buf.clear();
+        format_vcf_record(
+            site,
+            &self.samples,
+            self.write_ds,
+            self.write_ap,
+            self.write_gp,
+            &mut bufs.line_buf,
+        )?;
+        let uncomp = bufs.line_buf.len() as u64;
+        if self.is_bgzip {
+            append_slice_as_bgzf(&bufs.line_buf, &mut bufs.stage, &mut bufs.comp, out)?;
+        } else {
+            out.extend_from_slice(&bufs.line_buf);
+        }
+        Ok(Some(uncomp))
+    }
+
+    /// Flushes any partial trailing BGZF block from `bufs.stage` into `out`.
+    pub fn finish_chunk(&self, bufs: &mut VcfWorkerBufs, out: &mut Vec<u8>) -> Result<()> {
+        if self.is_bgzip {
+            flush_stage_as_bgzf(&mut bufs.stage, &mut bufs.comp, out)?;
+        }
+        Ok(())
+    }
 }
 
 /// Lookup table `0..=100` formatted like Beagle `R2_VALS` (`"0.00"`..`"1.00"`).
@@ -1443,7 +1651,7 @@ impl VcfSink {
 pub struct VcfImputedWriter {
     sink: Option<VcfSink>,
     out_path: std::path::PathBuf,
-    samples: Option<SampleTable>,
+    samples: Option<Arc<SampleTable>>,
     write_ds: bool,
     write_ap: bool,
     write_gp: bool,
@@ -1722,7 +1930,7 @@ impl ImputedWriter for VcfImputedWriter {
         profiler::add_uncompressed_bytes_out(hdr.len() as u64);
         sink.write_single(hdr.as_bytes())?;
         self.sink = Some(sink);
-        self.samples = Some(samples.clone());
+        self.samples = Some(Arc::new(samples.clone()));
         Ok(())
     }
 
@@ -1797,6 +2005,49 @@ impl ImputedWriter for VcfImputedWriter {
         Ok(())
     }
 
+    fn vcf_fused_encoder(&self) -> Option<VcfFusedEncoder> {
+        let samples = self.samples.as_ref()?.clone();
+        let sink = self.sink.as_ref()?;
+        let (is_bgzip, level) = match sink {
+            VcfSink::Bgzip { level, .. } => (true, *level),
+            VcfSink::Plain { .. } => (false, CompressionLvl::default()),
+        };
+        Some(VcfFusedEncoder {
+            samples,
+            write_ds: self.write_ds,
+            write_ap: self.write_ap,
+            write_gp: self.write_gp,
+            min_dr2: self.min_dr2,
+            min_maf: self.min_maf,
+            is_bgzip,
+            level,
+        })
+    }
+
+    fn write_preencoded_vcf_chunk(
+        &mut self,
+        chunk: Vec<u8>,
+        written_sites: usize,
+        skipped_qc: usize,
+        uncomp_bytes: u64,
+    ) -> Result<()> {
+        // Wall-clock emission + formatting time is apportioned once per fused window via
+        // `profiler::record_fused_window_timings`; `send_precompressed_chunks` tracks `io_wait_s`.
+        self.skipped_qc += skipped_qc;
+        self.written_sites += written_sites;
+        if uncomp_bytes > 0 {
+            profiler::add_uncompressed_bytes_out(uncomp_bytes);
+        }
+        if !chunk.is_empty() {
+            let sink = self
+                .sink
+                .as_mut()
+                .context("VcfImputedWriter::write_header must be called before writing chunks")?;
+            sink.send_precompressed_chunks(vec![chunk])?;
+        }
+        Ok(())
+    }
+
     fn finish(&mut self) -> Result<()> {
         let _prof = profiler::guard_output_write();
         if self.finished {
@@ -1808,6 +2059,139 @@ impl ImputedWriter for VcfImputedWriter {
         self.finished = true;
         Ok(())
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn format_vcf_info_and_format(
+    has_alt: bool,
+    n_alt: usize,
+    end_pos: i32,
+    imputed: bool,
+    af: &[f32],
+    dr2: f32,
+    allele_dr2: &[f32],
+    write_ds: bool,
+    write_ap: bool,
+    write_gp: bool,
+    has_dosage_payload: bool,
+    has_ap: bool,
+    has_gp: bool,
+    ibuf: &mut itoa::Buffer,
+    out: &mut Vec<u8>,
+) {
+    let has_dosage = write_ds && has_dosage_payload;
+    if has_dosage {
+        out.extend_from_slice(b"\t.\tPASS\t");
+    } else {
+        out.extend_from_slice(b"\t.\t.\t");
+    }
+    if !has_alt {
+        if imputed {
+            out.extend_from_slice(b"IMP");
+        } else if end_pos >= 0 {
+            out.extend_from_slice(b"END=");
+            out.extend_from_slice(ibuf.format(end_pos).as_bytes());
+        } else {
+            out.push(b'.');
+        }
+    } else if has_dosage {
+        let r2_vals = r2_lut();
+        for a in 0..n_alt {
+            let d = allele_dr2.get(a).copied().unwrap_or(dr2);
+            let dr2_pct = (d.clamp(0.0, 1.0) * 100.0).round_ties_even() as usize;
+            out.extend_from_slice(if a == 0 { b"DR2=" } else { b"," });
+            out.extend_from_slice(r2_vals[dr2_pct.min(100)].as_bytes());
+        }
+        for a in 0..n_alt {
+            let af_val = af.get(a).copied().unwrap_or(0.0);
+            let af_f64 = if af_val <= 0.0 { 0.0_f64 } else { af_val as f64 };
+            out.extend_from_slice(if a == 0 { b";AF=" } else { b"," });
+            write_fixed_4dp(out, af_f64);
+        }
+        if end_pos >= 0 {
+            out.extend_from_slice(b";END=");
+            out.extend_from_slice(ibuf.format(end_pos).as_bytes());
+        }
+        if imputed {
+            out.extend_from_slice(b";IMP");
+        }
+    } else if end_pos >= 0 {
+        out.extend_from_slice(b"END=");
+        out.extend_from_slice(ibuf.format(end_pos).as_bytes());
+        if imputed {
+            out.extend_from_slice(b";IMP");
+        }
+    } else if imputed {
+        out.extend_from_slice(b"IMP");
+    } else {
+        out.push(b'.');
+    }
+
+    let emit_ds = has_dosage && has_alt;
+    let emit_ap = emit_ds && write_ap && has_ap;
+    let emit_gp = emit_ds && write_gp && has_gp;
+
+    out.extend_from_slice(b"\tGT");
+    if emit_ds {
+        out.extend_from_slice(b":DS");
+    }
+    if emit_ap {
+        out.extend_from_slice(b":AP1:AP2");
+    }
+    if emit_gp {
+        out.extend_from_slice(b":GP");
+    }
+}
+
+/// Zero-allocation prefix formatter for raw marker metadata (`CHROM..FORMAT`, without trailing `\t` or `\n`).
+#[allow(clippy::too_many_arguments)]
+pub fn format_raw_vcf_prefix(
+    meta: &RawSiteMeta<'_>,
+    write_ds: bool,
+    write_ap: bool,
+    write_gp: bool,
+    has_dosage_payload: bool,
+    has_ap: bool,
+    has_gp: bool,
+    out: &mut Vec<u8>,
+) {
+    let mut ibuf = itoa::Buffer::new();
+    out.extend_from_slice(meta.chrom.as_bytes());
+    out.push(b'\t');
+    out.extend_from_slice(ibuf.format(meta.pos).as_bytes());
+    out.push(b'\t');
+    if meta.id.is_empty() {
+        out.push(b'.');
+    } else {
+        out.extend_from_slice(meta.id.as_bytes());
+    }
+    out.push(b'\t');
+    out.extend_from_slice(meta.ref_allele.as_bytes());
+    out.push(b'\t');
+    let has_alt = meta.n_alleles > 1 && meta.alt_raw != ".";
+    if !has_alt {
+        out.push(b'.');
+    } else {
+        out.extend_from_slice(meta.alt_raw.as_bytes());
+    }
+    format_vcf_info_and_format(
+        has_alt,
+        meta.n_alleles.saturating_sub(1),
+        meta.end_pos,
+        meta.imputed,
+        meta.af,
+        meta.dr2,
+        meta.allele_dr2,
+        write_ds,
+        write_ap,
+        write_gp,
+        has_dosage_payload,
+        has_ap,
+        has_gp,
+        &mut ibuf,
+        out,
+    );
 }
 
 /// Formats the fixed + INFO + FORMAT columns (`CHROM..FORMAT`, without trailing `\t` or `\n`)
@@ -1843,71 +2227,27 @@ pub fn format_vcf_record_prefix(
             out.extend_from_slice(alt.as_bytes());
         }
     }
-    // INFO & FILTER fields
-    let has_dosage = write_ds && (site.dosages.is_some() || site.hap_allele_probs.is_some());
-    if has_dosage {
-        out.extend_from_slice(b"\t.\tPASS\t");
-    } else {
-        out.extend_from_slice(b"\t.\t.\t");
-    }
-    if site.alt_alleles.is_empty() {
-        if site.imputed {
-            out.extend_from_slice(b"IMP");
-        } else if site.end_pos >= 0 {
-            out.extend_from_slice(b"END=");
-            out.extend_from_slice(ibuf.format(site.end_pos).as_bytes());
-        } else {
-            out.push(b'.');
-        }
-    } else if has_dosage {
-        let r2_vals = r2_lut();
-        for a in 0..site.alt_alleles.len() {
-            let d = site.allele_dr2.get(a).copied().unwrap_or(site.dr2);
-            let dr2_pct = (d.clamp(0.0, 1.0) * 100.0).round_ties_even() as usize;
-            out.extend_from_slice(if a == 0 { b"DR2=" } else { b"," });
-            out.extend_from_slice(r2_vals[dr2_pct.min(100)].as_bytes());
-        }
-        for a in 0..site.alt_alleles.len() {
-            let af_val = site.af.get(a).copied().unwrap_or(0.0);
-            let af_f64 = if af_val <= 0.0 { 0.0_f64 } else { af_val as f64 };
-            out.extend_from_slice(if a == 0 { b";AF=" } else { b"," });
-            write_fixed_4dp(out, af_f64);
-        }
-        if site.end_pos >= 0 {
-            out.extend_from_slice(b";END=");
-            out.extend_from_slice(ibuf.format(site.end_pos).as_bytes());
-        }
-        if site.imputed {
-            out.extend_from_slice(b";IMP");
-        }
-    } else if site.end_pos >= 0 {
-        out.extend_from_slice(b"END=");
-        out.extend_from_slice(ibuf.format(site.end_pos).as_bytes());
-        if site.imputed {
-            out.extend_from_slice(b";IMP");
-        }
-    } else if site.imputed {
-        out.extend_from_slice(b"IMP");
-    } else {
-        out.push(b'.');
-    }
-
-    // FORMAT field
-    let emit_ds = has_dosage && !site.alt_alleles.is_empty();
-    let emit_ap = emit_ds && write_ap && site.hap_allele_probs.is_some();
-    let emit_gp =
-        emit_ds && write_gp && (site.genotype_probs.is_some() || site.hap_allele_probs.is_some());
-
-    out.extend_from_slice(b"\tGT");
-    if emit_ds {
-        out.extend_from_slice(b":DS");
-    }
-    if emit_ap {
-        out.extend_from_slice(b":AP1:AP2");
-    }
-    if emit_gp {
-        out.extend_from_slice(b":GP");
-    }
+    let has_alt = !site.alt_alleles.is_empty();
+    let has_dosage_payload = site.dosages.is_some() || site.hap_allele_probs.is_some();
+    let has_ap = site.hap_allele_probs.is_some();
+    let has_gp = site.genotype_probs.is_some() || site.hap_allele_probs.is_some();
+    format_vcf_info_and_format(
+        has_alt,
+        site.alt_alleles.len(),
+        site.end_pos,
+        site.imputed,
+        &site.af,
+        site.dr2,
+        &site.allele_dr2,
+        write_ds,
+        write_ap,
+        write_gp,
+        has_dosage_payload,
+        has_ap,
+        has_gp,
+        &mut ibuf,
+        out,
+    );
 }
 
 /// Formats and optionally BGZF-compresses `items` into bounded worker-owned output chunks.
@@ -2008,35 +2348,154 @@ fn write_fixed_4dp(out: &mut Vec<u8>, v: f64) {
     let len = cur.position() as usize;
     out.extend_from_slice(&buf[..len]);
 }
-/// Formats only the `\t<sample_0>...\t<sample_{n-1}>` sample columns (no trailing `\n`) for a VCF site.
-pub fn format_vcf_sample_cells(
-    site: &ImputedSiteSummary,
+/// Formats biallelic diploid `\tGT:DS` cells plus trailing `\n` directly into preallocated `scratch`
+/// using fixed-width safe slice writes (zero per-sample capacity checks). Returns written byte length.
+fn format_biallelic_diploid_ds_into_scratch(
+    hap_alleles: &[u8],
+    dosages: Option<&[f32]>,
+    n_samples: usize,
+    scratch: &mut Vec<u8>,
+) -> usize {
+    let min_len = n_samples.saturating_mul(9).saturating_add(32);
+    if scratch.len() < min_len {
+        scratch.resize(min_len, 0);
+    }
+
+    let lut = diploid_biallelic_ds_lut();
+    let ds_vals = ds_lut();
+    let mut ibuf = itoa::Buffer::new();
+    let mut pos = 0usize;
+    let (hap_pairs, _) = hap_alleles[..2 * n_samples].as_chunks::<2>();
+
+    if let Some(ds) = dosages {
+        for (s, (&[a1, a2], &dose)) in hap_pairs.iter().zip(ds[..n_samples].iter()).enumerate() {
+            if a1 == 0 && a2 == 0 && dose <= 0.0 {
+                scratch[pos..pos + 6].copy_from_slice(b"\t0|0:0");
+                pos += 6;
+                continue;
+            }
+            if a1 == 1 && a2 == 1 && dose >= 2.0 {
+                scratch[pos..pos + 6].copy_from_slice(b"\t1|1:2");
+                pos += 6;
+                continue;
+            }
+            let ds_idx = ((dose.clamp(0.0, 2.0) * 100.0).round_ties_even() as usize).min(200);
+            if a1 <= 1 && a2 <= 1 {
+                let gt_code = ((a1 as usize) << 1) | (a2 as usize);
+                let (bytes16, len) = lut[gt_code * 201 + ds_idx];
+                scratch[pos..pos + 16].copy_from_slice(&bytes16);
+                pos += len as usize;
+            } else {
+                let rem_min = (n_samples - s).saturating_mul(10).saturating_add(32);
+                if pos + rem_min > scratch.len() {
+                    scratch.resize(pos + rem_min, 0);
+                }
+                scratch[pos] = b'\t';
+                pos += 1;
+                if a1 == u8::MAX || a2 == u8::MAX {
+                    scratch[pos..pos + 4].copy_from_slice(b"./.:");
+                    pos += 4;
+                } else {
+                    let s1 = ibuf.format(a1).as_bytes();
+                    scratch[pos..pos + s1.len()].copy_from_slice(s1);
+                    pos += s1.len();
+                    scratch[pos] = b'|';
+                    pos += 1;
+                    let s2 = ibuf.format(a2).as_bytes();
+                    scratch[pos..pos + s2.len()].copy_from_slice(s2);
+                    pos += s2.len();
+                    scratch[pos] = b':';
+                    pos += 1;
+                }
+                let db = ds_vals[ds_idx].as_bytes();
+                scratch[pos..pos + db.len()].copy_from_slice(db);
+                pos += db.len();
+            }
+        }
+    } else {
+        for (s, &[a1, a2]) in hap_pairs.iter().enumerate() {
+            if a1 == 0 && a2 == 0 {
+                scratch[pos..pos + 6].copy_from_slice(b"\t0|0:0");
+                pos += 6;
+                continue;
+            }
+            if a1 == 1 && a2 == 1 {
+                scratch[pos..pos + 6].copy_from_slice(b"\t1|1:2");
+                pos += 6;
+                continue;
+            }
+            let dose = f32::from(u8::from(a1 == 1)) + f32::from(u8::from(a2 == 1));
+            let ds_idx = ((dose.clamp(0.0, 2.0) * 100.0).round_ties_even() as usize).min(200);
+            if a1 <= 1 && a2 <= 1 {
+                let gt_code = ((a1 as usize) << 1) | (a2 as usize);
+                let (bytes16, len) = lut[gt_code * 201 + ds_idx];
+                scratch[pos..pos + 16].copy_from_slice(&bytes16);
+                pos += len as usize;
+            } else {
+                let rem_min = (n_samples - s).saturating_mul(10).saturating_add(32);
+                if pos + rem_min > scratch.len() {
+                    scratch.resize(pos + rem_min, 0);
+                }
+                scratch[pos] = b'\t';
+                pos += 1;
+                if a1 == u8::MAX || a2 == u8::MAX {
+                    scratch[pos..pos + 4].copy_from_slice(b"./.:");
+                    pos += 4;
+                } else {
+                    let s1 = ibuf.format(a1).as_bytes();
+                    scratch[pos..pos + s1.len()].copy_from_slice(s1);
+                    pos += s1.len();
+                    scratch[pos] = b'|';
+                    pos += 1;
+                    let s2 = ibuf.format(a2).as_bytes();
+                    scratch[pos..pos + s2.len()].copy_from_slice(s2);
+                    pos += s2.len();
+                    scratch[pos] = b':';
+                    pos += 1;
+                }
+                let db = ds_vals[ds_idx].as_bytes();
+                scratch[pos..pos + db.len()].copy_from_slice(db);
+                pos += db.len();
+            }
+        }
+    }
+
+    scratch[pos] = b'\n';
+    pos + 1
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_raw_sample_cells(
+    chrom: &str,
+    pos: u32,
+    n_al: usize,
+    has_alt: bool,
     samples: &SampleTable,
+    hap_alleles: &[u8],
+    dosages: Option<&[f32]>,
+    hap_allele_probs: Option<&[f32]>,
+    genotype_probs: Option<&[f32]>,
     write_ds: bool,
     write_ap: bool,
     write_gp: bool,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let n_samples = samples.len();
-    if site.hap_alleles.len() != 2 * n_samples {
+    if hap_alleles.len() != 2 * n_samples {
         bail!(
-            "site {}:{}: expected {} hap alleles, got {}",
-            site.chrom,
-            site.pos,
+            "site {chrom}:{pos}: expected {} hap alleles, got {}",
             2 * n_samples,
-            site.hap_alleles.len()
+            hap_alleles.len()
         );
     }
 
     let mut ibuf = itoa::Buffer::new();
     let ds_vals = ds_lut();
-    let has_dosage = write_ds && (site.dosages.is_some() || site.hap_allele_probs.is_some());
-    let emit_ds = has_dosage && !site.alt_alleles.is_empty();
-    let emit_ap = emit_ds && write_ap && site.hap_allele_probs.is_some();
-    let emit_gp =
-        emit_ds && write_gp && (site.genotype_probs.is_some() || site.hap_allele_probs.is_some());
+    let has_dosage = write_ds && (dosages.is_some() || hap_allele_probs.is_some());
+    let emit_ds = has_dosage && has_alt;
+    let emit_ap = emit_ds && write_ap && hap_allele_probs.is_some();
+    let emit_gp = emit_ds && write_gp && (genotype_probs.is_some() || hap_allele_probs.is_some());
 
-    let n_al = 1 + site.alt_alleles.len();
     let n_gt = (n_al * (n_al + 1)) >> 1;
 
     if n_al == 2
@@ -2044,12 +2503,12 @@ pub fn format_vcf_sample_cells(
         && emit_ds
         && !emit_ap
         && !emit_gp
-        && site.hap_allele_probs.is_none()
+        && hap_allele_probs.is_none()
     {
         let lut = diploid_biallelic_ds_lut();
         out.reserve(n_samples * 9);
-        let (hap_pairs, _) = site.hap_alleles.as_chunks::<2>();
-        if let Some(ref ds) = site.dosages {
+        let (hap_pairs, _) = hap_alleles.as_chunks::<2>();
+        if let Some(ds) = dosages {
             for (&[a1, a2], &dose) in hap_pairs.iter().zip(ds[..n_samples].iter()) {
                 if a1 == 0 && a2 == 0 && dose <= 0.0 {
                     out.extend_from_slice(b"\t0|0:0");
@@ -2106,8 +2565,8 @@ pub fn format_vcf_sample_cells(
         out.push(b'\t');
         let h1 = s << 1;
         let h2 = h1 | 1;
-        let a1 = site.hap_alleles[h1];
-        let a2 = site.hap_alleles[h2];
+        let a1 = hap_alleles[h1];
+        let a2 = hap_alleles[h2];
         let is_dip = samples.is_diploid(s);
 
         if is_dip {
@@ -2128,13 +2587,13 @@ pub fn format_vcf_sample_cells(
             let n_alt = n_al - 1;
             for al in 1..n_al {
                 out.push(if al == 1 { b':' } else { b',' });
-                let dose = if let Some(ref ap) = site.hap_allele_probs {
+                let dose = if let Some(ap) = hap_allele_probs {
                     if is_dip {
                         ap[h1 * n_al + al] + ap[h2 * n_al + al]
                     } else {
                         ap[h1 * n_al + al]
                     }
-                } else if let Some(ref ds) = site.dosages {
+                } else if let Some(ds) = dosages {
                     ds[s * n_alt + (al - 1)]
                 } else if is_dip {
                     f32::from(u8::from(a1 as usize == al)) + f32::from(u8::from(a2 as usize == al))
@@ -2147,7 +2606,7 @@ pub fn format_vcf_sample_cells(
         }
 
         if emit_ap
-            && let Some(ref ap) = site.hap_allele_probs
+            && let Some(ap) = hap_allele_probs
         {
             for al in 1..n_al {
                 out.push(if al == 1 { b':' } else { b',' });
@@ -2165,14 +2624,14 @@ pub fn format_vcf_sample_cells(
         }
 
         if emit_gp && is_dip {
-            if let Some(ref gp) = site.genotype_probs {
+            if let Some(gp) = genotype_probs {
                 let base = s * n_gt;
                 for g in 0..n_gt {
                     out.push(if g == 0 { b':' } else { b',' });
                     let idx = (gp[base + g].clamp(0.0, 1.0) * 100.0).round_ties_even() as usize;
                     out.extend_from_slice(ds_vals[idx.min(100)].as_bytes());
                 }
-            } else if let Some(ref ap) = site.hap_allele_probs {
+            } else if let Some(ap) = hap_allele_probs {
                 let mut first = true;
                 for i2 in 0..n_al {
                     for i1 in 0..=i2 {
@@ -2191,6 +2650,32 @@ pub fn format_vcf_sample_cells(
     }
 
     Ok(())
+}
+
+/// Formats only the `\t<sample_0>...\t<sample_{n-1}>` sample columns (no trailing `\n`) for a VCF site.
+pub fn format_vcf_sample_cells(
+    site: &ImputedSiteSummary,
+    samples: &SampleTable,
+    write_ds: bool,
+    write_ap: bool,
+    write_gp: bool,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    format_raw_sample_cells(
+        &site.chrom,
+        site.pos,
+        1 + site.alt_alleles.len(),
+        !site.alt_alleles.is_empty(),
+        samples,
+        &site.hap_alleles,
+        site.dosages.as_deref(),
+        site.hap_allele_probs.as_deref(),
+        site.genotype_probs.as_deref(),
+        write_ds,
+        write_ap,
+        write_gp,
+        out,
+    )
 }
 
 fn format_vcf_record(
