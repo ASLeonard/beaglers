@@ -239,6 +239,7 @@ HotSpot C2 JIT already optimizes simple scalar loops well, so achieving **2×–
 - **Stage 7 (`perf(m7-baseline)`):** Added `--profile` / `profile=true` subsystem wall-clock profiler (`crates/beaglers-core/src/profiler.rs`, emitting `[PROFILE] {...}` JSON + summary across `beaglers-{cli,phase,imp,gl,io}`), added parallel BGZF block indexing/decompression (`beaglers-io/src/bgzip.rs`) + pure-Rust `fast_parity` binary (`crates/beaglers-cli/src/bin/fast_parity.rs`, `1.365 s` on S2 `10,000 × 49,077` = `490.77M` genotypes, matching `scripts/compare_parity.py`), added `.cargo/config.toml` (`target-cpu=x86-64-v3` for `x86_64` and `target-cpu=apple-m1` for `aarch64-apple-darwin`), and upgraded `scripts/run_10core_benchmark.py` (`--cache-dir`, `--reuse-oracle`, `--force-oracle`, `--clean-cache`, `--bin-dir`, streaming `bref3.jar`, `--profile` capture). Workspace `cargo clippy -j 10 --workspace --all-targets --no-deps --offline -- -D warnings`: 0 crate warnings; workspace tests (`--locked --offline`): 89 passed, 0 failed (`26` core + `10` gl + `8` imp + `20` io + `12` phase + `13` cli, including `bit_exact_parity`).
 - **Stage 8 (`perf(m8-emit-io)`):** Implemented compact/bounded `CsrStateProbs` (`from_baum_buffers_mode(..., exact)` + `CompactQ16` `u16` probabilities, `0.005` primary filter top-64 / `threshold` top-32 fallback, preserving `from_baum_buffers` exact `f32` for `--exact`), O(1) `RefHapHash` (`hap_seen_words` bitset + `hap_to_idx` lookup) + sparse-ALT `set_hap_al_probs_fast` (`ImpData::weight_f32`), `ImputedWriter::write_sites_batch` (`VcfImputedWriter`, `PlinkBedWriter`, `PlinkPgenWriter`, batched in `stream_imputed_window`), 804-entry `([u8; 8], u8)` VCF `GT:DS` byte LUT + 4-samples-per-byte BED/PGEN/chunked fast paths + `wide::f32x8` `quantize_pgen_dosage_slice`, and fast biallelic diploid VCF `GT` input scanner (`SampleTable::is_all_diploid`). Workspace `cargo clippy -j 10 --workspace --all-targets --no-deps --offline -- -D warnings`: 0 errors (0 crate warnings); workspace tests (`--locked --offline`): 95 passed, 0 failed (`26` core + `10` gl + `10` imp + `24` io + `12` phase + `13` cli, including `bit_exact_parity_stage2_and_stage3_vs_beagle5`). Note: `S1`/`S2 --sample-chunk` Peak RSS dropped 53–62% (`17.6->7.9 GiB` / `17.6->6.7 GiB`) and remains ~6.7–7.9 GiB due to ~40.3 retained states/cluster in `CsrStateProbs` (`impute=false` uses `315 MiB`).
 - **Stage 9 (`perf(m9-simd-hmm)`):** Implemented state-major bitplane `BasicPhaseStates` (`64x64` SWAR `comp_planes` + packed `u64` mismatch bitplanes for `PhaseBaum2` and `HmmParamData` EM) + `bwd12_equal_0`/`fwd12_equal_0` redundant-chain skipping in `PhaseBaum2`; zero-`hap_indices` `ImpStates` (`CsrStateProbs::from_imp_states_and_baum` walking mosaic segments directly), packed `alleles_match_bits` with hoisted `ClusterSeqs` dispatch, `wide::f32x8` candidate threshold scan in `CsrStateProbs`, `FALLBACK_COMPACT_CAP = 64`, and `StateHapIndices::U16` (`n_ref_haps <= 65536`); and multi-ISA hardware SIMD HMM kernels (`Zen 4` runtime `avx512f+avx512bw+avx512vl` dispatch, `Zen 2` `avx2+fma` without `PEXT`/`PDEP`, `aarch64` NEON 4x-unrolled, and portable `wide::f32x8` fallback) across `ImpLSBaum`, `beaglers_phase::hmm`, `HmmParamData::fwd_step`, and `Stage2` while leaving all `*_exact` scalar paths untouched. Workspace `cargo clippy -j 10 --workspace --all-targets --no-deps --offline -- -D warnings`: 0 errors (0 crate warnings); workspace tests (`--locked --offline`): 98 passed, 0 failed (`26` core + `10` gl + `11` imp + `24` io + `14` phase + `13` cli, including `bit_exact_parity_stage2_and_stage3_vs_beagle5`).
+- **Stage 10 (`perf(m10-final)`):** Accelerated `beaglers-gl` (`ImmutableDag` precomputed `edge_prob`/`parent_prob`/`inv_parent_prob` replacing divisions in `RecombSingleBaumLevel` & `sampler.rs`; generation-stamped flat node-pair lookup tables in `SingleNodes`/`RecombSingleNodes` for `n_nodes <= 512`; `!exact` relative beam pruning `1e-6 * max_node_val` in `SingleBaumLevel::set_forward_values_mode` and top-32 DAG-edge empty-IBS fallback cap in `PermittedStates`/`RestrictedDag`, keeping `--exact` unpruned; cached `n_al <= 4` GL emissions and linear merge scan in `PermittedStates::set_marker`) and optimized residual GT/Imp hotspots (`O(n_haps)` monotonic-stack + counting-scatter `PbwtDivUpdater` for `n_alleles > 16`; `HaplotypeMatrix::combine_owned`; step-outer `CodedSteps` with thread-local maps + `u64`/`u128` keys; binary search + early exit in `Ibs2::are_ibs2_range`; flat generation-stamped lookups in `BasicPhaseStates`/`ImpStates`; `chains_equal` `mm1`/`mm2` skip; `CsrStateProbs` `RefCell` removal & vectorized fallback scan). Workspace `cargo clippy -j 10 --workspace --all-targets --no-deps --offline -- -D warnings`: 0 errors (0 crate warnings); workspace tests (`--locked --offline`): 100 passed, 0 failed (`26` core + `11` gl + `11` imp + `24` io + `15` phase + `13` cli, including `bit_exact_parity_stage2_and_stage3_vs_beagle5`). Removed `target/bench_cache/` after final verification.
 
 ### Stage 7 Baseline 10-Core Results (`profiler-bench`, `/usr/bin/time -l`, macOS M-series 10-core)
 
@@ -335,6 +336,38 @@ Stage 8 `--profile` (`Imp Emit` & `Write` vs Stage 7, seconds):
 | S2 --sample-chunk 2000 BED->BED (t=10) | 62.31 | 0.08 | 2.22 | 6.51 | 1.95 | 4.74 | 16.02 | 0.00 | 0.12 | 24.41 | 5.91 | 0.28 | 0.00 | 0.00 |
 | S3 Biobank --sample-chunk 5000 BED->BED (t=10) | 143.56 | 0.17 | 3.65 | 10.80 | 1.38 | 8.73 | 36.50 | 0.00 | 0.23 | 66.60 | 14.90 | 0.51 | 0.00 | 0.00 |
 | S4 GL --sample-chunk 250 (t=10) | 51.69 | 0.06 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.01 | 0.14 | 0.09 | 0.04 | 0.54 | 50.79 |
+
+### Stage 10 Final Uncontended 10-Core Results (`opt-gl-final`: Stage 7 -> Stage 8 -> Stage 9 -> Stage 10, `/usr/bin/time -l`)
+
+| Run | S7 Wall (s) | S8 Wall (s) | S9 Wall (s) | S10 Wall (s) | S10 vs S9 | S10 vs S7 | S10 RSS (MiB) | S10 Parity |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| S1 beaglers VCF (t=10) | 65.47 | 44.23 | 15.59 | 15.05 | 1.04x | 4.35x | 5318.5 | - |
+| S1 beaglers VCF (t=1) | 312.88 | 246.07 | 78.05 | 77.25 | 1.01x | 4.05x | 5138.3 | DS r2=0.9983, DR2 r=0.9993 |
+| S1 beaglers BED->BED (t=10) | 63.36 | 42.36 | 14.01 | 13.86 | 1.01x | 4.57x | 5279.8 | GT r2=0.9973, DR2 r=0.9997, conc=0.9988 |
+| S1 beaglers BED->PGEN 0x10 (t=10) | 61.86 | 44.32 | 14.67 | 14.49 | 1.01x | 4.27x | 5302.6 | - |
+| S1 beaglers --exact VCF (t=10) | 78.30 | 73.86 | 51.54 | 50.53 | 1.02x | 1.55x | 16225.8 | DS r2=0.9851, DR2 r=0.9723 |
+| S2 beaglers VCF (t=10) | 319.53 | 181.11 | 68.24 | 63.61 | 1.07x | 5.02x | 14826.2 | - |
+| S2 beaglers BED->BED (t=10) | 308.72 | 174.95 | 63.31 | 59.87 | 1.06x | 5.16x | 14770.8 | - |
+| S2 beaglers BED->PGEN 0x10 (t=10) | 313.88 | 176.37 | 64.17 | 60.09 | 1.07x | 5.22x | 14780.0 | - |
+| S2 beaglers --sample-chunk 2000 BED->BED (t=10) | 221.21 | 175.62 | 62.34 | 60.24 | 1.03x | 3.67x | 4603.7 | GT r2=0.9954, DR2 r=0.9977, conc=0.9980 |
+| S3 Biobank --sample-chunk 5000 BED->BED (t=10) | 561.95 | 425.48 | 143.61 | 141.30 | 1.02x | 3.98x | 6256.3 | - |
+| S4 beaglers --gl-ref-dag --sample-chunk 250 (t=10) | 105.05 | 52.37 | 51.69 | 20.85 | 2.48x | 5.04x | 313.4 | - |
+
+### Stage 10 Subsystem Breakdown (`--profile`, seconds)
+
+| Run | Total | Read | Phase Init | PBWT IBS | EM | States | Baum | Stage2 | Imp Setup | Imp Baum | Imp Emit | Write | GL DAG | GL Baum |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| S1 beaglers VCF (t=10) | 14.68 | 0.12 | 0.29 | 0.86 | 0.15 | 0.73 | 3.59 | 0.00 | 0.02 | 6.35 | 1.84 | 0.74 | 0.00 | 0.00 |
+| S1 beaglers VCF (t=1) | 77.21 | 0.10 | 1.32 | 5.76 | 0.72 | 3.69 | 21.30 | 0.00 | 0.10 | 30.71 | 8.84 | 4.66 | 0.00 | 0.00 |
+| S1 beaglers BED->BED (t=10) | 13.80 | 0.02 | 0.29 | 0.85 | 0.15 | 0.71 | 3.58 | 0.00 | 0.02 | 6.36 | 1.81 | 0.02 | 0.00 | 0.00 |
+| S1 beaglers BED->PGEN 0x10 (t=10) | 14.44 | 0.02 | 0.30 | 0.89 | 0.14 | 0.76 | 3.80 | 0.00 | 0.02 | 6.58 | 1.82 | 0.11 | 0.00 | 0.00 |
+| S1 beaglers --exact VCF (t=10) | 50.43 | 0.10 | 0.31 | 0.88 | 0.47 | 0.79 | 15.34 | 0.00 | 0.02 | 12.95 | 15.81 | 0.78 | 0.00 | 0.00 |
+| S2 beaglers VCF (t=10) | 63.47 | 0.48 | 1.71 | 6.15 | 0.42 | 4.49 | 16.50 | 0.00 | 0.07 | 23.66 | 6.65 | 3.33 | 0.00 | 0.00 |
+| S2 beaglers BED->BED (t=10) | 59.73 | 0.10 | 1.68 | 6.06 | 0.42 | 4.55 | 16.39 | 0.00 | 0.07 | 23.80 | 6.56 | 0.07 | 0.00 | 0.00 |
+| S2 beaglers BED->PGEN 0x10 (t=10) | 60.00 | 0.08 | 1.68 | 6.11 | 0.42 | 4.49 | 16.35 | 0.00 | 0.07 | 23.62 | 6.67 | 0.45 | 0.00 | 0.00 |
+| S2 beaglers --sample-chunk 2000 BED->BED (t=10) | 60.20 | 0.08 | 2.22 | 5.51 | 1.95 | 4.12 | 16.17 | 0.00 | 0.12 | 23.81 | 5.89 | 0.28 | 0.00 | 0.00 |
+| S3 Biobank --sample-chunk 5000 BED->BED (t=10) | 141.31 | 0.18 | 3.69 | 9.83 | 1.40 | 7.44 | 36.82 | 0.00 | 0.23 | 66.20 | 14.91 | 0.51 | 0.00 | 0.00 |
+| S4 beaglers --gl-ref-dag --sample-chunk 250 (t=10) | 20.85 | 0.07 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.01 | 0.14 | 0.10 | 0.03 | 0.56 | 19.93 |
 
 ### Benchmark & Parity Summary (`cli-perf`, `/usr/bin/time -l`, macOS M-series 10-core)
 
