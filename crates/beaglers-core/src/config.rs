@@ -126,6 +126,7 @@ pub struct Config {
     pub pgen_hardcall: bool,
     pub direct_io: bool,
     pub io_buffer_mb: usize,
+    pub bgzf_level: u8,
     pub java_rng: bool,
     pub exact: bool,
     pub profile: bool,
@@ -211,6 +212,7 @@ impl Default for Config {
             pgen_hardcall: false,
             direct_io: false,
             io_buffer_mb: 4,
+            bgzf_level: 3,
             java_rng: true,
             exact: false,
             profile: false,
@@ -277,6 +279,7 @@ mod tests {
         assert_eq!(cfg.bed_multiallelic, BedMultiallelic::Skip);
         assert!(cfg.java_rng);
         assert!(!cfg.exact);
+        assert_eq!(cfg.bgzf_level, 3);
         assert_eq!(cfg.max_state_probs, None);
     }
 

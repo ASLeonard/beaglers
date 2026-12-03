@@ -65,7 +65,7 @@ fn io_options_from_config(cfg: &Config) -> IoOptions {
 /// Executes the `beaglers` pipeline for a parsed `Config` and shared `ChromIds`.
 pub fn run_with_config(cfg: Config, chrom_ids: SharedChromIds) -> Result<RunSummary> {
     validate_config(&cfg)?;
-    let mut prof_session = profiler::ProfileSession::start(cfg.profile);
+    let mut prof_session = profiler::ProfileSession::start_with_threads(cfg.profile, cfg.nthreads);
     let io_opts = io_options_from_config(&cfg);
 
     let (filters, explicit_map) = {
@@ -963,6 +963,7 @@ fn create_writer(
                     cfg.min_maf,
                     cfg.nthreads,
                 )
+                .with_bgzf_level(cfg.bgzf_level)
                 .with_io_options(io_opts),
             ))
         }

@@ -145,6 +145,14 @@ fn parse_io_buffer_mb(s: &str) -> std::result::Result<usize, String> {
     Ok(v)
 }
 
+fn parse_bgzf_level(s: &str) -> std::result::Result<u8, String> {
+    let v: u8 = s.parse().map_err(|_| format!("invalid integer '{s}'"))?;
+    if !(1..=12).contains(&v) {
+        return Err(format!("bgzf-level must be in [1, 12], got {v}"));
+    }
+    Ok(v)
+}
+
 /// High-throughput Rust genotype phasing, GL calling, and imputation engine.
 #[derive(Parser, Debug, Clone)]
 #[command(
@@ -648,6 +656,16 @@ pub struct CliArgs {
     )]
     pub io_buffer_mb: usize,
 
+    /// BGZF compression level (1..=12) for .vcf.gz output
+    #[arg(
+        long,
+        default_value_t = 3,
+        value_parser = parse_bgzf_level,
+        value_name = "INT",
+        help_heading = "Performance & HPC I/O"
+    )]
+    pub bgzf_level: u8,
+
     /// Optional per-cluster retained state cap in CsrStateProbs (0 = uncapped)
     #[arg(long, value_name = "INT", help_heading = "Performance & HPC I/O")]
     pub max_state_probs: Option<usize>,
@@ -773,6 +791,7 @@ impl CliArgs {
         cfg.tmp_dir = self.tmp_dir;
         cfg.direct_io = self.direct_io;
         cfg.io_buffer_mb = self.io_buffer_mb;
+        cfg.bgzf_level = self.bgzf_level;
         cfg.max_state_probs = self.max_state_probs.filter(|&v| v > 0);
 
         cfg.exact = self.exact;
@@ -940,5 +959,17 @@ mod tests {
         assert!(parse(&["--gt", "in.vcf.gz", "--bed", "cohort", "--out", "imputed"]).is_err());
         assert!(parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--ne", "0"]).is_err());
         assert!(parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--io-buffer-mb", "512"]).is_err());
+        assert!(parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--bgzf-level", "0"]).is_err());
+        assert!(parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--bgzf-level", "13"]).is_err());
+    }
+
+    #[test]
+    fn bgzf_level_defaults_and_bounds() {
+        let def = parse(&["--gt", "in.vcf.gz", "--out", "imputed"]).unwrap();
+        assert_eq!(def.bgzf_level, 3);
+        let low = parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--bgzf-level", "1"]).unwrap();
+        assert_eq!(low.bgzf_level, 1);
+        let high = parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--bgzf-level", "12"]).unwrap();
+        assert_eq!(high.bgzf_level, 12);
     }
 }

@@ -101,6 +101,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "flate2",
+ "libc",
  "log",
  "rustc-hash",
 ]
@@ -124,6 +125,7 @@ dependencies = [
  "anyhow",
  "beaglers-core",
  "beaglers-io",
+ "crossbeam-channel",
  "log",
  "rayon",
  "rustc-hash",

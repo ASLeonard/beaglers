@@ -1,7 +1,10 @@
 //! Zero-copy `&[u8]` VCF / `.vcf.gz` readers (`GT`, `GL`/`PL`, `gtgl=`, `RefPanel`)
 //! and parallel `libdeflater` BGZIP imputed VCF writer.
 
-use crate::bgzip::{BGZF_MAX_BLOCK_SIZE, BgzipWriter, open_maybe_gzip_with_io};
+use crate::bgzip::{
+    AsyncStreamWriter, BGZF_MAX_BLOCK_SIZE, append_slice_as_bgzf, flush_stage_as_bgzf,
+    open_maybe_gzip_with_io,
+};
 use crate::bref3::find_overlap_start_pos;
 use crate::{
     DirectBufWriter, ExcludeFilters, GlMarkerRecord, GlRecordIter, GlReader, ImputedSiteSummary,
@@ -14,10 +17,11 @@ use beaglers_core::gl::quantize_likelihoods;
 use beaglers_core::{
     ChromIds, GeneticMap, GlMatrix, Pedigree, RefPanel, RefRecord, SampleTable, TargetGT, profiler,
 };
+use libdeflater::{CompressionLvl, Compressor};
 use memchr::memchr;
 use rayon::prelude::*;
 use std::fs::File;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Cursor, Write};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -1316,22 +1320,22 @@ fn ds_lut() -> &'static [String; 201] {
     })
 }
 
-/// Precomputed 804-entry byte-token LUT for biallelic diploid `GT:DS` cells:
-/// `gt_code = (a1 << 1) | a2` in `0..4` (`"0|0:"`, `"0|1:"`, `"1|0:"`, `"1|1:"`),
-/// `ds_idx` in `0..=200`, stored as `([u8; 8], len)`.
-fn diploid_biallelic_ds_lut() -> &'static [([u8; 8], u8); 804] {
-    static LUT: OnceLock<[([u8; 8], u8); 804]> = OnceLock::new();
+/// Precomputed 804-entry byte-token LUT for biallelic diploid `\tGT:DS` cells:
+/// `gt_code = (a1 << 1) | a2` in `0..4` (`"\t0|0:"`, `"\t0|1:"`, `"\t1|0:"`, `"\t1|1:"`),
+/// `ds_idx` in `0..=200`, stored as `([u8; 9], len)`.
+fn diploid_biallelic_ds_lut() -> &'static [([u8; 9], u8); 804] {
+    static LUT: OnceLock<[([u8; 9], u8); 804]> = OnceLock::new();
     LUT.get_or_init(|| {
         let ds_vals = ds_lut();
-        let prefixes: [&[u8; 4]; 4] = [b"0|0:", b"0|1:", b"1|0:", b"1|1:"];
+        let prefixes: [&[u8; 5]; 4] = [b"\t0|0:", b"\t0|1:", b"\t1|0:", b"\t1|1:"];
         std::array::from_fn(|idx| {
             let gt_code = idx / 201;
             let ds_idx = idx % 201;
             let ds_bytes = ds_vals[ds_idx].as_bytes();
-            let mut buf = [0u8; 8];
-            buf[..4].copy_from_slice(prefixes[gt_code]);
-            buf[4..4 + ds_bytes.len()].copy_from_slice(ds_bytes);
-            (buf, (4 + ds_bytes.len()) as u8)
+            let mut buf = [0u8; 9];
+            buf[..5].copy_from_slice(prefixes[gt_code]);
+            buf[5..5 + ds_bytes.len()].copy_from_slice(ds_bytes);
+            (buf, (5 + ds_bytes.len()) as u8)
         })
     })
 }
@@ -1343,37 +1347,94 @@ fn r2_lut() -> &'static [String; 101] {
 }
 
 enum VcfSink {
-    Bgzip(BgzipWriter<DirectBufWriter>),
-    Plain(DirectBufWriter),
+    Bgzip {
+        writer: AsyncStreamWriter,
+        level: CompressionLvl,
+        single_stage: Vec<u8>,
+        single_comp: Compressor,
+    },
+    Plain {
+        writer: AsyncStreamWriter,
+        single_stage: Vec<u8>,
+    },
 }
 
 impl VcfSink {
-    fn write_all(&mut self, data: &[u8]) -> Result<()> {
+    fn write_single(&mut self, data: &[u8]) -> Result<()> {
         match self {
-            Self::Bgzip(b) => Ok(b.write_all(data)?),
-            Self::Plain(p) => Ok(p.write_all(data)?),
-        }
-    }
-
-    fn write_parallel_chunks(&mut self, chunks: &[&[u8]]) -> Result<()> {
-        match self {
-            Self::Bgzip(b) => b.write_parallel_chunks(chunks),
-            Self::Plain(p) => {
-                for &c in chunks {
-                    p.write_all(c)?;
+            Self::Bgzip {
+                writer,
+                single_stage,
+                single_comp,
+                ..
+            } => {
+                if single_stage.len() + data.len() >= BGZF_MAX_BLOCK_SIZE {
+                    let mut out = Vec::with_capacity(single_stage.len() + data.len() + 64);
+                    append_slice_as_bgzf(data, single_stage, single_comp, &mut out)?;
+                    if !out.is_empty() {
+                        writer.send_chunks(vec![out])?;
+                    }
+                } else {
+                    single_stage.extend_from_slice(data);
+                }
+                Ok(())
+            }
+            Self::Plain {
+                writer,
+                single_stage,
+            } => {
+                single_stage.extend_from_slice(data);
+                if single_stage.len() >= 1024 * 1024 {
+                    writer.send_chunks(vec![std::mem::take(single_stage)])?;
                 }
                 Ok(())
             }
         }
     }
 
-    fn finish(self) -> Result<()> {
+    fn flush_single_stage(&mut self) -> Result<()> {
         match self {
-            Self::Bgzip(b) => {
-                let direct = b.finish()?;
-                direct.finish()
+            Self::Bgzip {
+                writer,
+                single_stage,
+                single_comp,
+                ..
+            } => {
+                if !single_stage.is_empty() {
+                    let mut out = Vec::with_capacity(single_stage.len() + 32);
+                    flush_stage_as_bgzf(single_stage, single_comp, &mut out)?;
+                    if !out.is_empty() {
+                        writer.send_chunks(vec![out])?;
+                    }
+                }
+                Ok(())
             }
-            Self::Plain(p) => p.finish(),
+            Self::Plain {
+                writer,
+                single_stage,
+            } => {
+                if !single_stage.is_empty() {
+                    writer.send_chunks(vec![std::mem::take(single_stage)])?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn send_precompressed_chunks(&mut self, chunks: Vec<Vec<u8>>) -> Result<()> {
+        self.flush_single_stage()?;
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::Bgzip { writer, .. } | Self::Plain { writer, .. } => writer.send_chunks(chunks),
+        }
+    }
+
+    fn finish(mut self) -> Result<()> {
+        self.flush_single_stage()?;
+        match self {
+            Self::Bgzip { writer, .. } | Self::Plain { writer, .. } => writer.finish(),
         }
     }
 }
@@ -1389,6 +1450,7 @@ pub struct VcfImputedWriter {
     min_dr2: f32,
     min_maf: f32,
     n_threads: usize,
+    bgzf_level: i32,
     io_opts: IoOptions,
     source: String,
     line_buf: Vec<u8>,
@@ -1433,6 +1495,7 @@ impl VcfImputedWriter {
             min_dr2,
             min_maf,
             n_threads: n_threads.max(1),
+            bgzf_level: 3,
             io_opts: IoOptions::default(),
             source: "beaglers".to_owned(),
             line_buf: Vec::with_capacity(64 * 1024),
@@ -1440,6 +1503,12 @@ impl VcfImputedWriter {
             skipped_qc: 0,
             finished: false,
         }
+    }
+
+    /// Configures BGZF compression level (`1..=12`, defaults to `3`).
+    pub fn with_bgzf_level(mut self, level: u8) -> Self {
+        self.bgzf_level = i32::from(level).clamp(1, 12);
+        self
     }
 
     /// Configures Lustre-aware buffer sizing and Linux `O_DIRECT` / macOS `F_NOCACHE` I/O.
@@ -1456,43 +1525,43 @@ impl VcfImputedWriter {
         self.skipped_qc
     }
 
-    /// Writes already-formatted VCF lines (each ending with `\n`) in parallel BGZF chunks.
+    /// Writes already-formatted VCF lines (each ending with `\n`) in fused parallel BGZF chunks.
     pub fn write_raw_lines_batch(&mut self, lines: &[&[u8]]) -> Result<()> {
         let _prof = profiler::guard_output_write();
         if lines.is_empty() {
             return Ok(());
         }
-        let _ = self
+        let sink = self
             .sink
-            .as_ref()
+            .as_mut()
             .context("VcfImputedWriter::write_header must be called before write_raw_lines_batch")?;
 
-        let mut chunks: Vec<Vec<u8>> = Vec::new();
-        let mut cur = Vec::with_capacity(BGZF_MAX_BLOCK_SIZE);
-        for &row in lines {
-            if row.len() > BGZF_MAX_BLOCK_SIZE {
-                if !cur.is_empty() {
-                    chunks.push(std::mem::take(&mut cur));
-                }
-                for sub in row.chunks(BGZF_MAX_BLOCK_SIZE) {
-                    chunks.push(sub.to_vec());
-                }
-                continue;
-            }
-            if cur.len() + row.len() > BGZF_MAX_BLOCK_SIZE {
-                chunks.push(std::mem::take(&mut cur));
-            }
-            cur.extend_from_slice(row);
-        }
-        if !cur.is_empty() {
-            chunks.push(cur);
-        }
+        let is_bgzip = matches!(sink, VcfSink::Bgzip { .. });
+        let level = match sink {
+            VcfSink::Bgzip { level, .. } => *level,
+            VcfSink::Plain { .. } => CompressionLvl::default(),
+        };
+        let est_total: usize = lines.iter().map(|r| r.len()).sum();
+        let est_row = est_total.div_ceil(lines.len().max(1)).max(128);
 
-        let chunk_refs: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
-        self.sink
-            .as_mut()
-            .unwrap()
-            .write_parallel_chunks(&chunk_refs)?;
+        let (chunks, uncomp_bytes) = {
+            let _fmt_prof = profiler::guard_vcf_fmt_bgzf();
+            encode_parallel_vcf_chunks(
+                lines,
+                self.n_threads,
+                is_bgzip,
+                level,
+                est_row,
+                est_total,
+                |&row, buf| {
+                    buf.extend_from_slice(row);
+                    Ok(())
+                },
+            )?
+        };
+
+        profiler::add_uncompressed_bytes_out(uncomp_bytes);
+        sink.send_precompressed_chunks(chunks)?;
         self.written_sites += lines.len();
         Ok(())
     }
@@ -1598,9 +1667,18 @@ impl ImputedWriter for VcfImputedWriter {
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("gz") || e.eq_ignore_ascii_case("bgz"));
         let mut sink = if is_gz {
-            VcfSink::Bgzip(BgzipWriter::with_options(bw, 6, self.n_threads))
+            let level = CompressionLvl::new(self.bgzf_level.clamp(1, 12)).unwrap_or_default();
+            VcfSink::Bgzip {
+                writer: AsyncStreamWriter::create(bw, true)?,
+                level,
+                single_stage: Vec::with_capacity(BGZF_MAX_BLOCK_SIZE),
+                single_comp: Compressor::new(level),
+            }
         } else {
-            VcfSink::Plain(bw)
+            VcfSink::Plain {
+                writer: AsyncStreamWriter::create(bw, false)?,
+                single_stage: Vec::with_capacity(1024 * 1024),
+            }
         };
 
         let mut hdr = String::with_capacity(1024 + samples.len() * 12);
@@ -1641,7 +1719,8 @@ impl ImputedWriter for VcfImputedWriter {
         }
         hdr.push('\n');
 
-        sink.write_all(hdr.as_bytes())?;
+        profiler::add_uncompressed_bytes_out(hdr.len() as u64);
+        sink.write_single(hdr.as_bytes())?;
         self.sink = Some(sink);
         self.samples = Some(samples.clone());
         Ok(())
@@ -1666,7 +1745,8 @@ impl ImputedWriter for VcfImputedWriter {
             self.write_gp,
             &mut self.line_buf,
         )?;
-        self.sink.as_mut().unwrap().write_all(&self.line_buf)?;
+        profiler::add_uncompressed_bytes_out(self.line_buf.len() as u64);
+        self.sink.as_mut().unwrap().write_single(&self.line_buf)?;
         self.written_sites += 1;
         Ok(())
     }
@@ -1686,68 +1766,33 @@ impl ImputedWriter for VcfImputedWriter {
             return Ok(());
         }
 
-        let formatted: Result<Vec<Vec<u8>>> = if filtered.len() > 1 && self.n_threads > 1 {
-            filtered
-                .par_iter()
-                .map(|&site| {
-                    let mut buf = Vec::with_capacity(128 + samples.len() * 12);
-                    format_vcf_record(
-                        site,
-                        samples,
-                        self.write_ds,
-                        self.write_ap,
-                        self.write_gp,
-                        &mut buf,
-                    )?;
-                    Ok(buf)
-                })
-                .collect()
-        } else {
-            filtered
-                .iter()
-                .map(|&site| {
-                    let mut buf = Vec::with_capacity(128 + samples.len() * 12);
-                    format_vcf_record(
-                        site,
-                        samples,
-                        self.write_ds,
-                        self.write_ap,
-                        self.write_gp,
-                        &mut buf,
-                    )?;
-                    Ok(buf)
-                })
-                .collect()
+        let sink = self.sink.as_mut().unwrap();
+        let is_bgzip = matches!(sink, VcfSink::Bgzip { .. });
+        let level = match sink {
+            VcfSink::Bgzip { level, .. } => *level,
+            VcfSink::Plain { .. } => CompressionLvl::default(),
         };
-        let rows = formatted?;
+        let write_ds = self.write_ds;
+        let write_ap = self.write_ap;
+        let write_gp = self.write_gp;
+        let est_row = 128 + samples.len() * 10;
+        let est_total = filtered.len().saturating_mul(est_row);
 
-        // Coalesce formatted rows into <= BGZF_MAX_BLOCK_SIZE chunks for parallel BGZF compression.
-        let mut chunks: Vec<Vec<u8>> = Vec::new();
-        let mut cur = Vec::with_capacity(BGZF_MAX_BLOCK_SIZE);
-        for row in rows {
-            if row.len() > BGZF_MAX_BLOCK_SIZE {
-                if !cur.is_empty() {
-                    chunks.push(std::mem::take(&mut cur));
-                }
-                for sub in row.chunks(BGZF_MAX_BLOCK_SIZE) {
-                    chunks.push(sub.to_vec());
-                }
-                continue;
-            }
-            if cur.len() + row.len() > BGZF_MAX_BLOCK_SIZE {
-                chunks.push(std::mem::take(&mut cur));
-            }
-            cur.extend_from_slice(&row);
-        }
-        if !cur.is_empty() {
-            chunks.push(cur);
-        }
+        let (chunks, uncomp_bytes) = {
+            let _fmt_prof = profiler::guard_vcf_fmt_bgzf();
+            encode_parallel_vcf_chunks(
+                &filtered,
+                self.n_threads,
+                is_bgzip,
+                level,
+                est_row,
+                est_total,
+                |&site, buf| format_vcf_record(site, samples, write_ds, write_ap, write_gp, buf),
+            )?
+        };
 
-        let chunk_refs: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
-        self.sink
-            .as_mut()
-            .unwrap()
-            .write_parallel_chunks(&chunk_refs)?;
+        profiler::add_uncompressed_bytes_out(uncomp_bytes);
+        sink.send_precompressed_chunks(chunks)?;
         self.written_sites += filtered.len();
         Ok(())
     }
@@ -1826,7 +1871,7 @@ pub fn format_vcf_record_prefix(
             let af_val = site.af.get(a).copied().unwrap_or(0.0);
             let af_f64 = if af_val <= 0.0 { 0.0_f64 } else { af_val as f64 };
             out.extend_from_slice(if a == 0 { b";AF=" } else { b"," });
-            out.extend_from_slice(format!("{af_f64:.4}").as_bytes());
+            write_fixed_4dp(out, af_f64);
         }
         if site.end_pos >= 0 {
             out.extend_from_slice(b";END=");
@@ -1865,6 +1910,104 @@ pub fn format_vcf_record_prefix(
     }
 }
 
+/// Formats and optionally BGZF-compresses `items` into bounded worker-owned output chunks.
+fn encode_parallel_vcf_chunks<T: Sync, F>(
+    items: &[T],
+    n_threads: usize,
+    is_bgzip: bool,
+    level: CompressionLvl,
+    est_row: usize,
+    est_total_cap: usize,
+    append_item: F,
+) -> Result<(Vec<Vec<u8>>, u64)>
+where
+    F: Fn(&T, &mut Vec<u8>) -> Result<()> + Sync,
+{
+    let worker_count = if items.len() <= 1 || n_threads <= 1 {
+        1
+    } else {
+        (n_threads * 2).min(items.len())
+    };
+    let chunk_len = items.len().div_ceil(worker_count).max(1);
+
+    if worker_count == 1 {
+        let mut total_uncomp = 0u64;
+        let out = if is_bgzip {
+            let mut line_buf = Vec::with_capacity(est_row);
+            let mut stage = Vec::with_capacity(BGZF_MAX_BLOCK_SIZE);
+            let mut comp = Compressor::new(level);
+            let mut out = Vec::with_capacity((est_total_cap / 3).max(65_536));
+            for item in items {
+                line_buf.clear();
+                append_item(item, &mut line_buf)?;
+                total_uncomp += line_buf.len() as u64;
+                append_slice_as_bgzf(&line_buf, &mut stage, &mut comp, &mut out)?;
+            }
+            flush_stage_as_bgzf(&mut stage, &mut comp, &mut out)?;
+            out
+        } else {
+            let mut out = Vec::with_capacity(est_total_cap);
+            for item in items {
+                let before = out.len();
+                append_item(item, &mut out)?;
+                total_uncomp += (out.len() - before) as u64;
+            }
+            out
+        };
+        return Ok((vec![out], total_uncomp));
+    }
+
+    let parts: Result<Vec<(u64, Vec<u8>)>> = items
+        .par_chunks(chunk_len)
+        .map(|slice| {
+            let mut uncomp = 0u64;
+            let slice_est = est_total_cap
+                .saturating_mul(slice.len())
+                .div_ceil(items.len().max(1));
+            if is_bgzip {
+                let mut line_buf = Vec::with_capacity(est_row);
+                let mut stage = Vec::with_capacity(BGZF_MAX_BLOCK_SIZE);
+                let mut comp = Compressor::new(level);
+                let mut out = Vec::with_capacity((slice_est / 3).max(65_536));
+                for item in slice {
+                    line_buf.clear();
+                    append_item(item, &mut line_buf)?;
+                    uncomp += line_buf.len() as u64;
+                    append_slice_as_bgzf(&line_buf, &mut stage, &mut comp, &mut out)?;
+                }
+                flush_stage_as_bgzf(&mut stage, &mut comp, &mut out)?;
+                Ok((uncomp, out))
+            } else {
+                let mut out = Vec::with_capacity(slice_est);
+                for item in slice {
+                    let before = out.len();
+                    append_item(item, &mut out)?;
+                    uncomp += (out.len() - before) as u64;
+                }
+                Ok((uncomp, out))
+            }
+        })
+        .collect();
+
+    let mut total_uncomp = 0u64;
+    let mut chunks = Vec::new();
+    for (u, buf) in parts? {
+        total_uncomp += u;
+        if !buf.is_empty() {
+            chunks.push(buf);
+        }
+    }
+    Ok((chunks, total_uncomp))
+}
+
+#[inline]
+fn write_fixed_4dp(out: &mut Vec<u8>, v: f64) {
+    let mut buf = [0u8; 32];
+    let mut cur = Cursor::new(&mut buf[..]);
+    let _ = write!(cur, "{v:.4}");
+    let len = cur.position() as usize;
+    out.extend_from_slice(&buf[..len]);
+}
 /// Formats only the `\t<sample_0>...\t<sample_{n-1}>` sample columns (no trailing `\n`) for a VCF site.
 pub fn format_vcf_sample_cells(
     site: &ImputedSiteSummary,
@@ -1908,13 +2051,21 @@ pub fn format_vcf_sample_cells(
         let (hap_pairs, _) = site.hap_alleles.as_chunks::<2>();
         if let Some(ref ds) = site.dosages {
             for (&[a1, a2], &dose) in hap_pairs.iter().zip(ds[..n_samples].iter()) {
+                if a1 == 0 && a2 == 0 && dose <= 0.0 {
+                    out.extend_from_slice(b"\t0|0:0");
+                    continue;
+                }
+                if a1 == 1 && a2 == 1 && dose >= 2.0 {
+                    out.extend_from_slice(b"\t1|1:2");
+                    continue;
+                }
                 let ds_idx = ((dose.clamp(0.0, 2.0) * 100.0).round_ties_even() as usize).min(200);
-                out.push(b'\t');
                 if a1 <= 1 && a2 <= 1 {
                     let gt_code = ((a1 as usize) << 1) | (a2 as usize);
                     let (bytes, len) = lut[gt_code * 201 + ds_idx];
                     out.extend_from_slice(&bytes[..len as usize]);
                 } else {
+                    out.push(b'\t');
                     if a1 == u8::MAX || a2 == u8::MAX {
                         out.extend_from_slice(b"./.:");
                     } else {
@@ -1930,12 +2081,12 @@ pub fn format_vcf_sample_cells(
             for &[a1, a2] in hap_pairs {
                 let dose = f32::from(u8::from(a1 == 1)) + f32::from(u8::from(a2 == 1));
                 let ds_idx = ((dose.clamp(0.0, 2.0) * 100.0).round_ties_even() as usize).min(200);
-                out.push(b'\t');
                 if a1 <= 1 && a2 <= 1 {
                     let gt_code = ((a1 as usize) << 1) | (a2 as usize);
                     let (bytes, len) = lut[gt_code * 201 + ds_idx];
                     out.extend_from_slice(&bytes[..len as usize]);
                 } else {
+                    out.push(b'\t');
                     if a1 == u8::MAX || a2 == u8::MAX {
                         out.extend_from_slice(b"./.:");
                     } else {
@@ -2213,5 +2364,97 @@ mod tests {
         assert_eq!(rr1.record.allele(7), 1);
         // Line 2 has unphased 0/1 -> must bail cleanly
         assert!(RefRecordIter::next_record(&mut ref_r).is_err());
+    }
+
+    #[test]
+    fn vcf_parallel_batch_wide_and_short_rows_roundtrip_across_levels_and_plain() {
+        let dir = tempdir().unwrap();
+        let n_samples = 10_000usize;
+        let ids: Vec<String> = (0..n_samples).map(|i| format!("S{i}")).collect();
+        let samples = SampleTable::all_diploid(ids).unwrap();
+        let chrom_ids = ChromIds::new();
+
+        // Build 3 wide sites (~65 KB+ per line -> crosses BGZF_MAX_BLOCK_SIZE)
+        let mut wide_sites = Vec::new();
+        for m in 0..3usize {
+            let mut haps = vec![0u8; 2 * n_samples];
+            let mut ds = vec![0.0_f32; n_samples];
+            for s in 0..n_samples {
+                if (s + m) % 7 == 0 {
+                    haps[2 * s + 1] = 1;
+                    ds[s] = 1.05;
+                } else if (s + m) % 29 == 0 {
+                    haps[2 * s] = 1;
+                    haps[2 * s + 1] = 1;
+                    ds[s] = 2.0;
+                }
+            }
+            wide_sites.push(ImputedSiteSummary {
+                chrom_idx: 0,
+                chrom: "1".into(),
+                pos: (1000 + m * 100) as u32,
+                end_pos: -1,
+                id: format!("rs{m}"),
+                ref_allele: "A".into(),
+                alt_alleles: vec!["G".into()],
+                af: vec![0.1234],
+                dr2: 0.91,
+                allele_dr2: vec![0.91],
+                imputed: true,
+                hap_alleles: haps,
+                dosages: Some(ds),
+                hap_allele_probs: None,
+                genotype_probs: None,
+            });
+        }
+
+        // Exact expected uncompressed output using single-site formatting
+        let mut expected_body = Vec::new();
+        for site in &wide_sites {
+            format_vcf_record(site, &samples, true, false, false, &mut expected_body).unwrap();
+        }
+        assert!(expected_body.len() > BGZF_MAX_BLOCK_SIZE * 2);
+
+        for ext_and_lvl in [("out_l1.vcf.gz", 1u8), ("out_l3.vcf.gz", 3u8), ("out_l6.vcf.gz", 6u8), ("out_plain.vcf", 3u8)] {
+            let path = dir.path().join(ext_and_lvl.0);
+            let mut writer = VcfImputedWriter::with_options(&path, true, false, false, 0.0, 0.0, 4)
+                .with_bgzf_level(ext_and_lvl.1);
+            writer.write_header(&samples, &chrom_ids).unwrap();
+            // Mix single write_site + batch write_sites_batch to test stage flush ordering
+            writer.write_site(&wide_sites[0]).unwrap();
+            writer.write_sites_batch(&wide_sites[1..]).unwrap();
+            writer.finish().unwrap();
+
+            let mut reader = VcfRefReader::open(&path).unwrap();
+            let panel = reader.read_all().unwrap();
+            assert_eq!(panel.n_markers(), 3, "failed for {}", ext_and_lvl.0);
+            assert_eq!(panel.n_samples(), n_samples);
+            for (m, site) in wide_sites.iter().enumerate() {
+                for (h, &expected_al) in site.hap_alleles.iter().enumerate() {
+                    assert_eq!(panel.allele(m, h), expected_al);
+                }
+            }
+        }
+
+        // Verify write_raw_lines_batch with short and wide raw lines preserves exact decompressed payload
+        let raw_path = dir.path().join("raw.vcf.gz");
+        let mut raw_writer = VcfImputedWriter::with_options(&raw_path, true, false, false, 0.0, 0.0, 4)
+            .with_bgzf_level(3);
+        raw_writer.write_header(&samples, &chrom_ids).unwrap();
+        let mut row0 = Vec::new();
+        let mut row1 = Vec::new();
+        format_vcf_record(&wide_sites[0], &samples, true, false, false, &mut row0).unwrap();
+        format_vcf_record(&wide_sites[1], &samples, true, false, false, &mut row1).unwrap();
+        raw_writer.write_raw_lines_batch(&[&row0, &row1]).unwrap();
+        raw_writer.finish().unwrap();
+
+        let mut raw_text = String::new();
+        let mut r = open_maybe_gzip_with_io(&raw_path, IoOptions::default()).unwrap();
+        r.read_to_string(&mut raw_text).unwrap();
+        let body_start = raw_text.find("1\t1000\t").unwrap();
+        let mut expected_two = Vec::new();
+        expected_two.extend_from_slice(&row0);
+        expected_two.extend_from_slice(&row1);
+        assert_eq!(&raw_text.as_bytes()[body_start..], &expected_two[..]);
     }
 }

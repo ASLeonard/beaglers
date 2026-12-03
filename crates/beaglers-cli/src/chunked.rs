@@ -79,6 +79,7 @@ impl ChunkAssemblyWriter {
                         cfg.min_maf,
                         cfg.nthreads,
                     )
+                    .with_bgzf_level(cfg.bgzf_level)
                     .with_io_options(io_opts),
                     write_ds: true,
                     write_ap: cfg.ap,
