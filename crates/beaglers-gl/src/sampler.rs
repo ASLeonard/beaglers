@@ -105,11 +105,12 @@ impl HapPairSampler {
             let _prof = profiler::guard_gl_dag();
             LinkageEquilibriumDag::new(gl, LINKAGE_EQ_MIN_FREQ)?
         };
-        Ok(Self::sample_with_dag(
+        Ok(Self::sample_with_dag_mode(
             &dag,
             gl,
             config.nsamples,
             config.lowmem,
+            config.exact,
             iter_seed,
             0..gl.n_samples(),
             None,
@@ -144,11 +145,12 @@ impl HapPairSampler {
             )?
         };
         let gl = gl_fwd.with_reversed(use_rev_dag);
-        Ok(Self::sample_with_dag(
+        Ok(Self::sample_with_dag_mode(
             &dag,
             &gl,
             config.nsamples,
             config.lowmem,
+            config.exact,
             iter_seed,
             0..gl.n_samples(),
             gv,
@@ -161,6 +163,31 @@ impl HapPairSampler {
         gl: &GlView<'_>,
         n_copies: usize,
         low_mem: bool,
+        iter_seed: i64,
+        sample_range: std::ops::Range<usize>,
+        gv: Option<&mut GenotypeValues>,
+    ) -> Vec<HapPair> {
+        Self::sample_with_dag_mode(
+            dag,
+            gl,
+            n_copies,
+            low_mem,
+            false,
+            iter_seed,
+            sample_range,
+            gv,
+        )
+    }
+
+    /// Evaluates a contiguous sample range `[sample_range)` against a pre-built `Dag`
+    /// in default (`exact = false`) or unpruned (`exact = true`) mode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_with_dag_mode<D: Dag>(
+        dag: &D,
+        gl: &GlView<'_>,
+        n_copies: usize,
+        low_mem: bool,
+        exact: bool,
         iter_seed: i64,
         sample_range: std::ops::Range<usize>,
         gv: Option<&mut GenotypeValues>,
@@ -182,7 +209,8 @@ impl HapPairSampler {
                     .enumerate()
                     .map(|(offset, dst_slice)| {
                         let sample = start + offset;
-                        let mut baum = SingleBaum::new(dag, gl, seeds[sample], n_copies, low_mem);
+                        let mut baum = SingleBaum::new(dag, gl, seeds[sample], n_copies, low_mem)
+                            .with_exact(exact);
                         let mut gprobs = vec![0.0f64; total_gt];
                         let mut hps = baum.random_sample(sample, Some(&mut gprobs));
                         add_into_sample_slice(markers, dst_slice, &gprobs, reversed);
@@ -198,7 +226,8 @@ impl HapPairSampler {
             None => sample_range
                 .into_par_iter()
                 .map(|sample| {
-                    let mut baum = SingleBaum::new(dag, gl, seeds[sample], n_copies, low_mem);
+                    let mut baum = SingleBaum::new(dag, gl, seeds[sample], n_copies, low_mem)
+                        .with_exact(exact);
                     let mut hps = baum.random_sample(sample, None);
                     if reversed {
                         for hp in &mut hps {
@@ -264,6 +293,7 @@ impl RecombHapPairSampler {
         let seeds = per_sample_seeds(iter_seed, n_samples);
         let n_copies = config.nsamples;
         let low_mem = config.lowmem;
+        let exact = config.exact;
         let total_gt = gl.total_genotypes();
 
         let per_sample: Vec<Vec<HapPair>> = match gv {
@@ -281,7 +311,7 @@ impl RecombHapPairSampler {
                             n_copies,
                             low_mem,
                         );
-                        let mut permitted = rdag.single_states(sample);
+                        let mut permitted = rdag.single_states(sample).with_exact(exact);
                         let mut gprobs = vec![0.0f64; total_gt];
                         let mut hps =
                             baum.random_sample(sample, &mut permitted, Some(&mut gprobs));
@@ -306,7 +336,7 @@ impl RecombHapPairSampler {
                         n_copies,
                         low_mem,
                     );
-                    let mut permitted = rdag.single_states(sample);
+                    let mut permitted = rdag.single_states(sample).with_exact(exact);
                     let mut hps = baum.random_sample(sample, &mut permitted, None);
                     if use_rev_dag {
                         for hp in &mut hps {
@@ -336,6 +366,35 @@ impl RecombHapPairSampler {
         sample_range: std::ops::Range<usize>,
         gv: Option<&mut GenotypeValues>,
     ) -> Vec<HapPair> {
+        Self::sample_chunk_with_ref_rdag_mode(
+            rdag,
+            gl,
+            p_recomb,
+            chunk_consensus,
+            n_copies,
+            low_mem,
+            false,
+            iter_seed,
+            sample_range,
+            gv,
+        )
+    }
+
+    /// Evaluates a chunk of external target samples against a pre-built reference
+    /// `RestrictedDag` (`--gl-ref-dag` + `--sample-chunk` mode) with explicit `exact` mode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_chunk_with_ref_rdag_mode(
+        rdag: &RestrictedDag,
+        gl: &GlView<'_>,
+        p_recomb: &[f32],
+        chunk_consensus: Option<&[HapPair]>,
+        n_copies: usize,
+        low_mem: bool,
+        exact: bool,
+        iter_seed: i64,
+        sample_range: std::ops::Range<usize>,
+        gv: Option<&mut GenotypeValues>,
+    ) -> Vec<HapPair> {
         let _prof = profiler::guard_gl_baum();
         let reversed = gl.is_reversed();
         let n_markers = gl.n_markers();
@@ -358,7 +417,7 @@ impl RecombHapPairSampler {
                         a2.reverse();
                     }
                     debug_assert_eq!(a1.len(), n_markers);
-                    rdag.external_states(&a1, &a2)
+                    rdag.external_states(&a1, &a2).with_exact(exact)
                 }
             }
         };

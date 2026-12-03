@@ -6,7 +6,6 @@ use crate::haplotype_coder::{ClusterSeqs, PackedSeqs};
 use crate::imp_data::ImpData;
 use crate::imp_ibs::ImpIbs;
 use beaglers_core::{JavaMinHeap, JavaRng};
-use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -34,7 +33,9 @@ impl PartialOrd for CompHapSegment {
 /// Reusable state builder producing mosaic composite reference states (`beagle5/imp/ImpStates.java`).
 pub struct ImpStates {
     max_states: usize,
-    hap_to_last_ibs_step: FxHashMap<u32, usize>,
+    cur_gen: u32,
+    hap_gen: Vec<u32>,
+    hap_last_step: Vec<u32>,
     q: JavaMinHeap<CompHapSegment>,
     pub(crate) comp_hap_hap: Vec<Vec<u32>>,
     pub(crate) comp_hap_end: Vec<Vec<usize>>,
@@ -47,11 +48,11 @@ pub struct ImpStates {
 
 impl ImpStates {
     pub fn new(max_states: usize) -> Self {
-        let mut hap_to_last_ibs_step = FxHashMap::default();
-        hap_to_last_ibs_step.reserve(max_states * 2);
         Self {
             max_states,
-            hap_to_last_ibs_step,
+            cur_gen: 1,
+            hap_gen: Vec::new(),
+            hap_last_step: Vec::new(),
             q: JavaMinHeap::with_capacity(max_states),
             comp_hap_hap: vec![Vec::new(); max_states],
             comp_hap_end: vec![Vec::new(); max_states],
@@ -103,7 +104,7 @@ impl ImpStates {
     }
 
     fn build_segments(&mut self, imp_data: &ImpData<'_>, ibs_haps: &ImpIbs, targ_hap: usize) -> usize {
-        self.initialize_fields();
+        self.initialize_fields(imp_data.n_ref_haps());
         let coded_steps = ibs_haps.coded_steps();
         for step in 0..coded_steps.n_steps() {
             for &hap in ibs_haps.ibs_haps(targ_hap, step) {
@@ -161,8 +162,22 @@ impl ImpStates {
         self.comp_hap_to_hap[j]
     }
 
-    fn initialize_fields(&mut self) {
-        self.hap_to_last_ibs_step.clear();
+    /// Returns the active reference haplotype slice for states `0..n_states` at the current cursor cluster.
+    #[inline]
+    pub(crate) fn active_haps(&self, n_states: usize) -> &[u32] {
+        &self.comp_hap_to_hap[..n_states]
+    }
+
+    fn initialize_fields(&mut self, n_ref_haps: usize) {
+        if self.hap_gen.len() < n_ref_haps {
+            self.hap_gen.resize(n_ref_haps, 0);
+            self.hap_last_step.resize(n_ref_haps, 0);
+        }
+        self.cur_gen = self.cur_gen.wrapping_add(1);
+        if self.cur_gen == 0 {
+            self.hap_gen.fill(0);
+            self.cur_gen = 1;
+        }
         for j in 0..self.prev_q_len {
             self.comp_hap_hap[j].clear();
             self.comp_hap_end[j].clear();
@@ -170,13 +185,15 @@ impl ImpStates {
         self.q.clear();
     }
 
+    #[inline]
     fn update_fields(&mut self, hap: u32, step: usize, coded_steps: &CodedSteps) {
-        if !self.hap_to_last_ibs_step.contains_key(&hap) {
+        let h_idx = hap as usize;
+        if self.hap_gen[h_idx] != self.cur_gen {
             self.update_head_of_q();
             if self.q.len() == self.max_states {
                 let mut head = self.q.poll().expect("non-empty heap");
                 let start_marker = coded_steps.step_start((head.last_ibs_step + step) >> 1);
-                self.hap_to_last_ibs_step.remove(&head.hap);
+                self.hap_gen[head.hap as usize] = 0;
                 self.comp_hap_hap[head.comp_hap_index].push(hap);
                 self.comp_hap_end[head.comp_hap_index].push(start_marker);
                 head.hap = hap;
@@ -191,13 +208,16 @@ impl ImpStates {
                     comp_hap_index,
                 });
             }
+            self.hap_gen[h_idx] = self.cur_gen;
         }
-        self.hap_to_last_ibs_step.insert(hap, step);
+        self.hap_last_step[h_idx] = step as u32;
     }
 
+    #[inline]
     fn update_head_of_q(&mut self) {
         while let Some(&head) = self.q.peek() {
-            let last_ibs_step = self.hap_to_last_ibs_step[&head.hap];
+            debug_assert_eq!(self.hap_gen[head.hap as usize], self.cur_gen);
+            let last_ibs_step = self.hap_last_step[head.hap as usize] as usize;
             if head.last_ibs_step == last_ibs_step {
                 break;
             }

@@ -10,11 +10,30 @@ use beaglers_core::{JavaRng, genotype_index};
 const INITIAL_LEVEL_CAPACITY: usize = 400;
 const MIN_VALUE: f32 = 100.0 * f32::MIN_POSITIVE;
 const LOAD_FACTOR: f32 = 0.75;
+const FLAT_NODE_LIMIT: usize = 512;
+const BEAM_REL_CUTOFF: f32 = 1e-6;
 
-/// Hash table storing ordered DAG node pairs `(node1, node2)` and accumulated
+#[derive(Debug, Clone, Copy)]
+struct FlatNodePair {
+    node1: u16,
+    node2: u16,
+    idx: u32,
+}
+
+/// Lookup table storing ordered DAG node pairs `(node1, node2)` and accumulated
 /// probability mass (`beagle4/sample/SingleNodes.java`).
+///
+/// Uses a generation-stamped flat lookup table + compact active-pair list when
+/// level `n_nodes <= 512`, and falls back to open-addressed double hashing otherwise.
 #[derive(Debug, Clone)]
 pub struct SingleNodes {
+    use_flat: bool,
+    level_n_nodes: usize,
+    stride: usize,
+    cur_gen: u32,
+    gen_stamp: Vec<u32>,
+    flat_value: Vec<f32>,
+    flat_entries: Vec<FlatNodePair>,
     size: usize,
     capacity: usize,
     rehash_threshold: usize,
@@ -35,6 +54,13 @@ impl SingleNodes {
         let capacity = 1usize << 10;
         let rehash_threshold = (LOAD_FACTOR * (capacity as f32)) as usize;
         Self {
+            use_flat: false,
+            level_n_nodes: 0,
+            stride: 0,
+            cur_gen: 1,
+            gen_stamp: Vec::new(),
+            flat_value: Vec::new(),
+            flat_entries: Vec::with_capacity(INITIAL_LEVEL_CAPACITY),
             size: 0,
             capacity,
             rehash_threshold,
@@ -104,6 +130,23 @@ impl SingleNodes {
     #[inline]
     pub fn sum_update(&mut self, node1: usize, node2: usize, value: f32) {
         debug_assert!(value > 0.0 && value.is_finite());
+        if self.use_flat {
+            debug_assert!(node1 < self.level_n_nodes && node2 < self.level_n_nodes);
+            let idx = node1 * self.stride + node2;
+            if self.gen_stamp[idx] != self.cur_gen {
+                self.gen_stamp[idx] = self.cur_gen;
+                self.flat_value[idx] = value;
+                self.flat_entries.push(FlatNodePair {
+                    node1: node1 as u16,
+                    node2: node2 as u16,
+                    idx: idx as u32,
+                });
+                self.size += 1;
+            } else {
+                self.flat_value[idx] += value;
+            }
+            return;
+        }
         let n1 = node1 as u32;
         let n2 = node2 as u32;
         let i = self.slot(n1, n2);
@@ -127,30 +170,100 @@ impl SingleNodes {
 
     #[inline]
     pub fn enum_node1(&self, idx: usize) -> usize {
-        self.node1[self.index[idx]] as usize
+        if self.use_flat {
+            self.flat_entries[idx].node1 as usize
+        } else {
+            self.node1[self.index[idx]] as usize
+        }
     }
 
     #[inline]
     pub fn enum_node2(&self, idx: usize) -> usize {
-        self.node2[self.index[idx]] as usize
+        if self.use_flat {
+            self.flat_entries[idx].node2 as usize
+        } else {
+            self.node2[self.index[idx]] as usize
+        }
     }
 
     #[inline]
     pub fn enum_value(&self, idx: usize) -> f32 {
-        self.value[self.index[idx]]
+        if self.use_flat {
+            self.flat_value[self.flat_entries[idx].idx as usize]
+        } else {
+            self.value[self.index[idx]]
+        }
     }
 
     #[inline]
     pub fn value(&self, node1: usize, node2: usize) -> f32 {
-        self.value[self.slot(node1 as u32, node2 as u32)]
+        if self.use_flat {
+            if node1 >= self.level_n_nodes || node2 >= self.level_n_nodes {
+                return 0.0;
+            }
+            let idx = node1 * self.stride + node2;
+            if self.gen_stamp[idx] == self.cur_gen {
+                self.flat_value[idx]
+            } else {
+                0.0
+            }
+        } else {
+            self.value[self.slot(node1 as u32, node2 as u32)]
+        }
     }
 
     #[inline]
     pub fn clear(&mut self) {
-        for j in 0..self.size {
-            self.value[self.index[j]] = 0.0;
+        if self.use_flat {
+            self.flat_entries.clear();
+            self.size = 0;
+            self.advance_gen();
+        } else {
+            for j in 0..self.size {
+                self.value[self.index[j]] = 0.0;
+            }
+            self.size = 0;
         }
-        self.size = 0;
+    }
+
+    #[inline]
+    fn advance_gen(&mut self) {
+        self.cur_gen = self.cur_gen.wrapping_add(1);
+        if self.cur_gen == 0 {
+            self.gen_stamp.fill(0);
+            self.cur_gen = 1;
+        }
+    }
+
+    /// Clears all entries and configures flat-table mode when `n_nodes <= 512`,
+    /// reusing allocations across levels and samples.
+    #[inline]
+    pub fn clear_for_level(&mut self, n_nodes: usize) {
+        if self.use_flat {
+            self.flat_entries.clear();
+            self.size = 0;
+        } else {
+            for j in 0..self.size {
+                self.value[self.index[j]] = 0.0;
+            }
+            self.size = 0;
+        }
+
+        if n_nodes <= FLAT_NODE_LIMIT {
+            let stride = n_nodes.max(1);
+            let needed = stride * stride;
+            if self.gen_stamp.len() < needed {
+                self.gen_stamp.resize(needed, 0);
+                self.flat_value.resize(needed, 0.0);
+            }
+            self.use_flat = true;
+            self.level_n_nodes = stride;
+            self.stride = stride;
+            self.advance_gen();
+        } else {
+            self.use_flat = false;
+            self.level_n_nodes = n_nodes;
+        }
     }
 }
 
@@ -195,6 +308,18 @@ impl SingleBaumLevel {
         marker: usize,
         sample: usize,
     ) {
+        self.set_forward_values_mode(dag, gl, nodes, marker, sample, false);
+    }
+
+    pub fn set_forward_values_mode<D: Dag>(
+        &mut self,
+        dag: &D,
+        gl: &GlView<'_>,
+        nodes: &mut SingleNodes,
+        marker: usize,
+        sample: usize,
+        exact: bool,
+    ) {
         self.marker = marker;
         self.sample = sample;
         self.n_genotypes = gl.n_genotypes(marker);
@@ -210,11 +335,38 @@ impl SingleBaumLevel {
         }
         self.gt_probs[..self.n_genotypes].fill(0.0);
 
+        let n_al = gl.n_alleles(marker);
+        let use_em_cache = n_al <= 4;
+        let mut em_cache = [0.0f32; 16];
+        if use_em_cache {
+            for a1 in 0..n_al {
+                for a2 in 0..n_al {
+                    em_cache[(a1 << 2) | a2] = gl.gl(marker, sample, a1, a2);
+                }
+            }
+        }
+
+        let cutoff = if !exact && nodes.size() > 1 {
+            let mut max_val = 0.0f32;
+            for j in 0..nodes.size() {
+                let v = nodes.enum_value(j);
+                if v > max_val {
+                    max_val = v;
+                }
+            }
+            BEAM_REL_CUTOFF * max_val
+        } else {
+            0.0
+        };
+
         let mut value_sum = 0.0f32;
         for j in 0..nodes.size() {
+            let node_val = nodes.enum_value(j);
+            if node_val < cutoff {
+                continue;
+            }
             let node1 = nodes.enum_node1(j);
             let node2 = nodes.enum_node2(j);
-            let node_val = nodes.enum_value(j);
             let n_out1 = dag.n_out_edges(marker, node1);
             let n_out2 = dag.n_out_edges(marker, node2);
             for i1 in 0..n_out1 {
@@ -224,7 +376,11 @@ impl SingleBaumLevel {
                 for i2 in 0..n_out2 {
                     let edge2 = dag.out_edge(marker, node2, i2);
                     let sym2 = dag.symbol(marker, edge2);
-                    let ep = gl.gl(marker, sample, sym1, sym2);
+                    let ep = if use_em_cache {
+                        em_cache[(sym1 << 2) | sym2]
+                    } else {
+                        gl.gl(marker, sample, sym1, sym2)
+                    };
                     if ep > 0.0 {
                         let tp2 = dag.cond_edge_prob(marker, edge2);
                         let mut fwd_val = ep * node_val * (tp1 * tp2);
@@ -243,9 +399,12 @@ impl SingleBaumLevel {
         // Guard for `--gl-ref-dag` / inconsistent hard GT where no reachable DAG edges emit ep > 0.
         if self.edges1.is_empty() {
             for j in 0..nodes.size() {
+                let node_val = nodes.enum_value(j);
+                if node_val < cutoff {
+                    continue;
+                }
                 let node1 = nodes.enum_node1(j);
                 let node2 = nodes.enum_node2(j);
-                let node_val = nodes.enum_value(j);
                 let n_out1 = dag.n_out_edges(marker, node1);
                 let n_out2 = dag.n_out_edges(marker, node2);
                 for i1 in 0..n_out1 {
@@ -280,7 +439,7 @@ impl SingleBaumLevel {
     }
 
     pub fn set_child_nodes<D: Dag>(&self, dag: &D, nodes: &mut SingleNodes) {
-        nodes.clear();
+        nodes.clear_for_level(dag.n_child_nodes(self.marker));
         for k in 0..self.size {
             let cn1 = dag.child_node(self.marker, self.edges1[k] as usize);
             let cn2 = dag.child_node(self.marker, self.edges2[k] as usize);
@@ -303,12 +462,23 @@ impl SingleBaumLevel {
             bwd_sum += bv;
         }
         self.bwd_value_sum = bwd_sum;
-        nodes.clear();
+        nodes.clear_for_level(dag.n_parent_nodes(self.marker));
 
         if bwd_sum <= 0.0 {
             let u = 1.0 / (self.n_genotypes.max(1) as f32);
             self.gt_probs[..self.n_genotypes].fill(u);
             return;
+        }
+
+        let n_al = gl.n_alleles(self.marker);
+        let use_em_cache = n_al <= 4;
+        let mut em_cache = [0.0f32; 16];
+        if use_em_cache {
+            for a1 in 0..n_al {
+                for a2 in 0..n_al {
+                    em_cache[(a1 << 2) | a2] = gl.gl(self.marker, self.sample, a1, a2);
+                }
+            }
         }
 
         let inv_bwd = 1.0 / bwd_sum;
@@ -328,7 +498,11 @@ impl SingleBaumLevel {
             self.gt_probs[gt_idx] += state_prob;
             gt_probs_sum += state_prob;
 
-            let ep = gl.gl(self.marker, self.sample, s1, s2);
+            let ep = if use_em_cache {
+                em_cache[(s1 << 2) | s2]
+            } else {
+                gl.gl(self.marker, self.sample, s1, s2)
+            };
             let mut bwd_val = bv_norm * (tp1 * tp2) * ep;
             if bwd_val < MIN_VALUE && bv_norm > 0.0 {
                 bwd_val = MIN_VALUE;
@@ -399,6 +573,7 @@ pub struct SingleBaum<'a, D: Dag> {
     gl: &'a GlView<'a>,
     n_markers: usize,
     n_samples_per_individual: usize,
+    exact: bool,
     rng: JavaRng,
     marker_gt_offsets: Vec<usize>,
     node1: Vec<usize>,
@@ -444,6 +619,7 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
             gl,
             n_markers,
             n_samples_per_individual,
+            exact: false,
             rng: JavaRng::new(seed),
             marker_gt_offsets,
             node1: vec![0; n_samples_per_individual],
@@ -457,6 +633,12 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
             window_index: -1,
             array_index: size - 1,
         }
+    }
+
+    #[inline]
+    pub fn with_exact(mut self, exact: bool) -> Self {
+        self.exact = exact;
+        self
     }
 
     /// Samples `n_samples_per_individual` phased `HapPair`s for `sample`, optionally
@@ -623,12 +805,13 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
                 start_level + (self.levels.len() - ((self.window_index + 1) as usize));
             for marker in start_level..end_level {
                 let idx = self.next_level();
-                self.levels[idx].set_forward_values(
+                self.levels[idx].set_forward_values_mode(
                     self.dag,
                     self.gl,
                     &mut self.fwd_nodes,
                     marker,
                     sample,
+                    self.exact,
                 );
             }
             self.array_index
@@ -639,18 +822,19 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
     }
 
     fn forward_algorithm(&mut self, sample: usize) {
-        self.fwd_nodes.clear();
+        self.fwd_nodes.clear_for_level(self.dag.n_parent_nodes(0));
         self.fwd_nodes.sum_update(0, 0, 1.0);
         self.window_index = -1;
         self.array_index = self.levels.len() - 1;
         for marker in 0..self.n_markers {
             let idx = self.next_level();
-            self.levels[idx].set_forward_values(
+            self.levels[idx].set_forward_values_mode(
                 self.dag,
                 self.gl,
                 &mut self.fwd_nodes,
                 marker,
                 sample,
+                self.exact,
             );
         }
     }
@@ -659,7 +843,7 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
         let idx = self.array_index;
         let m = self.levels[idx].marker();
         let size = self.levels[idx].size();
-        self.bwd_nodes.clear();
+        self.bwd_nodes.clear_for_level(self.dag.n_child_nodes(m));
         for j in 0..size {
             let cn1 = self.dag.child_node(m, self.levels[idx].edge1(j));
             let cn2 = self.dag.child_node(m, self.levels[idx].edge2(j));

@@ -543,6 +543,21 @@ impl HaplotypeMatrix {
             haps,
         })
     }
+
+    /// Combines `self` (moved) with `other` without cloning `self.haps`.
+    pub fn combine_owned(mut self, other: &Self) -> Result<Self> {
+        if !self.markers.same_markers(&other.markers) {
+            bail!("cannot combine HaplotypeMatrix with differing markers");
+        }
+        let samples = Arc::new(self.samples.combine(&other.samples)?);
+        self.haps.reserve(other.haps.len());
+        self.haps.extend(other.haps.iter().cloned());
+        Ok(Self {
+            markers: self.markers,
+            samples,
+            haps: self.haps,
+        })
+    }
 }
 
 /// Carrier list result matching `beagle5/vcf/Window.java` (`ZERO_FREQ_ARRAY`, `HIGH_FREQ_ARRAY`,

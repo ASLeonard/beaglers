@@ -7,14 +7,27 @@ use crate::phase_data::SamplePhase;
 use beaglers_core::{BitArray, JavaRng, TargetGT};
 use rayon::prelude::*;
 
+const SMALL_ALPHABET_LIMIT: usize = 16;
+
 /// Zero-allocation forward/backward PBWT prefix and divergence array updater
 /// (`beagle5/beagleutil/PbwtDivUpdater.java`).
+///
+/// Uses direct `p[..n_alleles]` buckets when `n_alleles <= 16`, and an
+/// $O(n_{\text{haps}})$ monotonic-stack + 2-pass counting scatter for large
+/// step-sequence alphabets (`n_alleles > 16`), preserving bit-exact output.
 #[derive(Debug, Clone)]
 pub struct PbwtDivUpdater {
     n_haps: usize,
     a: Vec<Vec<u32>>,
     d: Vec<Vec<i32>>,
     p: Vec<i32>,
+    // Large-alphabet O(n_haps) scratch buffers (allocated lazily only if n_alleles > 16)
+    last_seen: Vec<i32>,
+    counts: Vec<u32>,
+    tmp_d: Vec<i32>,
+    out_a: Vec<u32>,
+    out_d: Vec<i32>,
+    stack: Vec<(i32, i32)>,
 }
 
 impl PbwtDivUpdater {
@@ -26,6 +39,12 @@ impl PbwtDivUpdater {
             a: (0..init_alleles).map(|_| Vec::with_capacity(cap)).collect(),
             d: (0..init_alleles).map(|_| Vec::with_capacity(cap)).collect(),
             p: vec![0; init_alleles],
+            last_seen: Vec::new(),
+            counts: Vec::new(),
+            tmp_d: Vec::new(),
+            out_a: Vec::new(),
+            out_d: Vec::new(),
+            stack: Vec::new(),
         }
     }
 
@@ -34,7 +53,7 @@ impl PbwtDivUpdater {
         self.n_haps
     }
 
-    fn ensure_capacity(&mut self, n_alleles: usize) {
+    fn ensure_small_capacity(&mut self, n_alleles: usize) {
         assert!(n_alleles >= 1, "n_alleles must be >= 1");
         if n_alleles > self.a.len() {
             let cap = (self.n_haps / 4).max(16);
@@ -43,6 +62,18 @@ impl PbwtDivUpdater {
                 self.d.push(Vec::with_capacity(cap));
             }
             self.p.resize(n_alleles, 0);
+        }
+    }
+
+    fn ensure_large_capacity(&mut self, n_alleles: usize) {
+        if self.last_seen.len() < n_alleles {
+            self.last_seen.resize(n_alleles, -1);
+            self.counts.resize(n_alleles, 0);
+        }
+        if self.tmp_d.len() < self.n_haps {
+            self.tmp_d.resize(self.n_haps, 0);
+            self.out_a.resize(self.n_haps, 0);
+            self.out_d.resize(self.n_haps, 0);
         }
     }
 
@@ -58,24 +89,93 @@ impl PbwtDivUpdater {
         debug_assert_eq!(rec.len(), self.n_haps);
         debug_assert_eq!(prefix.len(), self.n_haps);
         debug_assert!(div.len() >= self.n_haps);
-        self.ensure_capacity(n_alleles);
-        self.p[..n_alleles].fill(marker + 1);
+        if n_alleles <= SMALL_ALPHABET_LIMIT {
+            self.ensure_small_capacity(n_alleles);
+            self.p[..n_alleles].fill(marker + 1);
 
+            for i in 0..self.n_haps {
+                let hap = prefix[i];
+                let allele = rec[hap as usize] as usize;
+                debug_assert!(allele < n_alleles);
+                let di = div[i];
+                for pj in &mut self.p[..n_alleles] {
+                    if di > *pj {
+                        *pj = di;
+                    }
+                }
+                self.a[allele].push(hap);
+                self.d[allele].push(self.p[allele]);
+                self.p[allele] = i32::MIN;
+            }
+            self.copy_back_and_clear(n_alleles, prefix, div);
+        } else {
+            self.fwd_update_large(rec, n_alleles, marker, prefix, div);
+        }
+    }
+
+    fn fwd_update_large(
+        &mut self,
+        rec: &[u32],
+        n_alleles: usize,
+        marker: i32,
+        prefix: &mut [u32],
+        div: &mut [i32],
+    ) {
+        self.ensure_large_capacity(n_alleles);
+        self.last_seen[..n_alleles].fill(-1);
+        self.counts[..n_alleles].fill(0);
+        self.stack.clear();
+
+        let mut global_max = marker + 1;
         for i in 0..self.n_haps {
             let hap = prefix[i];
             let allele = rec[hap as usize] as usize;
             debug_assert!(allele < n_alleles);
             let di = div[i];
-            for pj in &mut self.p[..n_alleles] {
-                if di > *pj {
-                    *pj = di;
+            if di > global_max {
+                global_max = di;
+            }
+            while let Some(&(_, sd)) = self.stack.last() {
+                if sd <= di {
+                    self.stack.pop();
+                } else {
+                    break;
                 }
             }
-            self.a[allele].push(hap);
-            self.d[allele].push(self.p[allele]);
-            self.p[allele] = i32::MIN;
+            self.stack.push((i as i32, di));
+
+            let last = self.last_seen[allele];
+            let val = if last < 0 {
+                global_max
+            } else if self.stack.len() >= 2 && self.stack[self.stack.len() - 2].0 <= last {
+                di
+            } else {
+                let pos = self.stack.partition_point(|&(k, _)| k <= last);
+                self.stack[pos].1
+            };
+            self.last_seen[allele] = i as i32;
+            self.tmp_d[i] = val;
+            self.counts[allele] += 1;
         }
-        self.copy_back_and_clear(n_alleles, prefix, div);
+
+        let mut acc = 0u32;
+        for c in &mut self.counts[..n_alleles] {
+            let n = *c;
+            *c = acc;
+            acc += n;
+        }
+        debug_assert_eq!(acc as usize, self.n_haps);
+
+        for i in 0..self.n_haps {
+            let hap = prefix[i];
+            let allele = rec[hap as usize] as usize;
+            let pos = self.counts[allele] as usize;
+            self.counts[allele] = (pos + 1) as u32;
+            self.out_a[pos] = hap;
+            self.out_d[pos] = self.tmp_d[i];
+        }
+        prefix.copy_from_slice(&self.out_a[..self.n_haps]);
+        div[..self.n_haps].copy_from_slice(&self.out_d[..self.n_haps]);
     }
 
     /// Backward PBWT update using pre-allocated internal scratch buffers (zero heap allocations).
@@ -90,24 +190,93 @@ impl PbwtDivUpdater {
         debug_assert_eq!(rec.len(), self.n_haps);
         debug_assert_eq!(prefix.len(), self.n_haps);
         debug_assert!(div.len() >= self.n_haps);
-        self.ensure_capacity(n_alleles);
-        self.p[..n_alleles].fill(marker - 1);
+        if n_alleles <= SMALL_ALPHABET_LIMIT {
+            self.ensure_small_capacity(n_alleles);
+            self.p[..n_alleles].fill(marker - 1);
 
+            for i in 0..self.n_haps {
+                let hap = prefix[i];
+                let allele = rec[hap as usize] as usize;
+                debug_assert!(allele < n_alleles);
+                let di = div[i];
+                for pj in &mut self.p[..n_alleles] {
+                    if di < *pj {
+                        *pj = di;
+                    }
+                }
+                self.a[allele].push(hap);
+                self.d[allele].push(self.p[allele]);
+                self.p[allele] = i32::MAX;
+            }
+            self.copy_back_and_clear(n_alleles, prefix, div);
+        } else {
+            self.bwd_update_large(rec, n_alleles, marker, prefix, div);
+        }
+    }
+
+    fn bwd_update_large(
+        &mut self,
+        rec: &[u32],
+        n_alleles: usize,
+        marker: i32,
+        prefix: &mut [u32],
+        div: &mut [i32],
+    ) {
+        self.ensure_large_capacity(n_alleles);
+        self.last_seen[..n_alleles].fill(-1);
+        self.counts[..n_alleles].fill(0);
+        self.stack.clear();
+
+        let mut global_min = marker - 1;
         for i in 0..self.n_haps {
             let hap = prefix[i];
             let allele = rec[hap as usize] as usize;
             debug_assert!(allele < n_alleles);
             let di = div[i];
-            for pj in &mut self.p[..n_alleles] {
-                if di < *pj {
-                    *pj = di;
+            if di < global_min {
+                global_min = di;
+            }
+            while let Some(&(_, sd)) = self.stack.last() {
+                if sd >= di {
+                    self.stack.pop();
+                } else {
+                    break;
                 }
             }
-            self.a[allele].push(hap);
-            self.d[allele].push(self.p[allele]);
-            self.p[allele] = i32::MAX;
+            self.stack.push((i as i32, di));
+
+            let last = self.last_seen[allele];
+            let val = if last < 0 {
+                global_min
+            } else if self.stack.len() >= 2 && self.stack[self.stack.len() - 2].0 <= last {
+                di
+            } else {
+                let pos = self.stack.partition_point(|&(k, _)| k <= last);
+                self.stack[pos].1
+            };
+            self.last_seen[allele] = i as i32;
+            self.tmp_d[i] = val;
+            self.counts[allele] += 1;
         }
-        self.copy_back_and_clear(n_alleles, prefix, div);
+
+        let mut acc = 0u32;
+        for c in &mut self.counts[..n_alleles] {
+            let n = *c;
+            *c = acc;
+            acc += n;
+        }
+        debug_assert_eq!(acc as usize, self.n_haps);
+
+        for i in 0..self.n_haps {
+            let hap = prefix[i];
+            let allele = rec[hap as usize] as usize;
+            let pos = self.counts[allele] as usize;
+            self.counts[allele] = (pos + 1) as u32;
+            self.out_a[pos] = hap;
+            self.out_d[pos] = self.tmp_d[i];
+        }
+        prefix.copy_from_slice(&self.out_a[..self.n_haps]);
+        div[..self.n_haps].copy_from_slice(&self.out_d[..self.n_haps]);
     }
 
     #[inline]
@@ -924,5 +1093,115 @@ impl PbwtPhaser {
                 het_indices,
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn naive_fwd_update(
+        rec: &[u32],
+        n_alleles: usize,
+        marker: i32,
+        prefix: &mut [u32],
+        div: &mut [i32],
+    ) {
+        let mut a = vec![Vec::new(); n_alleles];
+        let mut d = vec![Vec::new(); n_alleles];
+        let mut p = vec![marker + 1; n_alleles];
+        for i in 0..prefix.len() {
+            let hap = prefix[i];
+            let al = rec[hap as usize] as usize;
+            let di = div[i];
+            for pj in &mut p {
+                if di > *pj {
+                    *pj = di;
+                }
+            }
+            a[al].push(hap);
+            d[al].push(p[al]);
+            p[al] = i32::MIN;
+        }
+        let mut start = 0;
+        for al in 0..n_alleles {
+            let len = a[al].len();
+            if len > 0 {
+                prefix[start..start + len].copy_from_slice(&a[al]);
+                div[start..start + len].copy_from_slice(&d[al]);
+                start += len;
+            }
+        }
+    }
+
+    fn naive_bwd_update(
+        rec: &[u32],
+        n_alleles: usize,
+        marker: i32,
+        prefix: &mut [u32],
+        div: &mut [i32],
+    ) {
+        let mut a = vec![Vec::new(); n_alleles];
+        let mut d = vec![Vec::new(); n_alleles];
+        let mut p = vec![marker - 1; n_alleles];
+        for i in 0..prefix.len() {
+            let hap = prefix[i];
+            let al = rec[hap as usize] as usize;
+            let di = div[i];
+            for pj in &mut p {
+                if di < *pj {
+                    *pj = di;
+                }
+            }
+            a[al].push(hap);
+            d[al].push(p[al]);
+            p[al] = i32::MAX;
+        }
+        let mut start = 0;
+        for al in 0..n_alleles {
+            let len = a[al].len();
+            if len > 0 {
+                prefix[start..start + len].copy_from_slice(&a[al]);
+                div[start..start + len].copy_from_slice(&d[al]);
+                start += len;
+            }
+        }
+    }
+
+    #[test]
+    fn pbwt_div_updater_large_alphabet_matches_naive_bit_exact() {
+        let n_haps = 250usize;
+        let mut rng = JavaRng::new(4242);
+        for &n_alleles in &[17usize, 64, 180] {
+            let mut pbwt = PbwtDivUpdater::new(n_haps);
+            let mut a_fast: Vec<u32> = (0..n_haps as u32).collect();
+            let mut d_fast = vec![0i32; n_haps + 1];
+            let mut a_ref = a_fast.clone();
+            let mut d_ref = d_fast.clone();
+
+            for step in 0..12 {
+                let rec: Vec<u32> = (0..n_haps)
+                    .map(|_| rng.next_int(n_alleles as i32) as u32)
+                    .collect();
+                pbwt.fwd_update(&rec, n_alleles, step, &mut a_fast, &mut d_fast);
+                naive_fwd_update(&rec, n_alleles, step, &mut a_ref, &mut d_ref);
+                assert_eq!(a_fast, a_ref, "fwd prefix mismatch n_alleles={n_alleles}");
+                assert_eq!(d_fast, d_ref, "fwd div mismatch n_alleles={n_alleles}");
+            }
+
+            let mut b_fast: Vec<u32> = (0..n_haps as u32).collect();
+            let mut bd_fast = vec![11i32; n_haps + 1];
+            let mut b_ref = b_fast.clone();
+            let mut bd_ref = bd_fast.clone();
+            for step in (0..12).rev() {
+                let rec: Vec<u32> = (0..n_haps)
+                    .map(|_| rng.next_int(n_alleles as i32) as u32)
+                    .collect();
+                pbwt.bwd_update(&rec, n_alleles, step, &mut b_fast, &mut bd_fast);
+                naive_bwd_update(&rec, n_alleles, step, &mut b_ref, &mut bd_ref);
+                assert_eq!(b_fast, b_ref, "bwd prefix mismatch n_alleles={n_alleles}");
+                assert_eq!(bd_fast, bd_ref, "bwd div mismatch n_alleles={n_alleles}");
+            }
+        }
     }
 }

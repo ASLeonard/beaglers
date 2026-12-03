@@ -303,3 +303,74 @@ fn consensus_phaser_genotype_correction_and_gv_accumulation() {
     let _ = Pedigree::unrelated(1);
     let _ = HaplotypeMatrix::from_phased_alleles(markers, samples, &[0; 12]).unwrap();
 }
+
+#[test]
+fn flat_and_hash_node_tables_and_permitted_fallback_cap() {
+    // 1. SingleNodes flat (<=512) -> hash (>512) -> flat (<=512) reuse
+    let mut sn = SingleNodes::new();
+    sn.clear_for_level(64);
+    sn.sum_update(3, 17, 2.0);
+    sn.sum_update(3, 17, 1.5);
+    assert_eq!(sn.size(), 1);
+    assert!((sn.value(3, 17) - 3.5).abs() < 1e-6);
+    assert_eq!(sn.value(4, 17), 0.0);
+
+    sn.clear_for_level(600);
+    assert_eq!(sn.size(), 0);
+    sn.sum_update(550, 599, 4.0);
+    assert!((sn.value(550, 599) - 4.0).abs() < 1e-6);
+
+    sn.clear_for_level(128);
+    assert_eq!(sn.size(), 0);
+    assert_eq!(sn.value(3, 17), 0.0);
+    sn.sum_update(3, 17, 1.25);
+    assert!((sn.value(3, 17) - 1.25).abs() < 1e-6);
+
+    // 2. RecombSingleNodes flat -> hash -> flat reuse
+    let mut rsn = RecombSingleNodes::new(600);
+    rsn.clear_for_level(128);
+    rsn.sum_update(10, 20, 1.5);
+    rsn.sum_update(10, 25, 2.5);
+    assert!((rsn.sum_node1_value(10) - 4.0).abs() < 1e-6);
+    assert!((rsn.sum_node2_value(20) - 1.5).abs() < 1e-6);
+    assert!((rsn.sum_value() - 4.0).abs() < 1e-6);
+    rsn.clear_for_level(600);
+    assert_eq!(rsn.sum_value(), 0.0);
+    assert_eq!(rsn.sum_node1_value(10), 0.0);
+    rsn.sum_update(580, 590, 3.0);
+    assert!((rsn.value(580, 590) - 3.0).abs() < 1e-6);
+
+    // 3. PermittedStates empty-IBS fallback capped at <= 32 edges in default mode, all in --exact
+    let n_markers = 6;
+    let markers = make_markers(n_markers, None);
+    let samples = Arc::new(
+        SampleTable::all_diploid((0..40).map(|i| format!("R{i}")).collect()).unwrap(),
+    );
+    let mut rng = JavaRng::new(2027);
+    let mut records = Vec::with_capacity(n_markers);
+    for _ in 0..n_markers {
+        let mut row = vec![0u8; 80];
+        for dst in &mut row {
+            *dst = rng.next_int(2) as u8;
+        }
+        records.push(RefRecord::dense_from_alleles(2, &row));
+    }
+    let panel = RefPanel::new(markers, samples, records).unwrap();
+    let dag = MergeableDag::from_ref_panel(&panel, 0.2, 500, false).unwrap();
+    let rdag = RestrictedDag::from_ref_panel(dag, &panel, false, 0.07, 0.13);
+    // Query alleles guaranteed not to have IBS match across 0.07 threshold on this tiny 6-marker panel
+    let q1 = vec![0u8; n_markers];
+    let q2 = vec![1u8; n_markers];
+    let mut perm_def = rdag.external_states(&q1, &q2);
+    let mut perm_ex = rdag.external_states(&q1, &q2).with_exact(true);
+    for m in 0..n_markers {
+        let n_e = rdag.dag().n_edges_at(m);
+        let pairs_def = perm_def.set_marker(&rdag, m);
+        let pairs_ex = perm_ex.set_marker(&rdag, m);
+        assert!(pairs_def.len() <= 32 * 32);
+        if n_e > 32 {
+            assert!(pairs_def.len() < pairs_ex.len());
+            assert_eq!(pairs_ex.len(), n_e * n_e);
+        }
+    }
+}

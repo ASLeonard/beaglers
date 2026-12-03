@@ -470,13 +470,31 @@ impl Ibs2 {
         start: usize,
         incl_end: usize,
     ) -> bool {
-        assert!(start <= incl_end);
-        let same_sample = targ_sample == other_sample;
-        let segs = &self.sample_segs[targ_sample];
-        if segs.is_empty() || same_sample {
-            return same_sample;
+        debug_assert!(start <= incl_end);
+        if targ_sample == other_sample {
+            return true;
         }
-        segs.iter()
-            .any(|ss| ss.sample == other_sample && start <= ss.incl_end && ss.start <= incl_end)
+        if other_sample >= self.sample_segs.len() {
+            return false;
+        }
+        let segs = &self.sample_segs[targ_sample];
+        if segs.is_empty() {
+            return false;
+        }
+        if segs.len() <= 8 {
+            segs.iter()
+                .any(|ss| ss.sample == other_sample && start <= ss.incl_end && ss.start <= incl_end)
+        } else {
+            let pos = segs.partition_point(|ss| ss.sample < other_sample);
+            for ss in &segs[pos..] {
+                if ss.sample != other_sample {
+                    break;
+                }
+                if start <= ss.incl_end && ss.start <= incl_end {
+                    return true;
+                }
+            }
+            false
+        }
     }
 }

@@ -4,7 +4,6 @@
 use crate::phase_data::{ClustType, MarkerCluster, SamplePhase};
 use crate::phase_ibs::PbwtPhaseIbs;
 use beaglers_core::{BitArray, HaplotypeMatrix, JavaMinHeap, JavaRng, MarkerTable, Steps};
-use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
 
 /// Composite haplotype segment entry in the min-heap (`beagle5/beagleutil/CompHapSegment.java`).
@@ -43,7 +42,9 @@ pub struct BasicPhaseStates<'a> {
     n_bits: usize,
     max_states: usize,
     min_steps: usize,
-    hap_to_last_ibs_step: FxHashMap<usize, usize>,
+    cur_gen: u32,
+    hap_gen: Vec<u32>,
+    hap_last_step: Vec<u32>,
     q: JavaMinHeap<CompHapSegment>,
     comp_haps: Vec<BitArray>,
     comp_planes: Vec<u64>,
@@ -57,6 +58,7 @@ impl<'a> BasicPhaseStates<'a> {
         let all_haps = ibs_haps.all_haps();
         let markers = all_haps.markers();
         let n_markers = all_haps.n_markers();
+        let n_haps = all_haps.n_haps();
         let phase_step = fpd.ibs_step;
         let min_steps = 200usize.max((1.0f32 / phase_step).ceil() as usize);
         let n_bits = markers.total_hap_bits() as usize;
@@ -72,10 +74,9 @@ impl<'a> BasicPhaseStates<'a> {
             n_bits,
             max_states,
             min_steps,
-            hap_to_last_ibs_step: FxHashMap::with_capacity_and_hasher(
-                max_states * 2,
-                Default::default(),
-            ),
+            cur_gen: 1,
+            hap_gen: vec![0u32; n_haps],
+            hap_last_step: vec![0u32; n_haps],
             q: JavaMinHeap::with_capacity(max_states),
             comp_haps,
             comp_planes: Vec::with_capacity(n_bits * max_plane_words),
@@ -142,7 +143,11 @@ impl<'a> BasicPhaseStates<'a> {
         let h1 = sample << 1;
         let h2 = h1 | 1;
         self.q.clear();
-        self.hap_to_last_ibs_step.clear();
+        self.cur_gen = self.cur_gen.wrapping_add(1);
+        if self.cur_gen == 0 {
+            self.hap_gen.fill(0);
+            self.cur_gen = 1;
+        }
         for step in 0..self.steps.len() {
             let ibs_hap1 = self.ibs_haps.ibs_hap(h1, step);
             if ibs_hap1 >= 0 {
@@ -186,8 +191,9 @@ impl<'a> BasicPhaseStates<'a> {
         }
     }
 
+    #[inline]
     fn add_ibs_hap(&mut self, ibs_hap: usize, step: usize) {
-        if !self.hap_to_last_ibs_step.contains_key(&ibs_hap) {
+        if self.hap_gen[ibs_hap] != self.cur_gen {
             self.update_head_of_q();
             let should_evict = self.q.len() == self.max_states
                 || self
@@ -201,7 +207,7 @@ impl<'a> BasicPhaseStates<'a> {
                 let prev_hap = head.hap;
                 let prev_start = head.start_marker;
                 let next_start = self.steps.start((head.last_ibs_step + step) >> 1);
-                self.hap_to_last_ibs_step.remove(&prev_hap);
+                self.hap_gen[prev_hap] = 0;
                 let start_bit = self.markers.cum_hap_bits(prev_start) as usize;
                 let end_bit = self.markers.cum_hap_bits(next_start) as usize;
                 self.comp_haps[index]
@@ -221,16 +227,16 @@ impl<'a> BasicPhaseStates<'a> {
                     comp_hap_index: index,
                 });
             }
+            self.hap_gen[ibs_hap] = self.cur_gen;
         }
-        self.hap_to_last_ibs_step.insert(ibs_hap, step);
+        self.hap_last_step[ibs_hap] = step as u32;
     }
 
+    #[inline]
     fn update_head_of_q(&mut self) {
         while let Some(&head) = self.q.peek() {
-            let last_ibs_step = *self
-                .hap_to_last_ibs_step
-                .get(&head.hap)
-                .expect("heap hap missing from map");
+            debug_assert_eq!(self.hap_gen[head.hap], self.cur_gen);
+            let last_ibs_step = self.hap_last_step[head.hap] as usize;
             if head.last_ibs_step == last_ibs_step {
                 break;
             }
@@ -283,8 +289,6 @@ impl<'a> BasicPhaseStates<'a> {
             if ctype == ClustType::MissingGt || ctype == ClustType::MaskedHet {
                 debug_assert_eq!(m_end - m_start, 1);
                 mm0.fill(0);
-                mm1.fill(0);
-                mm2.fill(0);
                 *chain_eq = true;
 
                 let ref_alleles = &mut ref_at_missing_gt[miss_index];
@@ -310,61 +314,57 @@ impl<'a> BasicPhaseStates<'a> {
                         }
                     }
                 }
+            } else if ctype == ClustType::HomozygousGt {
+                let b_start = self.markers.cum_hap_bits(m_start) as usize;
+                let b_end = self.markers.cum_hap_bits(m_end) as usize;
+                *chain_eq = true;
+                if b_start < b_end {
+                    let mask1 = 0u64.wrapping_sub(u64::from(hap1.get(b_start)));
+                    let plane = &self.comp_planes
+                        [b_start * n_plane_words..(b_start + 1) * n_plane_words];
+                    for w in 0..n_plane_words {
+                        mm0[w] = plane[w] ^ mask1;
+                    }
+                    for b in (b_start + 1)..b_end {
+                        let mask1 = 0u64.wrapping_sub(u64::from(hap1.get(b)));
+                        let plane =
+                            &self.comp_planes[b * n_plane_words..(b + 1) * n_plane_words];
+                        for w in 0..n_plane_words {
+                            mm0[w] |= plane[w] ^ mask1;
+                        }
+                    }
+                } else {
+                    mm0.fill(0);
+                }
             } else {
                 let b_start = self.markers.cum_hap_bits(m_start) as usize;
                 let b_end = self.markers.cum_hap_bits(m_end) as usize;
-                if hap1.words_equal_in_bit_range(hap2, b_start, b_end) {
-                    *chain_eq = true;
-                    if b_start < b_end {
-                        let mask1 = 0u64.wrapping_sub(u64::from(hap1.get(b_start)));
-                        let plane = &self.comp_planes
-                            [b_start * n_plane_words..(b_start + 1) * n_plane_words];
-                        for w in 0..n_plane_words {
-                            mm0[w] = plane[w] ^ mask1;
-                        }
-                        for b in (b_start + 1)..b_end {
-                            let mask1 = 0u64.wrapping_sub(u64::from(hap1.get(b)));
-                            let plane =
-                                &self.comp_planes[b * n_plane_words..(b + 1) * n_plane_words];
-                            for w in 0..n_plane_words {
-                                mm0[w] |= plane[w] ^ mask1;
-                            }
-                        }
-                        mm1.copy_from_slice(mm0);
-                        mm2.copy_from_slice(mm0);
-                    } else {
-                        mm0.fill(0);
-                        mm1.fill(0);
-                        mm2.fill(0);
+                *chain_eq = false;
+                mm0.fill(0);
+                if b_start < b_end {
+                    let mask1 = 0u64.wrapping_sub(u64::from(hap1.get(b_start)));
+                    let mask2 = 0u64.wrapping_sub(u64::from(hap2.get(b_start)));
+                    let plane = &self.comp_planes
+                        [b_start * n_plane_words..(b_start + 1) * n_plane_words];
+                    for w in 0..n_plane_words {
+                        let p = plane[w];
+                        mm1[w] = p ^ mask1;
+                        mm2[w] = p ^ mask2;
                     }
-                } else {
-                    *chain_eq = false;
-                    mm0.fill(0);
-                    if b_start < b_end {
-                        let mask1 = 0u64.wrapping_sub(u64::from(hap1.get(b_start)));
-                        let mask2 = 0u64.wrapping_sub(u64::from(hap2.get(b_start)));
-                        let plane = &self.comp_planes
-                            [b_start * n_plane_words..(b_start + 1) * n_plane_words];
+                    for b in (b_start + 1)..b_end {
+                        let mask1 = 0u64.wrapping_sub(u64::from(hap1.get(b)));
+                        let mask2 = 0u64.wrapping_sub(u64::from(hap2.get(b)));
+                        let plane =
+                            &self.comp_planes[b * n_plane_words..(b + 1) * n_plane_words];
                         for w in 0..n_plane_words {
                             let p = plane[w];
-                            mm1[w] = p ^ mask1;
-                            mm2[w] = p ^ mask2;
+                            mm1[w] |= p ^ mask1;
+                            mm2[w] |= p ^ mask2;
                         }
-                        for b in (b_start + 1)..b_end {
-                            let mask1 = 0u64.wrapping_sub(u64::from(hap1.get(b)));
-                            let mask2 = 0u64.wrapping_sub(u64::from(hap2.get(b)));
-                            let plane =
-                                &self.comp_planes[b * n_plane_words..(b + 1) * n_plane_words];
-                            for w in 0..n_plane_words {
-                                let p = plane[w];
-                                mm1[w] |= p ^ mask1;
-                                mm2[w] |= p ^ mask2;
-                            }
-                        }
-                    } else {
-                        mm1.fill(0);
-                        mm2.fill(0);
                     }
+                } else {
+                    mm1.fill(0);
+                    mm2.fill(0);
                 }
             }
         }
@@ -434,7 +434,7 @@ impl<'a> BasicPhaseStates<'a> {
             while (h >> 1) == sample {
                 h = rng.next_int(n_haps as i32) as usize;
             }
-            if !self.hap_to_last_ibs_step.contains_key(&h) {
+            if self.hap_gen[h] != self.cur_gen {
                 self.q.offer(CompHapSegment {
                     hap: h,
                     start_marker: 0,
@@ -442,7 +442,8 @@ impl<'a> BasicPhaseStates<'a> {
                     comp_hap_index,
                 });
                 comp_hap_index += 1;
-                self.hap_to_last_ibs_step.insert(h, 0);
+                self.hap_gen[h] = self.cur_gen;
+                self.hap_last_step[h] = 0;
             }
         }
     }

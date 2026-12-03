@@ -295,34 +295,29 @@ impl<'a> PhaseBaum2<'a> {
             self.bwd12_equal_0 = false;
         }
 
+        let chains_eq = self.chains_equal[c_p1];
+        let mm0 = &self.mismatches_0_bits[off..];
+        let mm1 = if chains_eq {
+            mm0
+        } else {
+            &self.mismatches_1_bits[off..]
+        };
+        let mm2 = if chains_eq {
+            mm0
+        } else {
+            &self.mismatches_2_bits[off..]
+        };
+
         if self.exact {
-            hmm::bwd_update_bits_exact(
-                &mut self.bwd[0],
-                p_rec,
-                &self.em_probs,
-                &self.mismatches_0_bits[off..],
-                self.n_states,
-            );
-            hmm::bwd_update_bits_exact(
-                &mut self.bwd[1],
-                p_rec,
-                &self.em_probs,
-                &self.mismatches_1_bits[off..],
-                self.n_states,
-            );
-            hmm::bwd_update_bits_exact(
-                &mut self.bwd[2],
-                p_rec,
-                &self.em_probs,
-                &self.mismatches_2_bits[off..],
-                self.n_states,
-            );
+            hmm::bwd_update_bits_exact(&mut self.bwd[0], p_rec, &self.em_probs, mm0, self.n_states);
+            hmm::bwd_update_bits_exact(&mut self.bwd[1], p_rec, &self.em_probs, mm1, self.n_states);
+            hmm::bwd_update_bits_exact(&mut self.bwd[2], p_rec, &self.em_probs, mm2, self.n_states);
         } else {
             hmm::bwd_update_bits_with_isa(
                 &mut self.bwd[0],
                 p_rec,
                 &self.em_probs,
-                &self.mismatches_0_bits[off..],
+                mm0,
                 self.n_states,
                 self.use_avx512,
             );
@@ -330,7 +325,7 @@ impl<'a> PhaseBaum2<'a> {
                 &mut self.bwd[1],
                 p_rec,
                 &self.em_probs,
-                &self.mismatches_1_bits[off..],
+                mm1,
                 self.n_states,
                 self.use_avx512,
             );
@@ -338,7 +333,7 @@ impl<'a> PhaseBaum2<'a> {
                 &mut self.bwd[2],
                 p_rec,
                 &self.em_probs,
-                &self.mismatches_2_bits[off..],
+                mm2,
                 self.n_states,
                 self.use_avx512,
             );
@@ -423,13 +418,26 @@ impl<'a> PhaseBaum2<'a> {
             self.fwd12_equal_0 = false;
         }
 
+        let chains_eq = self.chains_equal[cluster];
+        let mm0 = &self.mismatches_0_bits[off..];
+        let mm1 = if chains_eq {
+            mm0
+        } else {
+            &self.mismatches_1_bits[off..]
+        };
+        let mm2 = if chains_eq {
+            mm0
+        } else {
+            &self.mismatches_2_bits[off..]
+        };
+
         if self.exact {
             self.fwd_sums[0] = hmm::fwd_update_bits_exact(
                 &mut self.fwd[0],
                 self.fwd_sums[0],
                 p_rec,
                 &self.em_probs,
-                &self.mismatches_0_bits[off..],
+                mm0,
                 self.n_states,
             );
             self.fwd_sums[1] = hmm::fwd_update_bits_exact(
@@ -437,7 +445,7 @@ impl<'a> PhaseBaum2<'a> {
                 self.fwd_sums[1],
                 p_rec,
                 &self.em_probs,
-                &self.mismatches_1_bits[off..],
+                mm1,
                 self.n_states,
             );
             self.fwd_sums[2] = hmm::fwd_update_bits_exact(
@@ -445,7 +453,7 @@ impl<'a> PhaseBaum2<'a> {
                 self.fwd_sums[2],
                 p_rec,
                 &self.em_probs,
-                &self.mismatches_2_bits[off..],
+                mm2,
                 self.n_states,
             );
         } else {
@@ -454,7 +462,7 @@ impl<'a> PhaseBaum2<'a> {
                 self.fwd_sums[0],
                 p_rec,
                 &self.em_probs,
-                &self.mismatches_0_bits[off..],
+                mm0,
                 self.n_states,
                 self.use_avx512,
             );
@@ -463,7 +471,7 @@ impl<'a> PhaseBaum2<'a> {
                 self.fwd_sums[1],
                 p_rec,
                 &self.em_probs,
-                &self.mismatches_1_bits[off..],
+                mm1,
                 self.n_states,
                 self.use_avx512,
             );
@@ -472,7 +480,7 @@ impl<'a> PhaseBaum2<'a> {
                 self.fwd_sums[2],
                 p_rec,
                 &self.em_probs,
-                &self.mismatches_2_bits[off..],
+                mm2,
                 self.n_states,
                 self.use_avx512,
             );
@@ -488,9 +496,11 @@ impl<'a> PhaseBaum2<'a> {
     ) {
         let n_plane_words = self.n_states.div_ceil(64);
         for c in start_clust..end_clust {
-            let off = c * self.plane_stride;
-            self.mismatches_1_bits[off..off + n_plane_words]
-                .swap_with_slice(&mut self.mismatches_2_bits[off..off + n_plane_words]);
+            if !self.chains_equal[c] {
+                let off = c * self.plane_stride;
+                self.mismatches_1_bits[off..off + n_plane_words]
+                    .swap_with_slice(&mut self.mismatches_2_bits[off..off + n_plane_words]);
+            }
         }
         sample_phase.swap_haps(mc.cluster_start(start_clust), mc.cluster_end(end_clust - 1));
     }

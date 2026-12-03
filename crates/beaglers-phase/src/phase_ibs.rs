@@ -36,109 +36,155 @@ impl CodedSteps {
         let fpd = phase_data.fpd();
         let targ_haps = phase_data.est_phase().phased_haps()?;
         let all_haps = match &fpd.stage1_xref_gt {
-            Some(ref_haps) => Arc::new(targ_haps.combine(ref_haps)?),
+            Some(ref_haps) => Arc::new(targ_haps.combine_owned(ref_haps)?),
             None => Arc::new(targ_haps),
         };
         let steps = &fpd.stage1_steps;
-        let n_threads = fpd.config.nthreads.max(1);
-        let coded_steps = Self::build_coded_steps(&all_haps, steps, n_threads);
+        let coded_steps = Self::build_coded_steps(&all_haps, steps);
         Ok(Self {
             all_haps,
             coded_steps,
         })
     }
 
-    fn build_coded_steps(
-        gt: &HaplotypeMatrix,
-        steps: &Steps,
-        n_threads: usize,
-    ) -> Vec<CodedStep> {
+    fn build_coded_steps(gt: &HaplotypeMatrix, steps: &Steps) -> Vec<CodedStep> {
         let n_steps = steps.len();
         if n_steps == 0 {
             return Vec::new();
         }
-        let max_steps_per_batch = 512usize;
-        let mut steps_per_batch = n_steps.div_ceil(n_threads).max(1);
-        while steps_per_batch > max_steps_per_batch {
-            steps_per_batch = steps_per_batch.div_ceil(2);
-        }
-        let n_batches = n_steps.div_ceil(steps_per_batch);
-
-        let batches: Vec<Vec<CodedStep>> = (0..n_batches)
+        (0..n_steps)
             .into_par_iter()
-            .map(|batch| Self::code_batch(gt, steps, batch, steps_per_batch))
-            .collect();
-
-        let mut out = Vec::with_capacity(n_steps);
-        for b in batches {
-            out.extend(b);
-        }
-        out
+            .map_init(
+                CodeStepScratch::default,
+                |scratch, step| Self::code_step(gt, steps.start(step), steps.end(step), scratch),
+            )
+            .collect()
     }
 
-    fn code_batch(
+    fn code_step(
         gt: &HaplotypeMatrix,
-        steps: &Steps,
-        batch: usize,
-        batch_size: usize,
-    ) -> Vec<CodedStep> {
-        let start_step = batch * batch_size;
-        let end_step = (start_step + batch_size).min(steps.len());
-        let n_batch_steps = end_step - start_step;
+        m_start: usize,
+        m_end: usize,
+        scratch: &mut CodeStepScratch,
+    ) -> CodedStep {
         let n_haps = gt.n_haps();
-
-        let mut hap_to_seq: Vec<Vec<u32>> =
-            (0..n_batch_steps).map(|_| Vec::with_capacity(n_haps)).collect();
-        let mut seq_rep_hap: Vec<Vec<usize>> = (0..n_batch_steps).map(|_| Vec::with_capacity(16)).collect();
-        let mut next_same_hash: Vec<Vec<usize>> = (0..n_batch_steps).map(|_| Vec::with_capacity(16)).collect();
-        let mut seq_maps: Vec<FxHashMap<u64, usize>> = (0..n_batch_steps)
-            .map(|_| FxHashMap::with_capacity_and_hasher(16, Default::default()))
-            .collect();
-
-        for h in 0..n_haps {
-            let mut m_start = steps.start(start_step);
-            for j in 0..n_batch_steps {
-                let m_end = steps.end(start_step + j);
-                let key = gt.poly_hash(h, m_start, m_end);
-                let seq_id = if let Some(&head_seq) = seq_maps[j].get(&key) {
-                    let mut cur = head_seq;
-                    let mut found = None;
-                    while cur != usize::MAX {
-                        if gt.words_equal(h, seq_rep_hap[j][cur], m_start, m_end) {
-                            found = Some(cur);
-                            break;
-                        }
-                        cur = next_same_hash[j][cur];
-                    }
-                    if let Some(id) = found {
-                        id
-                    } else {
-                        let id = seq_rep_hap[j].len();
-                        seq_rep_hap[j].push(h);
-                        next_same_hash[j].push(head_seq);
-                        seq_maps[j].insert(key, id);
-                        id
-                    }
-                } else {
-                    let id = seq_rep_hap[j].len();
-                    seq_rep_hap[j].push(h);
-                    next_same_hash[j].push(usize::MAX);
-                    seq_maps[j].insert(key, id);
-                    id
-                };
-                hap_to_seq[j].push(seq_id as u32);
-                m_start = m_end;
-            }
+        let markers = gt.markers();
+        let from = markers.cum_hap_bits(m_start) as usize;
+        let to = markers.cum_hap_bits(m_end) as usize;
+        if from == to {
+            return CodedStep {
+                hap_to_seq: vec![0u32; n_haps],
+                n_seqs: 1,
+            };
         }
 
-        hap_to_seq
-            .into_iter()
-            .zip(seq_rep_hap)
-            .map(|(hap_to_seq, reps)| CodedStep {
+        let start_word = from >> 6;
+        let end_word = (to - 1) >> 6;
+        let start_mask = u64::MAX << (from & 63);
+        let rem = to & 63;
+        let end_mask = if rem == 0 {
+            u64::MAX
+        } else {
+            u64::MAX >> (64 - rem)
+        };
+
+        let mut hap_to_seq = Vec::with_capacity(n_haps);
+
+        if start_word == end_word {
+            let mask = start_mask & end_mask;
+            scratch.map_u64.clear();
+            let mut next_id = 0u32;
+            for h in 0..n_haps {
+                let key = gt.hap_bits(h).words()[start_word] & mask;
+                let id = match scratch.map_u64.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let id = next_id;
+                        next_id += 1;
+                        *e.insert(id)
+                    }
+                };
+                hap_to_seq.push(id);
+            }
+            return CodedStep {
                 hap_to_seq,
-                n_seqs: reps.len(),
-            })
-            .collect()
+                n_seqs: next_id as usize,
+            };
+        }
+
+        if end_word == start_word + 1 {
+            scratch.map_u128.clear();
+            let mut next_id = 0u32;
+            for h in 0..n_haps {
+                let words = gt.hap_bits(h).words();
+                let w0 = words[start_word] & start_mask;
+                let w1 = words[end_word] & end_mask;
+                let key = (w0 as u128) | ((w1 as u128) << 64);
+                let id = match scratch.map_u128.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let id = next_id;
+                        next_id += 1;
+                        *e.insert(id)
+                    }
+                };
+                hap_to_seq.push(id);
+            }
+            return CodedStep {
+                hap_to_seq,
+                n_seqs: next_id as usize,
+            };
+        }
+
+        const MUL: u64 = 0x9E37_79B9_7F4A_7C15;
+        scratch.map_poly.clear();
+        scratch.rep_hap.clear();
+        scratch.next_same.clear();
+        for h in 0..n_haps {
+            let words = gt.hap_bits(h).words();
+            let mut key = (words[start_word] & start_mask).wrapping_mul(MUL);
+            for &w in &words[start_word + 1..end_word] {
+                key = key.wrapping_mul(MUL).wrapping_add(w);
+            }
+            key = key.wrapping_mul(MUL).wrapping_add(words[end_word] & end_mask);
+
+            let seq_id = if let Some(&head_seq) = scratch.map_poly.get(&key) {
+                let mut cur = head_seq;
+                let mut found = None;
+                while cur != usize::MAX {
+                    let rep_words = gt.hap_bits(scratch.rep_hap[cur]).words();
+                    if ((words[start_word] ^ rep_words[start_word]) & start_mask) == 0
+                        && words[start_word + 1..end_word] == rep_words[start_word + 1..end_word]
+                        && ((words[end_word] ^ rep_words[end_word]) & end_mask) == 0
+                    {
+                        found = Some(cur);
+                        break;
+                    }
+                    cur = scratch.next_same[cur];
+                }
+                if let Some(id) = found {
+                    id
+                } else {
+                    let id = scratch.rep_hap.len();
+                    scratch.rep_hap.push(h);
+                    scratch.next_same.push(head_seq);
+                    scratch.map_poly.insert(key, id);
+                    id
+                }
+            } else {
+                let id = scratch.rep_hap.len();
+                scratch.rep_hap.push(h);
+                scratch.next_same.push(usize::MAX);
+                scratch.map_poly.insert(key, id);
+                id
+            };
+            hap_to_seq.push(seq_id as u32);
+        }
+
+        CodedStep {
+            hap_to_seq,
+            n_seqs: scratch.rep_hap.len(),
+        }
     }
 
     #[inline]
@@ -160,6 +206,15 @@ impl CodedSteps {
     pub fn all_haps_arc(&self) -> &Arc<HaplotypeMatrix> {
         &self.all_haps
     }
+}
+
+#[derive(Default)]
+struct CodeStepScratch {
+    map_u64: FxHashMap<u64, u32>,
+    map_u128: FxHashMap<u128, u32>,
+    map_poly: FxHashMap<u64, usize>,
+    rep_hap: Vec<usize>,
+    next_same: Vec<usize>,
 }
 
 /// Parameters and batch partition for PBWT IBS discovery (`beagle5/phase/PbwtIbsData.java`).
