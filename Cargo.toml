@@ -16,9 +16,7 @@ license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
 anyhow = "1.0.105"
-thiserror = "2.0.21"
 rayon = "1.12.0"
-clap = { version = "4.6.10", features = ["derive"] }
 crossbeam-channel = "0.5.17"
 memmap2 = "0.9.12"
 flate2 = "1.1.11"
@@ -29,12 +27,8 @@ noodles-bgzf = "0.53.0"
 noodles-vcf = "0.97.0"
 wide = "1.7.1"
 rustc-hash = "2.1.3"
-ahash = "0.8.12"
-bytemuck = { version = "1.25.2", features = ["derive"] }
 memchr = "2.8.3"
-bstr = "1.14.0"
 itoa = "1.0.19"
-ryu = "1.0.23"
 lexical-core = "1.0.6"
 tempfile = "3.27.0"
 log = "0.4.35"
