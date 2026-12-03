@@ -7,7 +7,8 @@ use crate::imp_data::ImpData;
 use crate::state_probs::CsrStateProbs;
 use anyhow::Result;
 use beaglers_core::{
-    ChromIds, Config, JavaRng, RefPanel, RefRecord, genotype_index, n_genotypes, profiler,
+    ChromIds, Config, JavaRng, OutFormat, RefPanel, RefRecord, genotype_index, n_genotypes,
+    profiler,
 };
 use beaglers_io::{ImputedSiteSummary, ImputedWriter};
 use rayon::prelude::*;
@@ -38,10 +39,11 @@ impl Default for EmitOptions {
 }
 
 impl EmitOptions {
-    /// Derives emission options from `Config` (enabling `GP` when `gp` or `hardcall_thresh > 0`).
+    /// Derives emission options from `Config` (enabling `GP` when `gp` or `hardcall_thresh > 0`,
+    /// and skipping `DS` allocation for hardcall-only `Bed` / `PgenHardcall` outputs).
     pub fn from_config(cfg: &Config) -> Self {
         Self {
-            include_ds: true,
+            include_ds: matches!(cfg.out_format, OutFormat::Vcf | OutFormat::Pgen),
             include_ap: cfg.ap,
             include_gp: cfg.gp || cfg.hardcall_thresh > 0.0,
             min_dr2: cfg.min_dr2,
@@ -906,8 +908,32 @@ pub fn emit_window_clusters(
         .collect()
 }
 
-/// Computes clusters in bounded parallel batches (`O(threads)` output RAM) and streams
-/// ordered `ImputedSiteSummary` records directly into `writer`.
+#[inline]
+fn compute_emit_batch_size(
+    n_threads: usize,
+    n_clusters: usize,
+    n_samples: usize,
+    n_sites_win: usize,
+    options: EmitOptions,
+) -> usize {
+    const TARGET_BATCH_BYTES: usize = 512 * 1024 * 1024;
+    let max_batch = (n_threads * 2).max(4);
+    let bytes_per_site_sample = 2usize
+        + if options.include_ds { 4 } else { 0 }
+        + if options.include_ap { 8 } else { 0 }
+        + if options.include_gp { 12 } else { 0 };
+    let avg_sites = n_sites_win.div_ceil(n_clusters.max(1)).max(1);
+    let bytes_per_cluster = avg_sites
+        .saturating_mul(n_samples.max(1))
+        .saturating_mul(bytes_per_site_sample)
+        .max(1);
+    let budget_batch = (TARGET_BATCH_BYTES / bytes_per_cluster).max(1);
+    max_batch.min(budget_batch).max(1)
+}
+
+/// Computes clusters in bounded parallel batches (`O(threads)` output RAM, capped by a
+/// 512 MiB sample-site byte budget) and streams ordered `ImputedSiteSummary` records
+/// directly into `writer`.
 pub fn stream_imputed_window(
     imp_data: &ImpData<'_>,
     state_probs: &[CsrStateProbs],
@@ -918,7 +944,13 @@ pub fn stream_imputed_window(
     writer: &mut dyn ImputedWriter,
 ) -> Result<EmitStats> {
     let n_clusters = imp_data.n_clusters();
-    let batch_size = (imp_data.config().nthreads * 2).max(4);
+    let batch_size = compute_emit_batch_size(
+        imp_data.config().nthreads,
+        n_clusters,
+        imp_data.targ_gt().n_samples(),
+        win_ref_end.saturating_sub(win_ref_start),
+        options,
+    );
     let mut total_stats = EmitStats::default();
 
     for batch_start in (0..n_clusters).step_by(batch_size) {
@@ -1024,7 +1056,13 @@ where
     F: FnMut(ClusterRawEmit) -> Result<()>,
 {
     let n_clusters = imp_data.n_clusters();
-    let batch_size = (imp_data.config().nthreads * 2).max(4);
+    let batch_size = compute_emit_batch_size(
+        imp_data.config().nthreads,
+        n_clusters,
+        imp_data.targ_gt().n_samples(),
+        win_ref_end.saturating_sub(win_ref_start),
+        options,
+    );
     for batch_start in (0..n_clusters).step_by(batch_size) {
         let batch_end = (batch_start + batch_size).min(n_clusters);
         let clusters: Vec<ClusterRawEmit> = {
@@ -1689,4 +1727,47 @@ fn finalize_site_qc_f64(
         }
     }
     site.dr2 = max_dr2;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emit_batch_size_bounds_biobank_memory_and_keeps_small_cohort_parallelism() {
+        let small = compute_emit_batch_size(
+            96,
+            1000,
+            1000,
+            20_000,
+            EmitOptions::default(),
+        );
+        assert_eq!(small, 192);
+
+        // 800k samples, 40 sites/cluster, DS included (~6 B/sample/site -> ~192 MB/cluster): bounded to ~2 clusters
+        let hpc_ds = compute_emit_batch_size(
+            96,
+            12_000,
+            800_000,
+            480_000,
+            EmitOptions {
+                include_ds: true,
+                ..EmitOptions::default()
+            },
+        );
+        assert!((1..=4).contains(&hpc_ds), "hpc_ds={hpc_ds}");
+
+        // Hardcall-only (no DS: 2 B/sample/site -> ~64 MB/cluster): ~8 clusters
+        let hpc_gt = compute_emit_batch_size(
+            96,
+            12_000,
+            800_000,
+            480_000,
+            EmitOptions {
+                include_ds: false,
+                ..EmitOptions::default()
+            },
+        );
+        assert!(hpc_gt <= 16 && hpc_gt > hpc_ds, "hpc_gt={hpc_gt}");
+    }
 }

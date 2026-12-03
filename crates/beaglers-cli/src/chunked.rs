@@ -3,8 +3,8 @@
 
 use anyhow::{Context, Result};
 use beaglers_core::{
-    BedMultiallelic, BitArray, ChromIds, Config, GeneticMap, HaplotypeMatrix, Pedigree,
-    SampleTable, TargetGT, Window, profiler,
+    BedMultiallelic, ChromIds, Config, GeneticMap, HaplotypeMatrix, Pedigree, SampleTable,
+    TargetGT, Window, profiler,
 };
 use beaglers_gl::gl_phase_window;
 use beaglers_imp::{
@@ -25,7 +25,7 @@ use tempfile::TempDir;
 use crate::{RefGlSlidingWindow, has_missing_alleles, phase_or_extract_haps, vcf_output_path};
 use beaglers_io::RefTargSlidingWindow;
 
-const MAX_OPEN_SHARDS: usize = 64;
+const MAX_OPEN_SHARDS: usize = 256;
 
 /// Concrete writer wrapper supporting both unchunked streaming and chunked prebuilt-row assembly.
 pub enum ChunkAssemblyWriter {
@@ -46,6 +46,7 @@ pub enum ChunkAssemblyWriter {
     },
     Pgen {
         writer: PlinkPgenWriter,
+        hardcall_only: bool,
         hardcall_thresh: f32,
         multiallelic: BedMultiallelic,
         min_dr2: f32,
@@ -107,6 +108,24 @@ impl ChunkAssemblyWriter {
                 )
                 .with_pedigree(pedigree.clone())
                 .with_genetic_map(gen_map.clone()),
+                hardcall_only: false,
+                hardcall_thresh: cfg.hardcall_thresh,
+                multiallelic: cfg.bed_multiallelic,
+                min_dr2: cfg.min_dr2,
+                min_maf: cfg.min_maf,
+            },
+            beaglers_core::OutFormat::PgenHardcall => Self::Pgen {
+                writer: PlinkPgenWriter::with_options(
+                    Path::new(&cfg.out),
+                    beaglers_io::PgenWriteMode::HardcallOnly,
+                    cfg.hardcall_thresh,
+                    cfg.bed_multiallelic,
+                    cfg.min_dr2,
+                    cfg.min_maf,
+                )
+                .with_pedigree(pedigree.clone())
+                .with_genetic_map(gen_map.clone()),
+                hardcall_only: true,
                 hardcall_thresh: cfg.hardcall_thresh,
                 multiallelic: cfg.bed_multiallelic,
                 min_dr2: cfg.min_dr2,
@@ -144,8 +163,27 @@ struct WindowSiteMeta {
     has_dosage: bool,
     has_ap: bool,
     has_gp: bool,
+    has_dr2_stats: bool,
     sum_al_probs: Vec<f64>,
     sum_al_probs2: Vec<f64>,
+}
+
+fn create_chunk_temp_dir(cfg: &Config) -> Result<TempDir> {
+    let tmp_dir = if let Some(ref dir) = cfg.tmp_dir {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("failed to create --tmp-dir directory: {}", dir.display()))?;
+        tempfile::Builder::new()
+            .prefix("beaglers_chunks_")
+            .tempdir_in(dir)
+            .with_context(|| format!("failed to create scratch directory in {}", dir.display()))?
+    } else {
+        TempDir::new().context("failed to create temporary directory for sample chunks")?
+    };
+    log::info!(
+        "Using sample-chunk scratch directory: {}",
+        tmp_dir.path().display()
+    );
+    Ok(tmp_dir)
 }
 
 /// Runs reference-target phasing/imputation in `--sample-chunk` batches (`O(N_ref + N_chunk)` RAM).
@@ -174,7 +212,7 @@ pub fn run_ref_targ_chunked(
         out_writer.write_header(&full_samples, &ids)?;
     }
 
-    let tmp_dir = TempDir::new().context("failed to create temporary directory for sample chunks")?;
+    let tmp_dir = create_chunk_temp_dir(cfg)?;
     let mut summary = crate::RunSummary::default();
     let mut chunk_overlaps: Vec<Option<Arc<HaplotypeMatrix>>> = vec![None; n_chunks];
 
@@ -277,6 +315,7 @@ pub fn run_ref_targ_chunked(
                                     site,
                                     s_probs,
                                     s_probs2,
+                                    true,
                                 );
                                 write_site_to_shard(
                                     &out_writer,
@@ -357,7 +396,7 @@ pub fn run_ref_gl_chunked(
         out_writer.write_header(&full_samples, &ids)?;
     }
 
-    let tmp_dir = TempDir::new().context("failed to create temporary directory for GL chunks")?;
+    let tmp_dir = create_chunk_temp_dir(cfg)?;
     let mut summary = crate::RunSummary::default();
     let mut overlap_haps: Option<HaplotypeMatrix> = None;
 
@@ -453,6 +492,7 @@ pub fn run_ref_gl_chunked(
                                 site,
                                 s_probs,
                                 s_probs2,
+                                true,
                             );
                             write_site_to_shard(
                                 &out_writer,
@@ -558,7 +598,7 @@ fn emit_phased_chunk_to_shard(
             genotype_probs: None,
         };
         // Counts also act as exact sum_al_probs / sum_al_probs2 for hard-called alleles (p=1 -> p^2=1).
-        record_or_accum_site_meta(site_metas, site_cursor, &site, &counts, &counts);
+        record_or_accum_site_meta(site_metas, site_cursor, &site, &counts, &counts, false);
         write_site_to_shard(
             out_writer,
             phased_targ.samples(),
@@ -578,8 +618,12 @@ fn record_or_accum_site_meta(
     site: &ImputedSiteSummary,
     sum_al_probs: &[f64],
     sum_al_probs2: &[f64],
+    has_dr2_stats: bool,
 ) {
     if site_cursor == site_metas.len() {
+        let has_dosage = site.dosages.is_some()
+            || site.hap_allele_probs.is_some()
+            || (site.genotype_probs.is_some() && site.alt_alleles.len() == 1);
         site_metas.push(WindowSiteMeta {
             chrom_idx: site.chrom_idx,
             chrom: site.chrom.clone(),
@@ -589,9 +633,10 @@ fn record_or_accum_site_meta(
             ref_allele: site.ref_allele.clone(),
             alt_alleles: site.alt_alleles.clone(),
             imputed: site.imputed,
-            has_dosage: site.dosages.is_some() || site.hap_allele_probs.is_some(),
+            has_dosage,
             has_ap: site.hap_allele_probs.is_some(),
             has_gp: site.genotype_probs.is_some() || site.hap_allele_probs.is_some(),
+            has_dr2_stats,
             sum_al_probs: sum_al_probs.to_vec(),
             sum_al_probs2: sum_al_probs2.to_vec(),
         });
@@ -641,15 +686,17 @@ fn write_site_to_shard(
             }
         }
         ChunkAssemblyWriter::Pgen {
+            hardcall_only,
             hardcall_thresh,
             multiallelic,
             ..
         } => {
             let row_bytes = n_c.div_ceil(4);
             let n_al = 1 + site.alt_alleles.len();
-            let has_ds = site.dosages.is_some()
-                || site.hap_allele_probs.is_some()
-                || (site.genotype_probs.is_some() && n_al == 2);
+            let has_ds = !*hardcall_only
+                && (site.dosages.is_some()
+                    || site.hap_allele_probs.is_some()
+                    || (site.genotype_probs.is_some() && n_al == 2));
             let write_pgen_row = |alt_idx: usize,
                                   row_buf: &mut Vec<u8>,
                                   cell_buf: &mut Vec<u8>,
@@ -798,11 +845,18 @@ fn coalesce_shards(
                         }
                     }
                 }
-                ChunkAssemblyWriter::Pgen { multiallelic, .. } => {
+                ChunkAssemblyWriter::Pgen {
+                    hardcall_only,
+                    multiallelic,
+                    ..
+                } => {
                     let mut gt_bufs: Vec<Vec<u8>> =
                         counts_b.iter().map(|&n| vec![0u8; n.div_ceil(4)]).collect();
-                    let mut ds_bufs: Vec<Vec<u8>> =
-                        counts_b.iter().map(|&n| vec![0u8; n * 2]).collect();
+                    let mut ds_bufs: Vec<Vec<u8>> = if *hardcall_only {
+                        Vec::new()
+                    } else {
+                        counts_b.iter().map(|&n| vec![0u8; n * 2]).collect()
+                    };
                     let mut merged_gt = vec![0u8; total_c.div_ceil(4)];
                     for meta in site_metas {
                         let n_rows = if meta.alt_alleles.len() <= 1 {
@@ -812,7 +866,7 @@ fn coalesce_shards(
                         } else {
                             0
                         };
-                        let has_ds = meta.has_dosage;
+                        let has_ds = !*hardcall_only && meta.has_dosage;
                         for _ in 0..n_rows {
                             for (i, r) in readers.iter_mut().enumerate() {
                                 r.read_exact(&mut gt_bufs[i])?;
@@ -1005,6 +1059,7 @@ fn assemble_open_shards(
         }
         ChunkAssemblyWriter::Pgen {
             writer,
+            hardcall_only,
             multiallelic,
             min_dr2,
             min_maf,
@@ -1014,10 +1069,17 @@ fn assemble_open_shards(
                 .iter()
                 .map(|&n| vec![0u8; n.div_ceil(4)])
                 .collect();
-            let mut ds_bufs: Vec<Vec<u8>> =
-                chunk_counts.iter().map(|&n| vec![0u8; n * 2]).collect();
+            let mut ds_bufs: Vec<Vec<u8>> = if *hardcall_only {
+                Vec::new()
+            } else {
+                chunk_counts.iter().map(|&n| vec![0u8; n * 2]).collect()
+            };
             let mut merged_gt = vec![0u8; n_total_samples.div_ceil(4)];
-            let mut merged_ds = vec![0u8; n_total_samples * 2];
+            let mut merged_ds = if *hardcall_only {
+                Vec::new()
+            } else {
+                vec![0u8; n_total_samples * 2]
+            };
 
             for meta in site_metas {
                 stats.total_sites += 1;
@@ -1032,7 +1094,7 @@ fn assemble_open_shards(
                 } else {
                     0
                 };
-                let has_ds = meta.has_dosage;
+                let has_ds = !*hardcall_only && meta.has_dosage;
 
                 if !pass_dr2 || !pass_maf {
                     if !pass_dr2 {
@@ -1246,7 +1308,7 @@ fn finalize_site_stats(
             Vec::new(),
         );
     }
-    if !meta.imputed && !meta.has_dosage {
+    if !meta.imputed && !meta.has_dr2_stats {
         let mut af = Vec::with_capacity(na - 1);
         let mut af_sum = 0.0f32;
         let mut first = 0.0f32;
@@ -1297,25 +1359,7 @@ fn finalize_site_stats(
 }
 
 fn slice_target_gt_samples(gt: &TargetGT, start: usize, end: usize) -> Result<TargetGT> {
-    let indices: Vec<usize> = (start..end).collect();
-    let chunk_samples = Arc::new(gt.samples().restrict(&indices)?);
-    let n_markers = gt.n_markers();
-    let chunk_n = end - start;
-    let mut alleles = Vec::with_capacity(n_markers * chunk_n * 2);
-    let mut phased = BitArray::new(n_markers * chunk_n);
-
-    for m in 0..n_markers {
-        for (local_s, s) in (start..end).enumerate() {
-            let h = s << 1;
-            alleles.push(gt.allele(m, h));
-            alleles.push(gt.allele(m, h + 1));
-            if gt.is_phased(m, s) {
-                phased.set(m * chunk_n + local_s);
-            }
-        }
-    }
-
-    TargetGT::new(gt.markers_arc().clone(), chunk_samples, alleles, phased)
+    gt.slice_samples(start, end)
 }
 
 fn slice_haplotype_matrix_samples(

@@ -45,10 +45,10 @@ impl PositionMap {
     #[inline]
     pub fn base_pos(&self, _chrom_idx: u16, genetic_pos: f64) -> Result<i32> {
         let pos = (genetic_pos * self.inv_scale_factor).round();
-        if !pos.is_finite() || pos > (i32::MAX as f64) || pos < (i32::MIN as f64) {
-            bail!("estimated base position out of i32 range: {pos}");
+        if !pos.is_finite() {
+            bail!("estimated base position is non-finite: {pos}");
         }
-        Ok(pos as i32)
+        Ok(pos.clamp(i32::MIN as f64, i32::MAX as f64) as i32)
     }
 }
 
@@ -264,10 +264,10 @@ impl PlinkGenMap {
         let fa = bps[a_index as usize] as f64;
         let fb = bps[b_index] as f64;
         let interp = fa + ((genetic_position - a) / (b - a)) * (fb - fa);
-        if !interp.is_finite() || interp >= (i32::MAX as f64) {
-            bail!("estimated base position exceeds i32::MAX: {interp}");
+        if !interp.is_finite() {
+            bail!("estimated base position is non-finite: {interp}");
         }
-        Ok(interp.round() as i32)
+        Ok(interp.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32)
     }
 }
 
@@ -569,6 +569,9 @@ mod tests {
         assert!((map.gen_pos(c, 0).unwrap() - (-1.0)).abs() < 1e-12);
         // Inverse
         assert_eq!(map.base_pos(c, 7.5).unwrap(), 8_500_000);
+        // Far extrapolation past chromosome end saturates to i32::MAX instead of erroring
+        assert_eq!(map.base_pos(c, 5000.0).unwrap(), i32::MAX);
+        assert_eq!(PositionMap::default().base_pos(0, 5000.0).unwrap(), i32::MAX);
     }
 
     #[test]

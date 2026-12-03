@@ -471,6 +471,7 @@ impl TargetRecordIter for BcfTargetReader {
             marker,
             alleles,
             phased,
+            packed_bed: None,
         }))
     }
 }

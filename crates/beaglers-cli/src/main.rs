@@ -18,9 +18,11 @@ fn print_usage() {
            map=<plink.map> | --map <path>         PLINK genetic map (cM)\n\
            chrom=<chrom[:start-end]>              Chromosome/interval filter\n\
            out=<prefix> | --out <prefix>          Output prefix\n\
-           --out-format <vcf|bed|pgen>            Output format (default: vcf, or bed with --bed)\n\
+           --out-format <vcf|bed|pgen|pgen-gt>    Output format (default: vcf, or bed with --bed)\n\
+           --pgen-hardcall                        Write mode 0x02 hardcall-only PGEN without temp copy\n\
            --gl-ref-dag                           Reference-guided DAG construction for gl=/gtgl=\n\
            --sample-chunk <int>                   Target sample chunk size for bounded RSS\n\
+           --tmp-dir <dir>                        Scratch directory for --sample-chunk shard files\n\
            --max-state-probs <int>                Optional per-cluster retained state cap (default: uncapped)\n\
            --min-dr2 <float>                      Minimum DR2 filter (default: 0.0)\n\
            --min-maf <float>                      Minimum MAF filter (default: 0.0)\n\

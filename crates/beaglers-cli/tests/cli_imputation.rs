@@ -1004,3 +1004,171 @@ fn sample_chunk_15_qc_bed_vcf_and_pgen_integration() {
         fs::read(tmp.path().join("pgen_chunk15.psam")).unwrap()
     );
 }
+
+#[test]
+fn pgen_hardcall_mode_02_direct_and_bed_chunked_tmp_dir_byte_identical() {
+    let tmp = TempDir::new().unwrap();
+    let bed_in = fixture("targ_chr22_plink");
+    let bref = fixture("ref_chr22.bref3");
+    let map = fixture("plink_chr22.map");
+
+    // 1. Direct --out-format pgen-gt from PLINK1 .bed (no temp body files left behind)
+    let out_dir_direct = tmp.path().join("direct_out");
+    fs::create_dir_all(&out_dir_direct).unwrap();
+    let out_gt = out_dir_direct.join("hc_gt");
+    let r_gt = run_beaglers(&[
+        "--bed",
+        bed_in.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out",
+        out_gt.to_str().unwrap(),
+        "--out-format",
+        "pgen-gt",
+        "--allow-strand-flip",
+        "--nthreads",
+        "2",
+    ]);
+    assert!(
+        r_gt.status.success(),
+        "pgen-gt failed: {}",
+        String::from_utf8_lossy(&r_gt.stderr)
+    );
+
+    // Verify no temporary files remain in direct_out and exact mode 0x02 byte length (12 + M * ceil(N/4))
+    let mut entries: Vec<String> = fs::read_dir(&out_dir_direct)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, vec!["hc_gt.pgen", "hc_gt.psam", "hc_gt.pvar"]);
+
+    let pgen_gt_bytes = fs::read(out_gt.with_extension("pgen")).unwrap();
+    assert_eq!(&pgen_gt_bytes[0..3], &[0x6c, 0x1b, 0x02]);
+    assert_eq!(pgen_gt_bytes[11], 0x00);
+    let n_vars = u32::from_le_bytes(pgen_gt_bytes[3..7].try_into().unwrap()) as usize;
+    let n_samp = u32::from_le_bytes(pgen_gt_bytes[7..11].try_into().unwrap()) as usize;
+    assert_eq!(n_samp, 40);
+    assert!(n_vars > 500 && n_vars <= 600);
+    assert_eq!(pgen_gt_bytes.len(), 12 + n_vars * n_samp.div_ceil(4));
+
+    let pvar_gt = fs::read_to_string(out_gt.with_extension("pvar")).unwrap();
+    assert!(pvar_gt.contains("#CHROM\tPOS\tID\tREF\tALT\tINFO"));
+    assert!(pvar_gt.contains(";IMP"));
+    let psam_gt = fs::read_to_string(out_gt.with_extension("psam")).unwrap();
+    assert!(psam_gt.contains("#FID\tIID\tPAT\tMAT\tSEX"));
+
+    // 2. --out-format pgen --pgen-hardcall produces byte-identical mode 0x02 output
+    let out_flag = tmp.path().join("hc_flag");
+    let r_flag = run_beaglers(&[
+        "--bed",
+        bed_in.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out",
+        out_flag.to_str().unwrap(),
+        "--out-format",
+        "pgen",
+        "--pgen-hardcall",
+        "--allow-strand-flip",
+        "--nthreads",
+        "2",
+    ]);
+    assert!(
+        r_flag.status.success(),
+        "pgen --pgen-hardcall failed: {}",
+        String::from_utf8_lossy(&r_flag.stderr)
+    );
+    assert_eq!(pgen_gt_bytes, fs::read(out_flag.with_extension("pgen")).unwrap());
+    assert_eq!(pvar_gt, fs::read_to_string(out_flag.with_extension("pvar")).unwrap());
+    assert_eq!(psam_gt, fs::read_to_string(out_flag.with_extension("psam")).unwrap());
+
+    // 3. --sample-chunk 15 with custom --tmp-dir from PLINK1 .bed (PackedBed slicing + flips)
+    // (Unphased targets phase per chunk so calls can differ slightly between chunk=15 and chunk=40,
+    //  so verify valid mode 0x02 header/size and matching .psam here, and strict byte-identity on phased --gt below.)
+    let custom_tmp = tmp.path().join("scratch_shards");
+    let out_chunk = tmp.path().join("hc_chunk15");
+    let r_chunk = run_beaglers(&[
+        "--bed",
+        bed_in.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out",
+        out_chunk.to_str().unwrap(),
+        "--out-format",
+        "pgen-gt",
+        "--allow-strand-flip",
+        "--sample-chunk",
+        "15",
+        "--tmp-dir",
+        custom_tmp.to_str().unwrap(),
+        "--nthreads",
+        "2",
+    ]);
+    assert!(
+        r_chunk.status.success(),
+        "chunked bed->pgen-gt failed: {}",
+        String::from_utf8_lossy(&r_chunk.stderr)
+    );
+    assert!(custom_tmp.exists());
+    let bed_chunk_bytes = fs::read(out_chunk.with_extension("pgen")).unwrap();
+    assert_eq!(&bed_chunk_bytes[0..12], &pgen_gt_bytes[0..12]);
+    assert_eq!(bed_chunk_bytes.len(), pgen_gt_bytes.len());
+    assert_eq!(psam_gt, fs::read_to_string(out_chunk.with_extension("psam")).unwrap());
+
+    // 4. Byte-identical mode 0x02 .pgen / .pvar / .psam under --sample-chunk 15 + --tmp-dir on phased --gt
+    let gt_phased = fixture("targ_chr22_phased.vcf.gz");
+    let phased_full = tmp.path().join("phased_pgen_gt_full");
+    let phased_chunk = tmp.path().join("phased_pgen_gt_chunk15");
+    for (out, chunk) in [(&phased_full, None), (&phased_chunk, Some("15"))] {
+        let mut args = vec![
+            "--gt",
+            gt_phased.to_str().unwrap(),
+            "--ref",
+            bref.to_str().unwrap(),
+            "--map",
+            map.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--out-format",
+            "pgen-gt",
+            "--nthreads",
+            "2",
+        ];
+        if let Some(c) = chunk {
+            args.push("--sample-chunk");
+            args.push(c);
+            args.push("--tmp-dir");
+            args.push(custom_tmp.to_str().unwrap());
+        }
+        let r = run_beaglers(&args);
+        assert!(
+            r.status.success(),
+            "phased pgen-gt run failed: {}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+    }
+    let phased_full_bytes = fs::read(phased_full.with_extension("pgen")).unwrap();
+    assert_eq!(&phased_full_bytes[0..3], &[0x6c, 0x1b, 0x02]);
+    assert_eq!(
+        phased_full_bytes,
+        fs::read(phased_chunk.with_extension("pgen")).unwrap(),
+        "chunked mode 0x02 .pgen must be byte-identical to unchunked"
+    );
+    assert_eq!(
+        fs::read(phased_full.with_extension("pvar")).unwrap(),
+        fs::read(phased_chunk.with_extension("pvar")).unwrap(),
+        "chunked mode 0x02 .pvar must be byte-identical to unchunked"
+    );
+    assert_eq!(
+        fs::read(phased_full.with_extension("psam")).unwrap(),
+        fs::read(phased_chunk.with_extension("psam")).unwrap(),
+        "chunked mode 0x02 .psam must be byte-identical to unchunked"
+    );
+}

@@ -11,6 +11,7 @@ pub enum OutFormat {
     Vcf,
     Bed,
     Pgen,
+    PgenHardcall,
 }
 
 impl OutFormat {
@@ -19,7 +20,10 @@ impl OutFormat {
             "vcf" | "vcf.gz" => Ok(Self::Vcf),
             "bed" => Ok(Self::Bed),
             "pgen" => Ok(Self::Pgen),
-            _ => bail!("invalid out-format '{s}': expected bed, vcf, or pgen"),
+            "pgen-gt" | "pgen-hardcall" | "pgen-hc" | "pgen_gt" | "pgen_hardcall" | "pgen_hc" => {
+                Ok(Self::PgenHardcall)
+            }
+            _ => bail!("invalid out-format '{s}': expected bed, vcf, pgen, or pgen-gt"),
         }
     }
 }
@@ -117,7 +121,9 @@ pub struct Config {
     pub bed_multiallelic: BedMultiallelic,
     pub gl_ref_dag: bool,
     pub sample_chunk: Option<usize>,
+    pub tmp_dir: Option<PathBuf>,
     pub max_state_probs: Option<usize>,
+    pub pgen_hardcall: bool,
     pub java_rng: bool,
     pub exact: bool,
     pub profile: bool,
@@ -198,7 +204,9 @@ impl Default for Config {
             bed_multiallelic: BedMultiallelic::Skip,
             gl_ref_dag: false,
             sample_chunk: None,
+            tmp_dir: None,
             max_state_probs: None,
+            pgen_hardcall: false,
             java_rng: true,
             exact: false,
             profile: false,
@@ -262,6 +270,12 @@ impl Config {
         if !out_format_explicit && cfg.bed.is_some() {
             cfg.out_format = OutFormat::Bed;
         }
+        if cfg.pgen_hardcall && cfg.out_format == OutFormat::Pgen {
+            cfg.out_format = OutFormat::PgenHardcall;
+        }
+        if cfg.out_format == OutFormat::PgenHardcall {
+            cfg.pgen_hardcall = true;
+        }
         if cfg.exact {
             cfg.java_rng = true;
         }
@@ -281,6 +295,8 @@ impl Config {
                 | "allow_strand_flip"
                 | "gl-ref-dag"
                 | "gl_ref_dag"
+                | "pgen-hardcall"
+                | "pgen_hardcall"
                 | "java-rng"
                 | "java_rng"
                 | "exact"
@@ -417,9 +433,11 @@ impl Config {
             "sample-chunk" | "sample_chunk" => {
                 self.sample_chunk = Some(parse_usize_min(key, val, 1)?)
             }
+            "tmp-dir" | "tmp_dir" => self.tmp_dir = Some(PathBuf::from(val)),
             "max-state-probs" | "max_state_probs" => {
                 self.max_state_probs = parse_opt_cap(key, val)?;
             }
+            "pgen-hardcall" | "pgen_hardcall" => self.pgen_hardcall = parse_bool(key, val)?,
             "java-rng" | "java_rng" => self.java_rng = parse_bool(key, val)?,
             "exact" => self.exact = parse_bool(key, val)?,
             "profile" => self.profile = parse_bool(key, val)?,

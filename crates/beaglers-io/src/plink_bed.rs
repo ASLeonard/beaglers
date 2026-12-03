@@ -34,6 +34,32 @@ pub static BED_LUT: [[(i16, i16); 4]; 256] = build_bed_lut(false);
 /// Flips `0 <-> 2` while keeping `1` and missing unchanged.
 pub static BED_SWAPPED_LUT: [[(i16, i16); 4]; 256] = build_bed_lut(true);
 
+/// 256-entry LUT flipping alleles (`0<->2` in 2-bit BED codes: `0b00 <-> 0b11`) for all 4 samples in a byte.
+pub static BED_FLIP_LUT: [u8; 256] = build_bed_flip_lut();
+
+const fn build_bed_flip_lut() -> [u8; 256] {
+    let mut lut = [0u8; 256];
+    let mut byte = 0usize;
+    while byte < 256 {
+        let mut out = 0u8;
+        let mut s = 0usize;
+        while s < 4 {
+            let shift = s * 2;
+            let code = (byte >> shift) & 0b11;
+            let flipped = match code {
+                0b00 => 0b11,
+                0b11 => 0b00,
+                other => other,
+            };
+            out |= (flipped as u8) << shift;
+            s += 1;
+        }
+        lut[byte] = out;
+        byte += 1;
+    }
+    lut
+}
+
 const fn build_bed_lut(swapped: bool) -> [[(i16, i16); 4]; 256] {
     let mut lut = [[(0i16, 0i16); 4]; 256];
     let mut byte = 0usize;
@@ -602,6 +628,7 @@ impl PlinkBedReader {
         reconcile_target_gt(&raw_gt, ref_panel.markers(), allow_strand_flip)
     }
 
+    #[allow(dead_code)]
     fn decode_row(&self, raw_snp_idx: usize) -> Vec<i16> {
         let start = 3 + raw_snp_idx * self.bytes_per_snp;
         let row = &self.mmap[start..start + self.bytes_per_snp];
@@ -634,6 +661,29 @@ impl PlinkBedReader {
             }
         }
         alleles
+    }
+
+    fn encode_packed_row(&self, raw_snp_idx: usize) -> Vec<u8> {
+        let start = 3 + raw_snp_idx * self.bytes_per_snp;
+        let row = &self.mmap[start..start + self.bytes_per_snp];
+        let n_out = self.samples.len();
+
+        if self.all_samples_included {
+            let mut packed = row.to_vec();
+            let rem = n_out & 3;
+            if rem > 0 && !packed.is_empty() {
+                let last_idx = packed.len() - 1;
+                packed[last_idx] &= (1u8 << (rem << 1)) - 1;
+            }
+            return packed;
+        }
+
+        let mut packed = vec![0u8; n_out.div_ceil(4)];
+        for (out_s, &orig_s) in self.included_samples.iter().enumerate() {
+            let code = (row[orig_s >> 2] >> ((orig_s & 3) << 1)) & 0b11;
+            packed[out_s >> 2] |= code << ((out_s & 3) << 1);
+        }
+        packed
     }
 }
 
@@ -756,8 +806,7 @@ impl TargetRecordIter for PlinkBedReader {
         }
         let e = &self.entries[self.cursor];
         self.cursor += 1;
-        let alleles = self.decode_row(e.raw_snp_idx);
-        let phased = vec![false; self.samples.len()];
+        let packed = self.encode_packed_row(e.raw_snp_idx);
         let marker = MarkerMeta {
             chrom_idx: e.chrom_idx,
             pos: e.pos,
@@ -769,8 +818,9 @@ impl TargetRecordIter for PlinkBedReader {
         };
         Ok(Some(TargetRecord {
             marker,
-            alleles,
-            phased,
+            alleles: Vec::new(),
+            phased: Vec::new(),
+            packed_bed: Some(packed),
         }))
     }
 }

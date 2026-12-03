@@ -608,6 +608,7 @@ impl TargetRecordIter for VcfTargetReader {
             marker,
             alleles,
             phased,
+            packed_bed: None,
         }))
     }
 }

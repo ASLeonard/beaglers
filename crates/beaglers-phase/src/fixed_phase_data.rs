@@ -236,30 +236,14 @@ fn check_overlap(targ: &TargetGT, ov: &HaplotypeMatrix) -> Result<()> {
     Ok(())
 }
 
-/// Restricts `TargetGT` to strictly increasing marker `indices`, copying spliced
-/// overlap alleles and phase flags directly.
+/// Restricts `TargetGT` to strictly increasing marker `indices`, preserving `PackedBed` storage
+/// and spliced overlap semantics.
 pub fn restrict_target_gt(
     targ_gt: &TargetGT,
     restricted_markers: Arc<MarkerTable>,
     indices: &[usize],
 ) -> Result<TargetGT> {
-    let n_new = indices.len();
-    let n_samples = targ_gt.n_samples();
-    let n_haps = targ_gt.n_haps();
-    let mut alleles = Vec::with_capacity(n_new * n_haps);
-    let mut phased = BitArray::new(n_new * n_samples);
-
-    for (new_m, &old_m) in indices.iter().enumerate() {
-        for h in 0..n_haps {
-            alleles.push(targ_gt.allele(old_m, h));
-        }
-        for s in 0..n_samples {
-            if targ_gt.is_phased(old_m, s) {
-                phased.set(new_m * n_samples + s);
-            }
-        }
-    }
-    TargetGT::new(restricted_markers, targ_gt.samples_arc().clone(), alleles, phased)
+    targ_gt.restrict_markers(restricted_markers, indices)
 }
 
 /// Converts a phased `RefPanel` into haplotype-major `HaplotypeMatrix` (`XRefGT`).

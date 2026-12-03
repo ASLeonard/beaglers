@@ -217,10 +217,11 @@ fn run_targ_loop<T: TargetRecordIter>(
             None,
         )?;
 
+        overlap.extend(recs.drain(overlap_start..));
+        recs.clear();
         if tx.send(Ok(window)).is_err() {
             return Ok(());
         }
-        overlap.extend(recs[overlap_start..].iter().cloned());
     }
     Ok(())
 }
@@ -511,9 +512,15 @@ fn run_ref_targ_loop<R: RefRecordIter, T: TargetRecordIter>(
                             let mut adj_t = t_rec.clone();
                             adj_t.marker = r_rec.marker.clone();
                             if m_res.needs_dosage_flip() {
-                                for a in &mut adj_t.alleles {
-                                    if *a >= 0 {
-                                        *a = 1 - *a;
+                                if let Some(ref mut packed) = adj_t.packed_bed {
+                                    for b in packed.iter_mut() {
+                                        *b = crate::plink_bed::BED_FLIP_LUT[*b as usize];
+                                    }
+                                } else {
+                                    for a in &mut adj_t.alleles {
+                                        if *a >= 0 {
+                                            *a = 1 - *a;
+                                        }
                                     }
                                 }
                             }
@@ -617,13 +624,15 @@ fn run_ref_targ_loop<R: RefRecordIter, T: TargetRecordIter>(
 
         let targ_ov_start = window.indices.targ_overlap_start;
         let ref_ov_start = window.indices.overlap_start;
+        targ_overlap.extend(targ_recs.drain(targ_ov_start..));
+        targ_recs.clear();
+        ref_overlap.extend(ref_recs.drain(ref_ov_start..));
+        ref_recs.clear();
+        in_targ_overlap.extend(in_targ.drain(ref_ov_start..));
+        in_targ.clear();
         if tx.send(Ok(window)).is_err() {
             return Ok(());
         }
-
-        targ_overlap.extend(targ_recs[targ_ov_start..].iter().cloned());
-        ref_overlap.extend(ref_recs[ref_ov_start..].iter().cloned());
-        in_targ_overlap.extend(in_targ[ref_ov_start..].iter().copied());
     }
 
     if is_plink {
@@ -879,11 +888,12 @@ fn run_gl_marker_loop<G: GlRecordIter>(
             None,
         )?;
 
+        if !chrom_end && overlap_start < recs.len() {
+            overlap.extend(recs.drain(overlap_start..));
+        }
+        recs.clear();
         if tx.send(Ok(window)).is_err() {
             return Ok(());
-        }
-        if !chrom_end && overlap_start < recs.len() {
-            overlap.extend(recs[overlap_start..].iter().cloned());
         }
         if last_window {
             break;
@@ -967,10 +977,11 @@ fn run_gl_cm_loop<G: GlRecordIter>(
             None,
         )?;
 
+        overlap.extend(recs.drain(overlap_start..));
+        recs.clear();
         if tx.send(Ok(window)).is_err() {
             return Ok(());
         }
-        overlap.extend(recs[overlap_start..].iter().cloned());
     }
     Ok(())
 }

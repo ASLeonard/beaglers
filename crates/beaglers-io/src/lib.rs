@@ -179,10 +179,12 @@ impl MarkerMeta {
 #[derive(Debug, Clone)]
 pub struct TargetRecord {
     pub marker: MarkerMeta,
-    /// `2 * n_samples` alleles (`-1` if missing).
+    /// `2 * n_samples` alleles (`-1` if missing). Empty when `packed_bed` is populated.
     pub alleles: Vec<i16>,
-    /// `n_samples` phase flags.
+    /// `n_samples` phase flags. Empty when `packed_bed` is populated (all unphased).
     pub phased: Vec<bool>,
+    /// Optional PLINK1 `.bed` 2-bit SNP-major row (`ceil(n_samples / 4)` bytes).
+    pub packed_bed: Option<Vec<u8>>,
 }
 
 /// A single parsed reference panel marker record.
@@ -335,6 +337,33 @@ pub fn build_target_gt(records: &[TargetRecord], samples: Arc<SampleTable>) -> R
     let n_samples = samples.len();
     let n_haps = 2 * n_samples;
     let mut mt = MarkerTable::with_capacity(n_markers);
+
+    if !records.is_empty() && records.iter().all(|r| r.packed_bed.is_some()) {
+        let bytes_per_snp = n_samples.div_ceil(4);
+        let mut rows = Vec::with_capacity(n_markers * bytes_per_snp);
+        for rec in records {
+            let mm = &rec.marker;
+            mt.push_raw_alleles(
+                mm.chrom_idx,
+                mm.pos,
+                mm.end_pos,
+                &mm.id,
+                &mm.alleles,
+                mm.n_alleles,
+                mm.meta.as_deref(),
+            )?;
+            let row = rec.packed_bed.as_ref().unwrap();
+            if row.len() != bytes_per_snp {
+                bail!(
+                    "packed_bed row len ({}) != expected ({bytes_per_snp})",
+                    row.len()
+                );
+            }
+            rows.extend_from_slice(row);
+        }
+        return TargetGT::from_packed_bed(Arc::new(mt), samples, rows);
+    }
+
     let mut alleles = Vec::with_capacity(n_markers * n_haps);
     let mut phased = BitArray::new(n_markers * n_samples);
 
@@ -349,11 +378,28 @@ pub fn build_target_gt(records: &[TargetRecord], samples: Arc<SampleTable>) -> R
             mm.n_alleles,
             mm.meta.as_deref(),
         )?;
-        alleles.extend_from_slice(&rec.alleles);
-        let base = m * n_samples;
-        for (s, &is_p) in rec.phased.iter().enumerate() {
-            if is_p {
-                phased.set(base + s);
+        if let Some(ref packed) = rec.packed_bed {
+            let full_bytes = n_samples / 4;
+            for &b in &packed[..full_bytes] {
+                for &(a1, a2) in &plink_bed::BED_LUT[b as usize] {
+                    alleles.push(a1);
+                    alleles.push(a2);
+                }
+            }
+            let rem = n_samples & 3;
+            if rem > 0 {
+                for &(a1, a2) in &plink_bed::BED_LUT[packed[full_bytes] as usize][..rem] {
+                    alleles.push(a1);
+                    alleles.push(a2);
+                }
+            }
+        } else {
+            alleles.extend_from_slice(&rec.alleles);
+            let base = m * n_samples;
+            for (s, &is_p) in rec.phased.iter().enumerate() {
+                if is_p {
+                    phased.set(base + s);
+                }
             }
         }
     }

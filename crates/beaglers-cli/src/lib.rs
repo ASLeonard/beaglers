@@ -246,7 +246,7 @@ fn validate_config(cfg: &Config) -> Result<()> {
                 }
             }
         }
-        OutFormat::Pgen => {
+        OutFormat::Pgen | OutFormat::PgenHardcall => {
             let _ = beaglers_io::resolve_pgen_output_paths(out_path);
         }
     }
@@ -916,6 +916,18 @@ fn create_writer(
             PlinkPgenWriter::with_options(
                 Path::new(&cfg.out),
                 PgenWriteMode::Auto,
+                cfg.hardcall_thresh,
+                cfg.bed_multiallelic,
+                cfg.min_dr2,
+                cfg.min_maf,
+            )
+            .with_pedigree(pedigree.clone())
+            .with_genetic_map(gen_map.clone()),
+        )),
+        OutFormat::PgenHardcall => Ok(Box::new(
+            PlinkPgenWriter::with_options(
+                Path::new(&cfg.out),
+                PgenWriteMode::HardcallOnly,
                 cfg.hardcall_thresh,
                 cfg.bed_multiallelic,
                 cfg.min_dr2,
