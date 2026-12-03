@@ -20,16 +20,16 @@
 
 - **Hard-Call (`GT`) Phasing & Imputation (Beagle 5.5 Engine)**
   - Two-stage PBWT + Li & Stephens phasing (`PhaseBaum2` / `Stage2Baum`) and `ImpLS` imputation.
-  - Accepts `VCF` / `VCF.GZ` / `BCF` (`--gt` / `gt=`) as well as native PLINK1 `.bed`/`.bim`/`.fam` (`--bed` / `bed=`).
+  - Accepts `VCF` / `VCF.GZ` / `BCF` (`--gt`) as well as native PLINK1 `.bed`/`.bim`/`.fam` (`--bed`), with configurable `--ne` (effective population size) for non-human / livestock cohorts.
 - **Genotype-Likelihood (`GL` / `PL` / `gtgl`) Calling & Phasing (Beagle 4.1 Front-End)**
-  - Localized haplotype-cluster DAG phasing and genotype calling (`MergeableDag` + `SingleBaum` / `RecombSingleBaum`) from `VCF` / `VCF.GZ` / `BCF` (`--gl` / `gl=`, `--gtgl` / `gtgl=`).
+  - Localized haplotype-cluster DAG phasing and genotype calling (`MergeableDag` + `SingleBaum` / `RecombSingleBaum`) from `VCF` / `VCF.GZ` / `BCF` (`--gl`, `--gtgl`).
   - Supports `--gl-ref-dag` for reference-guided DAG construction and feeds directly into the Beagle 5.5 `ImpLS` imputation engine.
 - **Reference Panels & Output Formats**
-  - **Reference inputs (`--ref` / `ref=`):** Native `.bref3`, `.vcf`, `.vcf.gz`, and `.bcf`.
-  - **Outputs (`--out-format`):** Compressed `.vcf.gz` (via `libdeflate`), native PLINK1 `.bed`/`.bim`/`.fam` (with `REF`/`ALT` allele reconciliation, optional `--allow-strand-flip`, `--bed-multiallelic <skip|split>`, `--hardcall-thresh`, and `<out>.dr2.tsv` QC sidecar), and PLINK2 `.pgen` (`pgen`, `pgen-gt`, `--pgen-hardcall`).
+  - **Reference inputs (`--ref` / `-r`):** Native `.bref3`, `.vcf`, `.vcf.gz`, and `.bcf`.
+  - **Outputs (`--out-format` / `-F`):** Compressed `.vcf.gz` (via `libdeflate`), native PLINK1 `.bed`/`.bim`/`.fam` (with `REF`/`ALT` allele reconciliation, optional `--allow-strand-flip`, `--bed-multiallelic <skip|split>`, `--hardcall-thresh`, and `<out>.dr2.tsv` QC sidecar), and PLINK2 `.pgen` (`pgen`, `pgen-gt`, `--pgen-hardcall`).
   - **Inline QC filtering:** Filter variants on `--min-dr2` and `--min-maf` prior to serialization.
 - **Memory & Throughput Engineering**
-  - Deterministic memory lifecycle (`mimalloc` global allocator), Structure-of-Arrays `MarkerTable`, flat CSR `StateProbs`, quantized `u8` `GlMatrix`, persistent `rayon` thread pool, SIMD-accelerated HMM kernels, bounded-RSS `--sample-chunk` streaming, and `--exact` scalar Beagle 5.5 parity mode.
+  - Deterministic memory lifecycle (`mimalloc` global allocator), Structure-of-Arrays `MarkerTable`, flat CSR `StateProbs`, quantized `u8` `GlMatrix`, persistent `rayon` thread pool, SIMD-accelerated HMM kernels, bounded-RSS `--sample-chunk` streaming, Lustre-friendly `--direct-io`, and `--exact` scalar Beagle 5.5 parity mode.
 
 ### Non-Goals (v1)
 
@@ -47,7 +47,7 @@
 | [`crates/beaglers-phase`](crates/beaglers-phase) | Two-stage PBWT + Li & Stephens phasing (`PhaseBaum2`, `Stage2Baum`, EM updates) | `beagle5/phase`, `beagle5/beagleutil` |
 | [`crates/beaglers-gl`](crates/beaglers-gl) | Arena-flattened haplotype-cluster DAG, `SingleBaum`, `RecombSingleBaum`, consensus phasing & genotype calling | `beagle4/dag`, `beagle4/sample`, `beagle4/main` |
 | [`crates/beaglers-imp`](crates/beaglers-imp) | `ImpLS` imputation (`ImpIbs`, `ImpStates`, `ImpLSBaum`), CSR `StateProbs`, streaming QC emission | `beagle5/imp` |
-| [`crates/beaglers-cli`](crates/beaglers-cli) | `beaglers` CLI binary supporting Beagle `key=value` and `--flag value` options, plus `--sample-chunk` orchestration | `beagle5/main/Main`, `beagle4/main/Par` |
+| [`crates/beaglers-cli`](crates/beaglers-cli) | `beaglers` CLI binary (`clap` v4 derive parser) and `--sample-chunk` orchestration | `beagle5/main/Main`, `beagle4/main/Par` |
 
 ## Building & Basic Usage
 
@@ -57,17 +57,17 @@ Build the release binary with Cargo:
 cargo build --release --bin beaglers
 ```
 
-Run `target/release/beaglers --help` for the full option list. Both Beagle-style `key=value` arguments and standard `--flag value` CLI flags are supported:
+Run `target/release/beaglers --help` for the grouped option list:
 
 ```bash
 # 1. Hard-call VCF phasing & imputation against a .bref3 reference panel
-target/release/beaglers gt=target.vcf.gz ref=panel.bref3 map=genetic_map.txt out=imputed nthreads=8
+target/release/beaglers --gt target.vcf.gz --ref panel.bref3 --map genetic_map.txt --out imputed --threads 8
 
-# 2. Native PLINK1 BED input and output with inline DR2/MAF filtering
-target/release/beaglers --bed cohort --ref panel.bref3 --map genetic_map.txt --out imputed_bed --out-format bed --min-dr2 0.3 --min-maf 0.01 --nthreads 8
+# 2. Native PLINK1 BED input to PLINK2 hardcall PGEN with cattle Ne and Lustre O_DIRECT I/O
+target/release/beaglers --bed cohort --ref panel.bref3 --map genetic_map.txt --out imputed_hc --out-format pgen-gt --ne 500 --direct-io --threads 8
 
 # 3. Low-coverage sequencing (GL/PL) calling, phasing, and reference imputation
-target/release/beaglers gl=lowcov.vcf.gz ref=panel.bref3 map=genetic_map.txt out=called_imputed --gl-ref-dag nthreads=8
+target/release/beaglers --gl lowcov.vcf.gz --ref panel.bref3 --map genetic_map.txt --out called_imputed --gl-ref-dag --threads 8
 ```
 
 ## Credits & Citations

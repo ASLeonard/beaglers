@@ -1,7 +1,10 @@
 //! CLI pipeline orchestration for `beaglers`.
 
 pub mod chunked;
+pub mod cli;
 pub mod ref_gl_window;
+
+pub use cli::CliArgs;
 
 use anyhow::{Context, Result, bail};
 use beaglers_core::{
@@ -18,6 +21,7 @@ use beaglers_io::{
     VcfTargetReader, is_bcf_path, new_shared_chrom_ids,
 };
 use beaglers_phase::phase_window;
+use clap::Parser;
 use ref_gl_window::RefGlSlidingWindow;
 use std::fs::File;
 use std::io::BufReader;
@@ -36,11 +40,13 @@ pub struct RunSummary {
 /// Parses CLI arguments into a `(Config, SharedChromIds)` pair.
 pub fn parse_cli_args<S: AsRef<str>>(args: &[S]) -> Result<(Config, SharedChromIds)> {
     let chrom_ids = new_shared_chrom_ids();
+    let parsed =
+        CliArgs::try_parse_from(std::iter::once("beaglers").chain(args.iter().map(|s| s.as_ref())))?;
     let cfg = {
         let mut ids = chrom_ids
             .write()
             .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
-        Config::parse_args(args, &mut ids)?
+        parsed.into_config(&mut ids)?
     };
     Ok((cfg, chrom_ids))
 }

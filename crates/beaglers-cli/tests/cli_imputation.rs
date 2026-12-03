@@ -93,9 +93,8 @@ fn vcf_to_vcf_single_and_multi_window_imputation() {
         "vcf",
         "--ap",
         "--gp",
-        "--nthreads",
+        "--threads",
         "2",
-        "--java-rng",
     ]);
     assert!(
         res1.status.success(),
@@ -104,13 +103,20 @@ fn vcf_to_vcf_single_and_multi_window_imputation() {
     );
 
     let res2 = run_beaglers(&[
-        &format!("gt={}", gt.display()),
-        &format!("ref={}", bref.display()),
-        &format!("map={}", map.display()),
-        &format!("out={}", out_mw.display()),
-        "window=1.5",
-        "overlap=0.4",
-        "nthreads=2",
+        "--gt",
+        gt.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out",
+        out_mw.to_str().unwrap(),
+        "--window",
+        "1.5",
+        "--overlap",
+        "0.4",
+        "--threads",
+        "2",
     ]);
     assert!(
         res2.status.success(),
@@ -358,9 +364,11 @@ fn unphased_vcf_phase_and_impute_single_and_multi_window() {
         out_mw.to_str().unwrap(),
         "--out-format",
         "vcf",
-        "window=1.5",
-        "overlap=0.4",
-        "--nthreads",
+        "--window",
+        "1.5",
+        "--overlap",
+        "0.4",
+        "--threads",
         "2",
     ]);
     assert!(
@@ -503,9 +511,11 @@ fn reference_free_and_impute_false_phasing() {
         map.to_str().unwrap(),
         "--out",
         out_reffree.to_str().unwrap(),
-        "window=1.5",
-        "overlap=0.4",
-        "--nthreads",
+        "--window",
+        "1.5",
+        "--overlap",
+        "0.4",
+        "--threads",
         "2",
     ]);
     assert!(
@@ -524,16 +534,15 @@ fn reference_free_and_impute_false_phasing() {
         bref.to_str().unwrap(),
         "--map",
         map.to_str().unwrap(),
-        "--impute",
-        "false",
+        "--no-impute",
         "--out",
         out_noimp.to_str().unwrap(),
-        "--nthreads",
+        "--threads",
         "2",
     ]);
     assert!(
         r2.status.success(),
-        "ref-guided impute=false failed: {}",
+        "ref-guided --no-impute failed: {}",
         String::from_utf8_lossy(&r2.stderr)
     );
     let (m2, _) = read_vcf_positions_and_dosages(&tmp.path().join("ref_guided_noimp.vcf.gz"));
@@ -555,13 +564,15 @@ fn rejects_invalid_cli_arguments() {
         bref.to_str().unwrap(),
         "--out",
         out1.to_str().unwrap(),
-        "window=1.0",
-        "overlap=1.0",
+        "--window",
+        "1.0",
+        "--overlap",
+        "1.0",
     ]);
     assert!(!r1.status.success(), "expected invalid window/overlap ratio to fail");
 
     let r2 = run_beaglers(&["--gt", phased.to_str().unwrap()]);
-    assert!(!r2.status.success(), "expected missing out= to fail");
+    assert!(!r2.status.success(), "expected missing --out to fail");
 
     let out3 = tmp.path().join("bad3");
     let r3 = run_beaglers(&[
@@ -572,7 +583,23 @@ fn rejects_invalid_cli_arguments() {
         "--out",
         out3.to_str().unwrap(),
     ]);
-    assert!(!r3.status.success(), "expected both gt= and bed= to fail");
+    assert!(!r3.status.success(), "expected both --gt and --bed to fail");
+
+    let r4 = run_beaglers(&[
+        "--gt",
+        phased.to_str().unwrap(),
+        "--out",
+        out3.to_str().unwrap(),
+        "--ne",
+        "0",
+    ]);
+    assert!(!r4.status.success(), "expected --ne 0 to fail");
+
+    let help = run_beaglers(&["--help"]);
+    assert!(help.status.success());
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("--ne <FLOAT>"));
+    assert!(help_text.contains("Population & Model"));
 }
 
 #[test]
@@ -660,16 +687,15 @@ fn gl_ref_guided_no_impute_and_impute_to_vcf_and_bed() {
         ref_vcf.to_str().unwrap(),
         "--map",
         map.to_str().unwrap(),
-        "--impute",
-        "false",
+        "--no-impute",
         "--out",
         out_noimp.to_str().unwrap(),
-        "--nthreads",
+        "--threads",
         "2",
     ]);
     assert!(
         r_noimp.status.success(),
-        "ref-guided GL impute=false failed: {}",
+        "ref-guided GL --no-impute failed: {}",
         String::from_utf8_lossy(&r_noimp.stderr)
     );
     let (m_noimp, _) = read_vcf_positions_and_dosages(&tmp.path().join("gl_ref_noimp.vcf.gz"));
@@ -683,18 +709,18 @@ fn gl_ref_guided_no_impute_and_impute_to_vcf_and_bed() {
         bref.to_str().unwrap(),
         "--map",
         map.to_str().unwrap(),
-        "--impute",
-        "true",
         "--out",
         out_imp_vcf.to_str().unwrap(),
         "--out-format",
         "vcf",
-        "--nthreads",
+        "--ne",
+        "500",
+        "--threads",
         "2",
     ]);
     assert!(
         r_imp_vcf.status.success(),
-        "ref-guided GL impute=true VCF failed: {}",
+        "ref-guided GL impute VCF failed: {}",
         String::from_utf8_lossy(&r_imp_vcf.stderr)
     );
     let (m_vcf, d_vcf) = read_vcf_positions_and_dosages(&tmp.path().join("gl_ref_imp_vcf.vcf.gz"));
@@ -712,8 +738,6 @@ fn gl_ref_guided_no_impute_and_impute_to_vcf_and_bed() {
         bref.to_str().unwrap(),
         "--map",
         map.to_str().unwrap(),
-        "--impute",
-        "true",
         "--out",
         out_imp_bed.to_str().unwrap(),
         "--out-format",
@@ -724,12 +748,12 @@ fn gl_ref_guided_no_impute_and_impute_to_vcf_and_bed() {
         "0.01",
         "--hardcall-thresh",
         "0.9",
-        "--nthreads",
+        "--threads",
         "2",
     ]);
     assert!(
         r_imp_bed.status.success(),
-        "ref-guided GL impute=true BED failed: {}",
+        "ref-guided GL impute BED failed: {}",
         String::from_utf8_lossy(&r_imp_bed.stderr)
     );
     let bed_reader = PlinkBedReader::open(&out_imp_bed).unwrap();
@@ -746,14 +770,12 @@ fn gl_ref_guided_no_impute_and_impute_to_vcf_and_bed() {
         bref.to_str().unwrap(),
         "--map",
         map.to_str().unwrap(),
-        "--impute",
-        "true",
         "--gl-ref-dag",
         "--sample-chunk",
         "20",
         "--out",
         out_dag.to_str().unwrap(),
-        "--nthreads",
+        "--threads",
         "2",
     ]);
     assert!(
@@ -780,11 +802,10 @@ fn gtgl_hybrid_input_calling() {
         bref.to_str().unwrap(),
         "--map",
         map.to_str().unwrap(),
-        "--impute",
-        "false",
+        "--no-impute",
         "--out",
         out_gtgl.to_str().unwrap(),
-        "--nthreads",
+        "--threads",
         "2",
     ]);
     assert!(

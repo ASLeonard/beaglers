@@ -16,6 +16,7 @@ license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
 anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
 rayon = "1.12.0"
 crossbeam-channel = "0.5.17"
 memmap2 = "0.9.12"

@@ -60,7 +60,7 @@ fn assert_bit_exact_vs_java(case_name: &str, java_args: &[String], rust_args: &[
     for a in rust_args {
         r_cmd.arg(a);
     }
-    r_cmd.arg(format!("out={}", rust_out.display()));
+    r_cmd.arg("--out").arg(&rust_out);
     let r_res = r_cmd.output().expect("spawn beaglers");
     assert!(
         r_res.status.success(),
@@ -119,12 +119,18 @@ fn bit_exact_parity_stage2_and_stage3_vs_beagle5() {
             "nthreads=2".into(),
         ],
         &[
-            format!("gt={}", phased.display()),
-            format!("ref={}", bref3.display()),
-            format!("map={}", map.display()),
-            "window=1.5".into(),
-            "overlap=0.4".into(),
-            "nthreads=2".into(),
+            "--gt".into(),
+            phased.display().to_string(),
+            "--ref".into(),
+            bref3.display().to_string(),
+            "--map".into(),
+            map.display().to_string(),
+            "--window".into(),
+            "1.5".into(),
+            "--overlap".into(),
+            "0.4".into(),
+            "--threads".into(),
+            "2".into(),
             "--exact".into(),
         ],
     );
@@ -141,12 +147,16 @@ fn bit_exact_parity_stage2_and_stage3_vs_beagle5() {
             "nthreads=2".into(),
         ],
         &[
-            format!("gt={}", phased.display()),
-            format!("ref={}", bref3.display()),
-            format!("map={}", map.display()),
+            "--gt".into(),
+            phased.display().to_string(),
+            "--ref".into(),
+            bref3.display().to_string(),
+            "--map".into(),
+            map.display().to_string(),
             "--ap".into(),
             "--gp".into(),
-            "nthreads=2".into(),
+            "--threads".into(),
+            "2".into(),
             "--exact".into(),
         ],
     );
@@ -161,10 +171,14 @@ fn bit_exact_parity_stage2_and_stage3_vs_beagle5() {
             "nthreads=1".into(),
         ],
         &[
-            format!("gt={}", unphased.display()),
-            format!("ref={}", bref3.display()),
-            format!("map={}", map.display()),
-            "nthreads=1".into(),
+            "--gt".into(),
+            unphased.display().to_string(),
+            "--ref".into(),
+            bref3.display().to_string(),
+            "--map".into(),
+            map.display().to_string(),
+            "--threads".into(),
+            "1".into(),
             "--exact".into(),
         ],
     );
@@ -181,12 +195,18 @@ fn bit_exact_parity_stage2_and_stage3_vs_beagle5() {
             "nthreads=1".into(),
         ],
         &[
-            format!("gt={}", unphased.display()),
-            format!("ref={}", bref3.display()),
-            format!("map={}", map.display()),
-            "window=1.5".into(),
-            "overlap=0.4".into(),
-            "nthreads=1".into(),
+            "--gt".into(),
+            unphased.display().to_string(),
+            "--ref".into(),
+            bref3.display().to_string(),
+            "--map".into(),
+            map.display().to_string(),
+            "--window".into(),
+            "1.5".into(),
+            "--overlap".into(),
+            "0.4".into(),
+            "--threads".into(),
+            "1".into(),
             "--exact".into(),
         ],
     );
@@ -196,8 +216,10 @@ fn bit_exact_parity_stage2_and_stage3_vs_beagle5() {
         "stage3_reffree_nthreads1",
         &[format!("gt={}", unphased.display()), "nthreads=1".into()],
         &[
-            format!("gt={}", unphased.display()),
-            "nthreads=1".into(),
+            "--gt".into(),
+            unphased.display().to_string(),
+            "--threads".into(),
+            "1".into(),
             "--exact".into(),
         ],
     );
