@@ -228,6 +228,12 @@ pub fn run_ref_targ_chunked(
 
     while let Some(mut window) = sw.next_window()? {
         summary.windows += 1;
+        let span = {
+            let ids = chrom_ids
+                .read()
+                .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
+            crate::format_window_span(&window, &ids)
+        };
         let do_impute =
             cfg.impute && window.indices.n_markers() > window.indices.n_targ_markers();
 
@@ -246,7 +252,7 @@ pub fn run_ref_targ_chunked(
             let end = (start + chunk_size).min(n_samples);
             let n_c = end - start;
             log::debug!(
-                "Window {}: processing chunk {}/{} (samples {}..{}, n={n_c})",
+                "Window {} ({span}): processing chunk {}/{} (samples {}..{}, n={n_c})",
                 window.window_index,
                 c_idx + 1,
                 n_chunks,
@@ -377,10 +383,12 @@ pub fn run_ref_targ_chunked(
         )?;
         summary.stats.merge(&w_stats);
         log::info!(
-            "Chunked window {}: {} chunks ({} samples), {} emitted / {} total sites",
+            "Chunked window {} ({span}): {} chunks ({} samples), {} target markers, {} reference markers, {} emitted / {} total sites",
             window.window_index,
             n_chunks,
             n_samples,
+            window.indices.n_targ_markers(),
+            window.indices.n_markers(),
             w_stats.emitted_sites,
             w_stats.total_sites
         );
@@ -428,6 +436,12 @@ pub fn run_ref_gl_chunked(
 
     while let Some(mut window) = sw.next_window()? {
         summary.windows += 1;
+        let span = {
+            let ids = chrom_ids
+                .read()
+                .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
+            crate::format_window_span(&window, &ids)
+        };
         let (phased_targ, gv, next_overlap) =
             gl_phase_window(cfg, &ped_owned, &window, overlap_haps.as_ref())?;
         overlap_haps = next_overlap;
@@ -462,7 +476,7 @@ pub fn run_ref_gl_chunked(
             let end = (start + chunk_size).min(n_samples);
             let n_c = end - start;
             log::debug!(
-                "GL window {}: processing chunk {}/{} (samples {}..{}, n={n_c})",
+                "GL window {} ({span}): processing chunk {}/{} (samples {}..{}, n={n_c})",
                 window.window_index,
                 c_idx + 1,
                 n_chunks,
@@ -560,10 +574,12 @@ pub fn run_ref_gl_chunked(
         )?;
         summary.stats.merge(&w_stats);
         log::info!(
-            "Chunked GL window {}: {} chunks ({} samples), {} emitted / {} total sites",
+            "Chunked GL window {} ({span}): {} chunks ({} samples), {} target markers, {} reference markers, {} emitted / {} total sites",
             window.window_index,
             n_chunks,
             n_samples,
+            window.indices.n_targ_markers(),
+            window.indices.n_markers(),
             w_stats.emitted_sites,
             w_stats.total_sites
         );

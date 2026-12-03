@@ -414,6 +414,7 @@ fn run_ref_targ_pipeline<R: RefRecordIter + 'static, T: TargetRecordIter + 'stat
         let ids = chrom_ids
             .read()
             .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
+        let span = format_window_span(&window, &ids);
 
         let do_impute =
             cfg.impute && window.indices.n_markers() > window.indices.n_targ_markers();
@@ -424,7 +425,7 @@ fn run_ref_targ_pipeline<R: RefRecordIter + 'static, T: TargetRecordIter + 'stat
         };
         summary.stats.merge(&w_stats);
         log::info!(
-            "Window {}: {} targ markers, {} ref markers, {} emitted sites",
+            "Window {} ({span}): {} target markers, {} reference markers, {} emitted sites",
             window.window_index,
             window.indices.n_targ_markers(),
             window.indices.n_markers(),
@@ -436,7 +437,7 @@ fn run_ref_targ_pipeline<R: RefRecordIter + 'static, T: TargetRecordIter + 'stat
     summary.cum_targ_markers = sw.cum_targ_markers();
     summary.cum_ref_markers = sw.cum_markers();
     log::info!(
-        "Completed {} window(s): {} target markers, {} ref markers, {} emitted / {} total sites",
+        "Completed {} window(s): {} target markers, {} reference markers, {} emitted / {} total sites",
         summary.windows,
         summary.cum_targ_markers,
         summary.cum_ref_markers,
@@ -486,11 +487,12 @@ fn run_targ_only_pipeline<T: TargetRecordIter + 'static>(
         let ids = chrom_ids
             .read()
             .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
+        let span = format_window_span(&window, &ids);
         let w_stats =
             emit_phased_target_window(cfg, &window, &phased_targ, &ids, writer.as_mut())?;
         summary.stats.merge(&w_stats);
         log::info!(
-            "Target-only window {}: {} markers, {} emitted sites",
+            "Target-only window {} ({span}): {} target markers, {} emitted sites",
             window.window_index,
             window.indices.n_targ_markers(),
             w_stats.emitted_sites
@@ -501,7 +503,7 @@ fn run_targ_only_pipeline<T: TargetRecordIter + 'static>(
     summary.cum_targ_markers = sw.cum_targ_markers();
     summary.cum_ref_markers = sw.cum_markers();
     log::info!(
-        "Completed {} target-only window(s): {} markers, {} emitted / {} total sites",
+        "Completed {} target-only window(s): {} target markers, {} emitted / {} total sites",
         summary.windows,
         summary.cum_targ_markers,
         summary.stats.emitted_sites,
@@ -559,6 +561,7 @@ fn run_ref_gl_pipeline<R: RefRecordIter + 'static, G: GlRecordIter + 'static>(
         let ids = chrom_ids
             .read()
             .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
+        let span = format_window_span(&window, &ids);
 
         let do_impute =
             cfg.impute && window.indices.n_markers() > window.indices.n_targ_markers();
@@ -569,7 +572,7 @@ fn run_ref_gl_pipeline<R: RefRecordIter + 'static, G: GlRecordIter + 'static>(
         };
         summary.stats.merge(&w_stats);
         log::info!(
-            "Window {}: {} targ markers, {} ref markers, {} emitted sites",
+            "GL window {} ({span}): {} target markers, {} reference markers, {} emitted sites",
             window.window_index,
             window.indices.n_targ_markers(),
             window.indices.n_markers(),
@@ -581,7 +584,7 @@ fn run_ref_gl_pipeline<R: RefRecordIter + 'static, G: GlRecordIter + 'static>(
     summary.cum_targ_markers = sw.cum_targ_markers();
     summary.cum_ref_markers = sw.cum_markers();
     log::info!(
-        "Completed {} GL window(s): {} target markers, {} ref markers, {} emitted / {} total sites",
+        "Completed {} GL window(s): {} target markers, {} reference markers, {} emitted / {} total sites",
         summary.windows,
         summary.cum_targ_markers,
         summary.cum_ref_markers,
@@ -630,11 +633,12 @@ fn run_gl_only_pipeline<G: GlRecordIter + 'static>(
         let ids = chrom_ids
             .read()
             .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
+        let span = format_window_span(&window, &ids);
         let w_stats =
             emit_gv_window(cfg, &window, &phased_targ, &gv, &ids, writer.as_mut())?;
         summary.stats.merge(&w_stats);
         log::info!(
-            "Ref-free GL window {}: {} markers, {} emitted sites",
+            "Ref-free GL window {} ({span}): {} markers, {} emitted sites",
             window.window_index,
             window.indices.n_markers(),
             w_stats.emitted_sites
@@ -1005,6 +1009,31 @@ fn create_writer(
     }
 }
 
+pub(crate) fn format_window_span(window: &Window, chrom_ids: &ChromIds) -> String {
+    let markers = if let Some(ref r) = window.ref_gt {
+        r.markers()
+    } else if let Some(ref t) = window.targ_gt {
+        t.markers()
+    } else if let Some(ref g) = window.targ_gl {
+        g.markers_arc().as_ref()
+    } else {
+        return "empty".to_owned();
+    };
+    let n = markers.len();
+    if n == 0 {
+        return "empty".to_owned();
+    }
+    let first_chrom = chrom_ids.id(markers.chrom_idx(0));
+    let last_chrom = chrom_ids.id(markers.chrom_idx(n - 1));
+    let start_pos = markers.pos(0);
+    let end_pos = markers.pos(n - 1);
+    if first_chrom == last_chrom {
+        format!("{first_chrom}:{start_pos}-{end_pos}")
+    } else {
+        format!("{first_chrom}:{start_pos}-{last_chrom}:{end_pos}")
+    }
+}
+
 pub(crate) fn vcf_output_path(out_prefix: &str) -> PathBuf {
     let lower = out_prefix.to_ascii_lowercase();
     if lower.ends_with(".vcf.gz") || lower.ends_with(".vcf.bgz") || lower.ends_with(".vcf") {
@@ -1013,4 +1042,46 @@ pub(crate) fn vcf_output_path(out_prefix: &str) -> PathBuf {
     let mut os = Path::new(out_prefix).as_os_str().to_os_string();
     os.push(".vcf.gz");
     PathBuf::from(os)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use beaglers_core::{
+        BitArray, GeneticMap, MarkerIndices, MarkerTable, SampleTable, TargetGT,
+    };
+
+    #[test]
+    fn format_window_span_renders_chrom_range() {
+        let mut chrom_ids = ChromIds::new();
+        let c0 = chrom_ids.get_or_insert("chr22").unwrap();
+        let samples = Arc::new(SampleTable::all_diploid(vec!["S1".into()]).unwrap());
+        let mut mt = MarkerTable::new();
+        mt.push_raw_alleles(c0, 16_000_100, -1, "rs1", "A\tG", 2, None)
+            .unwrap();
+        mt.push_raw_alleles(c0, 24_500_900, -1, "rs2", "C\tT", 2, None)
+            .unwrap();
+        let targ_gt = TargetGT::new(
+            Arc::new(mt),
+            samples,
+            vec![0, 1, 1, 0],
+            BitArray::new(2),
+        )
+        .unwrap();
+        let indices = MarkerIndices::target_only(0, 2, 2).unwrap();
+        let win = Window::new(
+            Arc::new(GeneticMap::default()),
+            1,
+            true,
+            indices,
+            Some(targ_gt),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            format_window_span(&win, &chrom_ids),
+            "chr22:16000100-24500900"
+        );
+    }
 }
