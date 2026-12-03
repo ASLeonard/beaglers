@@ -5,6 +5,7 @@ pub mod bcf;
 pub mod bgzip;
 pub mod bref3;
 pub mod direct_io;
+pub mod index;
 pub mod plink_bed;
 pub mod plink_pgen;
 pub mod sliding_window;
@@ -21,11 +22,18 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
-pub use bcf::{BcfGlReader, BcfRefReader, BcfTargetReader, is_bcf_path};
+pub use bcf::{
+    BcfFusedEncoder, BcfGlReader, BcfImputedWriter, BcfRefReader, BcfTargetReader, BcfWorkerBufs,
+    is_bcf_path,
+};
 pub use bref3::Bref3Reader;
 pub use direct_io::{
     DirectBufReader, DirectBufWriter, DirectPositionalReader, IoOptions, advise_dontneed,
     advise_sequential, direct_align,
+};
+pub use index::{
+    BatchSiteIndex, IndexFormat, IndexedStreamSink, SiteIndexRecord, StreamingIndexBuilder,
+    reg2bin_depth6,
 };
 pub use plink_bed::{
     AlleleMatch, PlinkBedReader, PlinkBedWriter, ReconcileStats, bit_interleave_2bit_rows,
@@ -40,6 +48,7 @@ pub use sliding_window::{GlSlidingWindow, RefTargSlidingWindow, TargSlidingWindo
 pub use vcf::{
     RawSiteMeta, VcfFusedEncoder, VcfGlReader, VcfImputedWriter, VcfRefReader, VcfTargetReader,
     VcfWorkerBufs, format_raw_vcf_prefix, format_vcf_record_prefix, format_vcf_sample_cells,
+    site_rlen,
 };
 
 /// Thread-safe shared chromosome interner across readers, genetic maps, and writers.
@@ -121,7 +130,69 @@ pub trait GlReader: Send {
         -> Result<Option<GlMatrix>>;
 }
 
-/// Format-agnostic streaming writer for phased/imputed output (`.bed`, `.vcf.gz`, `.pgen`).
+/// Thread-local worker formatting + BGZF compression buffers for fused streaming writers.
+pub enum FusedWorkerBufs {
+    Vcf(VcfWorkerBufs),
+    Bcf(BcfWorkerBufs),
+}
+
+/// Shareable format/QC/BGZF encoder used by worker threads in the zero-barrier fused emitter.
+#[derive(Clone)]
+pub enum FusedEncoder {
+    Vcf(VcfFusedEncoder),
+    Bcf(BcfFusedEncoder),
+}
+
+impl FusedEncoder {
+    pub fn new_worker_bufs(&self) -> FusedWorkerBufs {
+        match self {
+            Self::Vcf(e) => FusedWorkerBufs::Vcf(e.new_worker_bufs()),
+            Self::Bcf(e) => FusedWorkerBufs::Bcf(e.new_worker_bufs()),
+        }
+    }
+
+    pub fn encode_raw_site(
+        &self,
+        meta: &RawSiteMeta<'_>,
+        hap_alleles: &[u8],
+        dosages: Option<&[f32]>,
+        bufs: &mut FusedWorkerBufs,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<(u64, SiteIndexRecord)>> {
+        match (self, bufs) {
+            (Self::Vcf(e), FusedWorkerBufs::Vcf(b)) => {
+                e.encode_raw_site(meta, hap_alleles, dosages, b, out)
+            }
+            (Self::Bcf(e), FusedWorkerBufs::Bcf(b)) => {
+                e.encode_raw_site(meta, hap_alleles, dosages, b, out)
+            }
+            _ => bail!("mismatched FusedEncoder and FusedWorkerBufs"),
+        }
+    }
+
+    pub fn encode_site_summary(
+        &self,
+        site: &ImputedSiteSummary,
+        bufs: &mut FusedWorkerBufs,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<(u64, SiteIndexRecord)>> {
+        match (self, bufs) {
+            (Self::Vcf(e), FusedWorkerBufs::Vcf(b)) => e.encode_site_summary(site, b, out),
+            (Self::Bcf(e), FusedWorkerBufs::Bcf(b)) => e.encode_site_summary(site, b, out),
+            _ => bail!("mismatched FusedEncoder and FusedWorkerBufs"),
+        }
+    }
+
+    pub fn finish_chunk(&self, bufs: &mut FusedWorkerBufs, out: &mut Vec<u8>) -> Result<()> {
+        match (self, bufs) {
+            (Self::Vcf(e), FusedWorkerBufs::Vcf(b)) => e.finish_chunk(b, out),
+            (Self::Bcf(e), FusedWorkerBufs::Bcf(b)) => e.finish_chunk(b, out),
+            _ => bail!("mismatched FusedEncoder and FusedWorkerBufs"),
+        }
+    }
+}
+
+/// Format-agnostic streaming writer for phased/imputed output (`.bed`, `.vcf.gz`, `.bcf`, `.pgen`).
 pub trait ImputedWriter: Send {
     fn write_header(&mut self, samples: &SampleTable, chrom_ids: &ChromIds) -> Result<()>;
 
@@ -134,21 +205,22 @@ pub trait ImputedWriter: Send {
         Ok(())
     }
 
-    /// Returns a shareable fused VCF+BGZF encoder if this writer supports zero-barrier
+    /// Returns a shareable fused VCF/BCF+BGZF encoder if this writer supports zero-barrier
     /// pre-encoded chunk streaming.
-    fn vcf_fused_encoder(&self) -> Option<VcfFusedEncoder> {
+    fn fused_encoder(&self) -> Option<FusedEncoder> {
         None
     }
 
-    /// Writes a pre-formatted / pre-compressed byte chunk produced by [`Self::vcf_fused_encoder`].
-    fn write_preencoded_vcf_chunk(
+    /// Writes a pre-formatted / pre-compressed byte chunk produced by [`Self::fused_encoder`].
+    fn write_preencoded_chunk(
         &mut self,
         _chunk: Vec<u8>,
+        _index_records: &[SiteIndexRecord],
         _written_sites: usize,
         _skipped_qc: usize,
         _uncomp_bytes: u64,
     ) -> Result<()> {
-        bail!("write_preencoded_vcf_chunk is not supported by this ImputedWriter")
+        bail!("write_preencoded_chunk is not supported by this ImputedWriter")
     }
 
     fn finish(&mut self) -> Result<()>;

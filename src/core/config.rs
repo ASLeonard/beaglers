@@ -9,6 +9,7 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutFormat {
     Vcf,
+    Bcf,
     Bed,
     Pgen,
     PgenHardcall,
@@ -18,12 +19,13 @@ impl OutFormat {
     pub fn parse(s: &str) -> Result<Self> {
         match s.to_ascii_lowercase().as_str() {
             "vcf" | "vcf.gz" => Ok(Self::Vcf),
+            "bcf" => Ok(Self::Bcf),
             "bed" => Ok(Self::Bed),
             "pgen" => Ok(Self::Pgen),
             "pgen-gt" | "pgen-hardcall" | "pgen-hc" | "pgen_gt" | "pgen_hardcall" | "pgen_hc" => {
                 Ok(Self::PgenHardcall)
             }
-            _ => bail!("invalid out-format '{s}': expected bed, vcf, pgen, or pgen-gt"),
+            _ => bail!("invalid out-format '{s}': expected bed, vcf, bcf, pgen, or pgen-gt"),
         }
     }
 }
@@ -127,6 +129,8 @@ pub struct Config {
     pub direct_io: bool,
     pub io_buffer_mb: usize,
     pub bgzf_level: u8,
+    pub write_index: bool,
+    pub csi_index: bool,
     pub java_rng: bool,
     pub exact: bool,
     pub profile: bool,
@@ -213,6 +217,8 @@ impl Default for Config {
             direct_io: false,
             io_buffer_mb: 4,
             bgzf_level: 3,
+            write_index: true,
+            csi_index: false,
             java_rng: true,
             exact: false,
             profile: false,
@@ -280,6 +286,8 @@ mod tests {
         assert!(cfg.java_rng);
         assert!(!cfg.exact);
         assert_eq!(cfg.bgzf_level, 3);
+        assert!(cfg.write_index);
+        assert!(!cfg.csi_index);
         assert_eq!(cfg.max_state_probs, None);
     }
 

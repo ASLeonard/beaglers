@@ -15,11 +15,11 @@ use crate::core::{
 use crate::gl::{GenotypeValues, gl_phase_window};
 use crate::imp::{EmitStats, impute_window};
 use crate::io::{
-    BcfGlReader, BcfRefReader, BcfTargetReader, Bref3Reader, ExcludeFilters, GlRecordIter,
-    GlSlidingWindow, ImputedSiteSummary, ImputedWriter, IoOptions, PgenWriteMode, PlinkBedReader,
-    PlinkBedWriter, PlinkPgenWriter, RefRecordIter, RefTargSlidingWindow, SharedChromIds,
-    TargSlidingWindow, TargetRecordIter, VcfGlReader, VcfImputedWriter, VcfRefReader,
-    VcfTargetReader, is_bcf_path, new_shared_chrom_ids,
+    BcfGlReader, BcfImputedWriter, BcfRefReader, BcfTargetReader, Bref3Reader, ExcludeFilters,
+    GlRecordIter, GlSlidingWindow, ImputedSiteSummary, ImputedWriter, IoOptions, PgenWriteMode,
+    PlinkBedReader, PlinkBedWriter, PlinkPgenWriter, RefRecordIter, RefTargSlidingWindow,
+    SharedChromIds, TargSlidingWindow, TargetRecordIter, VcfGlReader, VcfImputedWriter,
+    VcfRefReader, VcfTargetReader, is_bcf_path, new_shared_chrom_ids,
 };
 use crate::phase::phase_window;
 use clap::Parser;
@@ -259,6 +259,22 @@ fn validate_config(cfg: &Config) -> Result<()> {
                 }
             }
         }
+        OutFormat::Bcf => {
+            let bcf_out = bcf_output_path(&cfg.out);
+            for input in [
+                cfg.gt.as_deref(),
+                cfg.gl.as_deref(),
+                cfg.gtgl.as_deref(),
+                cfg.ref_panel.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if input == bcf_out.as_path() {
+                    bail!("BCF output file equals input file: {}", bcf_out.display());
+                }
+            }
+        }
         OutFormat::Bed => {
             let (bed_out, _, _, _) = crate::io::plink_bed::resolve_plink_output_paths(out_path);
             if let Some(ref bed_in) = cfg.bed {
@@ -396,6 +412,8 @@ fn run_ref_targ_pipeline<R: RefRecordIter + 'static, T: TargetRecordIter + 'stat
 
     let ped_owned = sw.ped().clone();
     let mut writer = create_writer(cfg, &ped_owned, &gen_map, false)?;
+    // Pull first window before writing VCF/BCF header so its contigs are registered in ChromIds.
+    let mut next_window = sw.next_window()?;
     {
         let ids = chrom_ids
             .read()
@@ -406,7 +424,7 @@ fn run_ref_targ_pipeline<R: RefRecordIter + 'static, T: TargetRecordIter + 'stat
     let mut summary = RunSummary::default();
     let mut phased_overlap: Option<Arc<HaplotypeMatrix>> = None;
 
-    while let Some(window) = sw.next_window()? {
+    while let Some(window) = next_window {
         summary.windows += 1;
         let (phased_targ, next_overlap) =
             phase_or_extract_haps(cfg, &ped_owned, &window, phased_overlap)?;
@@ -432,6 +450,8 @@ fn run_ref_targ_pipeline<R: RefRecordIter + 'static, T: TargetRecordIter + 'stat
             window.indices.n_markers(),
             w_stats.emitted_sites
         );
+        drop(ids);
+        next_window = sw.next_window()?;
     }
 
     writer.finish()?;
@@ -469,6 +489,7 @@ fn run_targ_only_pipeline<T: TargetRecordIter + 'static>(
 
     let ped_owned = sw.ped().clone();
     let mut writer = create_writer(cfg, &ped_owned, &gen_map, false)?;
+    let mut next_window = sw.next_window()?;
     {
         let ids = chrom_ids
             .read()
@@ -479,7 +500,7 @@ fn run_targ_only_pipeline<T: TargetRecordIter + 'static>(
     let mut summary = RunSummary::default();
     let mut phased_overlap: Option<Arc<HaplotypeMatrix>> = None;
 
-    while let Some(window) = sw.next_window()? {
+    while let Some(window) = next_window {
         summary.windows += 1;
         let (phased_targ, next_overlap) =
             phase_or_extract_haps(cfg, &ped_owned, &window, phased_overlap)?;
@@ -498,6 +519,8 @@ fn run_targ_only_pipeline<T: TargetRecordIter + 'static>(
             window.indices.n_targ_markers(),
             w_stats.emitted_sites
         );
+        drop(ids);
+        next_window = sw.next_window()?;
     }
 
     writer.finish()?;
@@ -543,6 +566,7 @@ fn run_ref_gl_pipeline<R: RefRecordIter + 'static, G: GlRecordIter + 'static>(
 
     let ped_owned = sw.ped().clone();
     let mut writer = create_writer(cfg, &ped_owned, &gen_map, !cfg.impute)?;
+    let mut next_window = sw.next_window()?;
     {
         let ids = chrom_ids
             .read()
@@ -553,7 +577,7 @@ fn run_ref_gl_pipeline<R: RefRecordIter + 'static, G: GlRecordIter + 'static>(
     let mut summary = RunSummary::default();
     let mut overlap_haps: Option<HaplotypeMatrix> = None;
 
-    while let Some(window) = sw.next_window()? {
+    while let Some(window) = next_window {
         summary.windows += 1;
         let (phased_targ, gv, next_overlap) =
             gl_phase_window(cfg, &ped_owned, &window, overlap_haps.as_ref())?;
@@ -579,6 +603,8 @@ fn run_ref_gl_pipeline<R: RefRecordIter + 'static, G: GlRecordIter + 'static>(
             window.indices.n_markers(),
             w_stats.emitted_sites
         );
+        drop(ids);
+        next_window = sw.next_window()?;
     }
 
     writer.finish()?;
@@ -615,6 +641,7 @@ fn run_gl_only_pipeline<G: GlRecordIter + 'static>(
 
     let ped_owned = sw.ped().clone();
     let mut writer = create_writer(cfg, &ped_owned, &gen_map, true)?;
+    let mut next_window = sw.next_window()?;
     {
         let ids = chrom_ids
             .read()
@@ -625,7 +652,7 @@ fn run_gl_only_pipeline<G: GlRecordIter + 'static>(
     let mut summary = RunSummary::default();
     let mut overlap_haps: Option<HaplotypeMatrix> = None;
 
-    while let Some(window) = sw.next_window()? {
+    while let Some(window) = next_window {
         summary.windows += 1;
         let (phased_targ, gv, next_overlap) =
             gl_phase_window(cfg, &ped_owned, &window, overlap_haps.as_ref())?;
@@ -644,6 +671,8 @@ fn run_gl_only_pipeline<G: GlRecordIter + 'static>(
             window.indices.n_markers(),
             w_stats.emitted_sites
         );
+        drop(ids);
+        next_window = sw.next_window()?;
     }
 
     writer.finish()?;
@@ -706,7 +735,10 @@ pub(crate) fn emit_gv_window(
     let n_samples = gv.n_samples();
     let n_haps = 2 * n_samples;
     let mut stats = EmitStats::default();
-    let include_gp = cfg.gp || cfg.gprobs || cfg.hardcall_thresh > 0.0 || cfg.out_format == OutFormat::Vcf;
+    let include_gp = cfg.gp
+        || cfg.gprobs
+        || cfg.hardcall_thresh > 0.0
+        || matches!(cfg.out_format, OutFormat::Vcf | OutFormat::Bcf);
 
     let mut gp_buf = Vec::new();
     let mut dose_buf = Vec::new();
@@ -957,6 +989,25 @@ fn create_writer(
                     cfg.nthreads,
                 )
                 .with_bgzf_level(cfg.bgzf_level)
+                .with_indexing(cfg.write_index, cfg.csi_index)
+                .with_io_options(io_opts),
+            ))
+        }
+        OutFormat::Bcf => {
+            let out_path = bcf_output_path(&cfg.out);
+            let write_gp = cfg.gp || cfg.gprobs || default_write_gp;
+            Ok(Box::new(
+                BcfImputedWriter::with_options(
+                    &out_path,
+                    true,
+                    cfg.ap,
+                    write_gp,
+                    cfg.min_dr2,
+                    cfg.min_maf,
+                    cfg.nthreads,
+                )
+                .with_bgzf_level(cfg.bgzf_level)
+                .with_indexing(cfg.write_index)
                 .with_io_options(io_opts),
             ))
         }
@@ -1035,6 +1086,16 @@ pub(crate) fn vcf_output_path(out_prefix: &str) -> PathBuf {
     }
     let mut os = Path::new(out_prefix).as_os_str().to_os_string();
     os.push(".vcf.gz");
+    PathBuf::from(os)
+}
+
+pub(crate) fn bcf_output_path(out_prefix: &str) -> PathBuf {
+    let lower = out_prefix.to_ascii_lowercase();
+    if lower.ends_with(".bcf") {
+        return PathBuf::from(out_prefix);
+    }
+    let mut os = Path::new(out_prefix).as_os_str().to_os_string();
+    os.push(".bcf");
     PathBuf::from(os)
 }
 

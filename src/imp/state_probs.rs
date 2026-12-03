@@ -2,7 +2,11 @@
 //! replacing Java's ragged `BasicStateProbs` (`beagle5/imp/StateProbs{,Factory}.java`).
 
 use crate::imp::imp_states::ImpStates;
-use wide::f32x8;
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+pub const WINDOW_BUCKET_CLUSTERS: usize = 64;
 
 const PRIMARY_COMPACT_THRESHOLD: f32 = 0.005;
 const INV_65535: f32 = 1.0_f32 / 65535.0_f32;
@@ -28,13 +32,142 @@ fn select_top_k_slots(candidates: &mut Vec<(u32, f32)>, cap: usize) {
     }
 }
 
-#[inline]
-fn collect_simd_above(
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn collect_simd_above_avx512(
     row_m: &[f32],
     row_p1: &[f32],
     cut: f32,
     candidates: &mut Vec<(u32, f32)>,
 ) {
+    use std::arch::x86_64::*;
+    let n = row_m.len();
+    let cut_v = _mm512_set1_ps(cut);
+    let mut j = 0usize;
+    let m_ptr = row_m.as_ptr();
+    let p1_ptr = row_p1.as_ptr();
+    while j + 16 <= n {
+        let vm = unsafe { _mm512_loadu_ps(m_ptr.add(j)) };
+        let vp1 = unsafe { _mm512_loadu_ps(p1_ptr.add(j)) };
+        let vmax = _mm512_max_ps(vm, vp1);
+        let mut mask = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(vmax, cut_v) as u32;
+        if mask != 0 {
+            let mut arr = [0.0_f32; 16];
+            unsafe { _mm512_storeu_ps(arr.as_mut_ptr(), vmax) };
+            while mask != 0 {
+                let lane = mask.trailing_zeros() as usize;
+                candidates.push(((j + lane) as u32, arr[lane]));
+                mask &= mask - 1;
+            }
+        }
+        j += 16;
+    }
+    while j < n {
+        let s = row_m[j].max(row_p1[j]);
+        if s > cut {
+            candidates.push((j as u32, s));
+        }
+        j += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn collect_simd_above_avx2(
+    row_m: &[f32],
+    row_p1: &[f32],
+    cut: f32,
+    candidates: &mut Vec<(u32, f32)>,
+) {
+    use std::arch::x86_64::*;
+    let n = row_m.len();
+    let cut_v = _mm256_set1_ps(cut);
+    let mut j = 0usize;
+    let m_ptr = row_m.as_ptr();
+    let p1_ptr = row_p1.as_ptr();
+    while j + 8 <= n {
+        let vm = unsafe { _mm256_loadu_ps(m_ptr.add(j)) };
+        let vp1 = unsafe { _mm256_loadu_ps(p1_ptr.add(j)) };
+        let vmax = _mm256_max_ps(vm, vp1);
+        let mut mask = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(vmax, cut_v)) as u32;
+        if mask != 0 {
+            let mut arr = [0.0_f32; 8];
+            unsafe { _mm256_storeu_ps(arr.as_mut_ptr(), vmax) };
+            while mask != 0 {
+                let lane = mask.trailing_zeros() as usize;
+                candidates.push(((j + lane) as u32, arr[lane]));
+                mask &= mask - 1;
+            }
+        }
+        j += 8;
+    }
+    while j < n {
+        let s = row_m[j].max(row_p1[j]);
+        if s > cut {
+            candidates.push((j as u32, s));
+        }
+        j += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn collect_simd_above_neon(
+    row_m: &[f32],
+    row_p1: &[f32],
+    cut: f32,
+    candidates: &mut Vec<(u32, f32)>,
+) {
+    use std::arch::aarch64::*;
+    let n = row_m.len();
+    let cut_v = vdupq_n_f32(cut);
+    // SAFETY: 4 x u32 matches 128-bit `uint32x4_t` bit layout.
+    let bit_v: uint32x4_t = unsafe { std::mem::transmute([1u32, 2, 4, 8]) };
+    let mut j = 0usize;
+    let m_ptr = row_m.as_ptr();
+    let p1_ptr = row_p1.as_ptr();
+    while j + 8 <= n {
+        let vm0 = unsafe { vld1q_f32(m_ptr.add(j)) };
+        let vp0 = unsafe { vld1q_f32(p1_ptr.add(j)) };
+        let vm1 = unsafe { vld1q_f32(m_ptr.add(j + 4)) };
+        let vp1 = unsafe { vld1q_f32(p1_ptr.add(j + 4)) };
+        let xmax0 = vmaxq_f32(vm0, vp0);
+        let xmax1 = vmaxq_f32(vm1, vp1);
+        let m0 = vaddvq_u32(vandq_u32(vcgtq_f32(xmax0, cut_v), bit_v));
+        let m1 = vaddvq_u32(vandq_u32(vcgtq_f32(xmax1, cut_v), bit_v));
+        let mut mask = m0 | (m1 << 4);
+        if mask != 0 {
+            let mut arr = [0.0_f32; 8];
+            unsafe {
+                vst1q_f32(arr.as_mut_ptr(), xmax0);
+                vst1q_f32(arr.as_mut_ptr().add(4), xmax1);
+            }
+            while mask != 0 {
+                let lane = mask.trailing_zeros() as usize;
+                candidates.push(((j + lane) as u32, arr[lane]));
+                mask &= mask - 1;
+            }
+        }
+        j += 8;
+    }
+    while j < n {
+        let s = row_m[j].max(row_p1[j]);
+        if s > cut {
+            candidates.push((j as u32, s));
+        }
+        j += 1;
+    }
+}
+
+#[cfg(any(not(target_arch = "aarch64"), test))]
+#[inline]
+fn collect_simd_above_wide(
+    row_m: &[f32],
+    row_p1: &[f32],
+    cut: f32,
+    candidates: &mut Vec<(u32, f32)>,
+) {
+    use wide::f32x8;
     let cut_v = f32x8::splat(cut);
     let (m_chunks, m_tail) = row_m.as_chunks::<8>();
     let (p1_chunks, p1_tail) = row_p1.as_chunks::<8>();
@@ -57,6 +190,39 @@ fn collect_simd_above(
         if s > cut {
             candidates.push(((tail_base + off) as u32, s));
         }
+    }
+}
+
+#[inline]
+fn collect_simd_above(
+    row_m: &[f32],
+    row_p1: &[f32],
+    cut: f32,
+    candidates: &mut Vec<(u32, f32)>,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx512f") {
+            // SAFETY: runtime AVX-512F feature check verified and slices equal len.
+            unsafe { collect_simd_above_avx512(row_m, row_p1, cut, candidates) };
+            return;
+        }
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime AVX2 feature check verified and slices equal len.
+            unsafe { collect_simd_above_avx2(row_m, row_p1, cut, candidates) };
+            return;
+        }
+        collect_simd_above_wide(row_m, row_p1, cut, candidates);
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64 and slices equal len.
+        unsafe { collect_simd_above_neon(row_m, row_p1, cut, candidates) };
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        collect_simd_above_wide(row_m, row_p1, cut, candidates);
     }
 }
 
@@ -753,6 +919,636 @@ impl CsrStateProbs {
     }
 }
 
+/// Interleaved AoS entry buffer for a cluster-major [`BucketBrick`].
+pub enum BrickEntries {
+    U16Q16(Box<[[u16; 3]]>),
+    U32Q16(Box<[(u32, u16, u16)]>),
+    ExactF32(Box<[(u32, f32, f32)]>),
+}
+
+/// One `(64-cluster x hap_block_size)` cluster-major tile inside [`ClusterBucket`].
+pub struct BucketBrick {
+    pub(crate) block_haps: usize,
+    pub(crate) offsets: Box<[u32]>,
+    pub(crate) entries: BrickEntries,
+}
+
+/// Self-contained cluster-major bucket of `<= 64` target clusters across all haplotypes.
+pub struct ClusterBucket {
+    pub(crate) active_start_cluster: usize,
+    pub(crate) local_cluster_count: usize,
+    pub(crate) bricks: Box<[BucketBrick]>,
+    pub(crate) cluster_haps_cache: Box<[OnceLock<Box<[u32]>>]>,
+}
+
+impl ClusterBucket {
+    #[inline]
+    pub fn for_each_state(
+        &self,
+        targ_cluster: usize,
+        hap: usize,
+        hap_block_size: usize,
+        mut f: impl FnMut(u32, f32, f32),
+    ) {
+        let local_c = targ_cluster - self.active_start_cluster;
+        assert!(local_c < self.local_cluster_count);
+        let b_idx = hap / hap_block_size;
+        let lh = hap - b_idx * hap_block_size;
+        let brick = &self.bricks[b_idx];
+        let slot = local_c * brick.block_haps + lh;
+        let s = brick.offsets[slot] as usize;
+        let e = brick.offsets[slot + 1] as usize;
+        match &brick.entries {
+            BrickEntries::U16Q16(v) => {
+                for &[h, q, q1] in &v[s..e] {
+                    f(h as u32, decode_q16(q), decode_q16(q1));
+                }
+            }
+            BrickEntries::U32Q16(v) => {
+                for &(h, q, q1) in &v[s..e] {
+                    f(h, decode_q16(q), decode_q16(q1));
+                }
+            }
+            BrickEntries::ExactF32(v) => {
+                for &(h, p, p1) in &v[s..e] {
+                    f(h, p, p1);
+                }
+            }
+        }
+    }
+
+    /// Computes or returns the deduplicated ascending reference haplotypes seen in `targ_cluster`.
+    pub fn cached_cluster_haps(
+        &self,
+        targ_cluster: usize,
+        n_ref_haps: usize,
+        seen_words: &mut Vec<u64>,
+    ) -> &[u32] {
+        let local_c = targ_cluster - self.active_start_cluster;
+        assert!(local_c < self.local_cluster_count);
+        self.cluster_haps_cache[local_c].get_or_init(|| {
+            let n_words = n_ref_haps.div_ceil(64);
+            seen_words.clear();
+            seen_words.resize(n_words, 0);
+            for brick in &self.bricks {
+                let base_slot = local_c * brick.block_haps;
+                let s = brick.offsets[base_slot] as usize;
+                let e = brick.offsets[base_slot + brick.block_haps] as usize;
+                match &brick.entries {
+                    BrickEntries::U16Q16(v) => {
+                        for &[h, _, _] in &v[s..e] {
+                            let hu = h as usize;
+                            seen_words[hu >> 6] |= 1u64 << (hu & 63);
+                        }
+                    }
+                    BrickEntries::U32Q16(v) => {
+                        for &(h, _, _) in &v[s..e] {
+                            let hu = h as usize;
+                            seen_words[hu >> 6] |= 1u64 << (hu & 63);
+                        }
+                    }
+                    BrickEntries::ExactF32(v) => {
+                        for &(h, _, _) in &v[s..e] {
+                            let hu = h as usize;
+                            seen_words[hu >> 6] |= 1u64 << (hu & 63);
+                        }
+                    }
+                }
+            }
+            let count: usize = seen_words.iter().map(|w| w.count_ones() as usize).sum();
+            let mut out = Vec::with_capacity(count);
+            for (w_idx, &word_val) in seen_words.iter().enumerate() {
+                let mut w = word_val;
+                let base = (w_idx << 6) as u32;
+                while w != 0 {
+                    let tz = w.trailing_zeros();
+                    out.push(base + tz);
+                    w &= w - 1;
+                }
+            }
+            out.into_boxed_slice()
+        })
+    }
+}
+
+/// Borrowed or reference-counted view for a single target cluster during emission.
+pub enum ClusterHandle<'a> {
+    CsrSlice {
+        slice: &'a [CsrStateProbs],
+        targ_cluster: usize,
+    },
+    Bucket {
+        bucket: Arc<ClusterBucket>,
+        targ_cluster: usize,
+        hap_block_size: usize,
+    },
+}
+
+impl<'a> ClusterHandle<'a> {
+    #[inline]
+    pub fn for_each_state(&self, targ_hap: usize, f: impl FnMut(u32, f32, f32)) {
+        match self {
+            Self::CsrSlice {
+                slice,
+                targ_cluster,
+            } => slice[targ_hap].for_each_state(*targ_cluster, f),
+            Self::Bucket {
+                bucket,
+                targ_cluster,
+                hap_block_size,
+            } => bucket.for_each_state(*targ_cluster, targ_hap, *hap_block_size, f),
+        }
+    }
+
+    #[inline]
+    pub fn for_each_hap_in_cluster(&self, mut f: impl FnMut(u32)) {
+        match self {
+            Self::CsrSlice {
+                slice,
+                targ_cluster,
+            } => {
+                for sp in *slice {
+                    sp.for_each_hap(*targ_cluster, &mut f);
+                }
+            }
+            Self::Bucket {
+                bucket,
+                targ_cluster,
+                ..
+            } => {
+                let local_c = *targ_cluster - bucket.active_start_cluster;
+                assert!(local_c < bucket.local_cluster_count);
+                for brick in &bucket.bricks {
+                    let base_slot = local_c * brick.block_haps;
+                    let s = brick.offsets[base_slot] as usize;
+                    let e = brick.offsets[base_slot + brick.block_haps] as usize;
+                    match &brick.entries {
+                        BrickEntries::U16Q16(v) => {
+                            for &[h, _, _] in &v[s..e] {
+                                f(h as u32);
+                            }
+                        }
+                        BrickEntries::U32Q16(v) => {
+                            for &(h, _, _) in &v[s..e] {
+                                f(h);
+                            }
+                        }
+                        BrickEntries::ExactF32(v) => {
+                            for &(h, _, _) in &v[s..e] {
+                                f(h);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Populates `seen_words` and sorted ascending `out_i2hap` for the cluster.
+    /// Uses `ClusterBucket::cached_cluster_haps` to avoid re-scanning split-cluster tasks.
+    pub fn collect_unique_haps(
+        &self,
+        n_ref_haps: usize,
+        seen_words: &mut Vec<u64>,
+        out_i2hap: &mut Vec<u32>,
+    ) {
+        out_i2hap.clear();
+        match self {
+            Self::CsrSlice {
+                slice,
+                targ_cluster,
+            } => {
+                let n_words = n_ref_haps.div_ceil(64);
+                seen_words.clear();
+                seen_words.resize(n_words, 0);
+                for sp in *slice {
+                    sp.for_each_hap(*targ_cluster, |hap| {
+                        let h = hap as usize;
+                        seen_words[h >> 6] |= 1u64 << (h & 63);
+                    });
+                }
+                for (w_idx, &word_val) in seen_words.iter().enumerate() {
+                    let mut w = word_val;
+                    let base = (w_idx << 6) as u32;
+                    while w != 0 {
+                        let tz = w.trailing_zeros();
+                        out_i2hap.push(base + tz);
+                        w &= w - 1;
+                    }
+                }
+            }
+            Self::Bucket {
+                bucket,
+                targ_cluster,
+                ..
+            } => {
+                let cached = bucket.cached_cluster_haps(*targ_cluster, n_ref_haps, seen_words);
+                out_i2hap.extend_from_slice(cached);
+            }
+        }
+    }
+}
+
+/// Cluster-major, progressively releasable window state probabilities partitioned into 64-cluster
+/// [`ClusterBucket`]s over `[active_clusters.start .. active_clusters.end)`.
+pub struct WindowStateProbs {
+    n_targ_haps: usize,
+    n_clusters: usize,
+    active_clusters: Range<usize>,
+    hap_block_size: usize,
+    buckets: Vec<Mutex<Option<Arc<ClusterBucket>>>>,
+    bucket_task_refs: Vec<AtomicUsize>,
+    refcounts_armed: AtomicBool,
+}
+
+/// Thread-local reusable staging buffer for populating a [`WindowStateProbs`] haplotype block.
+pub struct BlockStateStaging {
+    counts: Vec<u32>,
+    u16_tmp: Vec<[u16; 3]>,
+    u32_tmp: Vec<(u32, u16, u16)>,
+    f32_tmp: Vec<(u32, f32, f32)>,
+    hap_cursors: Vec<u32>,
+}
+
+impl BlockStateStaging {
+    pub fn new() -> Self {
+        Self {
+            counts: Vec::new(),
+            u16_tmp: Vec::new(),
+            u32_tmp: Vec::new(),
+            f32_tmp: Vec::new(),
+            hap_cursors: Vec::new(),
+        }
+    }
+
+    pub fn prepare_block(&mut self, active_len: usize, block_haps: usize) {
+        self.counts.clear();
+        self.counts.resize(active_len * block_haps, 0);
+        self.u16_tmp.clear();
+        self.u32_tmp.clear();
+        self.f32_tmp.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compact_hap_active(
+        &mut self,
+        lh: usize,
+        active_clusters: Range<usize>,
+        n_states: usize,
+        n_ref_haps: usize,
+        states: &mut ImpStates,
+        state_probs: &[f32],
+        exact: bool,
+        max_state_probs: Option<usize>,
+        candidates_scratch: &mut Vec<(u32, f32)>,
+    ) {
+        let active_start = active_clusters.start;
+        let active_end = active_clusters.end;
+        let active_len = active_end.saturating_sub(active_start);
+        if active_len == 0 {
+            return;
+        }
+        let total_clusters = state_probs.len() / n_states;
+        let n_clusters_m1 = total_clusters - 1;
+        let threshold = CsrStateProbs::threshold(n_states);
+        let use_u16_haps = !exact && n_ref_haps <= (u16::MAX as usize) + 1;
+
+        states.reset_segment_cursor(n_states);
+        for m in 0..active_start {
+            states.advance_to_cluster(m, n_states);
+        }
+
+        for m in active_start..active_end {
+            states.advance_to_cluster(m, n_states);
+            let active_haps = states.active_haps(n_states);
+            let m_p1 = if m < n_clusters_m1 { m + 1 } else { m };
+            let row_m = &state_probs[m * n_states..(m + 1) * n_states];
+            let row_p1 = &state_probs[m_p1 * n_states..(m_p1 + 1) * n_states];
+            let lc_abs = m - active_start;
+            let count_slot = &mut self.counts[lh * active_len + lc_abs];
+
+            if exact {
+                let before = self.f32_tmp.len();
+                for j in 0..n_states {
+                    let p = row_m[j];
+                    let p1 = row_p1[j];
+                    if p > threshold || p1 > threshold {
+                        self.f32_tmp.push((active_haps[j], p, p1));
+                    }
+                }
+                *count_slot = (self.f32_tmp.len() - before) as u32;
+            } else {
+                select_compact_candidates(
+                    row_m,
+                    row_p1,
+                    threshold,
+                    max_state_probs,
+                    candidates_scratch,
+                );
+                *count_slot = candidates_scratch.len() as u32;
+                if use_u16_haps {
+                    for &(j_u32, _) in candidates_scratch.iter() {
+                        let j = j_u32 as usize;
+                        self.u16_tmp.push([
+                            active_haps[j] as u16,
+                            encode_q16(row_m[j]),
+                            encode_q16(row_p1[j]),
+                        ]);
+                    }
+                } else {
+                    for &(j_u32, _) in candidates_scratch.iter() {
+                        let j = j_u32 as usize;
+                        self.u32_tmp.push((
+                            active_haps[j],
+                            encode_q16(row_m[j]),
+                            encode_q16(row_p1[j]),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn into_bucket_bricks(
+        &mut self,
+        block_haps: usize,
+        active_len: usize,
+        n_ref_haps: usize,
+        exact: bool,
+    ) -> Vec<BucketBrick> {
+        let n_buckets = active_len.div_ceil(WINDOW_BUCKET_CLUSTERS);
+        if n_buckets == 0 {
+            return Vec::new();
+        }
+        let use_u16_haps = !exact && n_ref_haps <= (u16::MAX as usize) + 1;
+
+        self.hap_cursors.clear();
+        let mut running = 0u32;
+        for lh in 0..block_haps {
+            self.hap_cursors.push(running);
+            let row = &self.counts[lh * active_len..(lh + 1) * active_len];
+            let sum_h: u32 = row.iter().copied().sum();
+            running += sum_h;
+        }
+
+        let mut bricks = Vec::with_capacity(n_buckets);
+        for b in 0..n_buckets {
+            let c0 = b * WINDOW_BUCKET_CLUSTERS;
+            let c1 = (c0 + WINDOW_BUCKET_CLUSTERS).min(active_len);
+            let lc_cnt = c1 - c0;
+
+            let mut total_entries = 0usize;
+            let mut offsets = Vec::with_capacity(lc_cnt * block_haps + 1);
+            for lc in c0..c1 {
+                for lh in 0..block_haps {
+                    offsets.push(total_entries as u32);
+                    total_entries += self.counts[lh * active_len + lc] as usize;
+                }
+            }
+            offsets.push(total_entries as u32);
+
+            let entries = if exact {
+                let mut vec = Vec::with_capacity(total_entries);
+                for lc in c0..c1 {
+                    for lh in 0..block_haps {
+                        let cnt = self.counts[lh * active_len + lc] as usize;
+                        let start = self.hap_cursors[lh] as usize;
+                        vec.extend_from_slice(&self.f32_tmp[start..start + cnt]);
+                        self.hap_cursors[lh] += cnt as u32;
+                    }
+                }
+                BrickEntries::ExactF32(vec.into_boxed_slice())
+            } else if use_u16_haps {
+                let mut vec = Vec::with_capacity(total_entries);
+                for lc in c0..c1 {
+                    for lh in 0..block_haps {
+                        let cnt = self.counts[lh * active_len + lc] as usize;
+                        let start = self.hap_cursors[lh] as usize;
+                        vec.extend_from_slice(&self.u16_tmp[start..start + cnt]);
+                        self.hap_cursors[lh] += cnt as u32;
+                    }
+                }
+                BrickEntries::U16Q16(vec.into_boxed_slice())
+            } else {
+                let mut vec = Vec::with_capacity(total_entries);
+                for lc in c0..c1 {
+                    for lh in 0..block_haps {
+                        let cnt = self.counts[lh * active_len + lc] as usize;
+                        let start = self.hap_cursors[lh] as usize;
+                        vec.extend_from_slice(&self.u32_tmp[start..start + cnt]);
+                        self.hap_cursors[lh] += cnt as u32;
+                    }
+                }
+                BrickEntries::U32Q16(vec.into_boxed_slice())
+            };
+
+            bricks.push(BucketBrick {
+                block_haps,
+                offsets: offsets.into_boxed_slice(),
+                entries,
+            });
+        }
+        bricks
+    }
+}
+
+impl Default for BlockStateStaging {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WindowStateProbs {
+    /// Assembles cluster-major [`ClusterBucket`]s from `[block][bucket]` bricks.
+    pub fn from_block_bricks(
+        n_targ_haps: usize,
+        n_clusters: usize,
+        active_clusters: Range<usize>,
+        hap_block_size: usize,
+        mut block_bricks: Vec<Vec<BucketBrick>>,
+    ) -> Self {
+        let active_start = active_clusters.start;
+        let active_len = active_clusters.end.saturating_sub(active_start);
+        let n_buckets = active_len.div_ceil(WINDOW_BUCKET_CLUSTERS);
+        let n_blocks = block_bricks.len();
+
+        let mut bucket_brick_vecs: Vec<Vec<BucketBrick>> = (0..n_buckets)
+            .map(|_| Vec::with_capacity(n_blocks))
+            .collect();
+        for mut block in block_bricks.drain(..) {
+            for (b, brick) in block.drain(..).enumerate() {
+                bucket_brick_vecs[b].push(brick);
+            }
+        }
+
+        let mut buckets = Vec::with_capacity(n_buckets);
+        let mut bucket_task_refs = Vec::with_capacity(n_buckets);
+        for (b, bricks_vec) in bucket_brick_vecs.into_iter().enumerate() {
+            let b_start = active_start + b * WINDOW_BUCKET_CLUSTERS;
+            let b_end = (b_start + WINDOW_BUCKET_CLUSTERS).min(active_clusters.end);
+            let lc_cnt = b_end - b_start;
+            let caches: Vec<OnceLock<Box<[u32]>>> = (0..lc_cnt).map(|_| OnceLock::new()).collect();
+            let bucket = Arc::new(ClusterBucket {
+                active_start_cluster: b_start,
+                local_cluster_count: lc_cnt,
+                bricks: bricks_vec.into_boxed_slice(),
+                cluster_haps_cache: caches.into_boxed_slice(),
+            });
+            buckets.push(Mutex::new(Some(bucket)));
+            bucket_task_refs.push(AtomicUsize::new(0));
+        }
+
+        Self {
+            n_targ_haps,
+            n_clusters,
+            active_clusters,
+            hap_block_size,
+            buckets,
+            bucket_task_refs,
+            refcounts_armed: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    pub fn active_clusters(&self) -> Range<usize> {
+        self.active_clusters.clone()
+    }
+
+    /// Returns the number of [`ClusterBucket`]s currently retained in memory.
+    pub fn live_buckets(&self) -> usize {
+        self.buckets
+            .iter()
+            .filter(|m| m.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+            .count()
+    }
+}
+
+/// Abstract read & lifecycle interface over haplotype-major `[CsrStateProbs]` and cluster-major
+/// [`WindowStateProbs`].
+pub trait StateProbsAccess: Sync {
+    fn n_targ_haps(&self) -> usize;
+
+    fn acquire_cluster(&self, targ_cluster: usize) -> ClusterHandle<'_>;
+
+    fn prepare_task_refcounts(&self, cluster_task_counts: &[usize]);
+
+    fn complete_cluster_task(&self, targ_cluster: usize);
+}
+
+impl StateProbsAccess for [CsrStateProbs] {
+    #[inline]
+    fn n_targ_haps(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn acquire_cluster(&self, targ_cluster: usize) -> ClusterHandle<'_> {
+        ClusterHandle::CsrSlice {
+            slice: self,
+            targ_cluster,
+        }
+    }
+
+    #[inline]
+    fn prepare_task_refcounts(&self, _cluster_task_counts: &[usize]) {}
+
+    #[inline]
+    fn complete_cluster_task(&self, _targ_cluster: usize) {}
+}
+
+impl StateProbsAccess for Vec<CsrStateProbs> {
+    #[inline]
+    fn n_targ_haps(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn acquire_cluster(&self, targ_cluster: usize) -> ClusterHandle<'_> {
+        ClusterHandle::CsrSlice {
+            slice: self.as_slice(),
+            targ_cluster,
+        }
+    }
+
+    #[inline]
+    fn prepare_task_refcounts(&self, _cluster_task_counts: &[usize]) {}
+
+    #[inline]
+    fn complete_cluster_task(&self, _targ_cluster: usize) {}
+}
+
+impl StateProbsAccess for WindowStateProbs {
+    #[inline]
+    fn n_targ_haps(&self) -> usize {
+        self.n_targ_haps
+    }
+
+    #[inline]
+    fn acquire_cluster(&self, targ_cluster: usize) -> ClusterHandle<'_> {
+        assert!(
+            targ_cluster >= self.active_clusters.start && targ_cluster < self.active_clusters.end,
+            "targ_cluster {} outside WindowStateProbs active range {:?}",
+            targ_cluster,
+            self.active_clusters
+        );
+        let b = (targ_cluster - self.active_clusters.start) / WINDOW_BUCKET_CLUSTERS;
+        let bucket = {
+            let g = self.buckets[b].lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                g.as_ref()
+                    .expect("ClusterBucket must still be live when acquired"),
+            )
+        };
+        ClusterHandle::Bucket {
+            bucket,
+            targ_cluster,
+            hap_block_size: self.hap_block_size,
+        }
+    }
+
+    fn prepare_task_refcounts(&self, cluster_task_counts: &[usize]) {
+        if self.buckets.is_empty() {
+            return;
+        }
+        let n_c = cluster_task_counts.len().min(self.n_clusters);
+        for (b, slot) in self.buckets.iter().enumerate() {
+            let c0 = self.active_clusters.start + b * WINDOW_BUCKET_CLUSTERS;
+            let c1 = (c0 + WINDOW_BUCKET_CLUSTERS)
+                .min(self.active_clusters.end)
+                .min(n_c);
+            let sum: usize = if c0 < c1 {
+                cluster_task_counts[c0..c1].iter().sum()
+            } else {
+                0
+            };
+            self.bucket_task_refs[b].store(sum, Ordering::Release);
+            if sum == 0 {
+                let dropped = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                drop(dropped);
+            }
+        }
+        self.refcounts_armed.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn complete_cluster_task(&self, targ_cluster: usize) {
+        if !self.refcounts_armed.load(Ordering::Acquire) {
+            return;
+        }
+        if targ_cluster < self.active_clusters.start || targ_cluster >= self.active_clusters.end {
+            return;
+        }
+        let b = (targ_cluster - self.active_clusters.start) / WINDOW_BUCKET_CLUSTERS;
+        if self.bucket_task_refs[b].fetch_sub(1, Ordering::AcqRel) == 1 {
+            let dropped = self.buckets[b]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            drop(dropped);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -867,6 +1663,36 @@ mod tests {
             Some(64),
         );
         assert_eq!(capped.n_states(0), 64);
+    }
+
+    #[test]
+    fn collect_simd_above_matches_portable_across_tail_lengths() {
+        let cut = 0.005_f32;
+        for &len in &[0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65] {
+            let row_m: Vec<f32> = (0..len)
+                .map(|j| match j % 5 {
+                    0 => 0.006 + (j as f32) * 1e-4,
+                    1 => 0.005, // exact equality should NOT be > cut
+                    2 => 0.001,
+                    3 => 0.02,
+                    _ => 0.0,
+                })
+                .collect();
+            let row_p1: Vec<f32> = (0..len)
+                .map(|j| match j % 7 {
+                    0 => 0.004,
+                    2 => 0.009 + (j as f32) * 1e-4,
+                    4 => 0.005,
+                    _ => 0.002,
+                })
+                .collect();
+
+            let mut got = Vec::new();
+            let mut want = Vec::new();
+            collect_simd_above(&row_m, &row_p1, cut, &mut got);
+            collect_simd_above_wide(&row_m, &row_p1, cut, &mut want);
+            assert_eq!(got, want, "mismatch at len={len}");
+        }
     }
 }
 

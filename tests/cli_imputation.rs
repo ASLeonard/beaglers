@@ -1,5 +1,6 @@
-use beaglers::io::{PlinkBedReader, TargetRecordIter, VcfTargetReader};
-use std::fs;
+use beaglers::io::{BcfTargetReader, PlinkBedReader, TargetRecordIter, VcfTargetReader};
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
@@ -1276,4 +1277,442 @@ fn direct_io_bed_to_pgen_gt_and_vcf_byte_identical_to_buffered() {
     let (m_dir, d_dir) = read_vcf_positions_and_dosages(&tmp.path().join("dir_vcf.vcf.gz"));
     assert_eq!(m_buf, m_dir);
     assert_eq!(d_buf, d_dir);
+}
+
+fn find_cli_tool(name: &str) -> PathBuf {
+    let hb = PathBuf::from("/opt/homebrew/bin").join(name);
+    if hb.exists() {
+        hb
+    } else {
+        PathBuf::from(name)
+    }
+}
+
+#[test]
+fn vcf_and_bcf_indexing_tbi_csi_and_tabix_bcftools_interop() {
+    let tmp = TempDir::new().unwrap();
+    let gt = fixture("targ_chr22_phased.vcf.gz");
+    let bref = fixture("ref_chr22.bref3");
+    let map = fixture("plink_chr22.map");
+
+    // 1. Default VCF -> .vcf.gz + .tbi
+    let out_tbi = tmp.path().join("out_tbi");
+    let r_tbi = run_beaglers(&[
+        "--gt",
+        gt.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out",
+        out_tbi.to_str().unwrap(),
+        "--threads",
+        "2",
+    ]);
+    assert!(
+        r_tbi.status.success(),
+        "default VCF failed: {}",
+        String::from_utf8_lossy(&r_tbi.stderr)
+    );
+    let vcf_tbi = tmp.path().join("out_tbi.vcf.gz");
+    assert!(vcf_tbi.exists());
+    assert!(tmp.path().join("out_tbi.vcf.gz.tbi").exists());
+    assert!(!tmp.path().join("out_tbi.vcf.gz.csi").exists());
+
+    // 2. --csi VCF -> .vcf.gz + .csi
+    let out_csi = tmp.path().join("out_csi");
+    let r_csi = run_beaglers(&[
+        "--gt",
+        gt.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out",
+        out_csi.to_str().unwrap(),
+        "--csi",
+        "--threads",
+        "2",
+    ]);
+    assert!(
+        r_csi.status.success(),
+        "--csi VCF failed: {}",
+        String::from_utf8_lossy(&r_csi.stderr)
+    );
+    let vcf_csi = tmp.path().join("out_csi.vcf.gz");
+    assert!(vcf_csi.exists());
+    assert!(tmp.path().join("out_csi.vcf.gz.csi").exists());
+    assert!(!tmp.path().join("out_csi.vcf.gz.tbi").exists());
+
+    // 3. --no-index VCF -> neither .tbi nor .csi
+    let out_ni = tmp.path().join("out_ni");
+    let r_ni = run_beaglers(&[
+        "--gt",
+        gt.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out",
+        out_ni.to_str().unwrap(),
+        "--no-index",
+        "--threads",
+        "2",
+    ]);
+    assert!(r_ni.status.success());
+    assert!(tmp.path().join("out_ni.vcf.gz").exists());
+    assert!(!tmp.path().join("out_ni.vcf.gz.tbi").exists());
+    assert!(!tmp.path().join("out_ni.vcf.gz.csi").exists());
+
+    // 4. BCF output via `-o <prefix>.bcf` auto-detection (with --ap --gp) -> .bcf + .bcf.csi
+    let out_bcf_arg = tmp.path().join("out_auto.bcf");
+    let r_bcf = run_beaglers(&[
+        "--gt",
+        gt.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out",
+        out_bcf_arg.to_str().unwrap(),
+        "--ap",
+        "--gp",
+        "--threads",
+        "2",
+    ]);
+    assert!(
+        r_bcf.status.success(),
+        "auto BCF failed: {}",
+        String::from_utf8_lossy(&r_bcf.stderr)
+    );
+    assert!(out_bcf_arg.exists());
+    assert!(tmp.path().join("out_auto.bcf.csi").exists());
+    assert!(!tmp.path().join("out_auto.bcf.tbi").exists());
+
+    // Round-trip BCF via BcfTargetReader and verify exact marker + genotype match vs VCF
+    let mut bcf_reader = BcfTargetReader::open(&out_bcf_arg).expect("open output bcf");
+    let bcf_gt = bcf_reader.read_all().expect("read_all output bcf");
+    assert_eq!(bcf_gt.n_markers(), 600);
+    let mut vcf_reader = VcfTargetReader::open(&vcf_tbi).expect("open output vcf");
+    let vcf_gt = vcf_reader.read_all().expect("read_all output vcf");
+    assert_eq!(bcf_gt.n_samples(), vcf_gt.n_samples());
+    for m in 0..600 {
+        assert_eq!(bcf_gt.markers().pos(m), vcf_gt.markers().pos(m));
+        assert_eq!(bcf_gt.markers().id(m), vcf_gt.markers().id(m));
+        for h in 0..bcf_gt.n_haps() {
+            assert_eq!(bcf_gt.allele(m, h), vcf_gt.allele(m, h));
+        }
+    }
+
+    // 5. BCF with --out-format bcf --no-index
+    let out_bcf_ni = tmp.path().join("out_bcf_ni");
+    let r_bcf_ni = run_beaglers(&[
+        "--gt",
+        gt.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out",
+        out_bcf_ni.to_str().unwrap(),
+        "--out-format",
+        "bcf",
+        "--no-index",
+        "--threads",
+        "2",
+    ]);
+    assert!(r_bcf_ni.status.success());
+    assert!(tmp.path().join("out_bcf_ni.bcf").exists());
+    assert!(!tmp.path().join("out_bcf_ni.bcf.csi").exists());
+
+    // 6. --sample-chunk 15 with --out-format bcf produces matching BCF + .bcf.csi
+    let out_bcf_chunk = tmp.path().join("out_bcf_chunk");
+    let r_bcf_chunk = run_beaglers(&[
+        "--gt",
+        gt.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out",
+        out_bcf_chunk.to_str().unwrap(),
+        "--out-format",
+        "bcf",
+        "--ap",
+        "--gp",
+        "--sample-chunk",
+        "15",
+        "--threads",
+        "2",
+    ]);
+    assert!(
+        r_bcf_chunk.status.success(),
+        "chunked BCF failed: {}",
+        String::from_utf8_lossy(&r_bcf_chunk.stderr)
+    );
+    let bcf_chunk_path = tmp.path().join("out_bcf_chunk.bcf");
+    assert!(bcf_chunk_path.exists());
+    assert!(tmp.path().join("out_bcf_chunk.bcf.csi").exists());
+    let mut bcf_chunk_reader = BcfTargetReader::open(&bcf_chunk_path).unwrap();
+    let bcf_chunk_gt = bcf_chunk_reader.read_all().unwrap();
+    assert_eq!(bcf_chunk_gt.n_markers(), 600);
+    for m in 0..600 {
+        assert_eq!(bcf_chunk_gt.markers().pos(m), bcf_gt.markers().pos(m));
+        for h in 0..bcf_gt.n_haps() {
+            assert_eq!(bcf_chunk_gt.allele(m, h), bcf_gt.allele(m, h));
+        }
+    }
+
+    // 7. Real htslib CLI interoperability (`tabix` on .tbi & .csi, `bcftools view` on .bcf + .bcf.csi)
+    let tabix_bin = find_cli_tool("tabix");
+    let bcftools_bin = find_cli_tool("bcftools");
+    let region = "22:17000000-18000000";
+
+    let tbi_q = Command::new(&tabix_bin)
+        .args([vcf_tbi.to_str().unwrap(), region])
+        .output()
+        .expect("run tabix on .tbi");
+    assert!(
+        tbi_q.status.success(),
+        "tabix .tbi query failed: {}",
+        String::from_utf8_lossy(&tbi_q.stderr)
+    );
+    let tbi_lines = String::from_utf8(tbi_q.stdout).unwrap();
+
+    let csi_q = Command::new(&tabix_bin)
+        .args([vcf_csi.to_str().unwrap(), region])
+        .output()
+        .expect("run tabix on .csi");
+    assert!(
+        csi_q.status.success(),
+        "tabix .csi query failed: {}",
+        String::from_utf8_lossy(&csi_q.stderr)
+    );
+    let csi_lines = String::from_utf8(csi_q.stdout).unwrap();
+    assert_eq!(tbi_lines, csi_lines);
+
+    let bcf_q = Command::new(&bcftools_bin)
+        .args(["view", "-H", out_bcf_arg.to_str().unwrap(), region])
+        .output()
+        .expect("run bcftools view on .bcf");
+    assert!(
+        bcf_q.status.success(),
+        "bcftools view .bcf region query failed: {}",
+        String::from_utf8_lossy(&bcf_q.stderr)
+    );
+    let bcf_lines = String::from_utf8(bcf_q.stdout).unwrap();
+
+    let vcf_pos_id: Vec<(&str, &str, &str, &str)> = tbi_lines
+        .lines()
+        .map(|l| {
+            let mut c = l.split('\t');
+            (
+                c.next().unwrap(),
+                c.next().unwrap(),
+                c.next().unwrap(),
+                c.next().unwrap(),
+            )
+        })
+        .collect();
+    let bcf_pos_id: Vec<(&str, &str, &str, &str)> = bcf_lines
+        .lines()
+        .map(|l| {
+            let mut c = l.split('\t');
+            (
+                c.next().unwrap(),
+                c.next().unwrap(),
+                c.next().unwrap(),
+                c.next().unwrap(),
+            )
+        })
+        .collect();
+    assert!(
+        !vcf_pos_id.is_empty(),
+        "expected region {region} to return non-empty records"
+    );
+    assert_eq!(bcf_pos_id, vcf_pos_id);
+
+    // Also verify chunked BCF works under bcftools region query
+    let bcf_chunk_q = Command::new(&bcftools_bin)
+        .args(["view", "-H", bcf_chunk_path.to_str().unwrap(), region])
+        .output()
+        .expect("run bcftools view on chunked .bcf");
+    assert!(
+        bcf_chunk_q.status.success(),
+        "bcftools view chunked .bcf failed: {}",
+        String::from_utf8_lossy(&bcf_chunk_q.stderr)
+    );
+    let bcf_chunk_stdout = String::from_utf8(bcf_chunk_q.stdout).unwrap();
+    let bcf_chunk_pos_id: Vec<(&str, &str, &str, &str)> = bcf_chunk_stdout
+        .lines()
+        .map(|l| {
+            let mut c = l.split('\t');
+            (
+                c.next().unwrap(),
+                c.next().unwrap(),
+                c.next().unwrap(),
+                c.next().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(bcf_chunk_pos_id, vcf_pos_id);
+}
+
+#[test]
+fn vcf_auto_upgrades_tbi_to_csi_above_512mbp_and_multi_contig_bcf_bgzf_blocks() {
+    let tmp = TempDir::new().unwrap();
+    let ref_path = tmp.path().join("multi_contig_ref.vcf");
+    let targ_path = tmp.path().join("multi_contig_targ.vcf");
+
+    // 100 samples + 650 sites across 3 contigs -> >100 KiB uncompressed output (multiple BGZF blocks),
+    // with contig 3 positioned above 2^29 = 536,870,912 to trigger .tbi -> .csi auto-upgrade.
+    let n_ref = 16usize;
+    let n_targ = 100usize;
+    let mut ref_f = File::create(&ref_path).unwrap();
+    let mut targ_f = File::create(&targ_path).unwrap();
+    writeln!(ref_f, "##fileformat=VCFv4.2").unwrap();
+    writeln!(targ_f, "##fileformat=VCFv4.2").unwrap();
+    for (c, len) in [("chr1", 10_000_000u32), ("chr2", 1_000_000u32), ("chr3", 600_000_000u32)] {
+        writeln!(ref_f, "##contig=<ID={c},length={len}>").unwrap();
+        writeln!(targ_f, "##contig=<ID={c},length={len}>").unwrap();
+    }
+    writeln!(
+        ref_f,
+        "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">"
+    )
+    .unwrap();
+    writeln!(
+        targ_f,
+        "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">"
+    )
+    .unwrap();
+    write!(ref_f, "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT").unwrap();
+    for i in 0..n_ref {
+        write!(ref_f, "\tR{i}").unwrap();
+    }
+    writeln!(ref_f).unwrap();
+    write!(targ_f, "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT").unwrap();
+    for i in 0..n_targ {
+        write!(targ_f, "\tT{i}").unwrap();
+    }
+    writeln!(targ_f).unwrap();
+
+    let mut write_contig = |chrom: &str, base_pos: u32, count: usize| {
+        for i in 0..count {
+            let pos = base_pos + (i as u32) * 100;
+            write!(ref_f, "{chrom}\t{pos}\t{chrom}_{pos}\tA\tG\t.\tPASS\t.\tGT").unwrap();
+            for s in 0..n_ref {
+                let g1 = usize::from((s + i) % 5 == 0);
+                let g2 = usize::from((s + 2 * i) % 7 == 0);
+                write!(ref_f, "\t{g1}|{g2}").unwrap();
+            }
+            writeln!(ref_f).unwrap();
+            if i % 5 == 0 {
+                write!(targ_f, "{chrom}\t{pos}\t{chrom}_{pos}\tA\tG\t.\tPASS\t.\tGT").unwrap();
+                for s in 0..n_targ {
+                    let g1 = usize::from((s + i) % 5 == 0);
+                    let g2 = usize::from((s + 2 * i) % 7 == 0);
+                    write!(targ_f, "\t{g1}|{g2}").unwrap();
+                }
+                writeln!(targ_f).unwrap();
+            }
+        }
+    };
+
+    write_contig("chr1", 10_000, 580);
+    write_contig("chr2", 20_000, 35);
+    write_contig("chr3", 537_000_000, 35);
+    drop(ref_f);
+    drop(targ_f);
+
+    let out_vcf = tmp.path().join("large_multi");
+    let r_vcf = run_beaglers(&[
+        "--gt",
+        targ_path.to_str().unwrap(),
+        "--ref",
+        ref_path.to_str().unwrap(),
+        "--out",
+        out_vcf.to_str().unwrap(),
+        "--threads",
+        "2",
+    ]);
+    assert!(
+        r_vcf.status.success(),
+        "large multi-contig VCF failed: {}",
+        String::from_utf8_lossy(&r_vcf.stderr)
+    );
+    let vcf_gz = tmp.path().join("large_multi.vcf.gz");
+    assert!(vcf_gz.exists());
+    // Must auto-upgrade from .tbi to .csi because chr3 > 2^29
+    assert!(!tmp.path().join("large_multi.vcf.gz.tbi").exists());
+    assert!(tmp.path().join("large_multi.vcf.gz.csi").exists());
+
+    let out_bcf = tmp.path().join("large_multi_bcf");
+    let r_bcf = run_beaglers(&[
+        "--gt",
+        targ_path.to_str().unwrap(),
+        "--ref",
+        ref_path.to_str().unwrap(),
+        "--out",
+        out_bcf.to_str().unwrap(),
+        "--out-format",
+        "bcf",
+        "--threads",
+        "2",
+    ]);
+    assert!(
+        r_bcf.status.success(),
+        "large multi-contig BCF failed: {}",
+        String::from_utf8_lossy(&r_bcf.stderr)
+    );
+    let bcf_path = tmp.path().join("large_multi_bcf.bcf");
+    assert!(bcf_path.exists());
+    assert!(tmp.path().join("large_multi_bcf.bcf.csi").exists());
+
+    // Round-trip via BcfTargetReader (ParallelBgzfReader across multiple BGZF blocks)
+    let mut bcf_reader = BcfTargetReader::open(&bcf_path).unwrap();
+    let bcf_gt = bcf_reader.read_all().unwrap();
+    assert_eq!(bcf_gt.n_markers(), 650);
+    assert_eq!(bcf_gt.n_samples(), n_targ);
+
+    let tabix_bin = find_cli_tool("tabix");
+    let bcftools_bin = find_cli_tool("bcftools");
+    for region in ["chr1:30000-45000", "chr2:20500-22000", "chr3:537000500-537002500"] {
+        let tq = Command::new(&tabix_bin)
+            .args([vcf_gz.to_str().unwrap(), region])
+            .output()
+            .expect("run tabix on auto-csi multi-contig");
+        assert!(
+            tq.status.success(),
+            "tabix {region} failed: {}",
+            String::from_utf8_lossy(&tq.stderr)
+        );
+        let bq = Command::new(&bcftools_bin)
+            .args(["view", "-H", bcf_path.to_str().unwrap(), region])
+            .output()
+            .expect("run bcftools view on multi-contig bcf");
+        assert!(
+            bq.status.success(),
+            "bcftools {region} failed: {}",
+            String::from_utf8_lossy(&bq.stderr)
+        );
+        let t_out = String::from_utf8(tq.stdout).unwrap();
+        let b_out = String::from_utf8(bq.stdout).unwrap();
+        let t_keys: Vec<(&str, &str)> = t_out
+            .lines()
+            .map(|l| {
+                let mut c = l.split('\t');
+                (c.next().unwrap(), c.next().unwrap())
+            })
+            .collect();
+        let b_keys: Vec<(&str, &str)> = b_out
+            .lines()
+            .map(|l| {
+                let mut c = l.split('\t');
+                (c.next().unwrap(), c.next().unwrap())
+            })
+            .collect();
+        assert!(!t_keys.is_empty(), "empty region {region}");
+        assert_eq!(t_keys, b_keys, "tabix vs bcftools mismatch on {region}");
+    }
 }

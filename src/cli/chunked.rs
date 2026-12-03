@@ -12,9 +12,9 @@ use crate::imp::{
     stream_imputed_window_raw,
 };
 use crate::io::{
-    ImputedSiteSummary, ImputedWriter, PlinkBedWriter, PlinkPgenWriter, VcfImputedWriter,
-    bit_interleave_2bit_rows, encode_pgen_biallelic_row, format_vcf_record_prefix,
-    format_vcf_sample_cells,
+    BcfImputedWriter, ImputedSiteSummary, ImputedWriter, PlinkBedWriter, PlinkPgenWriter,
+    VcfImputedWriter, bit_interleave_2bit_rows, encode_pgen_biallelic_row,
+    format_vcf_record_prefix, format_vcf_sample_cells,
 };
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -23,8 +23,8 @@ use std::sync::Arc;
 use tempfile::TempDir;
 
 use crate::cli::{
-    RefGlSlidingWindow, has_missing_alleles, io_options_from_config, phase_or_extract_haps,
-    vcf_output_path,
+    RefGlSlidingWindow, bcf_output_path, has_missing_alleles, io_options_from_config,
+    phase_or_extract_haps, vcf_output_path,
 };
 use crate::io::RefTargSlidingWindow;
 
@@ -37,6 +37,11 @@ pub enum ChunkAssemblyWriter {
         write_ds: bool,
         write_ap: bool,
         write_gp: bool,
+        min_dr2: f32,
+        min_maf: f32,
+    },
+    Bcf {
+        writer: BcfImputedWriter,
         min_dr2: f32,
         min_maf: f32,
     },
@@ -80,10 +85,31 @@ impl ChunkAssemblyWriter {
                         cfg.nthreads,
                     )
                     .with_bgzf_level(cfg.bgzf_level)
+                    .with_indexing(cfg.write_index, cfg.csi_index)
                     .with_io_options(io_opts),
                     write_ds: true,
                     write_ap: cfg.ap,
                     write_gp,
+                    min_dr2: cfg.min_dr2,
+                    min_maf: cfg.min_maf,
+                }
+            }
+            crate::core::OutFormat::Bcf => {
+                let out_path = bcf_output_path(&cfg.out);
+                let write_gp = cfg.gp || cfg.gprobs || default_write_gp;
+                Self::Bcf {
+                    writer: BcfImputedWriter::with_options(
+                        &out_path,
+                        true,
+                        cfg.ap,
+                        write_gp,
+                        cfg.min_dr2,
+                        cfg.min_maf,
+                        cfg.nthreads,
+                    )
+                    .with_bgzf_level(cfg.bgzf_level)
+                    .with_indexing(cfg.write_index)
+                    .with_io_options(io_opts),
                     min_dr2: cfg.min_dr2,
                     min_maf: cfg.min_maf,
                 }
@@ -148,6 +174,7 @@ impl ChunkAssemblyWriter {
     fn write_header(&mut self, samples: &SampleTable, chrom_ids: &ChromIds) -> Result<()> {
         match self {
             Self::Vcf { writer, .. } => writer.write_header(samples, chrom_ids),
+            Self::Bcf { writer, .. } => writer.write_header(samples, chrom_ids),
             Self::Bed { writer, .. } => writer.write_header(samples, chrom_ids),
             Self::Pgen { writer, .. } => writer.write_header(samples, chrom_ids),
         }
@@ -156,6 +183,7 @@ impl ChunkAssemblyWriter {
     fn finish(&mut self) -> Result<()> {
         match self {
             Self::Vcf { writer, .. } => writer.finish(),
+            Self::Bcf { writer, .. } => writer.finish(),
             Self::Bed { writer, .. } => writer.finish(),
             Self::Pgen { writer, .. } => writer.finish(),
         }
@@ -216,6 +244,7 @@ pub fn run_ref_targ_chunked(
     let n_chunks = n_samples.div_ceil(chunk_size);
 
     let mut out_writer = ChunkAssemblyWriter::from_config(cfg, &ped_owned, gen_map, false);
+    let mut next_window = sw.next_window()?;
     {
         let ids = chrom_ids
             .read()
@@ -227,7 +256,7 @@ pub fn run_ref_targ_chunked(
     let mut summary = crate::cli::RunSummary::default();
     let mut chunk_overlaps: Vec<Option<Arc<HaplotypeMatrix>>> = vec![None; n_chunks];
 
-    while let Some(mut window) = sw.next_window()? {
+    while let Some(mut window) = next_window {
         summary.windows += 1;
         let span = {
             let ids = chrom_ids
@@ -317,7 +346,10 @@ pub fn run_ref_targ_chunked(
                         &phased_targ,
                         total_targ_haps,
                     )?;
-                    let state_probs = ImpLS::state_probs(&imp_data);
+                    let win_start = chunk_window.indices.prev_splice;
+                    let win_end = chunk_window.indices.next_splice;
+                    let active = crate::imp::active_cluster_range(&imp_data, win_start, win_end);
+                    let state_probs = ImpLS::window_state_probs(&imp_data, active);
                     let options = EmitOptions::from_config(cfg);
                     let mut site_cursor = 0usize;
                     let mut row_buf = Vec::new();
@@ -326,8 +358,8 @@ pub fn run_ref_targ_chunked(
                         &imp_data,
                         &state_probs,
                         &ids,
-                        chunk_window.indices.prev_splice,
-                        chunk_window.indices.next_splice,
+                        win_start,
+                        win_end,
                         options,
                         |cluster| {
                             for (local_i, site) in cluster.sites.iter().enumerate() {
@@ -396,6 +428,7 @@ pub fn run_ref_targ_chunked(
         for p in shard_paths {
             let _ = std::fs::remove_file(p);
         }
+        next_window = sw.next_window()?;
     }
 
     out_writer.finish()?;
@@ -424,6 +457,7 @@ pub fn run_ref_gl_chunked(
 
     let mut out_writer =
         ChunkAssemblyWriter::from_config(cfg, &ped_owned, gen_map, !cfg.impute);
+    let mut next_window = sw.next_window()?;
     {
         let ids = chrom_ids
             .read()
@@ -435,7 +469,7 @@ pub fn run_ref_gl_chunked(
     let mut summary = crate::cli::RunSummary::default();
     let mut overlap_haps: Option<HaplotypeMatrix> = None;
 
-    while let Some(mut window) = sw.next_window()? {
+    while let Some(mut window) = next_window {
         summary.windows += 1;
         let span = {
             let ids = chrom_ids
@@ -457,6 +491,9 @@ pub fn run_ref_gl_chunked(
                 ChunkAssemblyWriter::Vcf { ref mut writer, .. } => {
                     crate::cli::emit_gv_window(cfg, &window, &phased_targ, &gv, &ids, writer)?
                 }
+                ChunkAssemblyWriter::Bcf { ref mut writer, .. } => {
+                    crate::cli::emit_gv_window(cfg, &window, &phased_targ, &gv, &ids, writer)?
+                }
                 ChunkAssemblyWriter::Bed { ref mut writer, .. } => {
                     crate::cli::emit_gv_window(cfg, &window, &phased_targ, &gv, &ids, writer)?
                 }
@@ -465,6 +502,8 @@ pub fn run_ref_gl_chunked(
                 }
             };
             summary.stats.merge(&w_stats);
+            drop(ids);
+            next_window = sw.next_window()?;
             continue;
         }
 
@@ -518,7 +557,10 @@ pub fn run_ref_gl_chunked(
                     &chunk_phased,
                     total_targ_haps,
                 )?;
-                let state_probs = ImpLS::state_probs(&imp_data);
+                let win_start = chunk_window.indices.prev_splice;
+                let win_end = chunk_window.indices.next_splice;
+                let active = crate::imp::active_cluster_range(&imp_data, win_start, win_end);
+                let state_probs = ImpLS::window_state_probs(&imp_data, active);
                 let options = EmitOptions::from_config(cfg);
                 let mut site_cursor = 0usize;
                 let mut row_buf = Vec::new();
@@ -527,8 +569,8 @@ pub fn run_ref_gl_chunked(
                     &imp_data,
                     &state_probs,
                     &ids,
-                    chunk_window.indices.prev_splice,
-                    chunk_window.indices.next_splice,
+                    win_start,
+                    win_end,
                     options,
                     |cluster| {
                         for (local_i, site) in cluster.sites.iter().enumerate() {
@@ -587,6 +629,7 @@ pub fn run_ref_gl_chunked(
         for p in shard_paths {
             let _ = std::fs::remove_file(p);
         }
+        next_window = sw.next_window()?;
     }
 
     out_writer.finish()?;
@@ -806,6 +849,28 @@ fn write_site_to_shard(
             shard_w.write_all(&len.to_le_bytes())?;
             shard_w.write_all(cell_buf)?;
         }
+        ChunkAssemblyWriter::Bcf { .. } => {
+            let flags = u8::from(site.dosages.is_some())
+                | (u8::from(site.hap_allele_probs.is_some()) << 1)
+                | (u8::from(site.genotype_probs.is_some()) << 2);
+            shard_w.write_all(&[flags])?;
+            shard_w.write_all(&site.hap_alleles)?;
+            if let Some(ref ds) = site.dosages {
+                for &v in ds {
+                    shard_w.write_all(&v.to_le_bytes())?;
+                }
+            }
+            if let Some(ref ap) = site.hap_allele_probs {
+                for &v in ap {
+                    shard_w.write_all(&v.to_le_bytes())?;
+                }
+            }
+            if let Some(ref gp) = site.genotype_probs {
+                for &v in gp {
+                    shard_w.write_all(&v.to_le_bytes())?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -959,6 +1024,58 @@ fn coalesce_shards(
                         let total_len = u32::try_from(merged_cells.len())?;
                         super_w.write_all(&total_len.to_le_bytes())?;
                         super_w.write_all(&merged_cells)?;
+                    }
+                }
+                ChunkAssemblyWriter::Bcf { .. } => {
+                    let mut merged_hap = Vec::new();
+                    let mut merged_ds = Vec::new();
+                    let mut merged_ap = Vec::new();
+                    let mut merged_gp = Vec::new();
+                    let mut tmp = Vec::new();
+                    for meta in site_metas {
+                        let n_alt = meta.alt_alleles.len();
+                        let n_al = 1 + n_alt;
+                        let n_gt = (n_al * (n_al + 1)) >> 1;
+                        merged_hap.clear();
+                        merged_ds.clear();
+                        merged_ap.clear();
+                        merged_gp.clear();
+                        let mut combined_flags = 0u8;
+                        for (i, r) in readers.iter_mut().enumerate() {
+                            let n_c = counts_b[i];
+                            let mut f = [0u8; 1];
+                            r.read_exact(&mut f)?;
+                            if i == 0 {
+                                combined_flags = f[0];
+                            }
+                            let hap_len = 2 * n_c;
+                            tmp.resize(hap_len, 0);
+                            r.read_exact(&mut tmp)?;
+                            merged_hap.extend_from_slice(&tmp);
+                            if (f[0] & 1) != 0 {
+                                let len = n_c * n_alt * 4;
+                                tmp.resize(len, 0);
+                                r.read_exact(&mut tmp)?;
+                                merged_ds.extend_from_slice(&tmp);
+                            }
+                            if (f[0] & 2) != 0 {
+                                let len = 2 * n_c * n_al * 4;
+                                tmp.resize(len, 0);
+                                r.read_exact(&mut tmp)?;
+                                merged_ap.extend_from_slice(&tmp);
+                            }
+                            if (f[0] & 4) != 0 {
+                                let len = n_c * n_gt * 4;
+                                tmp.resize(len, 0);
+                                r.read_exact(&mut tmp)?;
+                                merged_gp.extend_from_slice(&tmp);
+                            }
+                        }
+                        super_w.write_all(&[combined_flags])?;
+                        super_w.write_all(&merged_hap)?;
+                        super_w.write_all(&merged_ds)?;
+                        super_w.write_all(&merged_ap)?;
+                        super_w.write_all(&merged_gp)?;
                     }
                 }
             }
@@ -1345,6 +1462,138 @@ fn assemble_open_shards(
             if !batch_lines.is_empty() {
                 let refs: Vec<&[u8]> = batch_lines.iter().map(Vec::as_slice).collect();
                 writer.write_raw_lines_batch(&refs)?;
+            }
+        }
+        ChunkAssemblyWriter::Bcf {
+            writer,
+            min_dr2,
+            min_maf,
+        } => {
+            const BCF_BATCH: usize = 64;
+            let mut batch_sites: Vec<ImputedSiteSummary> = Vec::with_capacity(BCF_BATCH);
+            let mut tmp = Vec::new();
+
+            for meta in site_metas {
+                stats.total_sites += 1;
+                let (dr2, max_maf, af, allele_dr2) =
+                    finalize_site_stats(meta, n_input_targ_haps_total);
+                let pass_dr2 = dr2 >= *min_dr2;
+                let pass_maf = max_maf >= *min_maf;
+                let n_alt = meta.alt_alleles.len();
+                let n_al = 1 + n_alt;
+                let n_gt = (n_al * (n_al + 1)) >> 1;
+
+                if !pass_dr2 || !pass_maf {
+                    if !pass_dr2 {
+                        stats.filtered_dr2 += 1;
+                    }
+                    if !pass_maf {
+                        stats.filtered_maf += 1;
+                    }
+                    for (i, r) in readers.iter_mut().enumerate() {
+                        let n_c = chunk_counts[i];
+                        let mut f = [0u8; 1];
+                        r.read_exact(&mut f)?;
+                        let skip_bytes = 2 * n_c
+                            + if (f[0] & 1) != 0 { n_c * n_alt * 4 } else { 0 }
+                            + if (f[0] & 2) != 0 { 2 * n_c * n_al * 4 } else { 0 }
+                            + if (f[0] & 4) != 0 { n_c * n_gt * 4 } else { 0 };
+                        tmp.resize(skip_bytes, 0);
+                        r.read_exact(&mut tmp)?;
+                    }
+                    continue;
+                }
+                stats.emitted_sites += 1;
+
+                let mut hap_alleles = Vec::with_capacity(2 * n_total_samples);
+                let mut dosages = Vec::new();
+                let mut hap_allele_probs = Vec::new();
+                let mut genotype_probs = Vec::new();
+                let mut combined_flags = 0u8;
+
+                for (i, r) in readers.iter_mut().enumerate() {
+                    let n_c = chunk_counts[i];
+                    let mut f = [0u8; 1];
+                    r.read_exact(&mut f)?;
+                    if i == 0 {
+                        combined_flags = f[0];
+                        if (combined_flags & 1) != 0 {
+                            dosages.reserve(n_total_samples * n_alt);
+                        }
+                        if (combined_flags & 2) != 0 {
+                            hap_allele_probs.reserve(2 * n_total_samples * n_al);
+                        }
+                        if (combined_flags & 4) != 0 {
+                            genotype_probs.reserve(n_total_samples * n_gt);
+                        }
+                    }
+                    let hap_len = 2 * n_c;
+                    tmp.resize(hap_len, 0);
+                    r.read_exact(&mut tmp)?;
+                    hap_alleles.extend_from_slice(&tmp);
+                    if (f[0] & 1) != 0 {
+                        let len = n_c * n_alt * 4;
+                        tmp.resize(len, 0);
+                        r.read_exact(&mut tmp)?;
+                        for b in tmp.as_chunks::<4>().0 {
+                            dosages.push(f32::from_le_bytes(*b));
+                        }
+                    }
+                    if (f[0] & 2) != 0 {
+                        let len = 2 * n_c * n_al * 4;
+                        tmp.resize(len, 0);
+                        r.read_exact(&mut tmp)?;
+                        for b in tmp.as_chunks::<4>().0 {
+                            hap_allele_probs.push(f32::from_le_bytes(*b));
+                        }
+                    }
+                    if (f[0] & 4) != 0 {
+                        let len = n_c * n_gt * 4;
+                        tmp.resize(len, 0);
+                        r.read_exact(&mut tmp)?;
+                        for b in tmp.as_chunks::<4>().0 {
+                            genotype_probs.push(f32::from_le_bytes(*b));
+                        }
+                    }
+                }
+
+                batch_sites.push(ImputedSiteSummary {
+                    chrom_idx: meta.chrom_idx,
+                    chrom: meta.chrom.clone(),
+                    pos: meta.pos,
+                    end_pos: meta.end_pos,
+                    id: meta.id.clone(),
+                    ref_allele: meta.ref_allele.clone(),
+                    alt_alleles: meta.alt_alleles.clone(),
+                    af,
+                    dr2,
+                    allele_dr2,
+                    imputed: meta.imputed,
+                    hap_alleles,
+                    dosages: if (combined_flags & 1) != 0 {
+                        Some(dosages)
+                    } else {
+                        None
+                    },
+                    hap_allele_probs: if (combined_flags & 2) != 0 {
+                        Some(hap_allele_probs)
+                    } else {
+                        None
+                    },
+                    genotype_probs: if (combined_flags & 4) != 0 {
+                        Some(genotype_probs)
+                    } else {
+                        None
+                    },
+                });
+
+                if batch_sites.len() >= BCF_BATCH {
+                    writer.write_sites_batch(&batch_sites)?;
+                    batch_sites.clear();
+                }
+            }
+            if !batch_sites.is_empty() {
+                writer.write_sites_batch(&batch_sites)?;
             }
         }
     }

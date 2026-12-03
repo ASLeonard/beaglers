@@ -3,15 +3,18 @@
 use anyhow::{Result, bail};
 use crate::core::profiler;
 use crossbeam_channel::{Sender, bounded};
-use flate2::bufread::MultiGzDecoder;
+use flate2::read::MultiGzDecoder;
 use libdeflater::{CompressionLvl, Compressor, Decompressor, crc32};
 use rayon::prelude::*;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Chain, Cursor, Read, Write};
 use std::path::Path;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
 use crate::io::direct_io::{DirectBufReader, DirectBufWriter, IoOptions};
+
+const PARALLEL_BGZF_MAX_THREADS: usize = 8;
+const PARALLEL_BGZF_RAW_PER_THREAD: usize = 256 * 1024;
 
 /// Maximum uncompressed bytes per BGZF block (`65280`, matching htslib `BGZF_MAX_BLOCK_SIZE`).
 pub const BGZF_MAX_BLOCK_SIZE: usize = 65_280;
@@ -39,9 +42,9 @@ pub fn open_maybe_gzip_with_io(
     let mut reader = DirectBufReader::open(path, io_opts)?;
     let prefix = reader.fill_buf()?;
     if prefix.len() >= 2 && prefix[0..2] == [0x1f, 0x8b] {
-        Ok(Box::new(BufReader::with_capacity(
-            1024 * 1024,
-            MultiGzDecoder::new(reader),
+        Ok(Box::new(ParallelBgzfReader::new(
+            reader,
+            io_opts.io_threads,
         )))
     } else {
         Ok(Box::new(reader))
@@ -59,6 +62,336 @@ pub struct BgzfBlockSpan {
     pub start: usize,
     pub end: usize,
     pub isize: usize,
+}
+
+/// Scans a prefix of complete BGZF blocks from `data`, populating `spans` with non-empty blocks
+/// and returning `(consumed_raw_bytes, need_more_bytes_for_next_header_or_block)`.
+fn scan_bgzf_prefix(data: &[u8], spans: &mut Vec<BgzfBlockSpan>) -> (usize, bool) {
+    spans.clear();
+    let mut pos = 0usize;
+    let mut need_more = false;
+    while pos < data.len() {
+        if pos + 18 > data.len() {
+            need_more = true;
+            break;
+        }
+        if data[pos] != 0x1f
+            || data[pos + 1] != 0x8b
+            || data[pos + 2] != 0x08
+            || (data[pos + 3] & 0x04) == 0
+        {
+            need_more = false;
+            break;
+        }
+        let xlen = u16::from_le_bytes([data[pos + 10], data[pos + 11]]) as usize;
+        let extra_start = pos + 12;
+        let extra_end = extra_start + xlen;
+        if extra_end + 8 > data.len() {
+            need_more = extra_end + 8 <= pos + 65_536;
+            break;
+        }
+        let mut p = extra_start;
+        let mut bsize_opt = None;
+        while p + 4 <= extra_end {
+            let si1 = data[p];
+            let si2 = data[p + 1];
+            let slen = u16::from_le_bytes([data[p + 2], data[p + 3]]) as usize;
+            let val_start = p + 4;
+            let val_end = val_start + slen;
+            if val_end > extra_end {
+                break;
+            }
+            if si1 == b'B' && si2 == b'C' && slen == 2 {
+                bsize_opt = Some(u16::from_le_bytes([data[val_start], data[val_start + 1]]) as usize);
+                break;
+            }
+            p = val_end;
+        }
+        let Some(bsize) = bsize_opt else {
+            need_more = false;
+            break;
+        };
+        let block_len = bsize + 1;
+        if block_len < 26 || extra_end + 8 > pos + block_len {
+            need_more = false;
+            break;
+        }
+        let end = pos + block_len;
+        if end > data.len() {
+            need_more = true;
+            break;
+        }
+        let isize = u32::from_le_bytes([
+            data[end - 4],
+            data[end - 3],
+            data[end - 2],
+            data[end - 1],
+        ]) as usize;
+        if isize > BGZF_MAX_BLOCK_SIZE {
+            need_more = false;
+            break;
+        }
+        if isize > 0 {
+            spans.push(BgzfBlockSpan {
+                start: pos,
+                end,
+                isize,
+            });
+        }
+        pos = end;
+    }
+    (pos, need_more)
+}
+
+/// Parallel BGZF `Read + BufRead` decompressor with transparent fallback to `MultiGzDecoder`
+/// for non-BGZF gzip streams.
+type PlainGzFallback<R> = BufReader<MultiGzDecoder<Chain<Cursor<Vec<u8>>, R>>>;
+
+pub struct ParallelBgzfReader<R: Read + Send> {
+    inner: Option<R>,
+    raw_buf: Vec<u8>,
+    raw_pos: usize,
+    raw_len: usize,
+    target_raw_bytes: usize,
+    inner_eof: bool,
+    uncomp_buf: Vec<u8>,
+    uncomp_pos: usize,
+    uncomp_len: usize,
+    decomp: Decompressor,
+    n_threads: usize,
+    spans_scratch: Vec<BgzfBlockSpan>,
+    fallback: Option<PlainGzFallback<R>>,
+}
+
+impl<R: Read + Send> ParallelBgzfReader<R> {
+    /// Wraps `inner`, batch-decompressing consecutive BGZF blocks across up to 8 threads.
+    pub fn new(inner: R, n_threads: usize) -> Self {
+        let threads = n_threads.clamp(1, PARALLEL_BGZF_MAX_THREADS);
+        let target_raw_bytes = (threads * PARALLEL_BGZF_RAW_PER_THREAD)
+            .clamp(PARALLEL_BGZF_RAW_PER_THREAD, 4 * 1024 * 1024);
+        Self {
+            inner: Some(inner),
+            raw_buf: vec![0u8; target_raw_bytes],
+            raw_pos: 0,
+            raw_len: 0,
+            target_raw_bytes,
+            inner_eof: false,
+            uncomp_buf: Vec::new(),
+            uncomp_pos: 0,
+            uncomp_len: 0,
+            decomp: Decompressor::new(),
+            n_threads: threads,
+            spans_scratch: Vec::with_capacity(128),
+            fallback: None,
+        }
+    }
+
+    fn refill_uncomp(&mut self) -> io::Result<()> {
+        loop {
+            if self.fallback.is_some() {
+                return Ok(());
+            }
+
+            if self.raw_pos > 0 {
+                let rem = self.raw_len - self.raw_pos;
+                if rem > 0 {
+                    self.raw_buf.copy_within(self.raw_pos..self.raw_len, 0);
+                }
+                self.raw_len = rem;
+                self.raw_pos = 0;
+            }
+
+            if !self.inner_eof && self.raw_len < self.target_raw_bytes {
+                if self.raw_buf.len() < self.target_raw_bytes {
+                    self.raw_buf.resize(self.target_raw_bytes, 0);
+                }
+                let inner = self
+                    .inner
+                    .as_mut()
+                    .ok_or_else(|| io::Error::other("ParallelBgzfReader missing inner stream"))?;
+                while self.raw_len < self.target_raw_bytes {
+                    match inner.read(&mut self.raw_buf[self.raw_len..self.target_raw_bytes]) {
+                        Ok(0) => {
+                            self.inner_eof = true;
+                            break;
+                        }
+                        Ok(n) => self.raw_len += n,
+                        Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+
+            if self.raw_len == 0 && self.inner_eof {
+                self.uncomp_pos = 0;
+                self.uncomp_len = 0;
+                return Ok(());
+            }
+
+            let (consumed, need_more) =
+                scan_bgzf_prefix(&self.raw_buf[..self.raw_len], &mut self.spans_scratch);
+
+            if consumed > 0 {
+                if self.spans_scratch.is_empty() {
+                    // Only empty BGZF EOF block(s) consumed; advance and check for concatenated members.
+                    self.raw_pos = consumed;
+                    continue;
+                }
+                let total_uncomp: usize = self.spans_scratch.iter().map(|s| s.isize).sum();
+                if self.uncomp_buf.len() < total_uncomp {
+                    self.uncomp_buf.resize(total_uncomp, 0);
+                }
+                let raw_slice = &self.raw_buf[..consumed];
+                let dst = &mut self.uncomp_buf[..total_uncomp];
+                if self.spans_scratch.len() == 1 || self.n_threads <= 1 {
+                    let mut off = 0usize;
+                    for span in &self.spans_scratch {
+                        let n = self
+                            .decomp
+                            .gzip_decompress(
+                                &raw_slice[span.start..span.end],
+                                &mut dst[off..off + span.isize],
+                            )
+                            .map_err(|e| io::Error::other(format!("BGZF decompress failed: {e:?}")))?;
+                        if n != span.isize {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("BGZF block size mismatch: expected {}, got {n}", span.isize),
+                            ));
+                        }
+                        off += n;
+                    }
+                } else {
+                    let spans = &self.spans_scratch;
+                    let chunk_size = spans.len().div_ceil(self.n_threads).max(2);
+                    let mut slices: Vec<(usize, usize, &mut [u8])> =
+                        Vec::with_capacity(spans.len().div_ceil(chunk_size));
+                    let mut rest = dst;
+                    for (idx, span_chunk) in spans.chunks(chunk_size).enumerate() {
+                        let bytes: usize = span_chunk.iter().map(|s| s.isize).sum();
+                        let (head, tail) = rest.split_at_mut(bytes);
+                        slices.push((idx * chunk_size, span_chunk.len(), head));
+                        rest = tail;
+                    }
+                    slices
+                        .into_par_iter()
+                        .try_for_each_init(Decompressor::new, |dec, (span_base, count, out)| {
+                            let mut off = 0usize;
+                            for span in &spans[span_base..span_base + count] {
+                                let n = dec
+                                    .gzip_decompress(
+                                        &raw_slice[span.start..span.end],
+                                        &mut out[off..off + span.isize],
+                                    )
+                                    .map_err(|e| {
+                                        io::Error::other(format!("BGZF decompress failed: {e:?}"))
+                                    })?;
+                                if n != span.isize {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        format!(
+                                            "BGZF block size mismatch: expected {}, got {n}",
+                                            span.isize
+                                        ),
+                                    ));
+                                }
+                                off += n;
+                            }
+                            Ok::<_, io::Error>(())
+                        })?;
+                }
+                self.raw_pos = consumed;
+                self.uncomp_pos = 0;
+                self.uncomp_len = total_uncomp;
+                return Ok(());
+            }
+
+            if need_more && !self.inner_eof {
+                let new_len = self.raw_buf.len() + 65_536;
+                self.raw_buf.resize(new_len, 0);
+                let inner = self
+                    .inner
+                    .as_mut()
+                    .ok_or_else(|| io::Error::other("ParallelBgzfReader missing inner stream"))?;
+                let mut got_any = false;
+                while self.raw_len < new_len {
+                    match inner.read(&mut self.raw_buf[self.raw_len..new_len]) {
+                        Ok(0) => {
+                            self.inner_eof = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            self.raw_len += n;
+                            got_any = true;
+                            if self.raw_len >= 65_536 {
+                                break;
+                            }
+                        }
+                        Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                if got_any || self.inner_eof {
+                    continue;
+                }
+            }
+
+            // Not a standard BGZF stream (e.g. plain multi-member/standard gzip): switch permanently.
+            let prefix = self.raw_buf[..self.raw_len].to_vec();
+            let inner = self
+                .inner
+                .take()
+                .ok_or_else(|| io::Error::other("ParallelBgzfReader missing inner stream"))?;
+            let chained = Cursor::new(prefix).chain(inner);
+            self.fallback = Some(BufReader::with_capacity(
+                1024 * 1024,
+                MultiGzDecoder::new(chained),
+            ));
+            self.raw_buf = Vec::new();
+            self.raw_len = 0;
+            self.raw_pos = 0;
+            return Ok(());
+        }
+    }
+}
+
+impl<R: Read + Send> Read for ParallelBgzfReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if let Some(ref mut fb) = self.fallback {
+            return fb.read(out);
+        }
+        let avail = self.fill_buf()?;
+        if avail.is_empty() {
+            return Ok(0);
+        }
+        let n = avail.len().min(out.len());
+        out[..n].copy_from_slice(&avail[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl<R: Read + Send> BufRead for ParallelBgzfReader<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.fallback.is_none() && self.uncomp_pos >= self.uncomp_len {
+            self.refill_uncomp()?;
+        }
+        if let Some(ref mut fb) = self.fallback {
+            return fb.fill_buf();
+        }
+        Ok(&self.uncomp_buf[self.uncomp_pos..self.uncomp_len])
+    }
+
+    fn consume(&mut self, amt: usize) {
+        if let Some(ref mut fb) = self.fallback {
+            fb.consume(amt);
+        } else {
+            self.uncomp_pos = (self.uncomp_pos + amt).min(self.uncomp_len);
+        }
+    }
 }
 
 /// Scans `data` for BGZF block boundaries (`BC` FEXTRA subfield).
@@ -296,7 +629,7 @@ pub struct AsyncStreamWriter {
 impl AsyncStreamWriter {
     /// Spawns a dedicated writer thread that owns `inner` and flushes queued byte chunks sequentially.
     pub fn create(mut inner: DirectBufWriter, write_bgzf_eof: bool) -> Result<Self> {
-        let (tx, rx) = bounded::<Vec<Vec<u8>>>(4);
+        let (tx, rx) = bounded::<Vec<Vec<u8>>>(32);
         let handle = std::thread::Builder::new()
             .name("beaglers-io-wr".into())
             .spawn(move || -> Result<()> {
@@ -567,7 +900,6 @@ impl<W: Write + Send> Drop for BgzipWriter<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flate2::read::MultiGzDecoder;
     use std::io::Read;
 
     #[test]
@@ -627,5 +959,52 @@ mod tests {
         let decompressed = decompress_bgzf_batch(&compressed, &spans, b"").unwrap();
         assert_eq!(decompressed, payload);
         assert!(index_bgzf_blocks(b"not a gzip").is_none());
+    }
+
+    #[test]
+    fn parallel_bgzf_reader_multi_block_concat_and_plain_gzip_fallback() {
+        let mut part1 = Vec::new();
+        for i in 0..8_000 {
+            part1.extend_from_slice(format!("1\t{}\trs{i}\tA\tG\t.\tPASS\t.\tGT\t0|1\n", i + 1).as_bytes());
+        }
+        let mut part2 = Vec::new();
+        for i in 8_000..12_000 {
+            part2.extend_from_slice(format!("2\t{}\trs{i}\tC\tT\t.\tPASS\t.\tGT\t1|0\n", i + 1).as_bytes());
+        }
+        let mut expected = part1.clone();
+        expected.extend_from_slice(&part2);
+        assert!(expected.len() > 250_000);
+
+        let mut concat_bgzf = Vec::new();
+        {
+            let mut w1 = BgzipWriter::with_options(&mut concat_bgzf, 3, 2);
+            w1.write_all(&part1).unwrap();
+            w1.finish_in_place().unwrap();
+        }
+        {
+            let mut w2 = BgzipWriter::with_options(&mut concat_bgzf, 3, 2);
+            w2.write_all(&part2).unwrap();
+            w2.finish_in_place().unwrap();
+        }
+
+        let mut r = ParallelBgzfReader::new(&concat_bgzf[..], 4);
+        let mut got = Vec::new();
+        r.read_to_end(&mut got).unwrap();
+        assert_eq!(got, expected);
+
+        // Plain non-BGZF gzip stream via flate2::GzEncoder
+        let mut plain_gz = Vec::new();
+        {
+            let mut enc = flate2::write::GzEncoder::new(
+                &mut plain_gz,
+                flate2::Compression::default(),
+            );
+            enc.write_all(&expected).unwrap();
+            enc.finish().unwrap();
+        }
+        let mut r_fb = ParallelBgzfReader::new(&plain_gz[..], 4);
+        let mut got_fb = Vec::new();
+        r_fb.read_to_end(&mut got_fb).unwrap();
+        assert_eq!(got_fb, expected);
     }
 }

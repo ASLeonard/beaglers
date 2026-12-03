@@ -6,9 +6,10 @@
 use crate::imp::imp_data::ImpData;
 use crate::imp::imp_ibs::ImpIbs;
 use crate::imp::imp_states::ImpStates;
-use crate::imp::state_probs::CsrStateProbs;
+use crate::imp::state_probs::{BlockStateStaging, BucketBrick, CsrStateProbs, WindowStateProbs};
 use crate::core::profiler;
 use rayon::prelude::*;
+use std::ops::Range;
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
@@ -51,14 +52,13 @@ impl ImpWorkerScratch {
 pub struct ImpLSBaum;
 
 impl ImpLSBaum {
-    /// Runs composite-state construction + forward-backward HMM for `targ_hap` using `scratch`,
-    /// returning compacted `CsrStateProbs` directly from `ImpStates`'s mosaic segments.
-    pub fn impute_hap(
+    #[inline]
+    fn run_hap_forward_backward(
         imp_data: &ImpData<'_>,
         ibs_haps: &ImpIbs,
         targ_hap: usize,
         scratch: &mut ImpWorkerScratch,
-    ) -> CsrStateProbs {
+    ) -> (usize, usize) {
         let n_clusters = imp_data.n_clusters();
         let n_states = scratch.states.ibs_states_bits(
             imp_data,
@@ -113,6 +113,22 @@ impl ImpLSBaum {
             );
         }
 
+        (n_clusters, n_states)
+    }
+
+    /// Runs composite-state construction + forward-backward HMM for `targ_hap` using `scratch`,
+    /// returning compacted `CsrStateProbs` directly from `ImpStates`'s mosaic segments.
+    pub fn impute_hap(
+        imp_data: &ImpData<'_>,
+        ibs_haps: &ImpIbs,
+        targ_hap: usize,
+        scratch: &mut ImpWorkerScratch,
+    ) -> CsrStateProbs {
+        let (n_clusters, n_states) =
+            Self::run_hap_forward_backward(imp_data, ibs_haps, targ_hap, scratch);
+        let needed = n_clusters * n_states;
+        let exact = imp_data.config().exact;
+
         CsrStateProbs::from_imp_states_and_baum(
             targ_hap,
             n_clusters,
@@ -124,6 +140,34 @@ impl ImpLSBaum {
             imp_data.config().max_state_probs,
             &mut scratch.csr_candidates,
         )
+    }
+
+    /// Runs composite-state construction + full `0..n_clusters` forward-backward HMM for
+    /// `targ_hap`, writing compacted entries for `active_clusters` directly into `staging`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn impute_hap_into_staging(
+        imp_data: &ImpData<'_>,
+        ibs_haps: &ImpIbs,
+        targ_hap: usize,
+        lh: usize,
+        active_clusters: Range<usize>,
+        scratch: &mut ImpWorkerScratch,
+        staging: &mut BlockStateStaging,
+    ) {
+        let (n_clusters, n_states) =
+            Self::run_hap_forward_backward(imp_data, ibs_haps, targ_hap, scratch);
+        let needed = n_clusters * n_states;
+        staging.compact_hap_active(
+            lh,
+            active_clusters,
+            n_states,
+            imp_data.n_ref_haps(),
+            &mut scratch.states,
+            &scratch.fwd_val[..needed],
+            imp_data.config().exact,
+            imp_data.config().max_state_probs,
+            &mut scratch.csr_candidates,
+        );
     }
 }
 
@@ -1652,6 +1696,82 @@ impl ImpLS {
                 |scratch, targ_hap| ImpLSBaum::impute_hap(imp_data, &ibs_haps, targ_hap, scratch),
             )
             .collect()
+    }
+
+    /// Computes cluster-major, progressively releasable [`WindowStateProbs`] over `active_clusters`
+    /// by running haplotype blocks in parallel and storing cluster-major bricks directly.
+    pub fn window_state_probs(
+        imp_data: &ImpData<'_>,
+        active_clusters: Range<usize>,
+    ) -> WindowStateProbs {
+        let ibs_haps = {
+            let _prof = profiler::guard_imp_setup();
+            ImpIbs::new(imp_data)
+        };
+        let n_targ_haps = imp_data.n_targ_haps();
+        let n_clusters = imp_data.n_clusters();
+        let max_states = imp_data.config().imp_states;
+        let n_threads = imp_data.config().nthreads.max(1);
+        let hap_block_size = if n_targ_haps <= 1 {
+            1
+        } else {
+            ((n_targ_haps / (n_threads * 8)).clamp(8, 128) & !1).max(2)
+        };
+        let active_len = active_clusters.len();
+        if active_len == 0 || n_targ_haps == 0 {
+            return WindowStateProbs::from_block_bricks(
+                n_targ_haps,
+                n_clusters,
+                active_clusters,
+                hap_block_size,
+                Vec::new(),
+            );
+        }
+
+        let n_blocks = n_targ_haps.div_ceil(hap_block_size);
+        let n_ref_haps = imp_data.n_ref_haps();
+        let exact = imp_data.config().exact;
+
+        let block_bricks: Vec<Vec<BucketBrick>> = {
+            let _prof = profiler::guard_imp_baum();
+            (0..n_blocks)
+                .into_par_iter()
+                .map_init(
+                    || {
+                        (
+                            ImpWorkerScratch::new(n_clusters, max_states),
+                            BlockStateStaging::new(),
+                        )
+                    },
+                    |(scratch, staging), b_idx| {
+                        let h0 = b_idx * hap_block_size;
+                        let h1 = (h0 + hap_block_size).min(n_targ_haps);
+                        let block_haps = h1 - h0;
+                        staging.prepare_block(active_len, block_haps);
+                        for lh in 0..block_haps {
+                            ImpLSBaum::impute_hap_into_staging(
+                                imp_data,
+                                &ibs_haps,
+                                h0 + lh,
+                                lh,
+                                active_clusters.clone(),
+                                scratch,
+                                staging,
+                            );
+                        }
+                        staging.into_bucket_bricks(block_haps, active_len, n_ref_haps, exact)
+                    },
+                )
+                .collect()
+        };
+
+        WindowStateProbs::from_block_bricks(
+            n_targ_haps,
+            n_clusters,
+            active_clusters,
+            hap_block_size,
+            block_bricks,
+        )
     }
 }
 

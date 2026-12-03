@@ -4,17 +4,20 @@
 //! `beagle5/imp/{RefHapHash,ImputedVcfWriter,ImputedRecBuilder}.java`.
 
 use crate::imp::imp_data::ImpData;
-use crate::imp::state_probs::CsrStateProbs;
+use crate::imp::state_probs::{ClusterHandle, CsrStateProbs, StateProbsAccess};
 use anyhow::Result;
 use crate::core::{
     ChromIds, Config, JavaRng, OutFormat, RefPanel, RefRecord, genotype_index, n_genotypes,
     profiler,
 };
-use crate::io::{ImputedSiteSummary, ImputedWriter, RawSiteMeta, VcfFusedEncoder, VcfWorkerBufs};
+use crate::io::{
+    FusedEncoder, FusedWorkerBufs, ImputedSiteSummary, ImputedWriter, RawSiteMeta, SiteIndexRecord,
+};
 use crossbeam_channel::bounded;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Instant;
@@ -48,7 +51,7 @@ impl EmitOptions {
     /// and skipping `DS` allocation for hardcall-only `Bed` / `PgenHardcall` outputs).
     pub fn from_config(cfg: &Config) -> Self {
         Self {
-            include_ds: matches!(cfg.out_format, OutFormat::Vcf | OutFormat::Pgen),
+            include_ds: matches!(cfg.out_format, OutFormat::Vcf | OutFormat::Bcf | OutFormat::Pgen),
             include_ap: cfg.ap,
             include_gp: cfg.gp || cfg.hardcall_thresh > 0.0,
             min_dr2: cfg.min_dr2,
@@ -138,6 +141,20 @@ impl RefHapHash {
         start: usize,
         end: usize,
     ) {
+        let cluster_sp = state_probs.acquire_cluster(targ_cluster);
+        self.rebuild_from_handle(&cluster_sp, targ_cluster, ref_gt, start, end);
+    }
+
+    /// Rebuilds `self` in place from a cluster handle (using the cluster's cached haplotype set
+    /// when backed by a `ClusterBucket`).
+    pub fn rebuild_from_handle(
+        &mut self,
+        cluster_sp: &ClusterHandle<'_>,
+        targ_cluster: usize,
+        ref_gt: &RefPanel,
+        start: usize,
+        end: usize,
+    ) {
         assert!(start < end && end <= ref_gt.n_markers());
         self.targ_cluster = targ_cluster;
         self.start = start;
@@ -157,29 +174,9 @@ impl RefHapHash {
             }
         }
 
-        let n_words = n_ref_haps.div_ceil(64);
-        self.hap_seen_words.clear();
-        self.hap_seen_words.resize(n_words, 0);
-
-        for sp in state_probs {
-            sp.for_each_hap(targ_cluster, |hap| {
-                let h = hap as usize;
-                self.hap_seen_words[h >> 6] |= 1u64 << (h & 63);
-            });
-        }
-
-        self.i2hap.clear();
-        for (w_idx, &word_val) in self.hap_seen_words.iter().enumerate() {
-            let mut w = word_val;
-            let base = (w_idx << 6) as u32;
-            while w != 0 {
-                let tz = w.trailing_zeros();
-                let hap = base + tz;
-                let idx = self.i2hap.len() as u32;
-                self.i2hap.push(hap);
-                self.hap_to_idx[hap as usize] = idx;
-                w &= w - 1;
-            }
+        cluster_sp.collect_unique_haps(n_ref_haps, &mut self.hap_seen_words, &mut self.i2hap);
+        for (idx, &hap) in self.i2hap.iter().enumerate() {
+            self.hap_to_idx[hap as usize] = idx as u32;
         }
 
         let n_haps = self.i2hap.len();
@@ -405,12 +402,37 @@ pub fn cluster_ref_bounds(
     }
 }
 
+/// Returns the contiguous range `first_active..(last_active + 1)` of target clusters that
+/// overlap `[win_ref_start, win_ref_end)` (or `0..0` if no clusters emit in this window).
+pub fn active_cluster_range(
+    imp_data: &ImpData<'_>,
+    win_ref_start: usize,
+    win_ref_end: usize,
+) -> Range<usize> {
+    let n_clusters = imp_data.n_clusters();
+    let mut first = None;
+    let mut last = 0usize;
+    for c in 0..n_clusters {
+        let (ref_start, _, ref_end) = cluster_ref_bounds(imp_data, win_ref_start, win_ref_end, c);
+        if ref_start < ref_end {
+            if first.is_none() {
+                first = Some(c);
+            }
+            last = c;
+        }
+    }
+    match first {
+        Some(f) => f..(last + 1),
+        None => 0..0,
+    }
+}
+
 /// Computes all sites in `targ_cluster` within `[win_ref_start, win_ref_end)` and applies
 /// `--min-dr2` / `--min-maf` QC filtering inline before materializing output `ImputedSiteSummary` buffers.
 #[allow(clippy::too_many_arguments)]
-pub fn emit_cluster(
+pub fn emit_cluster<S: StateProbsAccess + ?Sized>(
     imp_data: &ImpData<'_>,
-    state_probs: &[CsrStateProbs],
+    state_probs: &S,
     chrom_ids: &ChromIds,
     win_ref_start: usize,
     win_ref_end: usize,
@@ -427,9 +449,10 @@ pub fn emit_cluster(
             stats: EmitStats::default(),
         };
     }
+    let cluster_sp = state_probs.acquire_cluster(targ_cluster);
     emit_subcluster(
         imp_data,
-        state_probs,
+        &cluster_sp,
         chrom_ids,
         targ_cluster,
         ref_start,
@@ -445,7 +468,7 @@ pub fn emit_cluster(
 #[allow(clippy::too_many_arguments)]
 fn prepare_subcluster_and_qc_pass1(
     imp_data: &ImpData<'_>,
-    state_probs: &[CsrStateProbs],
+    cluster_sp: &ClusterHandle<'_>,
     targ_cluster: usize,
     ref_start: usize,
     clust_end: usize,
@@ -464,7 +487,7 @@ fn prepare_subcluster_and_qc_pass1(
 
     scratch
         .rhh
-        .rebuild(state_probs, targ_cluster, ref_gt, ref_start, ref_end);
+        .rebuild_from_handle(cluster_sp, targ_cluster, ref_gt, ref_start, ref_end);
     if options.exact {
         scratch.alleles_buf.resize(n_m, 0);
     }
@@ -535,8 +558,8 @@ fn prepare_subcluster_and_qc_pass1(
             );
             let (tot1, tot1_p1) = set_hap_al_probs_sparse(
                 imp_data,
-                &state_probs[h],
-                targ_cluster,
+                cluster_sp,
+                h,
                 ref_start,
                 clust_end,
                 ref_end,
@@ -554,8 +577,8 @@ fn prepare_subcluster_and_qc_pass1(
             );
             let (tot2, tot2_p1) = set_hap_al_probs_sparse(
                 imp_data,
-                &state_probs[h + 1],
-                targ_cluster,
+                cluster_sp,
+                h + 1,
                 ref_start,
                 clust_end,
                 ref_end,
@@ -635,8 +658,8 @@ fn prepare_subcluster_and_qc_pass1(
             set_hap_al_probs_dispatch(
                 options.exact,
                 imp_data,
-                &state_probs[h],
-                targ_cluster,
+                cluster_sp,
+                h,
                 ref_start,
                 clust_end,
                 ref_end,
@@ -657,8 +680,8 @@ fn prepare_subcluster_and_qc_pass1(
                 set_hap_al_probs_dispatch(
                     options.exact,
                     imp_data,
-                    &state_probs[h + 1],
-                    targ_cluster,
+                    cluster_sp,
+                    h + 1,
                     ref_start,
                     clust_end,
                     ref_end,
@@ -775,7 +798,7 @@ fn prepare_subcluster_and_qc_pass1(
 #[allow(clippy::too_many_arguments)]
 fn emit_subcluster(
     imp_data: &ImpData<'_>,
-    state_probs: &[CsrStateProbs],
+    cluster_sp: &ClusterHandle<'_>,
     chrom_ids: &ChromIds,
     targ_cluster: usize,
     ref_start: usize,
@@ -786,7 +809,7 @@ fn emit_subcluster(
 ) -> ImputedCluster {
     let (total_al, mut stats, kept_indices) = prepare_subcluster_and_qc_pass1(
         imp_data,
-        state_probs,
+        cluster_sp,
         targ_cluster,
         ref_start,
         clust_end,
@@ -861,8 +884,8 @@ fn emit_subcluster(
                 );
                 let (tot1, tot1_p1) = set_hap_al_probs_sparse(
                     imp_data,
-                    &state_probs[h],
-                    targ_cluster,
+                    cluster_sp,
+                    h,
                     ref_start,
                     clust_end,
                     ref_end,
@@ -880,8 +903,8 @@ fn emit_subcluster(
                 );
                 let (tot2, tot2_p1) = set_hap_al_probs_sparse(
                     imp_data,
-                    &state_probs[h + 1],
-                    targ_cluster,
+                    cluster_sp,
+                    h + 1,
                     ref_start,
                     clust_end,
                     ref_end,
@@ -954,8 +977,8 @@ fn emit_subcluster(
                 set_hap_al_probs_dispatch(
                     options.exact,
                     imp_data,
-                    &state_probs[h],
-                    targ_cluster,
+                    cluster_sp,
+                    h,
                     ref_start,
                     clust_end,
                     ref_end,
@@ -976,8 +999,8 @@ fn emit_subcluster(
                     set_hap_al_probs_dispatch(
                         options.exact,
                         imp_data,
-                        &state_probs[h + 1],
-                        targ_cluster,
+                        cluster_sp,
+                        h + 1,
                         ref_start,
                         clust_end,
                         ref_end,
@@ -1060,8 +1083,8 @@ fn emit_subcluster(
                 );
                 let (tot1, tot1_p1) = set_hap_al_probs_sparse(
                     imp_data,
-                    &state_probs[h],
-                    targ_cluster,
+                    cluster_sp,
+                    h,
                     ref_start,
                     clust_end,
                     ref_end,
@@ -1079,8 +1102,8 @@ fn emit_subcluster(
                 );
                 let (tot2, tot2_p1) = set_hap_al_probs_sparse(
                     imp_data,
-                    &state_probs[h + 1],
-                    targ_cluster,
+                    cluster_sp,
+                    h + 1,
                     ref_start,
                     clust_end,
                     ref_end,
@@ -1161,8 +1184,8 @@ fn emit_subcluster(
                 set_hap_al_probs_dispatch(
                     options.exact,
                     imp_data,
-                    &state_probs[h],
-                    targ_cluster,
+                    cluster_sp,
+                    h,
                     ref_start,
                     clust_end,
                     ref_end,
@@ -1183,8 +1206,8 @@ fn emit_subcluster(
                     set_hap_al_probs_dispatch(
                         options.exact,
                         imp_data,
-                        &state_probs[h + 1],
-                        targ_cluster,
+                        cluster_sp,
+                        h + 1,
                         ref_start,
                         clust_end,
                         ref_end,
@@ -1292,9 +1315,9 @@ fn emit_subcluster(
 }
 
 /// Computes all clusters for `[win_ref_start, win_ref_end)` in parallel and returns them in order.
-pub fn emit_window_clusters(
+pub fn emit_window_clusters<S: StateProbsAccess + ?Sized>(
     imp_data: &ImpData<'_>,
-    state_probs: &[CsrStateProbs],
+    state_probs: &S,
     chrom_ids: &ChromIds,
     win_ref_start: usize,
     win_ref_end: usize,
@@ -1358,6 +1381,7 @@ struct FusedTask {
 
 struct CompletedFusedTask {
     bytes: Vec<u8>,
+    index_records: Vec<SiteIndexRecord>,
     stats: EmitStats,
     written_sites: usize,
     skipped_qc: usize,
@@ -1402,15 +1426,15 @@ fn plan_fused_tasks(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_and_encode_vcf_task(
+fn emit_and_encode_task<S: StateProbsAccess + ?Sized>(
     imp_data: &ImpData<'_>,
-    state_probs: &[CsrStateProbs],
+    state_probs: &S,
     chrom_ids: &ChromIds,
     task: FusedTask,
     options: EmitOptions,
-    encoder: &VcfFusedEncoder,
+    encoder: &FusedEncoder,
     scratch: &mut EmitterScratch,
-    vcf_bufs: &mut VcfWorkerBufs,
+    enc_bufs: &mut FusedWorkerBufs,
 ) -> Result<(CompletedFusedTask, u64, u64)> {
     let prof = profiler::is_enabled();
     let t_emit0 = prof.then(Instant::now);
@@ -1420,6 +1444,7 @@ fn emit_and_encode_vcf_task(
     let ref_end = task.sub_end;
     let n_m = ref_end - ref_start;
     let targ_cluster = task.targ_cluster;
+    let cluster_sp = &state_probs.acquire_cluster(targ_cluster);
 
     let ref_markers = imp_data.ref_gt().markers();
     let targ_gt = imp_data.targ_gt();
@@ -1432,7 +1457,7 @@ fn emit_and_encode_vcf_task(
     if !fast_tiled {
         let cluster = emit_subcluster(
             imp_data,
-            state_probs,
+            cluster_sp,
             chrom_ids,
             targ_cluster,
             ref_start,
@@ -1444,23 +1469,26 @@ fn emit_and_encode_vcf_task(
         let emit_ns = t_emit0.map_or(0, |t| t.elapsed().as_nanos() as u64);
         let t_vcf0 = prof.then(Instant::now);
         let mut out = Vec::with_capacity((cluster.sites.len() * n_samples.max(1)) / 2 + 4096);
+        let mut index_records = Vec::with_capacity(cluster.sites.len());
         let mut written_sites = 0usize;
         let mut skipped_qc = 0usize;
         let mut uncomp_bytes = 0u64;
         for site in &cluster.sites {
-            match encoder.encode_site_summary(site, vcf_bufs, &mut out)? {
-                Some(u) => {
+            match encoder.encode_site_summary(site, enc_bufs, &mut out)? {
+                Some((u, rec)) => {
                     written_sites += 1;
                     uncomp_bytes += u;
+                    index_records.push(rec);
                 }
                 None => skipped_qc += 1,
             }
         }
-        encoder.finish_chunk(vcf_bufs, &mut out)?;
+        encoder.finish_chunk(enc_bufs, &mut out)?;
         let vcf_ns = t_vcf0.map_or(0, |t| t.elapsed().as_nanos() as u64);
         return Ok((
             CompletedFusedTask {
                 bytes: out,
+                index_records,
                 stats: cluster.stats,
                 written_sites,
                 skipped_qc,
@@ -1473,7 +1501,7 @@ fn emit_and_encode_vcf_task(
 
     let (total_al, mut stats, qc_kept) = prepare_subcluster_and_qc_pass1(
         imp_data,
-        state_probs,
+        cluster_sp,
         targ_cluster,
         ref_start,
         clust_end,
@@ -1487,6 +1515,7 @@ fn emit_and_encode_vcf_task(
         return Ok((
             CompletedFusedTask {
                 bytes: Vec::new(),
+                index_records: Vec::new(),
                 stats,
                 written_sites: 0,
                 skipped_qc: 0,
@@ -1556,8 +1585,8 @@ fn emit_and_encode_vcf_task(
             );
             let (tot1, tot1_p1) = set_hap_al_probs_sparse(
                 imp_data,
-                &state_probs[h],
-                targ_cluster,
+                cluster_sp,
+                h,
                 ref_start,
                 clust_end,
                 ref_end,
@@ -1575,8 +1604,8 @@ fn emit_and_encode_vcf_task(
             );
             let (tot2, tot2_p1) = set_hap_al_probs_sparse(
                 imp_data,
-                &state_probs[h + 1],
-                targ_cluster,
+                cluster_sp,
+                h + 1,
                 ref_start,
                 clust_end,
                 ref_end,
@@ -1694,6 +1723,7 @@ fn emit_and_encode_vcf_task(
     let t_vcf0 = prof.then(Instant::now);
 
     let mut out = Vec::with_capacity((n_kept * n_samples.max(1)) / 2 + 4096);
+    let mut index_records = Vec::with_capacity(n_kept);
     let mut written_sites = 0usize;
     let mut skipped_qc = 0usize;
     let mut uncomp_bytes = 0u64;
@@ -1723,8 +1753,10 @@ fn emit_and_encode_vcf_task(
             }
         }
 
-        let chrom = chrom_ids.id(ref_markers.chrom_idx(m));
+        let chrom_idx = ref_markers.chrom_idx(m);
+        let chrom = chrom_ids.id(chrom_idx);
         let meta = RawSiteMeta {
+            chrom_idx,
             chrom,
             pos: ref_markers.pos(m),
             end_pos: ref_markers.end_pos(m),
@@ -1744,21 +1776,23 @@ fn emit_and_encode_vcf_task(
         } else {
             None
         };
-        match encoder.encode_raw_site(&meta, hap_slice, ds_slice, vcf_bufs, &mut out)? {
-            Some(u) => {
+        match encoder.encode_raw_site(&meta, hap_slice, ds_slice, enc_bufs, &mut out)? {
+            Some((u, rec)) => {
                 written_sites += 1;
                 uncomp_bytes += u;
+                index_records.push(rec);
             }
             None => skipped_qc += 1,
         }
     }
-    encoder.finish_chunk(vcf_bufs, &mut out)?;
+    encoder.finish_chunk(enc_bufs, &mut out)?;
     stats.emitted_sites = n_kept;
     let vcf_ns = t_vcf0.map_or(0, |t| t.elapsed().as_nanos() as u64);
 
     Ok((
         CompletedFusedTask {
             bytes: out,
+            index_records,
             stats,
             written_sites,
             skipped_qc,
@@ -1908,8 +1942,9 @@ impl ReorderCoordinator {
 
             for t in ready {
                 local_stats.merge(&t.stats);
-                if let Err(e) = writer.write_preencoded_vcf_chunk(
+                if let Err(e) = writer.write_preencoded_chunk(
                     t.bytes,
+                    &t.index_records,
                     t.written_sites,
                     t.skipped_qc,
                     t.uncomp_bytes,
@@ -1932,21 +1967,38 @@ impl ReorderCoordinator {
     }
 }
 
+struct ClusterTaskGuard<'a, S: StateProbsAccess + ?Sized> {
+    sp: &'a S,
+    targ_cluster: usize,
+}
+
+impl<S: StateProbsAccess + ?Sized> Drop for ClusterTaskGuard<'_, S> {
+    #[inline]
+    fn drop(&mut self) {
+        self.sp.complete_cluster_task(self.targ_cluster);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn stream_imputed_window_vcf_fused(
+fn stream_imputed_window_fused<S: StateProbsAccess + ?Sized>(
     imp_data: &ImpData<'_>,
-    state_probs: &[CsrStateProbs],
+    state_probs: &S,
     chrom_ids: &ChromIds,
     win_ref_start: usize,
     win_ref_end: usize,
     options: EmitOptions,
-    encoder: VcfFusedEncoder,
+    encoder: FusedEncoder,
     writer: &mut dyn ImputedWriter,
 ) -> Result<EmitStats> {
     let t_wall0 = profiler::is_enabled().then(Instant::now);
     let _wall = profiler::guard_emit_write_wall();
 
     let tasks = plan_fused_tasks(imp_data, win_ref_start, win_ref_end, options);
+    let mut task_counts = vec![0usize; imp_data.n_clusters()];
+    for t in &tasks {
+        task_counts[t.targ_cluster] += 1;
+    }
+    state_probs.prepare_task_refcounts(&task_counts);
     let n_tasks = tasks.len();
     if n_tasks == 0 {
         return Ok(EmitStats::default());
@@ -1975,12 +2027,16 @@ fn stream_imputed_window_vcf_fused(
                         armed: true,
                     };
                     let mut scratch = EmitterScratch::default();
-                    let mut vcf_bufs = encoder.new_worker_bufs();
+                    let mut enc_bufs = encoder.new_worker_bufs();
                     let mut local_emit_ns = 0u64;
                     let mut local_vcf_ns = 0u64;
 
                     while let Some(idx) = coord.claim_next() {
-                        match emit_and_encode_vcf_task(
+                        let _task_guard = ClusterTaskGuard {
+                            sp: state_probs,
+                            targ_cluster: tasks[idx].targ_cluster,
+                        };
+                        match emit_and_encode_task(
                             imp_data,
                             state_probs,
                             chrom_ids,
@@ -1988,7 +2044,7 @@ fn stream_imputed_window_vcf_fused(
                             options,
                             &encoder,
                             &mut scratch,
-                            &mut vcf_bufs,
+                            &mut enc_bufs,
                         ) {
                             Ok((completed, e_ns, v_ns)) => {
                                 local_emit_ns += e_ns;
@@ -2062,19 +2118,19 @@ fn stream_imputed_window_vcf_fused(
 }
 
 /// Computes clusters in bounded parallel batches (`O(threads)` output RAM) and streams ordered
-/// sites to `writer` — using zero-barrier fused `emit -> format -> BGZF` streaming for VCF outputs
+/// sites to `writer` — using zero-barrier fused `emit -> format -> BGZF` streaming for VCF/BCF outputs
 /// or bounded pipelined batch streaming for binary formats.
-pub fn stream_imputed_window(
+pub fn stream_imputed_window<S: StateProbsAccess + ?Sized>(
     imp_data: &ImpData<'_>,
-    state_probs: &[CsrStateProbs],
+    state_probs: &S,
     chrom_ids: &ChromIds,
     win_ref_start: usize,
     win_ref_end: usize,
     options: EmitOptions,
     writer: &mut dyn ImputedWriter,
 ) -> Result<EmitStats> {
-    if let Some(encoder) = writer.vcf_fused_encoder() {
-        return stream_imputed_window_vcf_fused(
+    if let Some(encoder) = writer.fused_encoder() {
+        return stream_imputed_window_fused(
             imp_data,
             state_probs,
             chrom_ids,
@@ -2088,6 +2144,8 @@ pub fn stream_imputed_window(
 
     let _wall = profiler::guard_emit_write_wall();
     let n_clusters = imp_data.n_clusters();
+    let task_counts = vec![1usize; n_clusters];
+    state_probs.prepare_task_refcounts(&task_counts);
     let batch_size = compute_emit_batch_size(
         imp_data.config().nthreads,
         n_clusters,
@@ -2104,6 +2162,10 @@ pub fn stream_imputed_window(
             (0..n_clusters)
                 .into_par_iter()
                 .map_init(EmitterScratch::default, |scratch, c| {
+                    let _task_guard = ClusterTaskGuard {
+                        sp: state_probs,
+                        targ_cluster: c,
+                    };
                     emit_cluster(
                         imp_data,
                         state_probs,
@@ -2158,6 +2220,10 @@ pub fn stream_imputed_window(
                 (batch_start..batch_end)
                     .into_par_iter()
                     .map_init(EmitterScratch::default, |scratch, c| {
+                        let _task_guard = ClusterTaskGuard {
+                            sp: state_probs,
+                            targ_cluster: c,
+                        };
                         emit_cluster(
                             imp_data,
                             state_probs,
@@ -2208,9 +2274,9 @@ pub fn stream_imputed_window(
 /// inline QC filtering, returning per-site payloads and additive allele-probability sums
 /// (`sum_al_probs`, `sum_al_probs2`) for chunked `--sample-chunk` aggregation.
 #[allow(clippy::too_many_arguments)]
-pub fn emit_cluster_raw(
+pub fn emit_cluster_raw<S: StateProbsAccess + ?Sized>(
     imp_data: &ImpData<'_>,
-    state_probs: &[CsrStateProbs],
+    state_probs: &S,
     chrom_ids: &ChromIds,
     win_ref_start: usize,
     win_ref_end: usize,
@@ -2259,9 +2325,9 @@ pub fn emit_cluster_raw(
 }
 
 /// Streams unfiltered `ClusterRawEmit` batches in cluster order for `--sample-chunk` execution.
-pub fn stream_imputed_window_raw<F>(
+pub fn stream_imputed_window_raw<F, S: StateProbsAccess + ?Sized>(
     imp_data: &ImpData<'_>,
-    state_probs: &[CsrStateProbs],
+    state_probs: &S,
     chrom_ids: &ChromIds,
     win_ref_start: usize,
     win_ref_end: usize,
@@ -2272,6 +2338,8 @@ where
     F: FnMut(ClusterRawEmit) -> Result<()>,
 {
     let n_clusters = imp_data.n_clusters();
+    let task_counts = vec![1usize; n_clusters];
+    state_probs.prepare_task_refcounts(&task_counts);
     let batch_size = compute_emit_batch_size(
         imp_data.config().nthreads,
         n_clusters,
@@ -2286,6 +2354,10 @@ where
             (batch_start..batch_end)
                 .into_par_iter()
                 .map_init(EmitterScratch::default, |scratch, c| {
+                    let _task_guard = ClusterTaskGuard {
+                        sp: state_probs,
+                        targ_cluster: c,
+                    };
                     emit_cluster_raw(
                         imp_data,
                         state_probs,
@@ -2308,8 +2380,8 @@ where
 
 #[inline]
 fn dedup_seq_probs(
-    sp: &CsrStateProbs,
-    targ_cluster: usize,
+    cluster_sp: &ClusterHandle<'_>,
+    targ_hap: usize,
     rhh: &RefHapHash,
     seq_indices: &mut Vec<usize>,
     seq_hashes: &mut Vec<u64>,
@@ -2321,7 +2393,7 @@ fn dedup_seq_probs(
     seq_probs.clear();
     seq_probs_p1.clear();
 
-    sp.for_each_state(targ_cluster, |hap, val, val_p1| {
+    cluster_sp.for_each_state(targ_hap, |hap, val, val_p1| {
         let index = rhh.hap_to_index(hap).expect("hap must exist in RefHapHash");
         let hash = rhh.hash(index);
 
@@ -2349,8 +2421,8 @@ fn dedup_seq_probs(
 fn set_hap_al_probs_dispatch(
     exact: bool,
     imp_data: &ImpData<'_>,
-    sp: &CsrStateProbs,
-    targ_cluster: usize,
+    cluster_sp: &ClusterHandle<'_>,
+    targ_hap: usize,
     ref_start: usize,
     clust_end: usize,
     ref_end: usize,
@@ -2369,8 +2441,8 @@ fn set_hap_al_probs_dispatch(
     if exact {
         set_hap_al_probs(
             imp_data,
-            sp,
-            targ_cluster,
+            cluster_sp,
+            targ_hap,
             ref_start,
             clust_end,
             ref_end,
@@ -2386,8 +2458,8 @@ fn set_hap_al_probs_dispatch(
     } else {
         set_hap_al_probs_fast(
             imp_data,
-            sp,
-            targ_cluster,
+            cluster_sp,
+            targ_hap,
             ref_start,
             clust_end,
             ref_end,
@@ -2407,8 +2479,8 @@ fn set_hap_al_probs_dispatch(
 #[allow(clippy::too_many_arguments)]
 fn set_hap_al_probs(
     imp_data: &ImpData<'_>,
-    sp: &CsrStateProbs,
-    targ_cluster: usize,
+    cluster_sp: &ClusterHandle<'_>,
+    targ_hap: usize,
     ref_start: usize,
     clust_end: usize,
     ref_end: usize,
@@ -2422,8 +2494,8 @@ fn set_hap_al_probs(
     al_probs: &mut [f32],
 ) {
     dedup_seq_probs(
-        sp,
-        targ_cluster,
+        cluster_sp,
+        targ_hap,
         rhh,
         seq_indices,
         seq_hashes,
@@ -2545,8 +2617,8 @@ fn mark_nonzero_targ_markers(
 #[allow(clippy::too_many_arguments)]
 fn set_hap_al_probs_sparse(
     imp_data: &ImpData<'_>,
-    sp: &CsrStateProbs,
-    targ_cluster: usize,
+    cluster_sp: &ClusterHandle<'_>,
+    targ_hap: usize,
     ref_start: usize,
     clust_end: usize,
     ref_end: usize,
@@ -2581,7 +2653,7 @@ fn set_hap_al_probs_sparse(
     let seq_stamp = *cur_seq_gen;
     active_seqs.clear();
 
-    sp.for_each_state(targ_cluster, |hap, val, val_p1| {
+    cluster_sp.for_each_state(targ_hap, |hap, val, val_p1| {
         let u = rhh.hap_to_seq(hap).expect("hap must exist in RefHapHash");
         if seq_gen[u] != seq_stamp {
             seq_gen[u] = seq_stamp;
@@ -2649,8 +2721,8 @@ fn set_hap_al_probs_sparse(
 #[allow(clippy::too_many_arguments)]
 fn set_hap_al_probs_fast(
     imp_data: &ImpData<'_>,
-    sp: &CsrStateProbs,
-    targ_cluster: usize,
+    cluster_sp: &ClusterHandle<'_>,
+    targ_hap: usize,
     ref_start: usize,
     clust_end: usize,
     ref_end: usize,
@@ -2686,7 +2758,7 @@ fn set_hap_al_probs_fast(
     let stamp = *cur_seq_gen;
     active_seqs.clear();
 
-    sp.for_each_state(targ_cluster, |hap, val, val_p1| {
+    cluster_sp.for_each_state(targ_hap, |hap, val, val_p1| {
         let u = rhh.hap_to_seq(hap).expect("hap must exist in RefHapHash");
         if seq_gen[u] != stamp {
             seq_gen[u] = stamp;
@@ -3480,6 +3552,235 @@ mod tests {
                 fused_txt, ref_txt,
                 "byte-level mismatch for ext={ext}, min_dr2={min_dr2}, min_maf={min_maf}"
             );
+        }
+    }
+
+    #[test]
+    fn window_state_probs_cluster_major_matches_csr_byte_for_byte_and_releases_all_buckets() {
+        use crate::core::{
+            ChromIds, Config, GeneticMap, HaplotypeMatrix, MarkerIndices, MarkerTable, RefPanel,
+            RefRecord, SampleTable, Window,
+        };
+        use crate::imp::imp_ls_baum::ImpLS;
+        use crate::io::{BcfImputedWriter, VcfImputedWriter, bgzip::open_maybe_gzip};
+        use std::io::Read;
+        use std::sync::Arc;
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let mut chrom_ids = ChromIds::new();
+        let c0 = chrom_ids.get_or_insert("1").unwrap();
+
+        // Build > 64 clusters (78 clusters) so WindowStateProbs creates 2 ClusterBuckets,
+        // with cluster 5 holding 140 markers so fused mode splits it across 2 tasks (testing cached_cluster_haps),
+        // and non-zero prev_splice/next_splice so active_clusters is a strict sub-range of 0..n_clusters.
+        let mut ref_mt = MarkerTable::new();
+        let mut is_targ = Vec::new();
+        let mut recs = Vec::new();
+        let n_ref_samples = 8usize;
+        let n_ref_haps = n_ref_samples * 2;
+        let ref_ids: Vec<String> = (0..n_ref_samples).map(|i| format!("R{i}")).collect();
+        let ref_samples = Arc::new(SampleTable::all_diploid(ref_ids).unwrap());
+
+        let mut pos_cursor = 10_000u32;
+        for cl_idx in 0..78usize {
+            let count_in_cl = if cl_idx == 5 { 140 } else { 1 };
+            for k in 0..count_in_cl {
+                let is_t = k == 0;
+                let idx_global = recs.len();
+                if cl_idx == 5 && k == 17 {
+                    ref_mt
+                        .push(c0, pos_cursor, -1, &format!("m_{idx_global}"), "A", &["G", "T"], None)
+                        .unwrap();
+                    let mut v = vec![0u8; n_ref_haps];
+                    for (h, slot) in v.iter_mut().enumerate() {
+                        *slot = ((h + idx_global) % 3) as u8;
+                    }
+                    recs.push(RefRecord::dense_from_alleles(3, &v));
+                } else {
+                    ref_mt
+                        .push(c0, pos_cursor, -1, &format!("m_{idx_global}"), "A", &["G"], None)
+                        .unwrap();
+                    let mut v = vec![0u8; n_ref_haps];
+                    for (h, slot) in v.iter_mut().enumerate() {
+                        if (h + idx_global) % 5 == 0 {
+                            *slot = 1;
+                        }
+                    }
+                    recs.push(RefRecord::dense_from_alleles(2, &v));
+                }
+                is_targ.push(is_t);
+                pos_cursor += 20;
+            }
+            pos_cursor += 100_000;
+        }
+
+        let n_ref_markers = recs.len();
+        let ref_panel = RefPanel::new(Arc::new(ref_mt), ref_samples, recs).unwrap();
+        let targ_idxs: Vec<usize> = is_targ
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &t)| t.then_some(i))
+            .collect();
+        let targ_markers = Arc::new(ref_panel.markers().restrict(&targ_idxs).unwrap());
+        let n_targ_samples = 300usize; // > FUSED_S_TILE = 256 -> multiple bricks/tiles
+        let targ_ids: Vec<String> = (0..n_targ_samples).map(|i| format!("T{i}")).collect();
+        let targ_samples = Arc::new(SampleTable::all_diploid(targ_ids).unwrap());
+        let mut targ_alleles = vec![0u8; targ_idxs.len() * 2 * n_targ_samples];
+        for tm in 0..targ_idxs.len() {
+            for s in 0..n_targ_samples {
+                if (s + tm) % 7 == 0 {
+                    targ_alleles[tm * 2 * n_targ_samples + 2 * s + 1] = 1;
+                }
+                if (s + tm) % 19 == 0 {
+                    targ_alleles[tm * 2 * n_targ_samples + 2 * s] = 1;
+                }
+            }
+        }
+        let phased_targ =
+            HaplotypeMatrix::from_phased_alleles(targ_markers, targ_samples, &targ_alleles)
+                .unwrap();
+
+        let prev_splice = 2usize;
+        let next_splice = n_ref_markers - 3;
+        let mi = MarkerIndices::new(&is_targ, prev_splice, next_splice).unwrap();
+        let window = Window::new(
+            Arc::new(GeneticMap::default()),
+            0,
+            true,
+            mi,
+            None,
+            None,
+            Some(ref_panel),
+        )
+        .unwrap();
+
+        for exact in [false, true] {
+            let cfg = Config {
+                exact,
+                imp_states: 16,
+                imp_segment: 0.05,
+                cluster: 0.05,
+                nthreads: 4,
+                ..Config::default()
+            };
+            let imp_data = ImpData::new(&cfg, &window, &phased_targ).unwrap();
+            let active = active_cluster_range(&imp_data, prev_splice, next_splice);
+            assert!(active.start > 0 && active.end < imp_data.n_clusters());
+            assert!(active.len() > 64);
+
+            let csr_sp = ImpLS::state_probs(&imp_data);
+
+            for &(min_dr2, min_maf) in &[(0.0_f32, 0.0_f32), (0.2_f32, 0.05_f32)] {
+                let opt = EmitOptions {
+                    include_ds: true,
+                    include_ap: false,
+                    include_gp: false,
+                    min_dr2,
+                    min_maf,
+                    exact,
+                };
+
+                // 1. VCF byte-for-byte comparison
+                let win_sp_vcf = ImpLS::window_state_probs(&imp_data, active.clone());
+                assert!(win_sp_vcf.live_buckets() >= 2);
+                let csr_vcf = dir.path().join(format!("csr_{exact}_{min_dr2}.vcf.gz"));
+                let win_vcf = dir.path().join(format!("win_{exact}_{min_dr2}.vcf.gz"));
+                let mut w_csr =
+                    VcfImputedWriter::with_options(&csr_vcf, true, false, false, min_dr2, min_maf, 2);
+                w_csr
+                    .write_header(imp_data.targ_samples(), &chrom_ids)
+                    .unwrap();
+                let st_csr = stream_imputed_window(
+                    &imp_data,
+                    &csr_sp,
+                    &chrom_ids,
+                    prev_splice,
+                    next_splice,
+                    opt,
+                    &mut w_csr,
+                )
+                .unwrap();
+                w_csr.finish().unwrap();
+
+                let mut w_win =
+                    VcfImputedWriter::with_options(&win_vcf, true, false, false, min_dr2, min_maf, 2);
+                w_win
+                    .write_header(imp_data.targ_samples(), &chrom_ids)
+                    .unwrap();
+                let st_win = stream_imputed_window(
+                    &imp_data,
+                    &win_sp_vcf,
+                    &chrom_ids,
+                    prev_splice,
+                    next_splice,
+                    opt,
+                    &mut w_win,
+                )
+                .unwrap();
+                w_win.finish().unwrap();
+
+                assert_eq!(win_sp_vcf.live_buckets(), 0);
+                assert_eq!(st_win, st_csr);
+                let mut csr_txt = Vec::new();
+                open_maybe_gzip(&csr_vcf).unwrap().read_to_end(&mut csr_txt).unwrap();
+                let mut win_txt = Vec::new();
+                open_maybe_gzip(&win_vcf).unwrap().read_to_end(&mut win_txt).unwrap();
+                assert_eq!(win_txt, csr_txt, "VCF mismatch exact={exact}, dr2={min_dr2}");
+
+                // 2. BCF byte-for-byte comparison
+                let win_sp_bcf = ImpLS::window_state_probs(&imp_data, active.clone());
+                let csr_bcf = dir.path().join(format!("csr_{exact}_{min_dr2}.bcf"));
+                let win_bcf = dir.path().join(format!("win_{exact}_{min_dr2}.bcf"));
+                let mut b_csr = BcfImputedWriter::with_options(
+                    &csr_bcf, true, false, false, min_dr2, min_maf, 2,
+                );
+                b_csr
+                    .write_header(imp_data.targ_samples(), &chrom_ids)
+                    .unwrap();
+                stream_imputed_window(
+                    &imp_data,
+                    &csr_sp,
+                    &chrom_ids,
+                    prev_splice,
+                    next_splice,
+                    opt,
+                    &mut b_csr,
+                )
+                .unwrap();
+                b_csr.finish().unwrap();
+
+                let mut b_win = BcfImputedWriter::with_options(
+                    &win_bcf, true, false, false, min_dr2, min_maf, 2,
+                );
+                b_win
+                    .write_header(imp_data.targ_samples(), &chrom_ids)
+                    .unwrap();
+                stream_imputed_window(
+                    &imp_data,
+                    &win_sp_bcf,
+                    &chrom_ids,
+                    prev_splice,
+                    next_splice,
+                    opt,
+                    &mut b_win,
+                )
+                .unwrap();
+                b_win.finish().unwrap();
+
+                assert_eq!(win_sp_bcf.live_buckets(), 0);
+                let mut csr_bcf_bytes = Vec::new();
+                open_maybe_gzip(&csr_bcf)
+                    .unwrap()
+                    .read_to_end(&mut csr_bcf_bytes)
+                    .unwrap();
+                let mut win_bcf_bytes = Vec::new();
+                open_maybe_gzip(&win_bcf)
+                    .unwrap()
+                    .read_to_end(&mut win_bcf_bytes)
+                    .unwrap();
+                assert_eq!(win_bcf_bytes, csr_bcf_bytes, "BCF mismatch exact={exact}, dr2={min_dr2}");
+            }
         }
     }
 }

@@ -11,6 +11,9 @@ pub enum CliOutFormat {
     /// BGZF-compressed VCF (`<out>.vcf.gz`).
     #[value(name = "vcf", alias = "vcf.gz")]
     Vcf,
+    /// BGZF-compressed binary BCF (`<out>.bcf`).
+    #[value(name = "bcf")]
+    Bcf,
     /// Uncompressed PLINK1 binary `.bed` + `.bim` + `.fam` + `.dr2.tsv`.
     #[value(name = "bed")]
     Bed,
@@ -26,6 +29,7 @@ impl From<CliOutFormat> for OutFormat {
     fn from(fmt: CliOutFormat) -> Self {
         match fmt {
             CliOutFormat::Vcf => OutFormat::Vcf,
+            CliOutFormat::Bcf => OutFormat::Bcf,
             CliOutFormat::Bed => OutFormat::Bed,
             CliOutFormat::Pgen => OutFormat::Pgen,
             CliOutFormat::PgenGt => OutFormat::PgenHardcall,
@@ -656,7 +660,7 @@ pub struct CliArgs {
     )]
     pub io_buffer_mb: usize,
 
-    /// BGZF compression level (1..=12) for .vcf.gz output
+    /// BGZF compression level (1..=12) for .vcf.gz and .bcf output
     #[arg(
         long,
         default_value_t = 3,
@@ -665,6 +669,14 @@ pub struct CliArgs {
         help_heading = "Performance & HPC I/O"
     )]
     pub bgzf_level: u8,
+
+    /// Disable on-the-fly .tbi/.csi index writing alongside .vcf.gz/.bcf output
+    #[arg(long, help_heading = "Input / Output")]
+    pub no_index: bool,
+
+    /// Write a .csi index (instead of .tbi) for .vcf.gz output
+    #[arg(long, conflicts_with = "no_index", help_heading = "Input / Output")]
+    pub csi: bool,
 
     /// Optional per-cluster retained state cap in CsrStateProbs (0 = uncapped)
     #[arg(long, value_name = "INT", help_heading = "Performance & HPC I/O")]
@@ -717,6 +729,8 @@ impl CliArgs {
                     OutFormat::Pgen
                 } else if lower.ends_with(".bed") {
                     OutFormat::Bed
+                } else if lower.ends_with(".bcf") {
+                    OutFormat::Bcf
                 } else if lower.ends_with(".vcf.gz")
                     || lower.ends_with(".vcf.bgz")
                     || lower.ends_with(".vcf")
@@ -792,6 +806,8 @@ impl CliArgs {
         cfg.direct_io = self.direct_io;
         cfg.io_buffer_mb = self.io_buffer_mb;
         cfg.bgzf_level = self.bgzf_level;
+        cfg.write_index = !self.no_index;
+        cfg.csi_index = self.csi;
         cfg.max_state_probs = self.max_state_probs.filter(|&v| v > 0);
 
         cfg.exact = self.exact;
