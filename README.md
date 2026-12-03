@@ -1,0 +1,93 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="beaglers logo" width="760">
+</p>
+
+<h1 align="center">beaglers</h1>
+
+<p align="center">
+  High-throughput, low-memory Rust reimplementation of <strong>Beagle 5.5</strong> (<code>GT</code> phasing &amp; imputation) and <strong>Beagle 4.1</strong> (<code>GL</code>/<code>PL</code> genotype calling &amp; phasing) with native binary genotype I/O.
+</p>
+
+---
+
+## Overview
+
+`beaglers` is a pure-Rust reimplementation and unification of the phasing, genotype-calling, and imputation pipelines from **Beagle 5.5** and **Beagle 4.1**. It is designed to eliminate JVM memory overhead, garbage-collection headroom, and `.vcf.gz` conversion bottlenecks in large-cohort genomics workflows.
+
+## Project Scope
+
+### Core Capabilities
+
+- **Hard-Call (`GT`) Phasing & Imputation (Beagle 5.5 Engine)**
+  - Two-stage PBWT + Li & Stephens phasing (`PhaseBaum2` / `Stage2Baum`) and `ImpLS` imputation.
+  - Accepts `VCF` / `VCF.GZ` / `BCF` (`--gt` / `gt=`) as well as native PLINK1 `.bed`/`.bim`/`.fam` (`--bed` / `bed=`).
+- **Genotype-Likelihood (`GL` / `PL` / `gtgl`) Calling & Phasing (Beagle 4.1 Front-End)**
+  - Localized haplotype-cluster DAG phasing and genotype calling (`MergeableDag` + `SingleBaum` / `RecombSingleBaum`) from `VCF` / `VCF.GZ` / `BCF` (`--gl` / `gl=`, `--gtgl` / `gtgl=`).
+  - Supports `--gl-ref-dag` for reference-guided DAG construction and feeds directly into the Beagle 5.5 `ImpLS` imputation engine.
+- **Reference Panels & Output Formats**
+  - **Reference inputs (`--ref` / `ref=`):** Native `.bref3`, `.vcf`, `.vcf.gz`, and `.bcf`.
+  - **Outputs (`--out-format`):** Compressed `.vcf.gz` (via `libdeflate`), native PLINK1 `.bed`/`.bim`/`.fam` (with `REF`/`ALT` allele reconciliation, optional `--allow-strand-flip`, `--bed-multiallelic <skip|split>`, `--hardcall-thresh`, and `<out>.dr2.tsv` QC sidecar), and PLINK2 `.pgen` (`pgen`, `pgen-gt`, `--pgen-hardcall`).
+  - **Inline QC filtering:** Filter variants on `--min-dr2` and `--min-maf` prior to serialization.
+- **Memory & Throughput Engineering**
+  - Deterministic memory lifecycle (`mimalloc` global allocator), Structure-of-Arrays `MarkerTable`, flat CSR `StateProbs`, quantized `u8` `GlMatrix`, persistent `rayon` thread pool, SIMD-accelerated HMM kernels, bounded-RSS `--sample-chunk` streaming, and `--exact` scalar Beagle 5.5 parity mode.
+
+### Non-Goals (v1)
+
+- **No Beagle 4 refined IBD (`ibd/`):** Focuses strictly on phasing, genotype calling, and imputation.
+- **No legacy `.bref` v1/v2 readers:** Reference binary input supports `.bref3` only.
+- **No general-purpose PLINK replacement:** Native `.bed`/`.bim`/`.fam` and `.pgen` support is scoped to phasing/imputation I/O.
+- **No arbitrary non-core VCF `INFO`/`FORMAT` preservation:** Output emission focuses on core phasing and imputation tags (`GT`, `DS`, `AP1`/`AP2`, `GP`, `DR2`, `AF`, `IMP`, `END`).
+
+## Workspace Structure
+
+| Crate | Responsibility | Upstream Counterpart |
+| :--- | :--- | :--- |
+| [`crates/beaglers-core`](crates/beaglers-core) | `MarkerTable`, `SampleTable`, `Pedigree`, `GeneticMap`, bit-packed `HaplotypeMatrix`, `RefPanel`, quantized `GlMatrix`, `Config` | `beagle5/vcf`, `beagle5/blbutil`, `beagle5/main`, `beagle4/vcf` |
+| [`crates/beaglers-io`](crates/beaglers-io) | `.bref3` reader, `&[u8]` VCF + `libdeflate` BGZIP, BCF (`noodles-bcf`), native PLINK1 BED & PLINK2 PGEN I/O, sliding windows | `beagle5/bref`, `beagle5/vcf`, `beagle5/main/WindowWriter` |
+| [`crates/beaglers-phase`](crates/beaglers-phase) | Two-stage PBWT + Li & Stephens phasing (`PhaseBaum2`, `Stage2Baum`, EM updates) | `beagle5/phase`, `beagle5/beagleutil` |
+| [`crates/beaglers-gl`](crates/beaglers-gl) | Arena-flattened haplotype-cluster DAG, `SingleBaum`, `RecombSingleBaum`, consensus phasing & genotype calling | `beagle4/dag`, `beagle4/sample`, `beagle4/main` |
+| [`crates/beaglers-imp`](crates/beaglers-imp) | `ImpLS` imputation (`ImpIbs`, `ImpStates`, `ImpLSBaum`), CSR `StateProbs`, streaming QC emission | `beagle5/imp` |
+| [`crates/beaglers-cli`](crates/beaglers-cli) | `beaglers` CLI binary supporting Beagle `key=value` and `--flag value` options, plus `--sample-chunk` orchestration | `beagle5/main/Main`, `beagle4/main/Par` |
+
+## Building & Basic Usage
+
+Build the release binary with Cargo:
+
+```bash
+cargo build --release --bin beaglers
+```
+
+Run `target/release/beaglers --help` for the full option list. Both Beagle-style `key=value` arguments and standard `--flag value` CLI flags are supported:
+
+```bash
+# 1. Hard-call VCF phasing & imputation against a .bref3 reference panel
+target/release/beaglers gt=target.vcf.gz ref=panel.bref3 map=genetic_map.txt out=imputed nthreads=8
+
+# 2. Native PLINK1 BED input and output with inline DR2/MAF filtering
+target/release/beaglers --bed cohort --ref panel.bref3 --map genetic_map.txt --out imputed_bed --out-format bed --min-dr2 0.3 --min-maf 0.01 --nthreads 8
+
+# 3. Low-coverage sequencing (GL/PL) calling, phasing, and reference imputation
+target/release/beaglers gl=lowcov.vcf.gz ref=panel.bref3 map=genetic_map.txt out=called_imputed --gl-ref-dag nthreads=8
+```
+
+## Credits & Citations
+
+`beaglers` is an independent Rust reimplementation derived from the statistical methods and GPLv3 Java reference implementations of **Beagle**, developed by **Brian L. Browning** (University of Washington) and collaborators (**Sharon R. Browning**, **Ying Zhou**, and **Xiaowen Tian**):
+
+- **Beagle 5.5** (`beagle.27Feb25.75f.jar`, Copyright © 2014–2024 Brian L. Browning)
+- **Beagle 4.1** (`beagle.27Jan18.7e1.jar`, Copyright © 2014–2015 Brian L. Browning)
+- Official Beagle website: [https://faculty.washington.edu/browning/beagle/beagle.html](https://faculty.washington.edu/browning/beagle/beagle.html)
+
+If you use `beaglers` in published research, please cite the original Beagle publications corresponding to the methods used:
+
+- **Genotype phasing (Beagle 5.2+ / two-stage PBWT phasing):**
+  Browning, B. L., Tian, X., Zhou, Y., & Browning, S. R. (2021). Fast two-stage phasing of large-scale sequence data. *The American Journal of Human Genetics*, 108(10), 1880–1890.
+- **Genotype imputation (Beagle 5.0+):**
+  Browning, B. L., Zhou, Y., & Browning, S. R. (2018). A one-penny imputed genome from next-generation reference panels. *The American Journal of Human Genetics*, 103(3), 338–348.
+- **Genotype calling and phasing from genotype likelihoods (Beagle 4.1):**
+  Browning, B. L., & Browning, S. R. (2016). Genotype imputation with millions of reference samples. *The American Journal of Human Genetics*, 98(1), 116–126.
+  Browning, S. R., & Browning, B. L. (2007). Rapid and accurate haplotype phasing and missing-data inference for whole-genome association studies by use of localized haplotype clustering. *The American Journal of Human Genetics*, 81(5), 1084–1097.
+
+## License
+
+This project is licensed under the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`), matching the upstream Beagle license. See [LICENSE](LICENSE) for full details.
