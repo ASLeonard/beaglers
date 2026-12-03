@@ -870,7 +870,15 @@ fn compact_csr_state_probs_caps_fallback_and_quantization() {
     // Cluster 2: same argmax tie test via p1 on cluster 1 -> cluster 1 sees p1 at cluster 2
     state_probs[2 * n_states + 7] = 0.004;
 
-    let csr = CsrStateProbs::from_baum_buffers_mode(3, n_markers, n_states, &hap_indices, &state_probs, false);
+    let csr = CsrStateProbs::from_baum_buffers_capped(
+        3,
+        n_markers,
+        n_states,
+        &hap_indices,
+        &state_probs,
+        false,
+        Some(64),
+    );
     assert!(!csr.is_exact());
     assert_eq!(csr.n_states(0), 64);
     // Slots in cluster 0 must be strictly sorted
@@ -900,11 +908,24 @@ fn compact_csr_state_probs_caps_fallback_and_quantization() {
     for (j, slot) in probs_big.iter_mut().enumerate().take(80) {
         *slot = 0.0021 + (j as f32) * 0.00003;
     }
-    let csr_big = CsrStateProbs::from_baum_buffers_mode(0, 1, n_states_big, &hap_big, &probs_big, false);
+    let csr_big = CsrStateProbs::from_baum_buffers_capped(
+        0,
+        1,
+        n_states_big,
+        &hap_big,
+        &probs_big,
+        false,
+        Some(64),
+    );
     assert_eq!(csr_big.n_states(0), 64);
     // Top 64 are slots 16..80 in sorted order
     let expected: Vec<u32> = (16..80).collect();
     assert_eq!(csr_big.cluster_haps(0).to_vec(), expected);
+
+    // Uncapped default compact mode preserves all 80 states > threshold(500)
+    let csr_big_uncapped = CsrStateProbs::from_baum_buffers_mode(0, 1, n_states_big, &hap_big, &probs_big, false);
+    assert_eq!(csr_big_uncapped.n_states(0), 80);
+    assert_eq!(csr_big_uncapped.cluster_haps(0).to_vec(), (0..80).collect::<Vec<u32>>());
 }
 
 #[test]
@@ -1017,5 +1038,108 @@ fn sparse_alt_emitter_and_o1_rhh_match_exact_within_tolerance() {
                 assert!((x - y).abs() < 0.02, "ds diff: {x} vs {y}");
             }
         }
+    }
+}
+
+#[test]
+fn uncapped_state_probs_and_prededup_rhh_preserve_rare_variant_dosage() {
+    let mut chrom_ids = ChromIds::new();
+    let c0 = chrom_ids.get_or_insert("22").unwrap();
+    let mut ref_mt = MarkerTable::new();
+    let positions = [100_000u32, 150_000, 200_000, 300_000];
+    for (i, &pos) in positions.iter().enumerate() {
+        ref_mt.push(c0, pos, -1, &format!("m{i}"), "A", &["G"], None).unwrap();
+    }
+    let ref_markers = Arc::new(ref_mt);
+    let n_ref_samples = 150usize; // 300 ref haplotypes
+    let n_ref_haps = n_ref_samples * 2;
+    let ref_ids: Vec<String> = (0..n_ref_samples).map(|i| format!("R{i}")).collect();
+    let ref_samples = Arc::new(SampleTable::all_diploid(ref_ids).unwrap());
+
+    // All 300 ref haps carry allele 0 at typed markers (m0, m3), so all 300 tie evenly (p = 1/300 < 0.005).
+    // At untyped m1, only haps 200..210 carry ALT; at untyped m2, only hap 295 carries ALT (rare singleton).
+    let m0 = vec![0u8; n_ref_haps];
+    let mut m1 = vec![0u8; n_ref_haps];
+    for a in m1.iter_mut().take(210).skip(200) {
+        *a = 1;
+    }
+    let mut m2 = vec![0u8; n_ref_haps];
+    m2[295] = 1;
+    let m3 = vec![0u8; n_ref_haps];
+    let recs = vec![
+        RefRecord::dense_from_alleles(2, &m0),
+        RefRecord::dense_from_alleles(2, &m1),
+        RefRecord::dense_from_alleles(2, &m2),
+        RefRecord::dense_from_alleles(2, &m3),
+    ];
+    let ref_panel = RefPanel::new(ref_markers, ref_samples, recs).unwrap();
+    let targ_markers = Arc::new(ref_panel.markers().restrict(&[0, 3]).unwrap());
+    let targ_samples = Arc::new(SampleTable::all_diploid(vec!["T0".into()]).unwrap());
+    let phased_targ =
+        HaplotypeMatrix::from_phased_alleles(targ_markers, targ_samples, &[0, 0, 0, 0]).unwrap();
+    let mi = MarkerIndices::new(&[true, false, false, true], 0, 4).unwrap();
+    let window = Window::new(
+        Arc::new(GeneticMap::default()),
+        0,
+        true,
+        mi,
+        None,
+        None,
+        Some(ref_panel.clone()),
+    )
+    .unwrap();
+
+    let cfg_exact = Config {
+        exact: true,
+        imp_states: 300,
+        imp_segment: 0.1,
+        ..Config::default()
+    };
+    let cfg_fast = Config {
+        exact: false,
+        ..cfg_exact.clone()
+    };
+
+    let imp_exact = ImpData::new(&cfg_exact, &window, &phased_targ).unwrap();
+    let sp_exact = ImpLS::state_probs(&imp_exact);
+    let imp_fast = ImpData::new(&cfg_fast, &window, &phased_targ).unwrap();
+    let sp_fast = ImpLS::state_probs(&imp_fast);
+
+    // Default uncapped CompactQ16 must retain all 300 tied haplotypes (would fail if capped at 64).
+    assert_eq!(sp_fast[0].n_states(0), 300);
+
+    let mut rhh = RefHapHash::default();
+    rhh.rebuild(&sp_fast, 0, &ref_panel, 0, 4);
+    assert_eq!(rhh.n_haps(), 300);
+    // 300 haps collapse into 3 unique allele sequences: all-0, ALT@m1, ALT@m2.
+    assert_eq!(rhh.n_unique_seqs(), 3);
+
+    let cl_exact = emit_window_clusters(
+        &imp_exact,
+        &sp_exact,
+        &chrom_ids,
+        0,
+        4,
+        EmitOptions::from_config(&cfg_exact),
+    );
+    let cl_fast = emit_window_clusters(
+        &imp_fast,
+        &sp_fast,
+        &chrom_ids,
+        0,
+        4,
+        EmitOptions::from_config(&cfg_fast),
+    );
+    let se: Vec<_> = cl_exact.into_iter().flat_map(|c| c.sites).collect();
+    let sf: Vec<_> = cl_fast.into_iter().flat_map(|c| c.sites).collect();
+    assert_eq!(se.len(), sf.len());
+    for (a, b) in se.iter().zip(sf.iter()) {
+        let de = a.dosages.as_ref().unwrap()[0];
+        let df = b.dosages.as_ref().unwrap()[0];
+        assert!(
+            (de - df).abs() < 5e-4,
+            "site {} exact DS={de} vs fast DS={df}",
+            a.pos
+        );
     }
 }

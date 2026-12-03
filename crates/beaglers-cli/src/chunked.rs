@@ -8,7 +8,7 @@ use beaglers_core::{
 };
 use beaglers_gl::gl_phase_window;
 use beaglers_imp::{
-    EmitOptions, EmitStats, ImpData, ImpLS, beagle_dr2, compute_site_dr2_and_maf,
+    EmitOptions, EmitStats, ImpData, ImpLS, beagle_dr2_f64, compute_site_dr2_and_maf_f64,
     stream_imputed_window_raw,
 };
 use beaglers_io::{
@@ -144,8 +144,8 @@ struct WindowSiteMeta {
     has_dosage: bool,
     has_ap: bool,
     has_gp: bool,
-    sum_al_probs: Vec<f32>,
-    sum_al_probs2: Vec<f32>,
+    sum_al_probs: Vec<f64>,
+    sum_al_probs2: Vec<f64>,
 }
 
 /// Runs reference-target phasing/imputation in `--sample-chunk` batches (`O(N_ref + N_chunk)` RAM).
@@ -314,7 +314,7 @@ pub fn run_ref_targ_chunked(
             window.window_index,
             &shard_paths,
             &chunk_counts,
-            total_targ_haps as f32,
+            total_targ_haps as f64,
             &site_metas,
             &mut out_writer,
         )?;
@@ -480,7 +480,7 @@ pub fn run_ref_gl_chunked(
             window.window_index,
             &shard_paths,
             &chunk_counts,
-            total_targ_haps as f32,
+            total_targ_haps as f64,
             &site_metas,
             &mut out_writer,
         )?;
@@ -526,7 +526,7 @@ fn emit_phased_chunk_to_shard(
             alt_raw.split(',').map(str::to_owned).collect()
         };
         let n_al = 1 + alt_alleles.len();
-        let mut counts = vec![0.0f32; n_al];
+        let mut counts = vec![0.0f64; n_al];
         let mut hap_alleles = Vec::with_capacity(n_haps);
         for h in 0..n_haps {
             let a = phased_targ.allele(m, h);
@@ -538,7 +538,7 @@ fn emit_phased_chunk_to_shard(
         let af: Vec<f32> = if n_haps == 0 {
             vec![0.0; alt_alleles.len()]
         } else {
-            (1..n_al).map(|a| counts[a] / n_haps as f32).collect()
+            (1..n_al).map(|a| (counts[a] / n_haps as f64) as f32).collect()
         };
         let site = ImputedSiteSummary {
             chrom_idx,
@@ -576,8 +576,8 @@ fn record_or_accum_site_meta(
     site_metas: &mut Vec<WindowSiteMeta>,
     site_cursor: usize,
     site: &ImputedSiteSummary,
-    sum_al_probs: &[f32],
-    sum_al_probs2: &[f32],
+    sum_al_probs: &[f64],
+    sum_al_probs2: &[f64],
 ) {
     if site_cursor == site_metas.len() {
         site_metas.push(WindowSiteMeta {
@@ -709,7 +709,7 @@ fn assemble_window_shards(
     win_idx: usize,
     shard_paths: &[PathBuf],
     chunk_counts: &[usize],
-    n_input_targ_haps_total: f32,
+    n_input_targ_haps_total: f64,
     site_metas: &[WindowSiteMeta],
     out_writer: &mut ChunkAssemblyWriter,
 ) -> Result<EmitStats> {
@@ -881,7 +881,7 @@ impl PathJoinSuper for Path {
 fn assemble_open_shards(
     shard_paths: &[PathBuf],
     chunk_counts: &[usize],
-    n_input_targ_haps_total: f32,
+    n_input_targ_haps_total: f64,
     site_metas: &[WindowSiteMeta],
     out_writer: &mut ChunkAssemblyWriter,
 ) -> Result<EmitStats> {
@@ -1235,7 +1235,7 @@ fn assemble_open_shards(
 
 fn finalize_site_stats(
     meta: &WindowSiteMeta,
-    n_input_targ_haps_total: f32,
+    n_input_targ_haps_total: f64,
 ) -> (f32, f32, Vec<f32>, Vec<f32>) {
     let na = 1 + meta.alt_alleles.len();
     if na <= 1 {
@@ -1253,7 +1253,7 @@ fn finalize_site_stats(
         let mut second = 0.0f32;
         for &sum_p in meta.sum_al_probs.iter().take(na).skip(1) {
             let f = if n_input_targ_haps_total > 0.0 {
-                (sum_p / n_input_targ_haps_total).max(0.0)
+                ((sum_p / n_input_targ_haps_total).max(0.0)) as f32
             } else {
                 0.0
             };
@@ -1277,7 +1277,7 @@ fn finalize_site_stats(
         return (1.0, maf, af, vec![1.0; na - 1]);
     }
 
-    let (dr2, maf) = compute_site_dr2_and_maf(
+    let (dr2, maf) = compute_site_dr2_and_maf_f64(
         &meta.sum_al_probs,
         &meta.sum_al_probs2,
         n_input_targ_haps_total,
@@ -1285,8 +1285,8 @@ fn finalize_site_stats(
     let mut af = Vec::with_capacity(na - 1);
     let mut allele_dr2 = Vec::with_capacity(na - 1);
     for a in 1..na {
-        af.push(meta.sum_al_probs[a] / n_input_targ_haps_total);
-        let d = beagle_dr2(
+        af.push((meta.sum_al_probs[a] / n_input_targ_haps_total) as f32);
+        let d = beagle_dr2_f64(
             meta.sum_al_probs[a],
             meta.sum_al_probs2[a],
             n_input_targ_haps_total,

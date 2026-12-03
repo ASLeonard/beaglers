@@ -121,6 +121,7 @@ impl ImpLSBaum {
             &mut scratch.states,
             &scratch.fwd_val[..needed],
             exact,
+            imp_data.config().max_state_probs,
             &mut scratch.csr_candidates,
         )
     }

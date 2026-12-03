@@ -21,6 +21,7 @@ fn print_usage() {
            --out-format <vcf|bed|pgen>            Output format (default: vcf, or bed with --bed)\n\
            --gl-ref-dag                           Reference-guided DAG construction for gl=/gtgl=\n\
            --sample-chunk <int>                   Target sample chunk size for bounded RSS\n\
+           --max-state-probs <int>                Optional per-cluster retained state cap (default: uncapped)\n\
            --min-dr2 <float>                      Minimum DR2 filter (default: 0.0)\n\
            --min-maf <float>                      Minimum MAF filter (default: 0.0)\n\
            --hardcall-thresh <float>              Minimum posterior GP for BED calls (default: 0.0)\n\

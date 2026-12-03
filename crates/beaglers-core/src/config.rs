@@ -117,6 +117,7 @@ pub struct Config {
     pub bed_multiallelic: BedMultiallelic,
     pub gl_ref_dag: bool,
     pub sample_chunk: Option<usize>,
+    pub max_state_probs: Option<usize>,
     pub java_rng: bool,
     pub exact: bool,
     pub profile: bool,
@@ -197,6 +198,7 @@ impl Default for Config {
             bed_multiallelic: BedMultiallelic::Skip,
             gl_ref_dag: false,
             sample_chunk: None,
+            max_state_probs: None,
             java_rng: true,
             exact: false,
             profile: false,
@@ -415,6 +417,9 @@ impl Config {
             "sample-chunk" | "sample_chunk" => {
                 self.sample_chunk = Some(parse_usize_min(key, val, 1)?)
             }
+            "max-state-probs" | "max_state_probs" => {
+                self.max_state_probs = parse_opt_cap(key, val)?;
+            }
             "java-rng" | "java_rng" => self.java_rng = parse_bool(key, val)?,
             "exact" => self.exact = parse_bool(key, val)?,
             "profile" => self.profile = parse_bool(key, val)?,
@@ -441,6 +446,16 @@ fn parse_usize_min(key: &str, val: &str, min: usize) -> Result<usize> {
         bail!("{key} must be >= {min}, got {v}");
     }
     Ok(v)
+}
+
+fn parse_opt_cap(key: &str, val: &str) -> Result<Option<usize>> {
+    if val.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    let v = val
+        .parse::<usize>()
+        .map_err(|_| anyhow::anyhow!("invalid integer for {key}: '{val}'"))?;
+    Ok(if v == 0 { None } else { Some(v) })
 }
 
 fn parse_f32_range(key: &str, val: &str, min: f32, max: f32) -> Result<f32> {
@@ -492,6 +507,7 @@ mod tests {
         assert_eq!(cfg.bed_multiallelic, BedMultiallelic::Skip);
         assert!(cfg.java_rng);
         assert!(!cfg.exact);
+        assert_eq!(cfg.max_state_probs, None);
     }
 
     #[test]
@@ -549,5 +565,12 @@ mod tests {
         assert!(prof_kv.profile);
         let prof_false = Config::parse_args(&["--profile", "false"], &mut chrom_ids).unwrap();
         assert!(!prof_false.profile);
+
+        let cap_cfg = Config::parse_args(&["--max-state-probs", "64"], &mut chrom_ids).unwrap();
+        assert_eq!(cap_cfg.max_state_probs, Some(64));
+        let uncap_zero = Config::parse_args(&["max-state-probs=0"], &mut chrom_ids).unwrap();
+        assert_eq!(uncap_zero.max_state_probs, None);
+        let uncap_none = Config::parse_args(&["max_state_probs=none"], &mut chrom_ids).unwrap();
+        assert_eq!(uncap_none.max_state_probs, None);
     }
 }
