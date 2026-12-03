@@ -200,7 +200,7 @@ pub struct CliArgs {
     )]
     pub out: String,
 
-    /// Output format (defaults to `bed` with --bed, otherwise `vcf`)
+    /// Output format (inferred from --out extension if present; else `bed` with --bed, `vcf` otherwise)
     #[arg(
         short = 'F',
         long,
@@ -293,6 +293,7 @@ pub struct CliArgs {
         default_value_t = 4_000_000,
         value_parser = parse_window_markers,
         value_name = "INT",
+        hide_short_help = true,
         help_heading = "Population & Model"
     )]
     pub window_markers: usize,
@@ -303,6 +304,7 @@ pub struct CliArgs {
         default_value_t = 1.0,
         value_parser = parse_pos_f32,
         value_name = "cM",
+        hide_short_help = true,
         help_heading = "Population & Model"
     )]
     pub buffer: f32,
@@ -324,6 +326,7 @@ pub struct CliArgs {
         default_value_t = 3,
         value_parser = parse_pos_usize,
         value_name = "INT",
+        hide_short_help = true,
         help_heading = "Phasing"
     )]
     pub burnin: usize,
@@ -334,6 +337,7 @@ pub struct CliArgs {
         default_value_t = 12,
         value_parser = parse_pos_usize,
         value_name = "INT",
+        hide_short_help = true,
         help_heading = "Phasing"
     )]
     pub iterations: usize,
@@ -344,6 +348,7 @@ pub struct CliArgs {
         default_value_t = 280,
         value_parser = parse_pos_usize,
         value_name = "INT",
+        hide_short_help = true,
         help_heading = "Phasing"
     )]
     pub phase_states: usize,
@@ -354,6 +359,7 @@ pub struct CliArgs {
         default_value_t = 0.002,
         value_parser = parse_rare_f32,
         value_name = "FLOAT",
+        hide_short_help = true,
         help_heading = "Phasing"
     )]
     pub rare: f32,
@@ -364,6 +370,7 @@ pub struct CliArgs {
         default_value_t = 3.0,
         value_parser = parse_pos_f32,
         value_name = "FLOAT",
+        hide_short_help = true,
         help_heading = "Phasing"
     )]
     pub step_scale: f32,
@@ -374,6 +381,7 @@ pub struct CliArgs {
         default_value_t = 100_000.0,
         value_parser = parse_ge_1_f32,
         value_name = "FLOAT",
+        hide_short_help = true,
         help_heading = "Phasing"
     )]
     pub initial_lr: f32,
@@ -389,6 +397,7 @@ pub struct CliArgs {
         default_value_t = 1600,
         value_parser = parse_pos_usize,
         value_name = "INT",
+        hide_short_help = true,
         help_heading = "Imputation"
     )]
     pub imp_states: usize,
@@ -399,6 +408,7 @@ pub struct CliArgs {
         default_value_t = 6.0,
         value_parser = parse_pos_f32,
         value_name = "cM",
+        hide_short_help = true,
         help_heading = "Imputation"
     )]
     pub imp_segment: f32,
@@ -409,6 +419,7 @@ pub struct CliArgs {
         default_value_t = 0.1,
         value_parser = parse_pos_f32,
         value_name = "cM",
+        hide_short_help = true,
         help_heading = "Imputation"
     )]
     pub imp_step: f32,
@@ -419,6 +430,7 @@ pub struct CliArgs {
         default_value_t = 7,
         value_parser = parse_pos_usize,
         value_name = "INT",
+        hide_short_help = true,
         help_heading = "Imputation"
     )]
     pub imp_nsteps: usize,
@@ -429,6 +441,7 @@ pub struct CliArgs {
         default_value_t = 0.005,
         value_parser = parse_nonneg_f32,
         value_name = "cM",
+        hide_short_help = true,
         help_heading = "Imputation"
     )]
     pub cluster: f32,
@@ -444,6 +457,7 @@ pub struct CliArgs {
         default_value_t = 0.0001,
         value_parser = parse_nonneg_f32,
         value_name = "FLOAT",
+        hide_short_help = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
     pub gl_err: f32,
@@ -454,12 +468,13 @@ pub struct CliArgs {
         default_value_t = 5000.0,
         value_parser = parse_maxlr_f32,
         value_name = "FLOAT",
+        hide_short_help = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
     pub maxlr: f32,
 
     /// Disable low-memory checkpointing in Beagle 4.1 GL Baum-Welch
-    #[arg(long, help_heading = "Genotype Likelihoods (GL)")]
+    #[arg(long, hide_short_help = true, help_heading = "Genotype Likelihoods (GL)")]
     pub no_lowmem: bool,
 
     /// GL sliding window length in markers
@@ -468,12 +483,19 @@ pub struct CliArgs {
         default_value_t = 50_000,
         value_parser = parse_pos_usize,
         value_name = "INT",
+        hide_short_help = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
     pub gl_window: usize,
 
     /// GL window overlap length in markers
-    #[arg(long, default_value_t = 3_000, value_name = "INT", help_heading = "Genotype Likelihoods (GL)")]
+    #[arg(
+        long,
+        default_value_t = 3_000,
+        value_name = "INT",
+        hide_short_help = true,
+        help_heading = "Genotype Likelihoods (GL)"
+    )]
     pub gl_overlap: usize,
 
     /// Number of GL DAG burn-in iterations
@@ -482,6 +504,7 @@ pub struct CliArgs {
         default_value_t = 5,
         value_parser = parse_pos_usize,
         value_name = "INT",
+        hide_short_help = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
     pub gl_burnin_its: usize,
@@ -492,6 +515,7 @@ pub struct CliArgs {
         default_value_t = 5,
         value_parser = parse_pos_usize,
         value_name = "INT",
+        hide_short_help = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
     pub gl_phase_its: usize,
@@ -502,6 +526,7 @@ pub struct CliArgs {
         alias = "niterations",
         default_value_t = 5,
         value_name = "INT",
+        hide_short_help = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
     pub gl_niterations: usize,
@@ -512,6 +537,7 @@ pub struct CliArgs {
         default_value_t = 4,
         value_parser = parse_pos_usize,
         value_name = "INT",
+        hide_short_help = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
     pub nsamples: usize,
@@ -522,6 +548,7 @@ pub struct CliArgs {
         default_value_t = 0.8,
         value_parser = parse_pos_f32,
         value_name = "FLOAT",
+        hide_short_help = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
     pub modelscale: f32,
@@ -532,6 +559,7 @@ pub struct CliArgs {
         default_value_t = 1.0,
         value_parser = parse_pos_f32,
         value_name = "FLOAT",
+        hide_short_help = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
     pub mapscale: f32,
@@ -625,6 +653,14 @@ pub struct CliArgs {
     pub max_state_probs: Option<usize>,
 
     // ── Diagnostics ──────────────────────────────────────────────────────────
+    /// Enable verbose debug logging (per-chunk, seek, and I/O details)
+    #[arg(short = 'v', long, conflicts_with = "quiet", help_heading = "Diagnostics")]
+    pub verbose: bool,
+
+    /// Suppress informational progress logs (warnings and errors only)
+    #[arg(short = 'q', long, conflicts_with = "verbose", help_heading = "Diagnostics")]
+    pub quiet: bool,
+
     /// Force strict IEEE-754 scalar Beagle 5.5 parity mode
     #[arg(long, help_heading = "Diagnostics")]
     pub exact: bool,
@@ -634,7 +670,7 @@ pub struct CliArgs {
     pub profile: bool,
 
     /// Disable Beagle/Java 48-bit LCG RNG compatibility (use native RNG where applicable)
-    #[arg(long, help_heading = "Diagnostics")]
+    #[arg(long, hide_short_help = true, help_heading = "Diagnostics")]
     pub no_java_rng: bool,
 }
 
@@ -657,8 +693,23 @@ impl CliArgs {
         cfg.out = self.out;
         cfg.out_format = match self.out_format {
             Some(fmt) => fmt.into(),
-            None if cfg.bed.is_some() => OutFormat::Bed,
-            None => OutFormat::Vcf,
+            None => {
+                let lower = cfg.out.to_ascii_lowercase();
+                if lower.ends_with(".pgen") {
+                    OutFormat::Pgen
+                } else if lower.ends_with(".bed") {
+                    OutFormat::Bed
+                } else if lower.ends_with(".vcf.gz")
+                    || lower.ends_with(".vcf.bgz")
+                    || lower.ends_with(".vcf")
+                {
+                    OutFormat::Vcf
+                } else if cfg.bed.is_some() {
+                    OutFormat::Bed
+                } else {
+                    OutFormat::Vcf
+                }
+            }
         };
         cfg.pgen_hardcall = self.pgen_hardcall || cfg.out_format == OutFormat::PgenHardcall;
         if cfg.pgen_hardcall && cfg.out_format == OutFormat::Pgen {
@@ -830,6 +881,56 @@ mod tests {
         assert!(exact_cfg.exact);
         assert!(exact_cfg.java_rng);
         assert_eq!(exact_cfg.max_state_probs, None);
+    }
+
+    #[test]
+    fn logging_flags_and_out_extension_inference() {
+        let mut chrom_ids = ChromIds::new();
+
+        let v = CliArgs::try_parse_from([
+            "beaglers", "--gt", "in.vcf", "-o", "out.bed", "--verbose",
+        ])
+        .unwrap();
+        assert!(v.verbose);
+        assert!(!v.quiet);
+        assert_eq!(v.into_config(&mut chrom_ids).unwrap().out_format, OutFormat::Bed);
+
+        let q = CliArgs::try_parse_from([
+            "beaglers", "--bed", "in", "-o", "out.pgen", "--quiet",
+        ])
+        .unwrap();
+        assert!(q.quiet);
+        assert!(!q.verbose);
+        assert_eq!(q.into_config(&mut chrom_ids).unwrap().out_format, OutFormat::Pgen);
+
+        let pgen_hc = CliArgs::try_parse_from([
+            "beaglers", "--bed", "in", "-o", "out.pgen", "--pgen-hardcall",
+        ])
+        .unwrap();
+        assert_eq!(
+            pgen_hc.into_config(&mut chrom_ids).unwrap().out_format,
+            OutFormat::PgenHardcall
+        );
+
+        let vcf_gz = parse(&["--bed", "in", "-o", "out.vcf.gz"]).unwrap();
+        assert_eq!(vcf_gz.out_format, OutFormat::Vcf);
+        let vcf_plain = parse(&["--bed", "in", "-o", "out.vcf"]).unwrap();
+        assert_eq!(vcf_plain.out_format, OutFormat::Vcf);
+
+        assert_eq!(
+            crate::vcf_output_path("out"),
+            std::path::PathBuf::from("out.vcf.gz")
+        );
+        assert_eq!(
+            crate::vcf_output_path("out.vcf.gz"),
+            std::path::PathBuf::from("out.vcf.gz")
+        );
+        assert_eq!(
+            crate::vcf_output_path("out.vcf"),
+            std::path::PathBuf::from("out.vcf")
+        );
+
+        assert!(parse(&["--gt", "in.vcf", "-o", "out", "-v", "-q"]).is_err());
     }
 
     #[test]

@@ -413,6 +413,9 @@ pub struct PlinkBedReader {
     all_samples_included: bool,
     entries: Vec<BimEntry>,
     cursor: usize,
+    gap_limit_bytes: u64,
+    run_end_cursor: usize,
+    run_hint_end: u64,
     gen_map_fallback: GeneticMap,
     // State for `TargetReader::read_next_window`
     window_overlap: Vec<TargetRecord>,
@@ -483,57 +486,68 @@ impl PlinkBedReader {
         let samples = Arc::new(SampleTable::all_diploid(filtered_ids)?);
         let pedigree = Pedigree::from_reader(&samples, Cursor::new(&fam_bytes))?;
 
-        // 2. Parse .bim
+        // 2. Parse .bim (reused line buffer; skip non-target chroms before interning/parsing)
+        let target_chrom = if let Some(ci) = filters.chrom_int {
+            let ids = chrom_ids
+                .read()
+                .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
+            Some(ids.id(ci.chrom_idx).to_owned())
+        } else {
+            None
+        };
         let bim_file = File::open(&bim_path)
             .with_context(|| format!("failed to open .bim file: {}", bim_path.display()))?;
         crate::direct_io::advise_sequential(&bim_file);
-        let bim_reader = BufReader::with_capacity(1024 * 1024, bim_file);
+        let mut bim_reader = BufReader::with_capacity(1024 * 1024, bim_file);
         let mut entries = Vec::new();
         let mut total_bim_snps = 0usize;
-        let mut entered_interval = false;
+        let mut line = String::new();
+        let mut line_no = 0usize;
 
-        for (line_no, line_res) in bim_reader.lines().enumerate() {
-            let line = line_res?;
+        loop {
+            line.clear();
+            if bim_reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            line_no += 1;
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let fields: Vec<&str> = trimmed.split_whitespace().collect();
-            if fields.len() != 6 {
-                bail!(
-                    "invalid .bim line {} (expected 6 fields): {}",
-                    line_no + 1,
-                    trimmed
-                );
+            let mut it = trimmed.split_whitespace();
+            let (Some(chrom), Some(id), Some(cm_str), Some(pos_str), Some(a1), Some(a2)) =
+                (it.next(), it.next(), it.next(), it.next(), it.next(), it.next())
+            else {
+                bail!("invalid .bim line {line_no} (expected 6 fields): {trimmed}");
+            };
+            if it.next().is_some() {
+                bail!("invalid .bim line {line_no} (expected 6 fields): {trimmed}");
             }
             let raw_snp_idx = total_bim_snps;
             total_bim_snps += 1;
 
-            let chrom = fields[0];
-            let id = fields[1];
-            let cm: f64 = fields[2].parse().with_context(|| {
-                format!("invalid cM on .bim line {}: {}", line_no + 1, fields[2])
-            })?;
-            let pos_i64: i64 = fields[3].parse().with_context(|| {
-                format!("invalid BP on .bim line {}: {}", line_no + 1, fields[3])
-            })?;
+            if let Some(ref tc) = target_chrom
+                && chrom != tc.as_str()
+            {
+                continue;
+            }
+
+            let cm: f64 = cm_str
+                .parse()
+                .with_context(|| format!("invalid cM on .bim line {line_no}: {cm_str}"))?;
+            let pos_i64: i64 = pos_str
+                .parse()
+                .with_context(|| format!("invalid BP on .bim line {line_no}: {pos_str}"))?;
             if pos_i64 < 0 || pos_i64 > u32::MAX as i64 {
-                bail!("BP out of u32 range on .bim line {}: {pos_i64}", line_no + 1);
+                bail!("BP out of u32 range on .bim line {line_no}: {pos_i64}");
             }
             let pos = pos_i64 as u32;
-            let a1 = fields[4];
-            let a2 = fields[5];
             let chrom_idx = intern_chrom(&chrom_ids, chrom)?;
 
-            if let Some(ci) = filters.chrom_int {
-                if ci.contains(chrom_idx, pos) {
-                    entered_interval = true;
-                } else {
-                    if entered_interval {
-                        // Still count remaining SNPs? Actually we need `total_bim_snps` for .bed size check!
-                    }
-                    continue;
-                }
+            if let Some(ci) = filters.chrom_int
+                && !ci.contains(chrom_idx, pos)
+            {
+                continue;
             }
 
             if !filters.accept_marker(chrom, chrom_idx, pos, id) {
@@ -589,7 +603,32 @@ impl PlinkBedReader {
         }
 
         let gen_map_fallback = build_bim_genetic_map(&entries, &chrom_ids)?;
+        if entries.is_empty() {
+            log::debug!(
+                "Opened PLINK .bed {}: {} samples ({} total), 0 / {} SNPs selected",
+                bed_path.display(),
+                samples.len(),
+                unfiltered_n_samples,
+                total_bim_snps
+            );
+        } else {
+            let first_off = 3u64 + (entries[0].raw_snp_idx as u64) * (bytes_per_snp as u64);
+            let last_end =
+                3u64 + (entries.last().unwrap().raw_snp_idx as u64 + 1) * (bytes_per_snp as u64);
+            log::debug!(
+                "Opened PLINK .bed {}: {} samples ({} total), {}/{} SNPs selected (byte span {}..{} of {})",
+                bed_path.display(),
+                samples.len(),
+                unfiltered_n_samples,
+                entries.len(),
+                total_bim_snps,
+                first_off,
+                last_end,
+                bed_reader.file_len()
+            );
+        }
 
+        let gap_limit_bytes = io_opts.buffer_bytes.max(64 * 1024) as u64;
         Ok(Self {
             bed_reader,
             raw_row_buf: Vec::new(),
@@ -601,6 +640,9 @@ impl PlinkBedReader {
             all_samples_included,
             entries,
             cursor: 0,
+            gap_limit_bytes,
+            run_end_cursor: 0,
+            run_hint_end: 3,
             gen_map_fallback,
             window_overlap: Vec::new(),
             window_next: None,
@@ -644,6 +686,28 @@ impl PlinkBedReader {
     ) -> Result<(TargetGT, Vec<usize>, ReconcileStats)> {
         let raw_gt = self.read_all()?;
         reconcile_target_gt(&raw_gt, ref_panel.markers(), allow_strand_flip)
+    }
+
+    fn compute_run_hint_end(&mut self) -> u64 {
+        if self.cursor < self.run_end_cursor {
+            return self.run_hint_end;
+        }
+        let row_bytes = self.bytes_per_snp as u64;
+        let start_entry = &self.entries[self.cursor];
+        let mut prev_end = 3u64 + (start_entry.raw_snp_idx as u64 + 1) * row_bytes;
+        let mut end_idx = self.cursor + 1;
+        while end_idx < self.entries.len() {
+            let next_start = 3u64 + (self.entries[end_idx].raw_snp_idx as u64) * row_bytes;
+            if next_start >= prev_end && next_start - prev_end <= self.gap_limit_bytes {
+                prev_end = next_start + row_bytes;
+                end_idx += 1;
+            } else {
+                break;
+            }
+        }
+        self.run_end_cursor = end_idx;
+        self.run_hint_end = prev_end;
+        prev_end
     }
 
     fn encode_packed_row(&mut self, raw_snp_idx: usize, hint_end: u64) -> Result<Vec<u8>> {
@@ -792,16 +856,17 @@ impl TargetRecordIter for PlinkBedReader {
         if self.cursor >= self.entries.len() {
             return Ok(None);
         }
-        let hint_end = self
-            .entries
-            .last()
-            .map_or(3, |last| 3u64 + (last.raw_snp_idx as u64 + 1) * (self.bytes_per_snp as u64));
-        let e = &self.entries[self.cursor];
-        let raw_snp_idx = e.raw_snp_idx;
-        let chrom_idx = e.chrom_idx;
-        let pos = e.pos;
-        let id = e.id.clone();
-        let alleles_str = format!("{}\t{}", e.a2, e.a1);
+        let hint_end = self.compute_run_hint_end();
+        let (raw_snp_idx, chrom_idx, pos, id, alleles_str) = {
+            let e = &self.entries[self.cursor];
+            (
+                e.raw_snp_idx,
+                e.chrom_idx,
+                e.pos,
+                e.id.clone(),
+                format!("{}\t{}", e.a2, e.a1),
+            )
+        };
         self.cursor += 1;
         let packed = self.encode_packed_row(raw_snp_idx, hint_end)?;
         let marker = MarkerMeta {
@@ -1788,5 +1853,94 @@ mod tests {
                 std::fs::read(p_batch.with_extension("dr2.tsv")).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn bed_seeking_chrom_interval_and_excluded_gap_runs() {
+        let dir = tempdir().unwrap();
+        let prefix = dir.path().join("multi_chrom");
+        // 8 samples -> 2 bytes/SNP
+        let mut fam = String::new();
+        for s in 0..8 {
+            fam.push_str(&format!("S{s} S{s} 0 0 1 -9\n"));
+        }
+        std::fs::write(prefix.with_extension("fam"), fam).unwrap();
+
+        let mut bim = String::new();
+        let mut bed = Vec::from(BED_MAGIC);
+        // Chroms 1, 2, 3 (5 SNPs each = 15 SNPs total). Each row gets distinct bytes [m, m+1].
+        let mut raw_idx = 0u8;
+        for chrom in ["1", "2", "3"] {
+            for k in 0..5u32 {
+                let pos = (k + 1) * 100;
+                bim.push_str(&format!("{chrom}\trs_{chrom}_{pos}\t0\t{pos}\tG\tA\n"));
+                bed.push(raw_idx);
+                bed.push(raw_idx.wrapping_add(100));
+                raw_idx += 1;
+            }
+        }
+        std::fs::write(prefix.with_extension("bim"), bim).unwrap();
+        std::fs::write(prefix.with_extension("bed"), &bed).unwrap();
+
+        // (a) Seek strictly to chrom 2:200-400 (raw_snp_idx 6, 7, 8)
+        let chrom_ids = new_shared_chrom_ids();
+        let ci = beaglers_core::ChromInterval::parse(
+            "2:200-400",
+            &mut chrom_ids.write().unwrap(),
+        )
+        .unwrap();
+        let filters = ExcludeFilters::from_paths(None, None, Some(ci)).unwrap();
+        let mut r = PlinkBedReader::open_with_io(
+            &prefix,
+            Arc::clone(&chrom_ids),
+            filters,
+            IoOptions::new(false, 64 * 1024),
+        )
+        .unwrap();
+        assert_eq!(r.n_markers(), 3);
+        let mut got = Vec::new();
+        while let Some(rec) = TargetRecordIter::next_record(&mut r).unwrap() {
+            got.push((rec.marker.pos, rec.packed_bed.unwrap()));
+        }
+        assert_eq!(
+            got,
+            vec![
+                (200, vec![6, 106]),
+                (300, vec![7, 107]),
+                (400, vec![8, 108]),
+            ]
+        );
+
+        // (b) Gap-split test: force tiny gap_limit_bytes=0 on reader after excluding middle SNPs
+        let mut ex_filters = ExcludeFilters::default();
+        for pos in [300, 400] {
+            ex_filters.exclude_markers.insert(format!("rs_1_{pos}"));
+        }
+        let ci1 = beaglers_core::ChromInterval::parse(
+            "1",
+            &mut chrom_ids.write().unwrap(),
+        )
+        .unwrap();
+        ex_filters.chrom_int = Some(ci1);
+        let mut r_gap = PlinkBedReader::open_with_io(
+            &prefix,
+            chrom_ids,
+            ex_filters,
+            IoOptions::new(false, 64 * 1024),
+        )
+        .unwrap();
+        r_gap.gap_limit_bytes = 0; // force exact split on any skipped row
+        assert_eq!(r_gap.n_markers(), 3); // pos 100 (idx 0), 200 (idx 1), 500 (idx 4)
+        let h0 = r_gap.compute_run_hint_end();
+        assert_eq!(h0, 3 + 2 * 2); // run covers only idx 0..=1
+        let rec0 = TargetRecordIter::next_record(&mut r_gap).unwrap().unwrap();
+        let rec1 = TargetRecordIter::next_record(&mut r_gap).unwrap().unwrap();
+        let h2 = r_gap.compute_run_hint_end();
+        assert_eq!(h2, 3 + 5 * 2); // second run covers idx 4
+        let rec2 = TargetRecordIter::next_record(&mut r_gap).unwrap().unwrap();
+        assert_eq!(rec0.packed_bed.unwrap(), vec![0, 100]);
+        assert_eq!(rec1.packed_bed.unwrap(), vec![1, 101]);
+        assert_eq!(rec2.packed_bed.unwrap(), vec![4, 104]);
+        assert!(TargetRecordIter::next_record(&mut r_gap).unwrap().is_none());
     }
 }

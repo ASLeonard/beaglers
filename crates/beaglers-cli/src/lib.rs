@@ -423,6 +423,13 @@ fn run_ref_targ_pipeline<R: RefRecordIter + 'static, T: TargetRecordIter + 'stat
             emit_phased_target_window(cfg, &window, &phased_targ, &ids, writer.as_mut())?
         };
         summary.stats.merge(&w_stats);
+        log::info!(
+            "Window {}: {} targ markers, {} ref markers, {} emitted sites",
+            window.window_index,
+            window.indices.n_targ_markers(),
+            window.indices.n_markers(),
+            w_stats.emitted_sites
+        );
     }
 
     writer.finish()?;
@@ -482,11 +489,24 @@ fn run_targ_only_pipeline<T: TargetRecordIter + 'static>(
         let w_stats =
             emit_phased_target_window(cfg, &window, &phased_targ, &ids, writer.as_mut())?;
         summary.stats.merge(&w_stats);
+        log::info!(
+            "Target-only window {}: {} markers, {} emitted sites",
+            window.window_index,
+            window.indices.n_targ_markers(),
+            w_stats.emitted_sites
+        );
     }
 
     writer.finish()?;
     summary.cum_targ_markers = sw.cum_targ_markers();
     summary.cum_ref_markers = sw.cum_markers();
+    log::info!(
+        "Completed {} target-only window(s): {} markers, {} emitted / {} total sites",
+        summary.windows,
+        summary.cum_targ_markers,
+        summary.stats.emitted_sites,
+        summary.stats.total_sites
+    );
     Ok(summary)
 }
 
@@ -548,6 +568,13 @@ fn run_ref_gl_pipeline<R: RefRecordIter + 'static, G: GlRecordIter + 'static>(
             emit_gv_window(cfg, &window, &phased_targ, &gv, &ids, writer.as_mut())?
         };
         summary.stats.merge(&w_stats);
+        log::info!(
+            "Window {}: {} targ markers, {} ref markers, {} emitted sites",
+            window.window_index,
+            window.indices.n_targ_markers(),
+            window.indices.n_markers(),
+            w_stats.emitted_sites
+        );
     }
 
     writer.finish()?;
@@ -606,6 +633,12 @@ fn run_gl_only_pipeline<G: GlRecordIter + 'static>(
         let w_stats =
             emit_gv_window(cfg, &window, &phased_targ, &gv, &ids, writer.as_mut())?;
         summary.stats.merge(&w_stats);
+        log::info!(
+            "Ref-free GL window {}: {} markers, {} emitted sites",
+            window.window_index,
+            window.indices.n_markers(),
+            w_stats.emitted_sites
+        );
     }
 
     writer.finish()?;
@@ -973,6 +1006,10 @@ fn create_writer(
 }
 
 pub(crate) fn vcf_output_path(out_prefix: &str) -> PathBuf {
+    let lower = out_prefix.to_ascii_lowercase();
+    if lower.ends_with(".vcf.gz") || lower.ends_with(".vcf.bgz") || lower.ends_with(".vcf") {
+        return PathBuf::from(out_prefix);
+    }
     let mut os = Path::new(out_prefix).as_os_str().to_os_string();
     os.push(".vcf.gz");
     PathBuf::from(os)

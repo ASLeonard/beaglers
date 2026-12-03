@@ -470,6 +470,12 @@ impl DirectPositionalReader {
         self.file_len
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn slab_len(&self) -> usize {
+        self.slab_len
+    }
+
     /// Reads `dst.len()` bytes starting at `offset`, prefetching forward up to
     /// `hint_end_offset` (capped by `max_slab_bytes`) via parallel page/stripe-aligned `pread`s.
     pub fn read_exact_at(
@@ -550,8 +556,13 @@ impl DirectPositionalReader {
             .max(min_span)
             .min(self.max_slab_bytes);
 
+        let min_prefetch = if want_end > req_end {
+            self.chunk_bytes.min(max_file_aligned)
+        } else {
+            min_span
+        };
         let target_len = want_span
-            .max(self.chunk_bytes.min(max_file_aligned))
+            .max(min_prefetch)
             .min(self.max_slab_bytes)
             .min(max_file_aligned);
 
@@ -1002,15 +1013,25 @@ mod tests {
             assert_eq!(&big[..], &data[12_345..12_345 + 150_000]);
         }
 
-        // 1 MiB Lustre stripe-aligned jump (> 2.5 MiB file).
+        // 1 MiB Lustre stripe-aligned jump (> 2.5 MiB file) + point-read vs wave-read check.
         let big_p = dir.path().join("pos_stripe.bin");
         let big_len = 2_600_007usize;
         let big_data: Vec<u8> = (0..big_len).map(|i| ((i * 29 + 1) % 247) as u8).collect();
         std::fs::write(&big_p, &big_data).unwrap();
         let stripe_opts = IoOptions::new(true, LUSTRE_STRIPE_ALIGN).with_io_threads(2);
         let mut pr = DirectPositionalReader::open(&big_p, stripe_opts).unwrap();
+        let mut magic = [0u8; 3];
+        pr.read_exact_at(0, &mut magic, 3).unwrap();
+        assert_eq!(&magic, &big_data[..3]);
+        assert!(
+            pr.slab_len() <= direct_align(),
+            "point read should load at most one page ({}), got {}",
+            direct_align(),
+            pr.slab_len()
+        );
         let mut buf = vec![0u8; 4099];
         pr.read_exact_at(1_100_000, &mut buf, big_len as u64).unwrap();
         assert_eq!(&buf[..], &big_data[1_100_000..1_100_000 + 4099]);
+        assert!(pr.slab_len() > direct_align());
     }
 }

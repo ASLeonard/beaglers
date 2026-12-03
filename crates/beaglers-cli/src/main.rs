@@ -2,13 +2,28 @@ use anyhow::{Context, Result};
 use beaglers_io::new_shared_chrom_ids;
 use clap::Parser;
 use mimalloc::MiMalloc;
+use std::time::Instant;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
 fn main() -> Result<()> {
-    env_logger::init();
+    let t0 = Instant::now();
     let cli = beaglers_cli::CliArgs::parse();
+
+    let log_level = if cli.quiet {
+        log::LevelFilter::Warn
+    } else if cli.verbose {
+        log::LevelFilter::Debug
+    } else {
+        log::LevelFilter::Info
+    };
+    env_logger::Builder::new()
+        .filter_level(log_level)
+        .format_timestamp_secs()
+        .format_target(false)
+        .init();
+
     let chrom_ids = new_shared_chrom_ids();
     let cfg = {
         let mut ids = chrom_ids
@@ -23,15 +38,23 @@ fn main() -> Result<()> {
         .context("failed to initialize global rayon thread pool")?;
 
     log::info!(
-        "Starting beaglers: out='{}', format={:?}, threads={}, ne={}, window={} cM, overlap={} cM",
+        "Starting beaglers: out='{}', format={:?}, threads={}, ne={}, window={} cM, overlap={} cM, direct_io={}",
         cfg.out,
         cfg.out_format,
         cfg.nthreads,
         cfg.ne,
         cfg.window,
-        cfg.overlap
+        cfg.overlap,
+        cfg.direct_io
     );
 
-    beaglers_cli::run_with_config(cfg, chrom_ids)?;
+    let summary = beaglers_cli::run_with_config(cfg, chrom_ids)?;
+    log::info!(
+        "Finished in {:.2}s: {} window(s), {} emitted / {} total sites",
+        t0.elapsed().as_secs_f64(),
+        summary.windows,
+        summary.stats.emitted_sites,
+        summary.stats.total_sites
+    );
     Ok(())
 }

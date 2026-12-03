@@ -245,6 +245,14 @@ pub fn run_ref_targ_chunked(
             let start = c_idx * chunk_size;
             let end = (start + chunk_size).min(n_samples);
             let n_c = end - start;
+            log::debug!(
+                "Window {}: processing chunk {}/{} (samples {}..{}, n={n_c})",
+                window.window_index,
+                c_idx + 1,
+                n_chunks,
+                start,
+                end
+            );
             chunk_counts.push(n_c);
 
             let (chunk_targ_gt, chunk_samples, chunk_ped) = {
@@ -368,6 +376,14 @@ pub fn run_ref_targ_chunked(
             &mut out_writer,
         )?;
         summary.stats.merge(&w_stats);
+        log::info!(
+            "Chunked window {}: {} chunks ({} samples), {} emitted / {} total sites",
+            window.window_index,
+            n_chunks,
+            n_samples,
+            w_stats.emitted_sites,
+            w_stats.total_sites
+        );
         for p in shard_paths {
             let _ = std::fs::remove_file(p);
         }
@@ -445,6 +461,14 @@ pub fn run_ref_gl_chunked(
             let start = c_idx * chunk_size;
             let end = (start + chunk_size).min(n_samples);
             let n_c = end - start;
+            log::debug!(
+                "GL window {}: processing chunk {}/{} (samples {}..{}, n={n_c})",
+                window.window_index,
+                c_idx + 1,
+                n_chunks,
+                start,
+                end
+            );
             chunk_counts.push(n_c);
 
             let (chunk_phased, chunk_samples) = {
@@ -535,6 +559,14 @@ pub fn run_ref_gl_chunked(
             &mut out_writer,
         )?;
         summary.stats.merge(&w_stats);
+        log::info!(
+            "Chunked GL window {}: {} chunks ({} samples), {} emitted / {} total sites",
+            window.window_index,
+            n_chunks,
+            n_samples,
+            w_stats.emitted_sites,
+            w_stats.total_sites
+        );
         for p in shard_paths {
             let _ = std::fs::remove_file(p);
         }
