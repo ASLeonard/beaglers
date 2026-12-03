@@ -874,7 +874,7 @@ fn compact_csr_state_probs_caps_fallback_and_quantization() {
     assert!(!csr.is_exact());
     assert_eq!(csr.n_states(0), 64);
     // Slots in cluster 0 must be strictly sorted
-    let h0 = csr.cluster_haps(0);
+    let h0 = csr.cluster_haps(0).to_vec();
     assert!(h0.windows(2).all(|w| w[0] < w[1]));
     // All 30 higher-prob slots (20..50) must be present, plus first 34 of the 0.010 slots: 10..20 (10) + 50..74 (24)
     assert!(h0.contains(&20) && h0.contains(&49));
@@ -893,18 +893,18 @@ fn compact_csr_state_probs_caps_fallback_and_quantization() {
     assert_eq!(csr.ref_hap(1, 0), 1000 + 17);
 
     // Test 2: fallback with n_states = 500 -> threshold = 0.9999/500 = 0.0019998 < 0.005
-    // Give 45 states p in (0.002, 0.004) so 0 pass 0.005, fallback caps at 32!
+    // Give 80 states p in (0.0021, 0.0045) so 0 pass 0.005, fallback caps at 64!
     let n_states_big = 500usize;
     let hap_big: Vec<u32> = (0..n_states_big as u32).collect();
     let mut probs_big = vec![0.0_f32; n_states_big];
-    for (j, slot) in probs_big.iter_mut().enumerate().take(45) {
-        *slot = 0.0021 + (j as f32) * 0.00004;
+    for (j, slot) in probs_big.iter_mut().enumerate().take(80) {
+        *slot = 0.0021 + (j as f32) * 0.00003;
     }
     let csr_big = CsrStateProbs::from_baum_buffers_mode(0, 1, n_states_big, &hap_big, &probs_big, false);
-    assert_eq!(csr_big.n_states(0), 32);
-    // Top 32 are slots 13..45 in sorted order
-    let expected: Vec<u32> = (13..45).collect();
-    assert_eq!(csr_big.cluster_haps(0), expected.as_slice());
+    assert_eq!(csr_big.n_states(0), 64);
+    // Top 64 are slots 16..80 in sorted order
+    let expected: Vec<u32> = (16..80).collect();
+    assert_eq!(csr_big.cluster_haps(0).to_vec(), expected);
 }
 
 #[test]

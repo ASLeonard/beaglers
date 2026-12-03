@@ -598,6 +598,23 @@ impl<'a> LowFreqPhaseStates<'a> {
         self.max_states
     }
 
+    /// Populates flat `[n_markers * stride + state]` `haps` and packed `u64`
+    /// `[n_markers * bit_stride + word]` `n_mismatches_bits`.
+    pub fn ibs_states_bits(
+        &mut self,
+        targ_hap: usize,
+        haps: &mut [u32],
+        n_mismatches_bits: &mut [u64],
+        val_stride: usize,
+        bit_stride: usize,
+    ) -> usize {
+        let n_comp_haps = self.set_comp_ref_haps(targ_hap);
+        if n_comp_haps > 0 {
+            self.copy_data_bits(targ_hap, n_comp_haps, haps, n_mismatches_bits, val_stride, bit_stride);
+        }
+        n_comp_haps
+    }
+
     /// Populates flat `[n_markers * stride + state]` `haps` and `n_mismatches`.
     pub fn ibs_states(
         &mut self,
@@ -724,6 +741,41 @@ impl<'a> LowFreqPhaseStates<'a> {
         }
     }
 
+    fn copy_data_bits(
+        &mut self,
+        targ_hap: usize,
+        n_comp_haps: usize,
+        haps: &mut [u32],
+        n_mismatches_bits: &mut [u64],
+        val_stride: usize,
+        bit_stride: usize,
+    ) {
+        let n_words = n_comp_haps.div_ceil(64);
+        for m in 0..self.n_markers {
+            let obs_allele = self.all_haps.allele(m, targ_hap);
+            let row_off = m * val_stride;
+            let bit_off = m * bit_stride;
+            for w in 0..n_words {
+                let j_start = w << 6;
+                let j_end = (j_start + 64).min(n_comp_haps);
+                let mut word = 0u64;
+                for j in j_start..j_end {
+                    if m == self.comp_hap_to_end[j] {
+                        self.segment_index[j] += 1;
+                        let si = self.segment_index[j];
+                        self.comp_hap_to_hap[j] = self.comp_hap_hap[j][si];
+                        self.comp_hap_to_end[j] = self.comp_hap_end[j][si];
+                    }
+                    let ref_hap = self.comp_hap_to_hap[j];
+                    haps[row_off + j] = ref_hap as u32;
+                    let is_mm = self.all_haps.allele(m, ref_hap) != obs_allele;
+                    word |= u64::from(is_mm) << (j & 63);
+                }
+                n_mismatches_bits[bit_off + w] = word;
+            }
+        }
+    }
+
     fn fill_q_with_random_haps(&mut self, hap: usize) {
         let n_haps = self.all_haps.n_haps();
         if n_haps <= 2 {
@@ -754,9 +806,10 @@ impl<'a> LowFreqPhaseStates<'a> {
 pub struct HmmStateProbs<'a> {
     n_markers: usize,
     exact: bool,
+    bit_stride: usize,
     states: LowFreqPhaseStates<'a>,
     p_recomb: &'a [f32],
-    mismatch: Vec<u8>,
+    mismatch_bits: Vec<u64>,
     bwd: Vec<f32>,
     p_mismatch: [f32; 2],
 }
@@ -766,14 +819,16 @@ impl<'a> HmmStateProbs<'a> {
         let fpd = phase_data.fpd();
         let n_markers = fpd.stage1_targ_gt.n_markers();
         let max_states = (fpd.config.phase_states / 2).max(1);
+        let bit_stride = max_states.div_ceil(64);
         let states = LowFreqPhaseStates::new(phase_ibs, fpd, phase_data.seed(), max_states);
         let p_miss = phase_data.p_mismatch();
         Self {
             n_markers,
             exact: fpd.config.exact,
+            bit_stride,
             states,
             p_recomb: phase_data.p_recomb(),
-            mismatch: vec![0u8; n_markers * max_states],
+            mismatch_bits: vec![0u64; n_markers * bit_stride],
             bwd: vec![0.0f32; max_states],
             p_mismatch: [1.0f32 - p_miss, p_miss],
         }
@@ -791,38 +846,65 @@ impl<'a> HmmStateProbs<'a> {
         state_probs: &mut [f32],
     ) -> usize {
         let stride = self.max_states();
-        let n_states = self
-            .states
-            .ibs_states(targ_hap, ref_haps, &mut self.mismatch, stride);
+        let n_states = self.states.ibs_states_bits(
+            targ_hap,
+            ref_haps,
+            &mut self.mismatch_bits,
+            stride,
+            self.bit_stride,
+        );
         if n_states > 0 {
-            self.run_fwd(state_probs, n_states, stride);
-            self.run_bwd(state_probs, n_states, stride);
+            if self.exact {
+                self.run_fwd_exact(state_probs, n_states, stride);
+                self.run_bwd_exact(state_probs, n_states, stride);
+            } else {
+                crate::hmm::stage2_run_fwd_bits(
+                    state_probs,
+                    &self.mismatch_bits,
+                    self.p_recomb,
+                    &self.p_mismatch,
+                    self.n_markers,
+                    n_states,
+                    stride,
+                    self.bit_stride,
+                );
+                crate::hmm::stage2_run_bwd_bits(
+                    state_probs,
+                    &mut self.bwd,
+                    &self.mismatch_bits,
+                    self.p_recomb,
+                    &self.p_mismatch,
+                    self.n_markers,
+                    n_states,
+                    stride,
+                    self.bit_stride,
+                );
+            }
         }
         n_states
     }
 
-    fn run_fwd(&self, probs: &mut [f32], n_states: usize, stride: usize) {
+    fn run_fwd_exact(&self, probs: &mut [f32], n_states: usize, stride: usize) {
         let pm0 = self.p_mismatch[0];
         let pm1 = self.p_mismatch[1];
         let mut last_sum = 0.0f32;
         for j in 0..n_states {
-            let v = if self.mismatch[j] == 0 { pm0 } else { pm1 };
+            let mm = (self.mismatch_bits[j >> 6] >> (j & 63)) & 1;
+            let v = if mm == 0 { pm0 } else { pm1 };
             probs[j] = v;
             last_sum += v;
         }
         for m in 1..self.n_markers {
             let prev_off = (m - 1) * stride;
             let cur_off = m * stride;
+            let bit_off = m * self.bit_stride;
             let p_rec = self.p_recomb[m];
             let shift = p_rec / (n_states as f32);
             let scale = (1.0f32 - p_rec) / last_sum;
             last_sum = 0.0f32;
             for j in 0..n_states {
-                let em = if self.mismatch[cur_off + j] == 0 {
-                    pm0
-                } else {
-                    pm1
-                };
+                let mm = (self.mismatch_bits[bit_off + (j >> 6)] >> (j & 63)) & 1;
+                let em = if mm == 0 { pm0 } else { pm1 };
                 let v = em * (scale * probs[prev_off + j] + shift);
                 probs[cur_off + j] = v;
                 last_sum += v;
@@ -830,22 +912,19 @@ impl<'a> HmmStateProbs<'a> {
         }
     }
 
-    fn run_bwd(&mut self, probs: &mut [f32], n_states: usize, stride: usize) {
+    fn run_bwd_exact(&mut self, probs: &mut [f32], n_states: usize, stride: usize) {
         let pm0 = self.p_mismatch[0];
         let pm1 = self.p_mismatch[1];
         let incl_end = self.n_markers - 1;
         self.bwd[..n_states].fill(1.0f32 / (n_states as f32));
         for m in (0..incl_end).rev() {
             let m_p1 = m + 1;
-            let p1_off = m_p1 * stride;
+            let p1_bit_off = m_p1 * self.bit_stride;
             let cur_off = m * stride;
             let mut sum = 0.0f32;
             for j in 0..n_states {
-                let em = if self.mismatch[p1_off + j] == 0 {
-                    pm0
-                } else {
-                    pm1
-                };
+                let mm = (self.mismatch_bits[p1_bit_off + (j >> 6)] >> (j & 63)) & 1;
+                let em = if mm == 0 { pm0 } else { pm1 };
                 self.bwd[j] *= em;
                 sum += self.bwd[j];
             }
@@ -858,15 +937,8 @@ impl<'a> HmmStateProbs<'a> {
                 probs[cur_off + j] *= self.bwd[j];
                 sum += probs[cur_off + j];
             }
-            if self.exact {
-                for j in 0..n_states {
-                    probs[cur_off + j] /= sum;
-                }
-            } else {
-                let inv_sum = 1.0f32 / sum;
-                for j in 0..n_states {
-                    probs[cur_off + j] *= inv_sum;
-                }
+            for j in 0..n_states {
+                probs[cur_off + j] /= sum;
             }
         }
     }

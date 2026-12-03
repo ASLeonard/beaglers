@@ -146,10 +146,10 @@ impl RefHapHash {
         self.hap_seen_words.resize(n_words, 0);
 
         for sp in state_probs {
-            for &hap in sp.cluster_haps(targ_cluster) {
+            sp.for_each_hap(targ_cluster, |hap| {
                 let h = hap as usize;
                 self.hap_seen_words[h >> 6] |= 1u64 << (h & 63);
-            }
+            });
         }
 
         self.i2hap.clear();

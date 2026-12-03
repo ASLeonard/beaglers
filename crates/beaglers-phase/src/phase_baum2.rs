@@ -13,6 +13,7 @@ use std::time::Instant;
 /// Reusable per-thread Li & Stephens diploid phase-updating HMM (`PhaseBaum2.java`).
 pub struct PhaseBaum2<'a> {
     exact: bool,
+    use_avx512: bool,
     burnin: bool,
     lr_threshold: f32,
     mask_trailing_hets: bool,
@@ -22,17 +23,21 @@ pub struct PhaseBaum2<'a> {
     em_probs: [f32; 2],
 
     max_states: usize,
+    plane_stride: usize,
     states: BasicPhaseStates<'a>,
     n_states: usize,
 
     ref_alleles: Vec<Vec<u8>>,
-    mismatches_0: Vec<u8>,
-    mismatches_1: Vec<u8>,
-    mismatches_2: Vec<u8>,
+    mismatches_0_bits: Vec<u64>,
+    mismatches_1_bits: Vec<u64>,
+    mismatches_2_bits: Vec<u64>,
+    chains_equal: Vec<bool>,
 
     fwd: [Vec<f32>; 3],
     bwd: [Vec<f32>; 3],
     fwd_sums: [f32; 3],
+    bwd12_equal_0: bool,
+    fwd12_equal_0: bool,
     bwd_miss1: Vec<Vec<f32>>,
     bwd_miss2: Vec<Vec<f32>>,
     bwd_het1: Vec<Vec<f32>>,
@@ -89,11 +94,13 @@ impl<'a> PhaseBaum2<'a> {
         let markers = fpd.stage1_targ_gt.markers_arc().clone();
         let n_markers = markers.len();
         let max_states = fpd.config.phase_states;
+        let plane_stride = max_states.div_ceil(64);
         let states = BasicPhaseStates::new(phase_ibs, max_states);
         let init_states_ns = t0.map_or(0, |t| t.elapsed().as_nanos() as u64);
 
         Self {
             exact: fpd.config.exact,
+            use_avx512: hmm::has_avx512(),
             burnin,
             lr_threshold,
             mask_trailing_hets,
@@ -102,12 +109,14 @@ impl<'a> PhaseBaum2<'a> {
             p_mismatch,
             em_probs: [1.0f32 - p_mismatch, p_mismatch],
             max_states,
+            plane_stride,
             states,
             n_states: 0,
             ref_alleles: Vec::new(),
-            mismatches_0: vec![0u8; n_markers * max_states],
-            mismatches_1: vec![0u8; n_markers * max_states],
-            mismatches_2: vec![0u8; n_markers * max_states],
+            mismatches_0_bits: vec![0u64; n_markers * plane_stride],
+            mismatches_1_bits: vec![0u64; n_markers * plane_stride],
+            mismatches_2_bits: vec![0u64; n_markers * plane_stride],
+            chains_equal: vec![false; n_markers],
             fwd: [
                 vec![0.0f32; max_states],
                 vec![0.0f32; max_states],
@@ -119,6 +128,8 @@ impl<'a> PhaseBaum2<'a> {
                 vec![0.0f32; max_states],
             ],
             fwd_sums: [0.0f32; 3],
+            bwd12_equal_0: true,
+            fwd12_equal_0: true,
             bwd_miss1: Vec::new(),
             bwd_miss2: Vec::new(),
             bwd_het1: Vec::new(),
@@ -146,15 +157,16 @@ impl<'a> PhaseBaum2<'a> {
             self.n_swaps = 0;
             self.swap_haps = false;
             let mc = MarkerCluster::new(sample_phase, self.p_recomb);
-            self.ensure_capacity(n_unph_hets, n_missing_or_masked);
+            self.ensure_capacity(n_unph_hets, n_missing_or_masked, mc.n_clusters());
             self.n_states = self.states.ibs_states_for_baum(
                 &mc,
                 sample_phase,
                 &mut self.ref_alleles,
-                &mut self.mismatches_0,
-                &mut self.mismatches_1,
-                &mut self.mismatches_2,
-                self.max_states,
+                &mut self.mismatches_0_bits,
+                &mut self.mismatches_1_bits,
+                &mut self.mismatches_2_bits,
+                &mut self.chains_equal,
+                self.plane_stride,
             );
             if let Some(ts) = t_states {
                 self.prof_states_ns += ts.elapsed().as_nanos() as u64;
@@ -174,7 +186,7 @@ impl<'a> PhaseBaum2<'a> {
         }
     }
 
-    fn ensure_capacity(&mut self, n_unph: usize, n_miss: usize) {
+    fn ensure_capacity(&mut self, n_unph: usize, n_miss: usize, n_clusters: usize) {
         while self.ref_alleles.len() < n_miss {
             self.ref_alleles.push(vec![0u8; self.max_states]);
             self.bwd_miss1.push(vec![0.0f32; self.max_states]);
@@ -183,6 +195,9 @@ impl<'a> PhaseBaum2<'a> {
         while self.bwd_het1.len() < n_unph {
             self.bwd_het1.push(vec![0.0f32; self.max_states]);
             self.bwd_het2.push(vec![0.0f32; self.max_states]);
+        }
+        if self.chains_equal.len() < n_clusters {
+            self.chains_equal.resize(n_clusters, false);
         }
     }
 
@@ -204,20 +219,32 @@ impl<'a> PhaseBaum2<'a> {
             let ctype = sample_phase.clust_type(c);
             if ctype == ClustType::MissingGt || ctype == ClustType::MaskedHet {
                 miss_idx -= 1;
-                self.bwd_miss1[miss_idx][..self.n_states]
-                    .copy_from_slice(&self.bwd[1][..self.n_states]);
-                self.bwd_miss2[miss_idx][..self.n_states]
-                    .copy_from_slice(&self.bwd[2][..self.n_states]);
+                if self.bwd12_equal_0 {
+                    self.bwd_miss1[miss_idx][..self.n_states]
+                        .copy_from_slice(&self.bwd[0][..self.n_states]);
+                    self.bwd_miss2[miss_idx][..self.n_states]
+                        .copy_from_slice(&self.bwd[0][..self.n_states]);
+                } else {
+                    self.bwd_miss1[miss_idx][..self.n_states]
+                        .copy_from_slice(&self.bwd[1][..self.n_states]);
+                    self.bwd_miss2[miss_idx][..self.n_states]
+                        .copy_from_slice(&self.bwd[2][..self.n_states]);
+                }
             }
             if sample_phase.clust_type(c + 1) == ClustType::UnphasedHet {
                 unph_idx -= 1;
-                self.bwd_het1[unph_idx][..self.n_states]
-                    .copy_from_slice(&self.bwd[1][..self.n_states]);
-                self.bwd_het2[unph_idx][..self.n_states]
-                    .copy_from_slice(&self.bwd[2][..self.n_states]);
-                let (b0, rest) = self.bwd.split_at_mut(1);
-                rest[0][..self.n_states].copy_from_slice(&b0[0][..self.n_states]);
-                rest[1][..self.n_states].copy_from_slice(&b0[0][..self.n_states]);
+                if self.bwd12_equal_0 {
+                    self.bwd_het1[unph_idx][..self.n_states]
+                        .copy_from_slice(&self.bwd[0][..self.n_states]);
+                    self.bwd_het2[unph_idx][..self.n_states]
+                        .copy_from_slice(&self.bwd[0][..self.n_states]);
+                } else {
+                    self.bwd_het1[unph_idx][..self.n_states]
+                        .copy_from_slice(&self.bwd[1][..self.n_states]);
+                    self.bwd_het2[unph_idx][..self.n_states]
+                        .copy_from_slice(&self.bwd[2][..self.n_states]);
+                }
+                self.bwd12_equal_0 = true;
             }
         }
         debug_assert_eq!(miss_idx, 0);
@@ -227,9 +254,7 @@ impl<'a> PhaseBaum2<'a> {
     fn initialize_bwd_fields(&mut self) {
         let init = 1.0f32 / (self.n_states as f32);
         self.bwd[0][..self.n_states].fill(init);
-        let (b0, rest) = self.bwd.split_at_mut(1);
-        rest[0][..self.n_states].copy_from_slice(&b0[0][..self.n_states]);
-        rest[1][..self.n_states].copy_from_slice(&b0[0][..self.n_states]);
+        self.bwd12_equal_0 = true;
     }
 
     fn bwd_step(&mut self, mc: &MarkerCluster, cluster: usize) {
@@ -239,50 +264,83 @@ impl<'a> PhaseBaum2<'a> {
         let clust_em = (clust_len * self.p_mismatch).min(0.5f32);
         self.em_probs[1] = clust_em;
         self.em_probs[0] = 1.0f32 - clust_em;
-        let off = c_p1 * self.max_states;
+        let off = c_p1 * self.plane_stride;
+
+        if self.bwd12_equal_0 && self.chains_equal[c_p1] {
+            if self.exact {
+                hmm::bwd_update_bits_exact(
+                    &mut self.bwd[0],
+                    p_rec,
+                    &self.em_probs,
+                    &self.mismatches_0_bits[off..],
+                    self.n_states,
+                );
+            } else {
+                hmm::bwd_update_bits_with_isa(
+                    &mut self.bwd[0],
+                    p_rec,
+                    &self.em_probs,
+                    &self.mismatches_0_bits[off..],
+                    self.n_states,
+                    self.use_avx512,
+                );
+            }
+            return;
+        }
+
+        if self.bwd12_equal_0 {
+            let (b0, rest) = self.bwd.split_at_mut(1);
+            rest[0][..self.n_states].copy_from_slice(&b0[0][..self.n_states]);
+            rest[1][..self.n_states].copy_from_slice(&b0[0][..self.n_states]);
+            self.bwd12_equal_0 = false;
+        }
+
         if self.exact {
-            hmm::bwd_update_exact(
+            hmm::bwd_update_bits_exact(
                 &mut self.bwd[0],
                 p_rec,
                 &self.em_probs,
-                &self.mismatches_0[off..],
+                &self.mismatches_0_bits[off..],
                 self.n_states,
             );
-            hmm::bwd_update_exact(
+            hmm::bwd_update_bits_exact(
                 &mut self.bwd[1],
                 p_rec,
                 &self.em_probs,
-                &self.mismatches_1[off..],
+                &self.mismatches_1_bits[off..],
                 self.n_states,
             );
-            hmm::bwd_update_exact(
+            hmm::bwd_update_bits_exact(
                 &mut self.bwd[2],
                 p_rec,
                 &self.em_probs,
-                &self.mismatches_2[off..],
+                &self.mismatches_2_bits[off..],
                 self.n_states,
             );
         } else {
-            hmm::bwd_update(
+            hmm::bwd_update_bits_with_isa(
                 &mut self.bwd[0],
                 p_rec,
                 &self.em_probs,
-                &self.mismatches_0[off..],
+                &self.mismatches_0_bits[off..],
                 self.n_states,
+                self.use_avx512,
             );
-            hmm::bwd_update(
+            hmm::bwd_update_bits_with_isa(
                 &mut self.bwd[1],
                 p_rec,
                 &self.em_probs,
-                &self.mismatches_1[off..],
+                &self.mismatches_1_bits[off..],
                 self.n_states,
+                self.use_avx512,
             );
-            hmm::bwd_update(
+            hmm::bwd_update_bits_with_isa(
                 &mut self.bwd[2],
                 p_rec,
                 &self.em_probs,
-                &self.mismatches_2[off..],
+                &self.mismatches_2_bits[off..],
                 self.n_states,
+                self.use_avx512,
             );
         }
     }
@@ -306,11 +364,7 @@ impl<'a> PhaseBaum2<'a> {
                     };
                     self.swap_hap_range(mc, sample_phase, c, swap_end);
                 }
-                let (f0, rest) = self.fwd.split_at_mut(1);
-                rest[0][..self.n_states].copy_from_slice(&f0[0][..self.n_states]);
-                rest[1][..self.n_states].copy_from_slice(&f0[0][..self.n_states]);
-                self.fwd_sums[1] = self.fwd_sums[0];
-                self.fwd_sums[2] = self.fwd_sums[0];
+                self.fwd12_equal_0 = true;
             }
             self.fwd_step(mc, c);
             let ctype = sample_phase.clust_type(c);
@@ -324,10 +378,8 @@ impl<'a> PhaseBaum2<'a> {
     fn initialize_fwd_fields(&mut self) {
         let init = 1.0f32 / (self.n_states as f32);
         self.fwd[0][..self.n_states].fill(init);
-        let (f0, rest) = self.fwd.split_at_mut(1);
-        rest[0][..self.n_states].copy_from_slice(&f0[0][..self.n_states]);
-        rest[1][..self.n_states].copy_from_slice(&f0[0][..self.n_states]);
         self.fwd_sums = [1.0f32, 1.0f32, 1.0f32];
+        self.fwd12_equal_0 = true;
     }
 
     fn fwd_step(&mut self, mc: &MarkerCluster, cluster: usize) {
@@ -336,56 +388,93 @@ impl<'a> PhaseBaum2<'a> {
         let clust_em = (clust_len * self.p_mismatch).min(0.5f32);
         self.em_probs[1] = clust_em;
         self.em_probs[0] = 1.0f32 - clust_em;
-        let off = cluster * self.max_states;
+        let off = cluster * self.plane_stride;
+
+        if self.fwd12_equal_0 && self.chains_equal[cluster] {
+            self.fwd_sums[0] = if self.exact {
+                hmm::fwd_update_bits_exact(
+                    &mut self.fwd[0],
+                    self.fwd_sums[0],
+                    p_rec,
+                    &self.em_probs,
+                    &self.mismatches_0_bits[off..],
+                    self.n_states,
+                )
+            } else {
+                hmm::fwd_update_bits_with_isa(
+                    &mut self.fwd[0],
+                    self.fwd_sums[0],
+                    p_rec,
+                    &self.em_probs,
+                    &self.mismatches_0_bits[off..],
+                    self.n_states,
+                    self.use_avx512,
+                )
+            };
+            return;
+        }
+
+        if self.fwd12_equal_0 {
+            let (f0, rest) = self.fwd.split_at_mut(1);
+            rest[0][..self.n_states].copy_from_slice(&f0[0][..self.n_states]);
+            rest[1][..self.n_states].copy_from_slice(&f0[0][..self.n_states]);
+            self.fwd_sums[1] = self.fwd_sums[0];
+            self.fwd_sums[2] = self.fwd_sums[0];
+            self.fwd12_equal_0 = false;
+        }
+
         if self.exact {
-            self.fwd_sums[0] = hmm::fwd_update_exact(
+            self.fwd_sums[0] = hmm::fwd_update_bits_exact(
                 &mut self.fwd[0],
                 self.fwd_sums[0],
                 p_rec,
                 &self.em_probs,
-                &self.mismatches_0[off..],
+                &self.mismatches_0_bits[off..],
                 self.n_states,
             );
-            self.fwd_sums[1] = hmm::fwd_update_exact(
+            self.fwd_sums[1] = hmm::fwd_update_bits_exact(
                 &mut self.fwd[1],
                 self.fwd_sums[1],
                 p_rec,
                 &self.em_probs,
-                &self.mismatches_1[off..],
+                &self.mismatches_1_bits[off..],
                 self.n_states,
             );
-            self.fwd_sums[2] = hmm::fwd_update_exact(
+            self.fwd_sums[2] = hmm::fwd_update_bits_exact(
                 &mut self.fwd[2],
                 self.fwd_sums[2],
                 p_rec,
                 &self.em_probs,
-                &self.mismatches_2[off..],
+                &self.mismatches_2_bits[off..],
                 self.n_states,
             );
         } else {
-            self.fwd_sums[0] = hmm::fwd_update(
+            self.fwd_sums[0] = hmm::fwd_update_bits_with_isa(
                 &mut self.fwd[0],
                 self.fwd_sums[0],
                 p_rec,
                 &self.em_probs,
-                &self.mismatches_0[off..],
+                &self.mismatches_0_bits[off..],
                 self.n_states,
+                self.use_avx512,
             );
-            self.fwd_sums[1] = hmm::fwd_update(
+            self.fwd_sums[1] = hmm::fwd_update_bits_with_isa(
                 &mut self.fwd[1],
                 self.fwd_sums[1],
                 p_rec,
                 &self.em_probs,
-                &self.mismatches_1[off..],
+                &self.mismatches_1_bits[off..],
                 self.n_states,
+                self.use_avx512,
             );
-            self.fwd_sums[2] = hmm::fwd_update(
+            self.fwd_sums[2] = hmm::fwd_update_bits_with_isa(
                 &mut self.fwd[2],
                 self.fwd_sums[2],
                 p_rec,
                 &self.em_probs,
-                &self.mismatches_2[off..],
+                &self.mismatches_2_bits[off..],
                 self.n_states,
+                self.use_avx512,
             );
         }
     }
@@ -397,10 +486,11 @@ impl<'a> PhaseBaum2<'a> {
         start_clust: usize,
         end_clust: usize,
     ) {
+        let n_plane_words = self.n_states.div_ceil(64);
         for c in start_clust..end_clust {
-            let off = c * self.max_states;
-            self.mismatches_1[off..off + self.n_states]
-                .swap_with_slice(&mut self.mismatches_2[off..off + self.n_states]);
+            let off = c * self.plane_stride;
+            self.mismatches_1_bits[off..off + n_plane_words]
+                .swap_with_slice(&mut self.mismatches_2_bits[off..off + n_plane_words]);
         }
         sample_phase.swap_haps(mc.cluster_start(start_clust), mc.cluster_end(end_clust - 1));
     }
@@ -426,9 +516,14 @@ impl<'a> PhaseBaum2<'a> {
         self.al_freq2.clear();
         self.al_freq2.resize(n_alleles, 0.0f32);
 
+        let (f1, f2) = if self.fwd12_equal_0 {
+            (&self.fwd[0][..self.n_states], &self.fwd[0][..self.n_states])
+        } else {
+            (&self.fwd[1][..self.n_states], &self.fwd[2][..self.n_states])
+        };
         for k in 0..self.n_states {
-            let p1 = state_probs1[k] * self.fwd[1][k];
-            let p2 = state_probs2[k] * self.fwd[2][k];
+            let p1 = state_probs1[k] * f1[k];
+            let p2 = state_probs2[k] * f2[k];
             let al = ref_al[k] as usize;
             self.al_freq1[al] += p1;
             self.al_freq2[al] += p2;
@@ -472,19 +567,20 @@ impl<'a> PhaseBaum2<'a> {
     fn phase_het(&mut self, sample_phase: &mut SamplePhase, unph_het_idx: usize, cluster: usize) {
         let b1 = &self.bwd_het1[unph_het_idx];
         let b2 = &self.bwd_het2[unph_het_idx];
-        let (p11, p12, p21, p22) = if self.exact {
-            hmm::dot4_exact(
-                &self.fwd[1][..self.n_states],
-                &self.fwd[2][..self.n_states],
-                &b1[..self.n_states],
-                &b2[..self.n_states],
-            )
+        let (f1, f2) = if self.fwd12_equal_0 {
+            (&self.fwd[0][..self.n_states], &self.fwd[0][..self.n_states])
         } else {
-            hmm::dot4(
-                &self.fwd[1][..self.n_states],
-                &self.fwd[2][..self.n_states],
+            (&self.fwd[1][..self.n_states], &self.fwd[2][..self.n_states])
+        };
+        let (p11, p12, p21, p22) = if self.exact {
+            hmm::dot4_exact(f1, f2, &b1[..self.n_states], &b2[..self.n_states])
+        } else {
+            hmm::dot4_with_isa(
+                f1,
+                f2,
                 &b1[..self.n_states],
                 &b2[..self.n_states],
+                self.use_avx512,
             )
         };
         let num = p11 * p22;

@@ -2,6 +2,7 @@
 //! matching `beagle5/imp/ImpStates.java` and `beagle5/beagleutil/CompHapSegment.java`.
 
 use crate::coded_steps::CodedSteps;
+use crate::haplotype_coder::{ClusterSeqs, PackedSeqs};
 use crate::imp_data::ImpData;
 use crate::imp_ibs::ImpIbs;
 use beaglers_core::{JavaMinHeap, JavaRng};
@@ -35,11 +36,12 @@ pub struct ImpStates {
     max_states: usize,
     hap_to_last_ibs_step: FxHashMap<u32, usize>,
     q: JavaMinHeap<CompHapSegment>,
-    comp_hap_hap: Vec<Vec<u32>>,
-    comp_hap_end: Vec<Vec<usize>>,
+    pub(crate) comp_hap_hap: Vec<Vec<u32>>,
+    pub(crate) comp_hap_end: Vec<Vec<usize>>,
     comp_hap_to_list_index: Vec<usize>,
     comp_hap_to_hap: Vec<u32>,
     comp_hap_to_end: Vec<usize>,
+    next_switch_cluster: usize,
     prev_q_len: usize,
 }
 
@@ -56,6 +58,7 @@ impl ImpStates {
             comp_hap_to_list_index: vec![0; max_states],
             comp_hap_to_hap: vec![0; max_states],
             comp_hap_to_end: vec![0; max_states],
+            next_switch_cluster: usize::MAX,
             prev_q_len: 0,
         }
     }
@@ -63,6 +66,22 @@ impl ImpStates {
     #[inline]
     pub fn max_states(&self) -> usize {
         self.max_states
+    }
+
+    /// Populates packed 64-state `u64` `alleles_match_bits` (`n_clusters * n_states.div_ceil(64)`)
+    /// without materializing `hap_indices`, keeping mosaic segments ready for forward traversal.
+    pub fn ibs_states_bits(
+        &mut self,
+        imp_data: &ImpData<'_>,
+        ibs_haps: &ImpIbs,
+        targ_hap: usize,
+        alleles_match_bits: &mut Vec<u64>,
+    ) -> usize {
+        let n_states = self.build_segments(imp_data, ibs_haps, targ_hap);
+        let n_words = n_states.div_ceil(64);
+        alleles_match_bits.resize(imp_data.n_clusters() * n_words, 0);
+        self.copy_data_bits(imp_data, targ_hap, n_states, alleles_match_bits);
+        n_states
     }
 
     /// Populates flat `(n_clusters * n_states)` `hap_indices` and `alleles_match` buffers
@@ -75,6 +94,15 @@ impl ImpStates {
         hap_indices: &mut Vec<u32>,
         alleles_match: &mut Vec<u8>,
     ) -> usize {
+        let n_states = self.build_segments(imp_data, ibs_haps, targ_hap);
+        let needed = imp_data.n_clusters() * n_states;
+        hap_indices.resize(needed, 0);
+        alleles_match.resize(needed, 0);
+        self.copy_data(imp_data, targ_hap, n_states, hap_indices, alleles_match);
+        n_states
+    }
+
+    fn build_segments(&mut self, imp_data: &ImpData<'_>, ibs_haps: &ImpIbs, targ_hap: usize) -> usize {
         self.initialize_fields();
         let coded_steps = ibs_haps.coded_steps();
         for step in 0..coded_steps.n_steps() {
@@ -87,11 +115,50 @@ impl ImpStates {
         }
         let n_states = self.q.len();
         self.prev_q_len = n_states;
-        let needed = imp_data.n_clusters() * n_states;
-        hap_indices.resize(needed, 0);
-        alleles_match.resize(needed, 0);
-        self.copy_data(imp_data, targ_hap, n_states, hap_indices, alleles_match);
+        let n_clusters = imp_data.n_clusters();
+        for end_vec in self.comp_hap_end.iter_mut().take(n_states) {
+            end_vec.push(n_clusters);
+        }
         n_states
+    }
+
+    /// Resets the forward mosaic segment cursor to cluster `0` for `n_states` active states.
+    #[inline]
+    pub fn reset_segment_cursor(&mut self, n_states: usize) {
+        let mut next_switch = usize::MAX;
+        for j in 0..n_states {
+            self.comp_hap_to_list_index[j] = 0;
+            self.comp_hap_to_hap[j] = self.comp_hap_hap[j][0];
+            let end = self.comp_hap_end[j][0];
+            self.comp_hap_to_end[j] = end;
+            next_switch = next_switch.min(end);
+        }
+        self.next_switch_cluster = next_switch;
+    }
+
+    /// Advances the forward mosaic segment cursor to cluster `m` (O(1) when no state switches).
+    #[inline]
+    pub fn advance_to_cluster(&mut self, m: usize, n_states: usize) {
+        if m < self.next_switch_cluster {
+            return;
+        }
+        let mut next_switch = usize::MAX;
+        for j in 0..n_states {
+            while m >= self.comp_hap_to_end[j] {
+                self.comp_hap_to_list_index[j] += 1;
+                let idx = self.comp_hap_to_list_index[j];
+                self.comp_hap_to_hap[j] = self.comp_hap_hap[j][idx];
+                self.comp_hap_to_end[j] = self.comp_hap_end[j][idx];
+            }
+            next_switch = next_switch.min(self.comp_hap_to_end[j]);
+        }
+        self.next_switch_cluster = next_switch;
+    }
+
+    /// Returns the active reference haplotype index for state `j` at the current cursor cluster.
+    #[inline]
+    pub fn current_hap(&self, j: usize) -> u32 {
+        self.comp_hap_to_hap[j]
     }
 
     fn initialize_fields(&mut self) {
@@ -140,6 +207,56 @@ impl ImpStates {
         }
     }
 
+    fn copy_data_bits(
+        &mut self,
+        imp_data: &ImpData<'_>,
+        targ_hap: usize,
+        n_comp_haps: usize,
+        alleles_match_bits: &mut [u64],
+    ) {
+        let n_clusters = imp_data.n_clusters();
+        let n_words = n_comp_haps.div_ceil(64);
+        let shifted_targ_hap = imp_data.n_ref_haps() + targ_hap;
+        self.reset_segment_cursor(n_comp_haps);
+
+        for m in 0..n_clusters {
+            self.advance_to_cluster(m, n_comp_haps);
+            let h2s = imp_data.hap_to_seq(m);
+            let row_bits = &mut alleles_match_bits[m * n_words..(m + 1) * n_words];
+            let active_haps = &self.comp_hap_to_hap[..n_comp_haps];
+            match h2s {
+                ClusterSeqs::SeqCodedRef {
+                    ref_hap_to_seq,
+                    seq1_to_seq2,
+                    targ_seqs,
+                    ..
+                } => {
+                    let targ_allele = targ_seqs.get(targ_hap) as u32;
+                    pack_match_words(active_haps, row_bits, |ref_hap| {
+                        seq1_to_seq2[ref_hap_to_seq[ref_hap] as usize] == targ_allele
+                    });
+                }
+                ClusterSeqs::Direct { seqs, .. } => {
+                    let targ_allele = seqs.get(shifted_targ_hap);
+                    match seqs {
+                        PackedSeqs::U8(d) => {
+                            let ta = targ_allele as u8;
+                            pack_match_words(active_haps, row_bits, |ref_hap| d[ref_hap] == ta);
+                        }
+                        PackedSeqs::U16(d) => {
+                            let ta = targ_allele as u16;
+                            pack_match_words(active_haps, row_bits, |ref_hap| d[ref_hap] == ta);
+                        }
+                        PackedSeqs::U32(d) => {
+                            let ta = targ_allele as u32;
+                            pack_match_words(active_haps, row_bits, |ref_hap| d[ref_hap] == ta);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn copy_data(
         &mut self,
         imp_data: &ImpData<'_>,
@@ -150,24 +267,14 @@ impl ImpStates {
     ) {
         let n_clusters = imp_data.n_clusters();
         let shifted_targ_hap = imp_data.n_ref_haps() + targ_hap;
-        for j in 0..n_comp_haps {
-            self.comp_hap_end[j].push(n_clusters);
-            self.comp_hap_to_list_index[j] = 0;
-            self.comp_hap_to_hap[j] = self.comp_hap_hap[j][0];
-            self.comp_hap_to_end[j] = self.comp_hap_end[j][0];
-        }
+        self.reset_segment_cursor(n_comp_haps);
 
         for m in 0..n_clusters {
+            self.advance_to_cluster(m, n_comp_haps);
             let h2s = imp_data.hap_to_seq(m);
             let targ_allele = h2s.get(shifted_targ_hap);
             let row = m * n_comp_haps;
             for j in 0..n_comp_haps {
-                while m >= self.comp_hap_to_end[j] {
-                    self.comp_hap_to_list_index[j] += 1;
-                    let idx = self.comp_hap_to_list_index[j];
-                    self.comp_hap_to_hap[j] = self.comp_hap_hap[j][idx];
-                    self.comp_hap_to_end[j] = self.comp_hap_end[j][idx];
-                }
                 let ref_hap = self.comp_hap_to_hap[j];
                 hap_indices[row + j] = ref_hap;
                 alleles_match[row + j] = u8::from(h2s.get(ref_hap as usize) == targ_allele);
@@ -195,5 +302,23 @@ impl ImpStates {
                 comp_hap_index: j,
             });
         }
+    }
+}
+
+#[inline(always)]
+fn pack_match_words(
+    active_haps: &[u32],
+    row_bits: &mut [u64],
+    mut is_match: impl FnMut(usize) -> bool,
+) {
+    let n_comp_haps = active_haps.len();
+    for (w, slot) in row_bits.iter_mut().enumerate() {
+        let j_start = w << 6;
+        let j_end = (j_start + 64).min(n_comp_haps);
+        let mut word = 0u64;
+        for (bit_idx, &ref_hap) in active_haps[j_start..j_end].iter().enumerate() {
+            word |= u64::from(is_match(ref_hap as usize)) << bit_idx;
+        }
+        *slot = word;
     }
 }

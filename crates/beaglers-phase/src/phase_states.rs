@@ -40,11 +40,13 @@ pub struct BasicPhaseStates<'a> {
     all_haps: &'a HaplotypeMatrix,
     markers: &'a MarkerTable,
     n_markers: usize,
+    n_bits: usize,
     max_states: usize,
     min_steps: usize,
     hap_to_last_ibs_step: FxHashMap<usize, usize>,
     q: JavaMinHeap<CompHapSegment>,
     comp_haps: Vec<BitArray>,
+    comp_planes: Vec<u64>,
 }
 
 impl<'a> BasicPhaseStates<'a> {
@@ -59,6 +61,7 @@ impl<'a> BasicPhaseStates<'a> {
         let min_steps = 200usize.max((1.0f32 / phase_step).ceil() as usize);
         let n_bits = markers.total_hap_bits() as usize;
         let comp_haps = vec![BitArray::new(n_bits); max_states];
+        let max_plane_words = max_states.div_ceil(64);
 
         Self {
             ibs_haps,
@@ -66,6 +69,7 @@ impl<'a> BasicPhaseStates<'a> {
             all_haps,
             markers,
             n_markers,
+            n_bits,
             max_states,
             min_steps,
             hap_to_last_ibs_step: FxHashMap::with_capacity_and_hasher(
@@ -74,6 +78,7 @@ impl<'a> BasicPhaseStates<'a> {
             ),
             q: JavaMinHeap::with_capacity(max_states),
             comp_haps,
+            comp_planes: Vec::with_capacity(n_bits * max_plane_words),
         }
     }
 
@@ -82,7 +87,8 @@ impl<'a> BasicPhaseStates<'a> {
         self.max_states
     }
 
-    /// Populates `mismatches_0`, `mismatches_1`, `mismatches_2` (row-major `[cluster * stride + state]`)
+    /// Populates packed 64-state `u64` mismatch bitplanes `mismatches_0_bits`, `mismatches_1_bits`,
+    /// `mismatches_2_bits` (row-major `[cluster * plane_stride + word]`), `chains_equal[cluster]`,
     /// and `ref_at_missing_gt` for `PhaseBaum2`. Returns `n_states`.
     #[allow(clippy::too_many_arguments)]
     pub fn ibs_states_for_baum(
@@ -90,10 +96,11 @@ impl<'a> BasicPhaseStates<'a> {
         mc: &MarkerCluster,
         sample_phase: &SamplePhase,
         ref_at_missing_gt: &mut [Vec<u8>],
-        mismatches_0: &mut [u8],
-        mismatches_1: &mut [u8],
-        mismatches_2: &mut [u8],
-        stride: usize,
+        mismatches_0_bits: &mut [u64],
+        mismatches_1_bits: &mut [u64],
+        mismatches_2_bits: &mut [u64],
+        chains_equal: &mut [bool],
+        plane_stride: usize,
     ) -> usize {
         let n_comp_haps = self.set_comp_ref_haps(sample_phase.sample());
         self.copy_data_for_baum(
@@ -101,25 +108,33 @@ impl<'a> BasicPhaseStates<'a> {
             sample_phase,
             n_comp_haps,
             ref_at_missing_gt,
-            mismatches_0,
-            mismatches_1,
-            mismatches_2,
-            stride,
+            mismatches_0_bits,
+            mismatches_1_bits,
+            mismatches_2_bits,
+            chains_equal,
+            plane_stride,
         );
         n_comp_haps
     }
 
-    /// Populates `n_mismatches_1` and `n_mismatches_2` (row-major `[marker * stride + state]`)
+    /// Populates packed 64-state `u64` mismatch bitplanes `n_mismatches_1_bits` and
+    /// `n_mismatches_2_bits` (row-major `[marker * plane_stride + word]`)
     /// for `HmmParamData` EM estimation. Returns `n_states`.
     pub fn ibs_states_for_em(
         &mut self,
         sample: usize,
-        n_mismatches_1: &mut [u8],
-        n_mismatches_2: &mut [u8],
-        stride: usize,
+        n_mismatches_1_bits: &mut [u64],
+        n_mismatches_2_bits: &mut [u64],
+        plane_stride: usize,
     ) -> usize {
         let n_comp_haps = self.set_comp_ref_haps(sample);
-        self.copy_data_for_em(sample, n_comp_haps, n_mismatches_1, n_mismatches_2, stride);
+        self.copy_data_for_em(
+            sample,
+            n_comp_haps,
+            n_mismatches_1_bits,
+            n_mismatches_2_bits,
+            plane_stride,
+        );
         n_comp_haps
     }
 
@@ -141,7 +156,34 @@ impl<'a> BasicPhaseStates<'a> {
         if self.q.is_empty() {
             self.fill_q_with_random_haps(sample);
         }
-        self.copy_final_ref_segs()
+        let n_comp_haps = self.copy_final_ref_segs();
+        self.transpose_comp_haps(n_comp_haps);
+        n_comp_haps
+    }
+
+    fn transpose_comp_haps(&mut self, n_comp_haps: usize) {
+        let n_plane_words = n_comp_haps.div_ceil(64);
+        self.comp_planes.resize(self.n_bits * n_plane_words, 0);
+        if n_comp_haps == 0 || self.n_bits == 0 {
+            return;
+        }
+        let n_bit_words = self.n_bits.div_ceil(64);
+        for w in 0..n_plane_words {
+            let j_base = w << 6;
+            let block_states = (n_comp_haps - j_base).min(64);
+            for word_idx in 0..n_bit_words {
+                let mut tile = [0u64; 64];
+                for (r, slot) in tile[..block_states].iter_mut().enumerate() {
+                    *slot = self.comp_haps[j_base + r].words()[word_idx];
+                }
+                transpose_64x64(&mut tile);
+                let b_base = word_idx << 6;
+                let block_bits = (self.n_bits - b_base).min(64);
+                for (c, &row_word) in tile[..block_bits].iter().enumerate() {
+                    self.comp_planes[(b_base + c) * n_plane_words + w] = row_word;
+                }
+            }
+        }
     }
 
     fn add_ibs_hap(&mut self, ibs_hap: usize, step: usize) {
@@ -217,53 +259,111 @@ impl<'a> BasicPhaseStates<'a> {
         sample_phase: &SamplePhase,
         n_comp_haps: usize,
         ref_at_missing_gt: &mut [Vec<u8>],
-        mismatches_0: &mut [u8],
-        mismatches_1: &mut [u8],
-        mismatches_2: &mut [u8],
-        stride: usize,
+        mismatches_0_bits: &mut [u64],
+        mismatches_1_bits: &mut [u64],
+        mismatches_2_bits: &mut [u64],
+        chains_equal: &mut [bool],
+        plane_stride: usize,
     ) {
+        let n_plane_words = n_comp_haps.div_ceil(64);
         let hap1 = sample_phase.hap1();
         let hap2 = sample_phase.hap2();
         let mut miss_index = 0usize;
         let n_clusters = mc.n_clusters();
 
-        for c in 0..n_clusters {
-            let row_off = c * stride;
-            mismatches_0[row_off..row_off + n_comp_haps].fill(0);
-            mismatches_1[row_off..row_off + n_comp_haps].fill(0);
-            mismatches_2[row_off..row_off + n_comp_haps].fill(0);
+        for (c, chain_eq) in chains_equal.iter_mut().enumerate().take(n_clusters) {
+            let row_off = c * plane_stride;
+            let mm0 = &mut mismatches_0_bits[row_off..row_off + n_plane_words];
+            let mm1 = &mut mismatches_1_bits[row_off..row_off + n_plane_words];
+            let mm2 = &mut mismatches_2_bits[row_off..row_off + n_plane_words];
 
             let m_start = mc.cluster_start(c);
             let m_end = mc.cluster_end(c);
             let ctype = sample_phase.clust_type(c);
             if ctype == ClustType::MissingGt || ctype == ClustType::MaskedHet {
                 debug_assert_eq!(m_end - m_start, 1);
+                mm0.fill(0);
+                mm1.fill(0);
+                mm2.fill(0);
+                *chain_eq = true;
+
                 let ref_alleles = &mut ref_at_missing_gt[miss_index];
                 miss_index += 1;
                 let bit_start = self.markers.cum_hap_bits(m_start) as usize;
                 let bpa = self.markers.bits_per_allele(m_start) as usize;
-                for (j, slot) in ref_alleles[..n_comp_haps].iter_mut().enumerate() {
-                    *slot = read_comp_allele(&self.comp_haps[j], bit_start, bpa);
+                if bpa == 0 {
+                    ref_alleles[..n_comp_haps].fill(0);
+                } else if bpa == 1 {
+                    let plane = &self.comp_planes
+                        [bit_start * n_plane_words..(bit_start + 1) * n_plane_words];
+                    for (j, slot) in ref_alleles[..n_comp_haps].iter_mut().enumerate() {
+                        *slot = ((plane[j >> 6] >> (j & 63)) & 1) as u8;
+                    }
+                } else {
+                    ref_alleles[..n_comp_haps].fill(0);
+                    for bit in 0..bpa {
+                        let b = bit_start + bit;
+                        let plane =
+                            &self.comp_planes[b * n_plane_words..(b + 1) * n_plane_words];
+                        for (j, slot) in ref_alleles[..n_comp_haps].iter_mut().enumerate() {
+                            *slot |= (((plane[j >> 6] >> (j & 63)) & 1) as u8) << bit;
+                        }
+                    }
                 }
             } else {
                 let b_start = self.markers.cum_hap_bits(m_start) as usize;
                 let b_end = self.markers.cum_hap_bits(m_end) as usize;
                 if hap1.words_equal_in_bit_range(hap2, b_start, b_end) {
-                    for (j, comp_hap) in self.comp_haps[..n_comp_haps].iter().enumerate() {
-                        if !hap1.words_equal_in_bit_range(comp_hap, b_start, b_end) {
-                            mismatches_0[row_off + j] = 1;
-                            mismatches_1[row_off + j] = 1;
-                            mismatches_2[row_off + j] = 1;
+                    *chain_eq = true;
+                    if b_start < b_end {
+                        let mask1 = 0u64.wrapping_sub(u64::from(hap1.get(b_start)));
+                        let plane = &self.comp_planes
+                            [b_start * n_plane_words..(b_start + 1) * n_plane_words];
+                        for w in 0..n_plane_words {
+                            mm0[w] = plane[w] ^ mask1;
                         }
+                        for b in (b_start + 1)..b_end {
+                            let mask1 = 0u64.wrapping_sub(u64::from(hap1.get(b)));
+                            let plane =
+                                &self.comp_planes[b * n_plane_words..(b + 1) * n_plane_words];
+                            for w in 0..n_plane_words {
+                                mm0[w] |= plane[w] ^ mask1;
+                            }
+                        }
+                        mm1.copy_from_slice(mm0);
+                        mm2.copy_from_slice(mm0);
+                    } else {
+                        mm0.fill(0);
+                        mm1.fill(0);
+                        mm2.fill(0);
                     }
                 } else {
-                    for (j, comp_hap) in self.comp_haps[..n_comp_haps].iter().enumerate() {
-                        if !hap1.words_equal_in_bit_range(comp_hap, b_start, b_end) {
-                            mismatches_1[row_off + j] = 1;
+                    *chain_eq = false;
+                    mm0.fill(0);
+                    if b_start < b_end {
+                        let mask1 = 0u64.wrapping_sub(u64::from(hap1.get(b_start)));
+                        let mask2 = 0u64.wrapping_sub(u64::from(hap2.get(b_start)));
+                        let plane = &self.comp_planes
+                            [b_start * n_plane_words..(b_start + 1) * n_plane_words];
+                        for w in 0..n_plane_words {
+                            let p = plane[w];
+                            mm1[w] = p ^ mask1;
+                            mm2[w] = p ^ mask2;
                         }
-                        if !hap2.words_equal_in_bit_range(comp_hap, b_start, b_end) {
-                            mismatches_2[row_off + j] = 1;
+                        for b in (b_start + 1)..b_end {
+                            let mask1 = 0u64.wrapping_sub(u64::from(hap1.get(b)));
+                            let mask2 = 0u64.wrapping_sub(u64::from(hap2.get(b)));
+                            let plane =
+                                &self.comp_planes[b * n_plane_words..(b + 1) * n_plane_words];
+                            for w in 0..n_plane_words {
+                                let p = plane[w];
+                                mm1[w] |= p ^ mask1;
+                                mm2[w] |= p ^ mask2;
+                            }
                         }
+                    } else {
+                        mm1.fill(0);
+                        mm2.fill(0);
                     }
                 }
             }
@@ -274,10 +374,14 @@ impl<'a> BasicPhaseStates<'a> {
         &self,
         sample: usize,
         n_comp_haps: usize,
-        n_mismatches_1: &mut [u8],
-        n_mismatches_2: &mut [u8],
-        stride: usize,
+        n_mismatches_1_bits: &mut [u64],
+        n_mismatches_2_bits: &mut [u64],
+        plane_stride: usize,
     ) {
+        let n_plane_words = n_comp_haps.div_ceil(64);
+        if n_plane_words == 0 {
+            return;
+        }
         let h1 = sample << 1;
         let h2 = h1 | 1;
         for m in 0..self.n_markers {
@@ -285,11 +389,33 @@ impl<'a> BasicPhaseStates<'a> {
             let a2 = self.all_haps.allele(m, h2);
             let bit_start = self.markers.cum_hap_bits(m) as usize;
             let bpa = self.markers.bits_per_allele(m) as usize;
-            let row_off = m * stride;
-            for (j, comp_hap) in self.comp_haps[..n_comp_haps].iter().enumerate() {
-                let ref_al = read_comp_allele(comp_hap, bit_start, bpa);
-                n_mismatches_1[row_off + j] = u8::from(ref_al != a1);
-                n_mismatches_2[row_off + j] = u8::from(ref_al != a2);
+            let row_off = m * plane_stride;
+            let mm1 = &mut n_mismatches_1_bits[row_off..row_off + n_plane_words];
+            let mm2 = &mut n_mismatches_2_bits[row_off..row_off + n_plane_words];
+            if bpa == 0 {
+                mm1.fill(0);
+                mm2.fill(0);
+            } else {
+                let mask1 = 0u64.wrapping_sub(u64::from(a1 & 1));
+                let mask2 = 0u64.wrapping_sub(u64::from(a2 & 1));
+                let plane =
+                    &self.comp_planes[bit_start * n_plane_words..(bit_start + 1) * n_plane_words];
+                for w in 0..n_plane_words {
+                    let p = plane[w];
+                    mm1[w] = p ^ mask1;
+                    mm2[w] = p ^ mask2;
+                }
+                for bit in 1..bpa {
+                    let b = bit_start + bit;
+                    let mask1 = 0u64.wrapping_sub(u64::from((a1 >> bit) & 1));
+                    let mask2 = 0u64.wrapping_sub(u64::from((a2 >> bit) & 1));
+                    let plane = &self.comp_planes[b * n_plane_words..(b + 1) * n_plane_words];
+                    for w in 0..n_plane_words {
+                        let p = plane[w];
+                        mm1[w] |= p ^ mask1;
+                        mm2[w] |= p ^ mask2;
+                    }
+                }
             }
         }
     }
@@ -322,19 +448,50 @@ impl<'a> BasicPhaseStates<'a> {
     }
 }
 
+/// In-place 64x64 SWAR bit-matrix transpose (Hacker's Delight).
 #[inline]
-fn read_comp_allele(ba: &BitArray, bit_start: usize, bpa: usize) -> u8 {
-    if bpa == 0 {
-        return 0;
+pub fn transpose_64x64(a: &mut [u64; 64]) {
+    let mut j = 32usize;
+    let mut m = 0x0000_0000_FFFF_FFFFu64;
+    while j != 0 {
+        let mut k = 0usize;
+        while k < 64 {
+            for i in k..(k + j) {
+                let t = ((a[i] >> j) ^ a[i + j]) & m;
+                a[i + j] ^= t;
+                a[i] ^= t << j;
+            }
+            k += j << 1;
+        }
+        j >>= 1;
+        m ^= m << j;
     }
-    if bpa == 1 {
-        return ba.get_as_int(bit_start);
-    }
-    let mut al = 0u8;
-    for bit in 0..bpa {
-        if ba.get(bit_start + bit) {
-            al |= 1u8 << bit;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transpose_64x64_matches_naive() {
+        let mut src = [0u64; 64];
+        for (r, slot) in src.iter_mut().enumerate() {
+            let mut v = 0u64;
+            for c in 0..64 {
+                if (r * 17 + c * 31 + 7) % 5 == 0 {
+                    v |= 1u64 << c;
+                }
+            }
+            *slot = v;
+        }
+        let mut transposed = src;
+        transpose_64x64(&mut transposed);
+        for (c, &row) in transposed.iter().enumerate() {
+            for (r, &orig) in src.iter().enumerate() {
+                let got = (row >> r) & 1;
+                let exp = (orig >> c) & 1;
+                assert_eq!(got, exp, "mismatch at r={r}, c={c}");
+            }
         }
     }
-    al
 }
