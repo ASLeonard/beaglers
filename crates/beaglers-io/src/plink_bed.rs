@@ -1,17 +1,18 @@
-//! Pure-Rust PLINK1 `.bed`/`.bim`/`.fam` reader (`memmap2` + 256-entry LUT),
-//! allele reconciliation against `RefPanel`, and `.bed`/`.bim`/`.fam` + `.dr2.tsv` writer.
+//! Pure-Rust PLINK1 `.bed`/`.bim`/`.fam` zero-`mmap` reader (4 KiB-aligned `O_DIRECT` /
+//! parallel `pread` + 256-entry LUT), allele reconciliation against `RefPanel`, and
+//! `.bed`/`.bim`/`.fam` + `.dr2.tsv` writer.
 
 use crate::bref3::find_overlap_start_pos;
 use crate::{
-    ExcludeFilters, ImputedSiteSummary, ImputedWriter, MarkerMeta, SharedChromIds, TargetRecord,
-    TargetRecordIter, TargetReader, build_target_gt, intern_chrom, new_shared_chrom_ids,
+    DirectBufWriter, DirectPositionalReader, ExcludeFilters, ImputedSiteSummary, ImputedWriter,
+    IoOptions, MarkerMeta, SharedChromIds, TargetRecord, TargetRecordIter, TargetReader,
+    build_target_gt, intern_chrom, new_shared_chrom_ids,
 };
 use anyhow::{Context, Result, bail};
 use beaglers_core::{
     BedMultiallelic, BitArray, ChromIds, GeneticMap, MarkerTable, Pedigree, PlinkGenMap, RefPanel,
     SampleTable, TargetGT, profiler,
 };
-use memmap2::Mmap;
 use rayon::prelude::*;
 use std::fmt::Write as _;
 use std::fs::File;
@@ -399,9 +400,11 @@ struct BimEntry {
     raw_snp_idx: usize,
 }
 
-/// Memory-mapped PLINK1 `.bed`/`.bim`/`.fam` target genotype reader.
+/// Zero-`mmap` PLINK1 `.bed`/`.bim`/`.fam` target genotype reader using 4 KiB-aligned
+/// buffered/parallel `pread` I/O (with optional Linux `O_DIRECT` / macOS `F_NOCACHE`).
 pub struct PlinkBedReader {
-    mmap: Mmap,
+    bed_reader: DirectPositionalReader,
+    raw_row_buf: Vec<u8>,
     samples: Arc<SampleTable>,
     pedigree: Pedigree,
     chrom_ids: SharedChromIds,
@@ -432,6 +435,16 @@ impl PlinkBedReader {
         prefix_or_bed: &Path,
         chrom_ids: SharedChromIds,
         filters: ExcludeFilters,
+    ) -> Result<Self> {
+        Self::open_with_io(prefix_or_bed, chrom_ids, filters, IoOptions::default())
+    }
+
+    /// Opens a PLINK1 `.bed`/`.bim`/`.fam` dataset with explicit `IoOptions` (supporting `O_DIRECT`).
+    pub fn open_with_io(
+        prefix_or_bed: &Path,
+        chrom_ids: SharedChromIds,
+        filters: ExcludeFilters,
+        io_opts: IoOptions,
     ) -> Result<Self> {
         let (bed_path, bim_path, fam_path) = resolve_plink_input_paths(prefix_or_bed);
 
@@ -538,15 +551,14 @@ impl PlinkBedReader {
             });
         }
 
-        // 3. Memory-map & validate .bed
-        let bed_file = File::open(&bed_path)
+        // 3. Open positional reader & validate .bed (zero-mmap)
+        let mut bed_reader = DirectPositionalReader::open(&bed_path, io_opts)
             .with_context(|| format!("failed to open .bed file: {}", bed_path.display()))?;
-        // SAFETY: read-only mapping of static input file.
-        let mmap = unsafe { Mmap::map(&bed_file)? };
-        if mmap.len() < 3 {
+        if bed_reader.file_len() < 3 {
             bail!("truncated .bed file (< 3 bytes): {}", bed_path.display());
         }
-        let magic = &mmap[0..3];
+        let mut magic = [0u8; 3];
+        bed_reader.read_exact_at(0, &mut magic, 3)?;
         if magic == BED_INDIV_MAJOR_MAGIC {
             bail!(
                 "individual-major .bed format (0x6C 0x1B 0x00) is not supported in {}; convert to SNP-major mode",
@@ -561,20 +573,25 @@ impl PlinkBedReader {
             );
         }
         let bytes_per_snp = unfiltered_n_samples.div_ceil(4);
-        let expected_len = 3usize
-            .checked_add(total_bim_snps.checked_mul(bytes_per_snp).context(".bed size overflow")?)
+        let expected_len = 3u64
+            .checked_add(
+                (total_bim_snps as u64)
+                    .checked_mul(bytes_per_snp as u64)
+                    .context(".bed size overflow")?,
+            )
             .context(".bed size overflow")?;
-        if mmap.len() != expected_len {
+        if bed_reader.file_len() != expected_len {
             bail!(
                 "PLINK .bed byte size mismatch: expected {expected_len} (3 + {total_bim_snps} * {bytes_per_snp}), got {}",
-                mmap.len()
+                bed_reader.file_len()
             );
         }
 
         let gen_map_fallback = build_bim_genetic_map(&entries, &chrom_ids)?;
 
         Ok(Self {
-            mmap,
+            bed_reader,
+            raw_row_buf: Vec::new(),
             samples,
             pedigree,
             chrom_ids,
@@ -628,62 +645,32 @@ impl PlinkBedReader {
         reconcile_target_gt(&raw_gt, ref_panel.markers(), allow_strand_flip)
     }
 
-    #[allow(dead_code)]
-    fn decode_row(&self, raw_snp_idx: usize) -> Vec<i16> {
-        let start = 3 + raw_snp_idx * self.bytes_per_snp;
-        let row = &self.mmap[start..start + self.bytes_per_snp];
-        let n_out = self.samples.len();
-        let mut alleles = Vec::with_capacity(n_out * 2);
-
-        if self.all_samples_included {
-            let full_bytes = n_out / 4;
-            for &b in &row[..full_bytes] {
-                let pairs = &BED_LUT[b as usize];
-                for &(a1, a2) in pairs {
-                    alleles.push(a1);
-                    alleles.push(a2);
-                }
-            }
-            let rem = n_out & 3;
-            if rem > 0 {
-                let pairs = &BED_LUT[row[full_bytes] as usize];
-                for &(a1, a2) in &pairs[..rem] {
-                    alleles.push(a1);
-                    alleles.push(a2);
-                }
-            }
-        } else {
-            for &orig_s in &self.included_samples {
-                let byte = row[orig_s >> 2];
-                let (a1, a2) = BED_LUT[byte as usize][orig_s & 3];
-                alleles.push(a1);
-                alleles.push(a2);
-            }
-        }
-        alleles
-    }
-
-    fn encode_packed_row(&self, raw_snp_idx: usize) -> Vec<u8> {
-        let start = 3 + raw_snp_idx * self.bytes_per_snp;
-        let row = &self.mmap[start..start + self.bytes_per_snp];
+    fn encode_packed_row(&mut self, raw_snp_idx: usize, hint_end: u64) -> Result<Vec<u8>> {
+        let start = 3u64 + (raw_snp_idx as u64) * (self.bytes_per_snp as u64);
         let n_out = self.samples.len();
 
         if self.all_samples_included {
-            let mut packed = row.to_vec();
+            let mut packed = vec![0u8; self.bytes_per_snp];
+            self.bed_reader.read_exact_at(start, &mut packed, hint_end)?;
             let rem = n_out & 3;
             if rem > 0 && !packed.is_empty() {
                 let last_idx = packed.len() - 1;
                 packed[last_idx] &= (1u8 << (rem << 1)) - 1;
             }
-            return packed;
+            return Ok(packed);
         }
 
+        if self.raw_row_buf.len() != self.bytes_per_snp {
+            self.raw_row_buf.resize(self.bytes_per_snp, 0);
+        }
+        self.bed_reader
+            .read_exact_at(start, &mut self.raw_row_buf, hint_end)?;
         let mut packed = vec![0u8; n_out.div_ceil(4)];
         for (out_s, &orig_s) in self.included_samples.iter().enumerate() {
-            let code = (row[orig_s >> 2] >> ((orig_s & 3) << 1)) & 0b11;
+            let code = (self.raw_row_buf[orig_s >> 2] >> ((orig_s & 3) << 1)) & 0b11;
             packed[out_s >> 2] |= code << ((out_s & 3) << 1);
         }
-        packed
+        Ok(packed)
     }
 }
 
@@ -804,15 +791,24 @@ impl TargetRecordIter for PlinkBedReader {
         if self.cursor >= self.entries.len() {
             return Ok(None);
         }
+        let hint_end = self
+            .entries
+            .last()
+            .map_or(3, |last| 3u64 + (last.raw_snp_idx as u64 + 1) * (self.bytes_per_snp as u64));
         let e = &self.entries[self.cursor];
+        let raw_snp_idx = e.raw_snp_idx;
+        let chrom_idx = e.chrom_idx;
+        let pos = e.pos;
+        let id = e.id.clone();
+        let alleles_str = format!("{}\t{}", e.a2, e.a1);
         self.cursor += 1;
-        let packed = self.encode_packed_row(e.raw_snp_idx);
+        let packed = self.encode_packed_row(raw_snp_idx, hint_end)?;
         let marker = MarkerMeta {
-            chrom_idx: e.chrom_idx,
-            pos: e.pos,
+            chrom_idx,
+            pos,
             end_pos: -1,
-            id: e.id.clone(),
-            alleles: format!("{}\t{}", e.a2, e.a1),
+            id,
+            alleles: alleles_str,
             n_alleles: 2,
             meta: None,
         };
@@ -894,7 +890,7 @@ pub struct PlinkBedWriter {
     bim_path: PathBuf,
     fam_path: PathBuf,
     dr2_path: PathBuf,
-    bed_out: Option<BufWriter<File>>,
+    bed_out: Option<DirectBufWriter>,
     bim_out: Option<BufWriter<File>>,
     dr2_out: Option<BufWriter<File>>,
     n_samples: usize,
@@ -905,6 +901,7 @@ pub struct PlinkBedWriter {
     min_maf: f32,
     pedigree: Option<Pedigree>,
     gen_map: Option<GeneticMap>,
+    io_opts: IoOptions,
     row_buf: Vec<u8>,
     written_sites: usize,
     skipped_multiallelic: usize,
@@ -943,6 +940,7 @@ impl PlinkBedWriter {
             min_maf,
             pedigree: None,
             gen_map: None,
+            io_opts: IoOptions::default(),
             row_buf: Vec::new(),
             written_sites: 0,
             skipped_multiallelic: 0,
@@ -960,6 +958,12 @@ impl PlinkBedWriter {
     /// Attaches a `GeneticMap` so `.bim` column 3 (`cM`) is populated accurately.
     pub fn with_genetic_map(mut self, gen_map: GeneticMap) -> Self {
         self.gen_map = Some(gen_map);
+        self
+    }
+
+    /// Configures Lustre-aware buffer sizing and Linux `O_DIRECT` / macOS `F_NOCACHE` I/O.
+    pub fn with_io_options(mut self, io_opts: IoOptions) -> Self {
+        self.io_opts = io_opts;
         self
     }
 
@@ -1351,16 +1355,16 @@ impl ImputedWriter for PlinkBedWriter {
         }
 
         // Open .bed and write 3-byte magic
-        let mut bed = BufWriter::with_capacity(256 * 1024, File::create(&self.bed_path)?);
+        let mut bed = DirectBufWriter::create(&self.bed_path, self.io_opts)?;
         bed.write_all(&BED_MAGIC)?;
         self.bed_out = Some(bed);
 
         // Open .bim
-        let bim = BufWriter::with_capacity(64 * 1024, File::create(&self.bim_path)?);
+        let bim = BufWriter::with_capacity(256 * 1024, File::create(&self.bim_path)?);
         self.bim_out = Some(bim);
 
         // Open .dr2.tsv and write header
-        let mut dr2 = BufWriter::with_capacity(64 * 1024, File::create(&self.dr2_path)?);
+        let mut dr2 = BufWriter::with_capacity(256 * 1024, File::create(&self.dr2_path)?);
         writeln!(dr2, "CHROM\tPOS\tID\tREF\tALT\tAF\tDR2\tIMP")?;
         self.dr2_out = Some(dr2);
 
@@ -1550,8 +1554,8 @@ impl ImputedWriter for PlinkBedWriter {
         if self.finished {
             return Ok(());
         }
-        if let Some(ref mut bed) = self.bed_out {
-            bed.flush()?;
+        if let Some(bed) = self.bed_out.take() {
+            bed.finish()?;
         }
         if let Some(ref mut bim) = self.bim_out {
             bim.flush()?;

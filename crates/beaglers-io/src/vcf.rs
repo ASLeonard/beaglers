@@ -1,13 +1,13 @@
 //! Zero-copy `&[u8]` VCF / `.vcf.gz` readers (`GT`, `GL`/`PL`, `gtgl=`, `RefPanel`)
 //! and parallel `libdeflater` BGZIP imputed VCF writer.
 
-use crate::bgzip::{BGZF_MAX_BLOCK_SIZE, BgzipWriter, open_maybe_gzip};
+use crate::bgzip::{BGZF_MAX_BLOCK_SIZE, BgzipWriter, open_maybe_gzip_with_io};
 use crate::bref3::find_overlap_start_pos;
 use crate::{
-    ExcludeFilters, GlMarkerRecord, GlRecordIter, GlReader, ImputedSiteSummary, ImputedWriter,
-    MarkerMeta, RefMarkerRecord, RefRecordIter, RefReader, SharedChromIds, TargetRecord,
-    TargetRecordIter, TargetReader, build_gl_matrix, build_ref_panel, build_target_gt,
-    intern_chrom, new_shared_chrom_ids,
+    DirectBufWriter, ExcludeFilters, GlMarkerRecord, GlRecordIter, GlReader, ImputedSiteSummary,
+    ImputedWriter, IoOptions, MarkerMeta, RefMarkerRecord, RefRecordIter, RefReader,
+    SharedChromIds, TargetRecord, TargetRecordIter, TargetReader, build_gl_matrix, build_ref_panel,
+    build_target_gt, intern_chrom, new_shared_chrom_ids,
 };
 use anyhow::{Context, Result, bail};
 use beaglers_core::gl::quantize_likelihoods;
@@ -17,7 +17,7 @@ use beaglers_core::{
 use memchr::memchr;
 use rayon::prelude::*;
 use std::fs::File;
-use std::io::{BufRead, BufWriter, Write};
+use std::io::{BufRead, Write};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -282,8 +282,9 @@ impl VcfLineStream {
         chrom_ids: SharedChromIds,
         filters: ExcludeFilters,
         detect_ploidy_from_gt: bool,
+        io_opts: IoOptions,
     ) -> Result<Self> {
-        let reader = open_maybe_gzip(path)
+        let reader = open_maybe_gzip_with_io(path, io_opts)
             .with_context(|| format!("failed to open VCF file: {}", path.display()))?;
         Self::from_buf_read(reader, chrom_ids, filters, detect_ploidy_from_gt)
     }
@@ -506,7 +507,18 @@ impl VcfTargetReader {
         filters: ExcludeFilters,
         ped_path: Option<&Path>,
     ) -> Result<Self> {
-        let stream = VcfLineStream::open(path, chrom_ids, filters, true)?;
+        Self::open_with_io(path, chrom_ids, filters, ped_path, IoOptions::default())
+    }
+
+    /// Opens a target VCF or `.vcf.gz` file with explicit `IoOptions` (supporting `O_DIRECT`).
+    pub fn open_with_io(
+        path: &Path,
+        chrom_ids: SharedChromIds,
+        filters: ExcludeFilters,
+        ped_path: Option<&Path>,
+        io_opts: IoOptions,
+    ) -> Result<Self> {
+        let stream = VcfLineStream::open(path, chrom_ids, filters, true, io_opts)?;
         let pedigree = match ped_path {
             Some(p) => {
                 let ped_file = File::open(p)
@@ -697,7 +709,17 @@ impl VcfRefReader {
         chrom_ids: SharedChromIds,
         filters: ExcludeFilters,
     ) -> Result<Self> {
-        let stream = VcfLineStream::open(path, chrom_ids, filters, true)?;
+        Self::open_with_io(path, chrom_ids, filters, IoOptions::default())
+    }
+
+    /// Opens a reference VCF or `.vcf.gz` file with explicit `IoOptions` (supporting `O_DIRECT`).
+    pub fn open_with_io(
+        path: &Path,
+        chrom_ids: SharedChromIds,
+        filters: ExcludeFilters,
+        io_opts: IoOptions,
+    ) -> Result<Self> {
+        let stream = VcfLineStream::open(path, chrom_ids, filters, true, io_opts)?;
         let n_haps = stream.samples.len() * 2;
         Ok(Self {
             stream,
@@ -951,10 +973,34 @@ impl VcfGlReader {
         use_gl: bool,
         maxlr: f32,
     ) -> Result<Self> {
+        Self::open_with_io(
+            path,
+            chrom_ids,
+            filters,
+            ped_path,
+            use_gt,
+            use_gl,
+            maxlr,
+            IoOptions::default(),
+        )
+    }
+
+    /// Opens a GL/PL/`gtgl=` VCF or `.vcf.gz` file with explicit `IoOptions` (supporting `O_DIRECT`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_io(
+        path: &Path,
+        chrom_ids: SharedChromIds,
+        filters: ExcludeFilters,
+        ped_path: Option<&Path>,
+        use_gt: bool,
+        use_gl: bool,
+        maxlr: f32,
+        io_opts: IoOptions,
+    ) -> Result<Self> {
         if !use_gt && !use_gl {
             bail!("VcfGlReader requires at least one of use_gt or use_gl");
         }
-        let stream = VcfLineStream::open(path, chrom_ids, filters, use_gt)?;
+        let stream = VcfLineStream::open(path, chrom_ids, filters, use_gt, io_opts)?;
         let pedigree = match ped_path {
             Some(p) => {
                 let ped_file = File::open(p)
@@ -1297,8 +1343,8 @@ fn r2_lut() -> &'static [String; 101] {
 }
 
 enum VcfSink {
-    Bgzip(BgzipWriter<BufWriter<File>>),
-    Plain(BufWriter<File>),
+    Bgzip(BgzipWriter<DirectBufWriter>),
+    Plain(DirectBufWriter),
 }
 
 impl VcfSink {
@@ -1321,10 +1367,13 @@ impl VcfSink {
         }
     }
 
-    fn finish(&mut self) -> Result<()> {
+    fn finish(self) -> Result<()> {
         match self {
-            Self::Bgzip(b) => b.finish_in_place(),
-            Self::Plain(p) => Ok(p.flush()?),
+            Self::Bgzip(b) => {
+                let direct = b.finish()?;
+                direct.finish()
+            }
+            Self::Plain(p) => p.finish(),
         }
     }
 }
@@ -1340,6 +1389,7 @@ pub struct VcfImputedWriter {
     min_dr2: f32,
     min_maf: f32,
     n_threads: usize,
+    io_opts: IoOptions,
     source: String,
     line_buf: Vec<u8>,
     written_sites: usize,
@@ -1383,12 +1433,19 @@ impl VcfImputedWriter {
             min_dr2,
             min_maf,
             n_threads: n_threads.max(1),
+            io_opts: IoOptions::default(),
             source: "beaglers".to_owned(),
             line_buf: Vec::with_capacity(64 * 1024),
             written_sites: 0,
             skipped_qc: 0,
             finished: false,
         }
+    }
+
+    /// Configures Lustre-aware buffer sizing and Linux `O_DIRECT` / macOS `F_NOCACHE` I/O.
+    pub fn with_io_options(mut self, io_opts: IoOptions) -> Self {
+        self.io_opts = io_opts;
+        self
     }
 
     pub fn written_sites(&self) -> usize {
@@ -1534,8 +1591,7 @@ impl ImputedWriter for VcfImputedWriter {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let file = File::create(&self.out_path)?;
-        let bw = BufWriter::with_capacity(256 * 1024, file);
+        let bw = DirectBufWriter::create(&self.out_path, self.io_opts)?;
         let is_gz = self
             .out_path
             .extension()
@@ -1701,7 +1757,7 @@ impl ImputedWriter for VcfImputedWriter {
         if self.finished {
             return Ok(());
         }
-        if let Some(ref mut sink) = self.sink {
+        if let Some(sink) = self.sink.take() {
             sink.finish()?;
         }
         self.finished = true;

@@ -124,6 +124,8 @@ pub struct Config {
     pub tmp_dir: Option<PathBuf>,
     pub max_state_probs: Option<usize>,
     pub pgen_hardcall: bool,
+    pub direct_io: bool,
+    pub io_buffer_mb: usize,
     pub java_rng: bool,
     pub exact: bool,
     pub profile: bool,
@@ -207,6 +209,8 @@ impl Default for Config {
             tmp_dir: None,
             max_state_probs: None,
             pgen_hardcall: false,
+            direct_io: false,
+            io_buffer_mb: 4,
             java_rng: true,
             exact: false,
             profile: false,
@@ -297,6 +301,8 @@ impl Config {
                 | "gl_ref_dag"
                 | "pgen-hardcall"
                 | "pgen_hardcall"
+                | "direct-io"
+                | "direct_io"
                 | "java-rng"
                 | "java_rng"
                 | "exact"
@@ -438,6 +444,14 @@ impl Config {
                 self.max_state_probs = parse_opt_cap(key, val)?;
             }
             "pgen-hardcall" | "pgen_hardcall" => self.pgen_hardcall = parse_bool(key, val)?,
+            "direct-io" | "direct_io" => self.direct_io = parse_bool(key, val)?,
+            "io-buffer-mb" | "io_buffer_mb" => {
+                let v = parse_usize_min(key, val, 1)?;
+                if v > 256 {
+                    bail!("{key} must be in [1, 256] MiB, got {v}");
+                }
+                self.io_buffer_mb = v;
+            }
             "java-rng" | "java_rng" => self.java_rng = parse_bool(key, val)?,
             "exact" => self.exact = parse_bool(key, val)?,
             "profile" => self.profile = parse_bool(key, val)?,
@@ -590,5 +604,11 @@ mod tests {
         assert_eq!(uncap_zero.max_state_probs, None);
         let uncap_none = Config::parse_args(&["max_state_probs=none"], &mut chrom_ids).unwrap();
         assert_eq!(uncap_none.max_state_probs, None);
+
+        assert!(!uncap_none.direct_io);
+        assert_eq!(uncap_none.io_buffer_mb, 4);
+        let dio = Config::parse_args(&["--direct-io", "--io-buffer-mb", "8"], &mut chrom_ids).unwrap();
+        assert!(dio.direct_io);
+        assert_eq!(dio.io_buffer_mb, 8);
     }
 }

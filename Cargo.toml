@@ -39,6 +39,7 @@ lexical-core = "1.0.6"
 tempfile = "3.27.0"
 log = "0.4.35"
 env_logger = "0.11.12"
+libc = "0.2.191"
 
 beaglers-core = { path = "crates/beaglers-core" }
 beaglers-io = { path = "crates/beaglers-io" }

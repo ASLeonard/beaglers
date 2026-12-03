@@ -23,6 +23,8 @@ fn print_usage() {
            --gl-ref-dag                           Reference-guided DAG construction for gl=/gtgl=\n\
            --sample-chunk <int>                   Target sample chunk size for bounded RSS\n\
            --tmp-dir <dir>                        Scratch directory for --sample-chunk shard files\n\
+           --direct-io                            Use Linux O_DIRECT (macOS F_NOCACHE) for large I/O\n\
+           --io-buffer-mb <int>                   Aligned I/O buffer size in MiB (default: 4)\n\
            --max-state-probs <int>                Optional per-cluster retained state cap (default: uncapped)\n\
            --min-dr2 <float>                      Minimum DR2 filter (default: 0.0)\n\
            --min-maf <float>                      Minimum MAF filter (default: 0.0)\n\

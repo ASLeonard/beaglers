@@ -2,14 +2,13 @@
 //! `beagle5/bref/{Bref3Header,Bref3Reader,AsIsBref3Writer}.java`.
 
 use crate::{
-    ExcludeFilters, MarkerMeta, RefMarkerRecord, RefRecordIter, RefReader, SharedChromIds,
-    build_ref_panel, intern_chrom, new_shared_chrom_ids,
+    DirectBufReader, ExcludeFilters, IoOptions, MarkerMeta, RefMarkerRecord, RefRecordIter,
+    RefReader, SharedChromIds, build_ref_panel, intern_chrom, new_shared_chrom_ids,
 };
 use anyhow::{Context, Result, bail};
 use beaglers_core::{GeneticMap, RefPanel, RefRecord, SampleTable};
 use std::collections::VecDeque;
-use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -48,7 +47,7 @@ pub const SNV_PERMS: [[&str; 4]; 24] = [
 ];
 
 /// Streaming pure-Rust `.bref3` reference panel reader.
-pub struct Bref3Reader<R: Read + Send = BufReader<File>> {
+pub struct Bref3Reader<R: Read + Send = DirectBufReader> {
     reader: R,
     program: String,
     samples: Arc<SampleTable>,
@@ -67,7 +66,7 @@ pub struct Bref3Reader<R: Read + Send = BufReader<File>> {
     window_started: bool,
 }
 
-impl Bref3Reader<BufReader<File>> {
+impl Bref3Reader<DirectBufReader> {
     /// Opens a `.bref3` file with default settings (no filters, fresh `SharedChromIds`).
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_with(path, new_shared_chrom_ids(), ExcludeFilters::default())
@@ -79,9 +78,18 @@ impl Bref3Reader<BufReader<File>> {
         chrom_ids: SharedChromIds,
         filters: ExcludeFilters,
     ) -> Result<Self> {
-        let file = File::open(path)
+        Self::open_with_io(path, chrom_ids, filters, IoOptions::default())
+    }
+
+    /// Opens a `.bref3` file with explicit `IoOptions` (supporting `O_DIRECT`).
+    pub fn open_with_io(
+        path: &Path,
+        chrom_ids: SharedChromIds,
+        filters: ExcludeFilters,
+        io_opts: IoOptions,
+    ) -> Result<Self> {
+        let reader = DirectBufReader::open(path, io_opts)
             .with_context(|| format!("failed to open bref3 file: {}", path.display()))?;
-        let reader = BufReader::with_capacity(256 * 1024, file);
         Self::from_reader(reader, chrom_ids, filters)
     }
 }

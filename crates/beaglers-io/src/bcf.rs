@@ -3,9 +3,10 @@
 
 use crate::bref3::find_overlap_start_pos;
 use crate::{
-    ExcludeFilters, GlMarkerRecord, GlReader, GlRecordIter, MarkerMeta, RefMarkerRecord, RefReader,
-    RefRecordIter, SharedChromIds, TargetReader, TargetRecord, TargetRecordIter, build_gl_matrix,
-    build_ref_panel, build_target_gt, intern_chrom, new_shared_chrom_ids,
+    DirectBufReader, ExcludeFilters, GlMarkerRecord, GlReader, GlRecordIter, IoOptions, MarkerMeta,
+    RefMarkerRecord, RefReader, RefRecordIter, SharedChromIds, TargetReader, TargetRecord,
+    TargetRecordIter, build_gl_matrix, build_ref_panel, build_target_gt, intern_chrom,
+    new_shared_chrom_ids,
 };
 use anyhow::{Context, Result, bail};
 use beaglers_core::gl::quantize_likelihoods;
@@ -22,7 +23,7 @@ use noodles_vcf::variant::record::samples::series::value::Array as SampleArray;
 use noodles_vcf::variant::record::samples::series::value::genotype::Phasing;
 use noodles_vcf::variant::record::{AlternateBases as _, Ids as _};
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -59,22 +60,19 @@ pub fn is_bcf_path(path: &Path) -> bool {
 }
 
 enum BcfReaderInner {
-    Bgzf(bcf::io::Reader<bgzf::io::Reader<BufReader<File>>>),
-    Plain(bcf::io::Reader<BufReader<File>>),
+    Bgzf(bcf::io::Reader<bgzf::io::Reader<DirectBufReader>>),
+    Plain(bcf::io::Reader<DirectBufReader>),
 }
 
 impl BcfReaderInner {
-    fn open(path: &Path) -> Result<Self> {
-        let mut file = File::open(path)
+    fn open(path: &Path, io_opts: IoOptions) -> Result<Self> {
+        let mut reader = DirectBufReader::open(path, io_opts)
             .with_context(|| format!("failed to open BCF file: {}", path.display()))?;
-        let mut magic = [0u8; 2];
-        let n = file.read(&mut magic)?;
-        file.seek(SeekFrom::Start(0))?;
-        let buf = BufReader::with_capacity(256 * 1024, file);
-        if n == 2 && magic == [0x1f, 0x8b] {
-            Ok(Self::Bgzf(bcf::io::Reader::new(buf)))
+        let prefix = reader.fill_buf()?;
+        if prefix.len() >= 2 && prefix[0..2] == [0x1f, 0x8b] {
+            Ok(Self::Bgzf(bcf::io::Reader::new(reader)))
         } else {
-            Ok(Self::Plain(bcf::io::Reader::from(buf)))
+            Ok(Self::Plain(bcf::io::Reader::from(reader)))
         }
     }
 
@@ -113,8 +111,9 @@ impl BcfStream {
         chrom_ids: SharedChromIds,
         filters: ExcludeFilters,
         detect_ploidy_from_gt: bool,
+        io_opts: IoOptions,
     ) -> Result<Self> {
-        let mut reader = BcfReaderInner::open(path)?;
+        let mut reader = BcfReaderInner::open(path, io_opts)?;
         let header = reader
             .read_header()
             .with_context(|| format!("failed to read BCF header from {}", path.display()))?;
@@ -381,7 +380,18 @@ impl BcfTargetReader {
         filters: ExcludeFilters,
         ped_path: Option<&Path>,
     ) -> Result<Self> {
-        let stream = BcfStream::open(path, chrom_ids, filters, true)?;
+        Self::open_with_io(path, chrom_ids, filters, ped_path, IoOptions::default())
+    }
+
+    /// Opens a target `.bcf` file with explicit `IoOptions` (supporting `O_DIRECT`).
+    pub fn open_with_io(
+        path: &Path,
+        chrom_ids: SharedChromIds,
+        filters: ExcludeFilters,
+        ped_path: Option<&Path>,
+        io_opts: IoOptions,
+    ) -> Result<Self> {
+        let stream = BcfStream::open(path, chrom_ids, filters, true, io_opts)?;
         let pedigree = match ped_path {
             Some(p) => {
                 let ped_file = File::open(p)
@@ -560,7 +570,17 @@ impl BcfRefReader {
         chrom_ids: SharedChromIds,
         filters: ExcludeFilters,
     ) -> Result<Self> {
-        let stream = BcfStream::open(path, chrom_ids, filters, true)?;
+        Self::open_with_io(path, chrom_ids, filters, IoOptions::default())
+    }
+
+    /// Opens a reference `.bcf` file with explicit `IoOptions` (supporting `O_DIRECT`).
+    pub fn open_with_io(
+        path: &Path,
+        chrom_ids: SharedChromIds,
+        filters: ExcludeFilters,
+        io_opts: IoOptions,
+    ) -> Result<Self> {
+        let stream = BcfStream::open(path, chrom_ids, filters, true, io_opts)?;
         let n_haps = stream.samples.len() * 2;
         Ok(Self {
             stream,
@@ -787,10 +807,34 @@ impl BcfGlReader {
         use_gl: bool,
         maxlr: f32,
     ) -> Result<Self> {
+        Self::open_with_io(
+            path,
+            chrom_ids,
+            filters,
+            ped_path,
+            use_gt,
+            use_gl,
+            maxlr,
+            IoOptions::default(),
+        )
+    }
+
+    /// Opens a GL/PL/`gtgl=` `.bcf` file with explicit `IoOptions` (supporting `O_DIRECT`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_io(
+        path: &Path,
+        chrom_ids: SharedChromIds,
+        filters: ExcludeFilters,
+        ped_path: Option<&Path>,
+        use_gt: bool,
+        use_gl: bool,
+        maxlr: f32,
+        io_opts: IoOptions,
+    ) -> Result<Self> {
         if !use_gt && !use_gl {
             bail!("BcfGlReader requires at least one of use_gt or use_gl");
         }
-        let stream = BcfStream::open(path, chrom_ids, filters, use_gt)?;
+        let stream = BcfStream::open(path, chrom_ids, filters, use_gt, io_opts)?;
         let pedigree = match ped_path {
             Some(p) => {
                 let ped_file = File::open(p)

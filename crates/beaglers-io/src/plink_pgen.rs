@@ -2,7 +2,7 @@
 //! supporting PGEN storage mode `0x02` (hard-call 2-bit genotypes) and
 //! mode `0x10` (2-bit `GT` + 16-bit little-endian `DS` dosage track).
 
-use crate::{ImputedSiteSummary, ImputedWriter};
+use crate::{DirectBufWriter, ImputedSiteSummary, ImputedWriter, IoOptions};
 use anyhow::{Context, Result, bail};
 use beaglers_core::{BedMultiallelic, ChromIds, GeneticMap, Pedigree, SampleTable, profiler};
 use rayon::prelude::*;
@@ -318,10 +318,11 @@ pub struct PlinkPgenWriter {
     min_maf: f32,
     pedigree: Option<Pedigree>,
     gen_map: Option<GeneticMap>,
+    io_opts: IoOptions,
     n_samples: usize,
     bytes_per_gt_row: usize,
     pvar_out: Option<BufWriter<File>>,
-    direct_pgen_out: Option<BufWriter<File>>,
+    direct_pgen_out: Option<DirectBufWriter>,
     body_tmp: Option<BufWriter<NamedTempFile>>,
     vrtypes: Vec<u8>,
     vrec_lens: Vec<u32>,
@@ -368,6 +369,7 @@ impl PlinkPgenWriter {
             min_maf,
             pedigree: None,
             gen_map: None,
+            io_opts: IoOptions::default(),
             n_samples: 0,
             bytes_per_gt_row: 0,
             pvar_out: None,
@@ -394,6 +396,12 @@ impl PlinkPgenWriter {
     /// Attaches a `GeneticMap` (kept for API symmetry with `PlinkBedWriter`).
     pub fn with_genetic_map(mut self, gen_map: GeneticMap) -> Self {
         self.gen_map = Some(gen_map);
+        self
+    }
+
+    /// Configures Lustre-aware buffer sizing and Linux `O_DIRECT` / macOS `F_NOCACHE` I/O.
+    pub fn with_io_options(mut self, io_opts: IoOptions) -> Self {
+        self.io_opts = io_opts;
         self
     }
 
@@ -583,7 +591,7 @@ impl ImputedWriter for PlinkPgenWriter {
 
         // 2. Open .pvar and write metadata header
         {
-            let mut pvar = BufWriter::with_capacity(64 * 1024, File::create(&self.pvar_path)?);
+            let mut pvar = BufWriter::with_capacity(256 * 1024, File::create(&self.pvar_path)?);
             writeln!(pvar, "##fileformat=PVARv4.2")?;
             writeln!(
                 pvar,
@@ -603,7 +611,7 @@ impl ImputedWriter for PlinkPgenWriter {
 
         // 3. Open direct .pgen (for mode 0x02) or temporary body file (for Auto / mode 0x10)
         if self.mode == PgenWriteMode::HardcallOnly {
-            let mut pgen = BufWriter::with_capacity(256 * 1024, File::create(&self.pgen_path)?);
+            let mut pgen = DirectBufWriter::create(&self.pgen_path, self.io_opts)?;
             pgen.write_all(&[0u8; 12])?;
             self.direct_pgen_out = Some(pgen);
         } else {
@@ -614,7 +622,8 @@ impl ImputedWriter for PlinkPgenWriter {
                 .unwrap_or_else(|| Path::new("."));
             let tmp = NamedTempFile::new_in(parent_dir)
                 .context("failed to create temporary PGEN body file")?;
-            self.body_tmp = Some(BufWriter::with_capacity(256 * 1024, tmp));
+            let tmp_cap = self.io_opts.buffer_bytes.min(4 * 1024 * 1024);
+            self.body_tmp = Some(BufWriter::with_capacity(tmp_cap, tmp));
         }
 
         Ok(())
@@ -845,9 +854,8 @@ impl ImputedWriter for PlinkPgenWriter {
         let sample_ct = u32::try_from(self.n_samples)
             .context("PGEN sample count exceeds u32::MAX")?;
 
-        if let Some(mut direct) = self.direct_pgen_out.take() {
-            direct.flush()?;
-            let mut file = direct.into_inner().map_err(|e| e.into_error())?;
+        if let Some(direct) = self.direct_pgen_out.take() {
+            let mut file = direct.finish_into_file()?;
             file.seek(SeekFrom::Start(0))?;
             let header = build_pgen_header(PGEN_MODE_HARDCALL, variant_ct, sample_ct, 0x00);
             file.write_all(&header)?;
@@ -858,7 +866,7 @@ impl ImputedWriter for PlinkPgenWriter {
             tmp_file.seek(SeekFrom::Start(0))?;
 
             let use_mode_02 = self.mode == PgenWriteMode::Auto && !self.any_dosage;
-            let mut pgen = BufWriter::with_capacity(256 * 1024, File::create(&self.pgen_path)?);
+            let mut pgen = DirectBufWriter::create(&self.pgen_path, self.io_opts)?;
 
             if use_mode_02 {
                 let header = build_pgen_header(PGEN_MODE_HARDCALL, variant_ct, sample_ct, 0x00);
@@ -894,9 +902,10 @@ impl ImputedWriter for PlinkPgenWriter {
                 }
             }
 
-            let mut reader = BufReader::with_capacity(256 * 1024, tmp_file.as_file());
+            let copy_cap = self.io_opts.buffer_bytes.min(4 * 1024 * 1024);
+            let mut reader = BufReader::with_capacity(copy_cap, tmp_file.as_file());
             std::io::copy(&mut reader, &mut pgen)?;
-            pgen.flush()?;
+            pgen.finish()?;
             drop(reader);
             drop(tmp_file);
         }

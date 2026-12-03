@@ -4,9 +4,10 @@ use anyhow::{Result, bail};
 use flate2::read::MultiGzDecoder;
 use libdeflater::{CompressionLvl, Compressor, Decompressor, crc32};
 use rayon::prelude::*;
-use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
+
+use crate::direct_io::{DirectBufReader, IoOptions};
 
 /// Maximum uncompressed bytes per BGZF block (`65280`, matching htslib `BGZF_MAX_BLOCK_SIZE`).
 pub const BGZF_MAX_BLOCK_SIZE: usize = 65_280;
@@ -25,20 +26,27 @@ pub const BGZF_EOF_BLOCK: [u8; 28] = [
     0x00, 0x00, 0x00, 0x00, // ISIZE = 0
 ];
 
-/// Opens a plain text or gzip/BGZF file as a buffered reader by inspecting magic bytes.
-pub fn open_maybe_gzip(path: &Path) -> Result<Box<dyn BufRead + Send>> {
-    let mut file = File::open(path)?;
-    let mut magic = [0u8; 2];
-    let n = file.read(&mut magic)?;
-    file.seek(SeekFrom::Start(0))?;
-    if n == 2 && magic == [0x1f, 0x8b] {
+/// Opens a plain text or gzip/BGZF file as a buffered reader using `IoOptions`
+/// (with `O_DIRECT` on Linux / `F_NOCACHE` on macOS when requested).
+pub fn open_maybe_gzip_with_io(
+    path: &Path,
+    io_opts: IoOptions,
+) -> Result<Box<dyn BufRead + Send>> {
+    let mut reader = DirectBufReader::open(path, io_opts)?;
+    let prefix = reader.fill_buf()?;
+    if prefix.len() >= 2 && prefix[0..2] == [0x1f, 0x8b] {
         Ok(Box::new(BufReader::with_capacity(
             256 * 1024,
-            MultiGzDecoder::new(file),
+            MultiGzDecoder::new(reader),
         )))
     } else {
-        Ok(Box::new(BufReader::with_capacity(256 * 1024, file)))
+        Ok(Box::new(reader))
     }
+}
+
+/// Opens a plain text or gzip/BGZF file as a buffered reader by inspecting magic bytes.
+pub fn open_maybe_gzip(path: &Path) -> Result<Box<dyn BufRead + Send>> {
+    open_maybe_gzip_with_io(path, IoOptions::default())
 }
 
 /// Byte span and uncompressed size of a single BGZF block inside a mapped file.

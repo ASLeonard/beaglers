@@ -1172,3 +1172,92 @@ fn pgen_hardcall_mode_02_direct_and_bed_chunked_tmp_dir_byte_identical() {
         "chunked mode 0x02 .psam must be byte-identical to unchunked"
     );
 }
+
+#[test]
+fn direct_io_bed_to_pgen_gt_and_vcf_byte_identical_to_buffered() {
+    let tmp = TempDir::new().unwrap();
+    let bed_in = fixture("targ_chr22_plink");
+    let bref = fixture("ref_chr22.bref3");
+    let map = fixture("plink_chr22.map");
+
+    // 1. BED -> PGEN mode 0x02 under buffered vs --direct-io --io-buffer-mb 1
+    let buf_pgen = tmp.path().join("buf_gt");
+    let dir_pgen = tmp.path().join("dir_gt");
+    for (out, direct) in [(&buf_pgen, false), (&dir_pgen, true)] {
+        let mut args = vec![
+            "--bed",
+            bed_in.to_str().unwrap(),
+            "--ref",
+            bref.to_str().unwrap(),
+            "--map",
+            map.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--out-format",
+            "pgen-gt",
+            "--allow-strand-flip",
+            "--io-buffer-mb",
+            "1",
+            "--nthreads",
+            "2",
+        ];
+        if direct {
+            args.push("--direct-io");
+        }
+        let r = run_beaglers(&args);
+        assert!(
+            r.status.success(),
+            "pgen-gt direct={direct} failed: {}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+    }
+    assert_eq!(
+        fs::read(buf_pgen.with_extension("pgen")).unwrap(),
+        fs::read(dir_pgen.with_extension("pgen")).unwrap(),
+        "--direct-io mode 0x02 .pgen must be byte-identical to buffered"
+    );
+    assert_eq!(
+        fs::read(buf_pgen.with_extension("pvar")).unwrap(),
+        fs::read(dir_pgen.with_extension("pvar")).unwrap()
+    );
+    assert_eq!(
+        fs::read(buf_pgen.with_extension("psam")).unwrap(),
+        fs::read(dir_pgen.with_extension("psam")).unwrap()
+    );
+
+    // 2. VCF -> VCF.GZ under buffered vs --direct-io --io-buffer-mb 1
+    let gt = fixture("targ_chr22_phased.vcf.gz");
+    let buf_vcf = tmp.path().join("buf_vcf");
+    let dir_vcf = tmp.path().join("dir_vcf");
+    for (out, direct) in [(&buf_vcf, false), (&dir_vcf, true)] {
+        let mut args = vec![
+            "--gt",
+            gt.to_str().unwrap(),
+            "--ref",
+            bref.to_str().unwrap(),
+            "--map",
+            map.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--out-format",
+            "vcf",
+            "--io-buffer-mb",
+            "1",
+            "--nthreads",
+            "2",
+        ];
+        if direct {
+            args.push("--direct-io");
+        }
+        let r = run_beaglers(&args);
+        assert!(
+            r.status.success(),
+            "vcf direct={direct} failed: {}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+    }
+    let (m_buf, d_buf) = read_vcf_positions_and_dosages(&tmp.path().join("buf_vcf.vcf.gz"));
+    let (m_dir, d_dir) = read_vcf_positions_and_dosages(&tmp.path().join("dir_vcf.vcf.gz"));
+    assert_eq!(m_buf, m_dir);
+    assert_eq!(d_buf, d_dir);
+}

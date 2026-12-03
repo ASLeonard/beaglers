@@ -22,7 +22,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::TempDir;
 
-use crate::{RefGlSlidingWindow, has_missing_alleles, phase_or_extract_haps, vcf_output_path};
+use crate::{
+    RefGlSlidingWindow, has_missing_alleles, io_options_from_config, phase_or_extract_haps,
+    vcf_output_path,
+};
 use beaglers_io::RefTargSlidingWindow;
 
 const MAX_OPEN_SHARDS: usize = 256;
@@ -61,6 +64,7 @@ impl ChunkAssemblyWriter {
         gen_map: &GeneticMap,
         default_write_gp: bool,
     ) -> Self {
+        let io_opts = io_options_from_config(cfg);
         match cfg.out_format {
             beaglers_core::OutFormat::Vcf => {
                 let out_path = vcf_output_path(&cfg.out);
@@ -74,7 +78,8 @@ impl ChunkAssemblyWriter {
                         cfg.min_dr2,
                         cfg.min_maf,
                         cfg.nthreads,
-                    ),
+                    )
+                    .with_io_options(io_opts),
                     write_ds: true,
                     write_ap: cfg.ap,
                     write_gp,
@@ -91,7 +96,8 @@ impl ChunkAssemblyWriter {
                     cfg.min_maf,
                 )
                 .with_pedigree(pedigree.clone())
-                .with_genetic_map(gen_map.clone()),
+                .with_genetic_map(gen_map.clone())
+                .with_io_options(io_opts),
                 hardcall_thresh: cfg.hardcall_thresh,
                 multiallelic: cfg.bed_multiallelic,
                 min_dr2: cfg.min_dr2,
@@ -107,7 +113,8 @@ impl ChunkAssemblyWriter {
                     cfg.min_maf,
                 )
                 .with_pedigree(pedigree.clone())
-                .with_genetic_map(gen_map.clone()),
+                .with_genetic_map(gen_map.clone())
+                .with_io_options(io_opts),
                 hardcall_only: false,
                 hardcall_thresh: cfg.hardcall_thresh,
                 multiallelic: cfg.bed_multiallelic,
@@ -124,7 +131,8 @@ impl ChunkAssemblyWriter {
                     cfg.min_maf,
                 )
                 .with_pedigree(pedigree.clone())
-                .with_genetic_map(gen_map.clone()),
+                .with_genetic_map(gen_map.clone())
+                .with_io_options(io_opts),
                 hardcall_only: true,
                 hardcall_thresh: cfg.hardcall_thresh,
                 multiallelic: cfg.bed_multiallelic,
@@ -281,7 +289,7 @@ pub fn run_ref_targ_chunked(
                 .join(format!("w{}_c{c_idx}.shard", window.window_index));
             {
                 let mut shard_w =
-                    BufWriter::with_capacity(256 * 1024, File::create(&shard_path)?);
+                    BufWriter::with_capacity(1024 * 1024, File::create(&shard_path)?);
                 let ids = chrom_ids
                     .read()
                     .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
@@ -459,7 +467,7 @@ pub fn run_ref_gl_chunked(
                 .join(format!("w{}_gl_c{c_idx}.shard", window.window_index));
             {
                 let mut shard_w =
-                    BufWriter::with_capacity(256 * 1024, File::create(&shard_path)?);
+                    BufWriter::with_capacity(1024 * 1024, File::create(&shard_path)?);
                 let ids = chrom_ids
                     .read()
                     .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
@@ -818,9 +826,9 @@ fn coalesce_shards(
             let total_c: usize = counts_b.iter().sum();
             let mut readers: Vec<BufReader<File>> = paths_b
                 .iter()
-                .map(|p| Ok(BufReader::with_capacity(64 * 1024, File::open(p)?)))
+                .map(|p| Ok(BufReader::with_capacity(256 * 1024, File::open(p)?)))
                 .collect::<Result<Vec<_>>>()?;
-            let mut super_w = BufWriter::with_capacity(256 * 1024, File::create(&super_path)?);
+            let mut super_w = BufWriter::with_capacity(1024 * 1024, File::create(&super_path)?);
 
             match out_writer {
                 ChunkAssemblyWriter::Bed { multiallelic, .. } => {
@@ -941,7 +949,7 @@ fn assemble_open_shards(
 ) -> Result<EmitStats> {
     let mut readers: Vec<BufReader<File>> = shard_paths
         .iter()
-        .map(|p| Ok(BufReader::with_capacity(64 * 1024, File::open(p)?)))
+        .map(|p| Ok(BufReader::with_capacity(256 * 1024, File::open(p)?)))
         .collect::<Result<Vec<_>>>()?;
     let n_total_samples: usize = chunk_counts.iter().sum();
     let mut stats = EmitStats::default();
