@@ -378,14 +378,52 @@ impl HaplotypeMatrix {
                     ba.copy_from(&sp.phased_overlap.haps[h0 + local_h], 0, ov_bits)?;
                 }
             }
-            match &gt.storage {
-                TargetStorage::Dense { alleles, .. } => {
-                    let h1 = h0 + hap_chunk.len();
-                    for m in ov..n_markers {
-                        let start_bit = markers.cum_hap_bits(m) as usize;
-                        let bpa = markers.bits_per_allele(m) as usize;
-                        let base = m * n_haps;
-                        let row = &alleles[base + h0..base + h1];
+            let h1 = h0 + hap_chunk.len();
+            for (m, target_row) in gt.rows.iter().enumerate().take(n_markers).skip(ov) {
+                let start_bit = markers.cum_hap_bits(m) as usize;
+                let bpa = markers.bits_per_allele(m) as usize;
+                match target_row.as_ref() {
+                    TargetRow::PhasedBiallelic(bytes) => {
+                        if bpa == 0 {
+                            continue;
+                        }
+                        for (local_h, ba) in hap_chunk.iter_mut().enumerate() {
+                            let h = h0 + local_h;
+                            if ((bytes[h >> 3] >> (h & 7)) & 1) != 0 {
+                                ba.set(start_bit);
+                            }
+                        }
+                    }
+                    TargetRow::Biallelic4Bit { data, .. } => {
+                        for (local_h, ba) in hap_chunk.iter_mut().enumerate() {
+                            let h = h0 + local_h;
+                            let s = h >> 1;
+                            let nibble = (data[s >> 1] >> ((s & 1) << 2)) & 0x0F;
+                            if nibble >= 8 {
+                                bail!("cannot pack missing allele at marker {m}, hap {h}");
+                            }
+                            if bpa > 0 && ((nibble >> (h & 1)) & 1) != 0 {
+                                ba.set(start_bit);
+                            }
+                        }
+                    }
+                    TargetRow::PackedBed(_) => {
+                        for (local_h, ba) in hap_chunk.iter_mut().enumerate() {
+                            let h = h0 + local_h;
+                            let a = target_row.allele(h);
+                            if a < 0 {
+                                bail!("cannot pack missing allele at marker {m}, hap {h}");
+                            }
+                            let au = a as u16;
+                            for bit in 0..bpa {
+                                if ((au >> bit) & 1) == 1 {
+                                    ba.set(start_bit + bit);
+                                }
+                            }
+                        }
+                    }
+                    TargetRow::Dense { alleles, .. } => {
+                        let row = &alleles[h0..h1];
                         if bpa == 1 {
                             for (local_h, (ba, &a)) in
                                 hap_chunk.iter_mut().zip(row.iter()).enumerate()
@@ -415,25 +453,6 @@ impl HaplotypeMatrix {
                                     if ((au >> bit) & 1) == 1 {
                                         ba.set(start_bit + bit);
                                     }
-                                }
-                            }
-                        }
-                    }
-                }
-                TargetStorage::PackedBed { .. } => {
-                    for m in ov..n_markers {
-                        let start_bit = markers.cum_hap_bits(m) as usize;
-                        let bpa = markers.bits_per_allele(m) as usize;
-                        for (local_h, ba) in hap_chunk.iter_mut().enumerate() {
-                            let h = h0 + local_h;
-                            let a = gt.allele(m, h);
-                            if a < 0 {
-                                bail!("cannot pack missing allele at marker {m}, hap {h}");
-                            }
-                            let au = a as u16;
-                            for bit in 0..bpa {
-                                if ((au >> bit) & 1) == 1 {
-                                    ba.set(start_bit + bit);
                                 }
                             }
                         }
@@ -678,34 +697,438 @@ struct SplicedOverlap {
     phased_overlap: Arc<HaplotypeMatrix>,
 }
 
+const fn build_bed_missing_lut() -> [bool; 256] {
+    let mut lut = [false; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let m0 = (b & 0b11) == 0b01;
+        let m1 = ((b >> 2) & 0b11) == 0b01;
+        let m2 = ((b >> 4) & 0b11) == 0b01;
+        let m3 = ((b >> 6) & 0b11) == 0b01;
+        lut[b] = m0 | m1 | m2 | m3;
+        b += 1;
+    }
+    lut
+}
+
+const BED_MISSING_LUT: [bool; 256] = build_bed_missing_lut();
+
+const fn build_bed_flip_lut() -> [u8; 256] {
+    let mut lut = [0u8; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let mut out = 0usize;
+        let mut k = 0usize;
+        while k < 4 {
+            let code = (b >> (k * 2)) & 0b11;
+            let flipped = match code {
+                0b00 => 0b11,
+                0b11 => 0b00,
+                _ => code,
+            };
+            out |= flipped << (k * 2);
+            k += 1;
+        }
+        lut[b] = out as u8;
+        b += 1;
+    }
+    lut
+}
+
+const BED_ROW_FLIP_LUT: [u8; 256] = build_bed_flip_lut();
+
+/// Compact per-marker target genotype storage shared via `Arc<TargetRow>` across sliding windows.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum TargetStorage {
-    Dense {
-        /// Marker-major alleles (`m * 2 * n_samples + hap`), `-1` for missing.
-        alleles: Vec<i16>,
-        /// Per-(marker, sample) phase flag (`m * n_samples + s`).
-        phased: BitArray,
+pub enum TargetRow {
+    /// All-phased non-missing biallelic calls: 1 bit per hap (2 bits/sample, LSB-first, 4 samples/byte).
+    PhasedBiallelic(Box<[u8]>),
+    /// General biallelic calls with phase/missing: 4 bits/sample (low nibble even `s`, high nibble odd `s`).
+    /// Codes: `0..=3` phased `(a1 | (a2 << 1))`, `4..=7` unphased `(4 | a1 | (a2 << 1))`, `8` missing `./.`.
+    Biallelic4Bit {
+        data: Box<[u8]>,
+        all_phased: bool,
+        has_missing: bool,
     },
-    /// Unphased biallelic PLINK1 `.bed` 2-bit SNP-major rows (`0b00`=1/1, `0b01`=-1/-1, `0b10`=0/1, `0b11`=0/0).
-    PackedBed {
-        bytes_per_snp: usize,
-        rows: Vec<u8>,
+    /// Unphased biallelic PLINK1 `.bed` 2-bit SNP-major row (`0b00=1/1, 0b01=./., 0b10=0/1, 0b11=0/0`).
+    PackedBed(Box<[u8]>),
+    /// Fallback dense storage for multiallelic (`n_alleles > 2`) sites (`-1` = missing).
+    Dense {
+        alleles: Box<[i16]>,
+        phased: BitArray,
+        all_phased: bool,
+        has_missing: bool,
     },
 }
 
+impl TargetRow {
+    /// Builds a `TargetRow::Dense` row, computing cached `all_phased` and `has_missing` flags.
+    pub fn dense(alleles: Vec<i16>, phased: BitArray) -> Self {
+        let all_phased = phased.is_all_set();
+        let has_missing = alleles.iter().any(|&a| a < 0);
+        Self::Dense {
+            alleles: alleles.into_boxed_slice(),
+            phased,
+            all_phased,
+            has_missing,
+        }
+    }
+
+    #[inline]
+    pub fn allele(&self, hap: usize) -> i16 {
+        match self {
+            Self::PhasedBiallelic(bytes) => ((bytes[hap >> 3] >> (hap & 7)) & 1) as i16,
+            Self::Biallelic4Bit { data, .. } => {
+                let s = hap >> 1;
+                let code = (data[s >> 1] >> ((s & 1) << 2)) & 0x0F;
+                if code >= 8 {
+                    -1
+                } else {
+                    ((code >> (hap & 1)) & 1) as i16
+                }
+            }
+            Self::PackedBed(bytes) => {
+                const H0: [i16; 4] = [1, -1, 0, 0];
+                const H1: [i16; 4] = [1, -1, 1, 0];
+                let s = hap >> 1;
+                let code = ((bytes[s >> 2] >> ((s & 3) << 1)) & 0b11) as usize;
+                if (hap & 1) == 0 { H0[code] } else { H1[code] }
+            }
+            Self::Dense { alleles, .. } => alleles[hap],
+        }
+    }
+
+    #[inline]
+    pub fn is_phased(&self, sample: usize) -> bool {
+        match self {
+            Self::PhasedBiallelic(_) => true,
+            Self::Biallelic4Bit { data, .. } => {
+                let code = (data[sample >> 1] >> ((sample & 1) << 2)) & 0x0F;
+                code < 4
+            }
+            Self::PackedBed(_) => false,
+            Self::Dense { phased, .. } => phased.get(sample),
+        }
+    }
+
+    #[inline]
+    pub fn is_all_phased(&self) -> bool {
+        match self {
+            Self::PhasedBiallelic(_) => true,
+            Self::Biallelic4Bit { all_phased, .. } | Self::Dense { all_phased, .. } => *all_phased,
+            Self::PackedBed(_) => false,
+        }
+    }
+
+    #[inline]
+    pub fn has_missing(&self, n_samples: usize) -> bool {
+        match self {
+            Self::PhasedBiallelic(_) => false,
+            Self::Biallelic4Bit { has_missing, .. } | Self::Dense { has_missing, .. } => {
+                *has_missing
+            }
+            Self::PackedBed(bytes) => {
+                if n_samples == 0 {
+                    return false;
+                }
+                let full = n_samples >> 2;
+                if bytes[..full].iter().any(|&b| BED_MISSING_LUT[b as usize]) {
+                    return true;
+                }
+                let rem = n_samples & 3;
+                if rem > 0 {
+                    let last = bytes[full];
+                    for k in 0..rem {
+                        if ((last >> (k << 1)) & 0b11) == 0b01 {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    #[inline]
+    pub fn packed_bed_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::PackedBed(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+
+    /// Returns a copy of this row with biallelic alleles swapped (`0 <-> 1`), preserving phase & missingness.
+    pub fn flip_biallelic(&self, n_samples: usize) -> Self {
+        match self {
+            Self::PhasedBiallelic(bytes) => {
+                let mut flipped = bytes.to_vec();
+                for b in &mut flipped {
+                    *b = !*b;
+                }
+                let rem = n_samples & 3;
+                if rem > 0 && !flipped.is_empty() {
+                    let mask = (1u8 << (rem << 1)) - 1;
+                    *flipped.last_mut().unwrap() &= mask;
+                }
+                Self::PhasedBiallelic(flipped.into_boxed_slice())
+            }
+            Self::Biallelic4Bit {
+                data,
+                all_phased,
+                has_missing,
+            } => {
+                let mut flipped = vec![0u8; data.len()];
+                for (byte_idx, &b) in data.iter().enumerate() {
+                    let c0 = b & 0x0F;
+                    let f0 = if c0 >= 8 { 8 } else { c0 ^ 0b11 };
+                    let f1 = if byte_idx * 2 + 1 < n_samples {
+                        let c1 = (b >> 4) & 0x0F;
+                        if c1 >= 8 { 8 } else { c1 ^ 0b11 }
+                    } else {
+                        0
+                    };
+                    flipped[byte_idx] = f0 | (f1 << 4);
+                }
+                Self::Biallelic4Bit {
+                    data: flipped.into_boxed_slice(),
+                    all_phased: *all_phased,
+                    has_missing: *has_missing,
+                }
+            }
+            Self::PackedBed(bytes) => {
+                let mut flipped: Vec<u8> = bytes.iter().map(|&b| BED_ROW_FLIP_LUT[b as usize]).collect();
+                let rem = n_samples & 3;
+                if rem > 0 && !flipped.is_empty() {
+                    let mask = (1u8 << (rem << 1)) - 1;
+                    *flipped.last_mut().unwrap() &= mask;
+                }
+                Self::PackedBed(flipped.into_boxed_slice())
+            }
+            Self::Dense {
+                alleles,
+                phased,
+                all_phased,
+                has_missing,
+            } => {
+                let flipped: Vec<i16> = alleles
+                    .iter()
+                    .map(|&a| if a < 0 { a } else { 1 - a })
+                    .collect();
+                Self::Dense {
+                    alleles: flipped.into_boxed_slice(),
+                    phased: phased.clone(),
+                    all_phased: *all_phased,
+                    has_missing: *has_missing,
+                }
+            }
+        }
+    }
+
+    /// Slices sample range `start..end`, preserving compact representation.
+    pub fn slice_samples(&self, start: usize, end: usize) -> Self {
+        let chunk_n = end - start;
+        match self {
+            Self::PhasedBiallelic(bytes) => {
+                let out_len = chunk_n.div_ceil(4);
+                let mut out = vec![0u8; out_len];
+                if out_len > 0 {
+                    let rem = chunk_n & 3;
+                    let tail_mask = if rem == 0 { 0xFFu8 } else { (1u8 << (rem << 1)) - 1 };
+                    if (start & 3) == 0 {
+                        let b0 = start >> 2;
+                        out.copy_from_slice(&bytes[b0..b0 + out_len]);
+                    } else {
+                        for (local_s, s) in (start..end).enumerate() {
+                            let code = (bytes[s >> 2] >> ((s & 3) << 1)) & 0b11;
+                            out[local_s >> 2] |= code << ((local_s & 3) << 1);
+                        }
+                    }
+                    out[out_len - 1] &= tail_mask;
+                }
+                Self::PhasedBiallelic(out.into_boxed_slice())
+            }
+            Self::Biallelic4Bit { data, .. } => {
+                let out_len = chunk_n.div_ceil(2);
+                let mut out = vec![0u8; out_len];
+                let mut all_phased = true;
+                let mut has_missing = false;
+                for (local_s, s) in (start..end).enumerate() {
+                    let code = (data[s >> 1] >> ((s & 1) << 2)) & 0x0F;
+                    if code >= 8 {
+                        all_phased = false;
+                        has_missing = true;
+                    } else if code >= 4 {
+                        all_phased = false;
+                    }
+                    out[local_s >> 1] |= code << ((local_s & 1) << 2);
+                }
+                Self::Biallelic4Bit {
+                    data: out.into_boxed_slice(),
+                    all_phased,
+                    has_missing,
+                }
+            }
+            Self::PackedBed(bytes) => {
+                let out_len = chunk_n.div_ceil(4);
+                let mut out = vec![0u8; out_len];
+                if out_len > 0 {
+                    let rem = chunk_n & 3;
+                    let tail_mask = if rem == 0 { 0xFFu8 } else { (1u8 << (rem << 1)) - 1 };
+                    if (start & 3) == 0 {
+                        let b0 = start >> 2;
+                        out.copy_from_slice(&bytes[b0..b0 + out_len]);
+                    } else {
+                        for (local_s, s) in (start..end).enumerate() {
+                            let code = (bytes[s >> 2] >> ((s & 3) << 1)) & 0b11;
+                            out[local_s >> 2] |= code << ((local_s & 3) << 1);
+                        }
+                    }
+                    out[out_len - 1] &= tail_mask;
+                }
+                Self::PackedBed(out.into_boxed_slice())
+            }
+            Self::Dense { alleles, phased, .. } => {
+                let sub_alleles = alleles[2 * start..2 * end].to_vec();
+                let sub_phased = phased.restrict(start, end).expect("valid sample slice");
+                Self::dense(sub_alleles, sub_phased)
+            }
+        }
+    }
+}
+
+/// Incremental builder for biallelic target rows: uses 2-bit phased storage by default and
+/// promotes in-place to 4-bit storage only if an unphased or missing sample is encountered.
+pub struct BiallelicRowBuilder {
+    n_samples: usize,
+    storage: BiallelicBuilderState,
+}
+
+enum BiallelicBuilderState {
+    Phased2Bit(Vec<u8>),
+    General4Bit {
+        data: Vec<u8>,
+        all_phased: bool,
+        has_missing: bool,
+    },
+}
+
+impl BiallelicRowBuilder {
+    #[inline]
+    pub fn new(n_samples: usize) -> Self {
+        Self {
+            n_samples,
+            storage: BiallelicBuilderState::Phased2Bit(vec![0u8; n_samples.div_ceil(4)]),
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, sample: usize, a1: i16, a2: i16, is_phased: bool) {
+        debug_assert!(sample < self.n_samples);
+        match self.storage {
+            BiallelicBuilderState::Phased2Bit(ref mut bytes) => {
+                if is_phased && (a1 == 0 || a1 == 1) && (a2 == 0 || a2 == 1) {
+                    let code = (a1 as u8) | ((a2 as u8) << 1);
+                    bytes[sample >> 2] |= code << ((sample & 3) << 1);
+                    return;
+                }
+                // Promote 0..sample into 4-bit nibble representation.
+                let mut data = vec![0u8; self.n_samples.div_ceil(2)];
+                for s in 0..sample {
+                    let c = (bytes[s >> 2] >> ((s & 3) << 1)) & 0b11;
+                    data[s >> 1] |= c << ((s & 1) << 2);
+                }
+                let (code, all_phased, has_missing) = if a1 < 0 || a2 < 0 {
+                    (8u8, false, true)
+                } else {
+                    let c = ((a1 as u8) & 1) | (((a2 as u8) & 1) << 1);
+                    if is_phased { (c, true, false) } else { (4 | c, false, false) }
+                };
+                data[sample >> 1] |= code << ((sample & 1) << 2);
+                self.storage = BiallelicBuilderState::General4Bit {
+                    data,
+                    all_phased,
+                    has_missing,
+                };
+            }
+            BiallelicBuilderState::General4Bit {
+                ref mut data,
+                ref mut all_phased,
+                ref mut has_missing,
+            } => {
+                let code = if a1 < 0 || a2 < 0 {
+                    *all_phased = false;
+                    *has_missing = true;
+                    8u8
+                } else {
+                    let c = ((a1 as u8) & 1) | (((a2 as u8) & 1) << 1);
+                    if is_phased {
+                        c
+                    } else {
+                        *all_phased = false;
+                        4 | c
+                    }
+                };
+                data[sample >> 1] |= code << ((sample & 1) << 2);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn finish(self) -> TargetRow {
+        match self.storage {
+            BiallelicBuilderState::Phased2Bit(bytes) => {
+                TargetRow::PhasedBiallelic(bytes.into_boxed_slice())
+            }
+            BiallelicBuilderState::General4Bit {
+                data,
+                all_phased,
+                has_missing,
+            } => TargetRow::Biallelic4Bit {
+                data: data.into_boxed_slice(),
+                all_phased,
+                has_missing,
+            },
+        }
+    }
+}
+
 /// Unphased or partially phased target genotypes (`BasicGT` + `SplicedGT` equivalent),
-/// supporting missing alleles (`-1`), per-sample phase flags, and overlap prefix override.
+/// backed per-marker by shared [`TargetRow`] representations and optional overlap prefix override.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetGT {
     markers: Arc<MarkerTable>,
     samples: Arc<SampleTable>,
-    storage: TargetStorage,
+    rows: Vec<Arc<TargetRow>>,
     all_phased: bool,
     spliced: Option<SplicedOverlap>,
 }
 
 impl TargetGT {
-    /// Creates a `TargetGT` from marker-major alleles and per-(marker, sample) phase flags.
+    /// Creates a `TargetGT` from pre-built per-marker [`TargetRow`]s (zero sample data copies).
+    pub fn from_rows(
+        markers: Arc<MarkerTable>,
+        samples: Arc<SampleTable>,
+        rows: Vec<Arc<TargetRow>>,
+    ) -> Result<Self> {
+        let n_markers = markers.len();
+        let n_samples = samples.len();
+        if rows.len() != n_markers {
+            bail!(
+                "TargetGT rows.len() ({}) != markers.len() ({n_markers})",
+                rows.len()
+            );
+        }
+        let all_phased = n_markers == 0 || n_samples == 0 || rows.iter().all(|r| r.is_all_phased());
+        Ok(Self {
+            markers,
+            samples,
+            rows,
+            all_phased,
+            spliced: None,
+        })
+    }
+
+    /// Creates a `TargetGT` from marker-major alleles and per-(marker, sample) phase flags,
+    /// automatically bit-packing biallelic markers.
     pub fn new(
         markers: Arc<MarkerTable>,
         samples: Arc<SampleTable>,
@@ -729,14 +1152,26 @@ impl TargetGT {
                 n_markers * n_samples
             );
         }
-        let all_phased = phased.is_all_set();
-        Ok(Self {
-            markers,
-            samples,
-            storage: TargetStorage::Dense { alleles, phased },
-            all_phased,
-            spliced: None,
-        })
+        let mut rows = Vec::with_capacity(n_markers);
+        for m in 0..n_markers {
+            let a_row = &alleles[m * n_haps..(m + 1) * n_haps];
+            if markers.n_alleles(m) <= 2 {
+                let mut builder = BiallelicRowBuilder::new(n_samples);
+                for s in 0..n_samples {
+                    builder.push(
+                        s,
+                        a_row[2 * s],
+                        a_row[2 * s + 1],
+                        phased.get(m * n_samples + s),
+                    );
+                }
+                rows.push(Arc::new(builder.finish()));
+            } else {
+                let row_phased = phased.restrict(m * n_samples, (m + 1) * n_samples)?;
+                rows.push(Arc::new(TargetRow::dense(a_row.to_vec(), row_phased)));
+            }
+        }
+        Self::from_rows(markers, samples, rows)
     }
 
     /// Creates an unphased `TargetGT` backed directly by packed 2-bit PLINK1 `.bed` SNP-major rows.
@@ -757,6 +1192,7 @@ impl TargetGT {
                 rows.len()
             );
         }
+        let mut target_rows = Vec::with_capacity(n_markers);
         for m in 0..n_markers {
             if markers.n_alleles(m) > 2 {
                 bail!(
@@ -764,18 +1200,12 @@ impl TargetGT {
                     markers.n_alleles(m)
                 );
             }
+            let base = m * bytes_per_snp;
+            target_rows.push(Arc::new(TargetRow::PackedBed(
+                rows[base..base + bytes_per_snp].to_vec().into_boxed_slice(),
+            )));
         }
-        let all_phased = n_markers == 0 || n_samples == 0;
-        Ok(Self {
-            markers,
-            samples,
-            storage: TargetStorage::PackedBed {
-                bytes_per_snp,
-                rows,
-            },
-            all_phased,
-            spliced: None,
-        })
+        Self::from_rows(markers, samples, target_rows)
     }
 
     /// Creates a `SplicedGT`-equivalent `TargetGT` overriding the initial
@@ -849,27 +1279,20 @@ impl TargetGT {
     /// Returns `true` if any active (post-spliced-overlap) haplotype allele is missing (`< 0`).
     pub fn has_missing_alleles(&self) -> bool {
         let n_markers = self.n_markers();
-        let n_haps = self.n_haps();
+        let n_samples = self.n_samples();
         let start_m = self
             .spliced
             .as_ref()
             .map_or(0, |sp| sp.overlap_markers)
             .min(n_markers);
-        if start_m >= n_markers || n_haps == 0 {
+        if start_m >= n_markers || n_samples == 0 {
             return false;
         }
-        match &self.storage {
-            TargetStorage::Dense { alleles, .. } => {
-                let tail = &alleles[start_m * n_haps..];
-                if tail.len() >= (1 << 20) {
-                    tail.par_chunks(1 << 20).any(|c| c.iter().any(|&a| a < 0))
-                } else {
-                    tail.iter().any(|&a| a < 0)
-                }
-            }
-            TargetStorage::PackedBed { .. } => (start_m..n_markers)
-                .into_par_iter()
-                .any(|m| (0..n_haps).any(|h| self.allele(m, h) < 0)),
+        let tail = &self.rows[start_m..];
+        if (n_markers - start_m).saturating_mul(n_samples) >= (1 << 18) {
+            tail.par_iter().any(|r| r.has_missing(n_samples))
+        } else {
+            tail.iter().any(|r| r.has_missing(n_samples))
         }
     }
 
@@ -881,10 +1304,7 @@ impl TargetGT {
         {
             return true;
         }
-        match &self.storage {
-            TargetStorage::Dense { phased, .. } => phased.get(marker * self.samples.len() + sample),
-            TargetStorage::PackedBed { .. } => false,
-        }
+        self.rows[marker].is_phased(sample)
     }
 
     /// Returns the allele at `(marker, hap)`, or `-1` if missing.
@@ -895,22 +1315,10 @@ impl TargetGT {
         {
             return sp.phased_overlap.allele(marker, hap) as i16;
         }
-        match &self.storage {
-            TargetStorage::Dense { alleles, .. } => alleles[marker * self.n_haps() + hap],
-            TargetStorage::PackedBed {
-                bytes_per_snp,
-                rows,
-            } => {
-                const H0: [i16; 4] = [1, -1, 0, 0];
-                const H1: [i16; 4] = [1, -1, 1, 0];
-                let s = hap >> 1;
-                let code = ((rows[marker * *bytes_per_snp + (s >> 2)] >> ((s & 3) << 1)) & 0b11) as usize;
-                if (hap & 1) == 0 { H0[code] } else { H1[code] }
-            }
-        }
+        self.rows[marker].allele(hap)
     }
 
-    /// Restricts `TargetGT` to `range`, preserving `SplicedGT` semantics.
+    /// Restricts `TargetGT` to `range`, preserving `SplicedGT` semantics without copying sample rows.
     pub fn restrict_range(&self, range: Range<usize>) -> Result<Self> {
         let sub_markers = Arc::new(self.markers.restrict_range(range.clone())?);
         let n_haps = self.n_haps();
@@ -919,47 +1327,33 @@ impl TargetGT {
         if let Some(ref sp) = self.spliced
             && range.end <= sp.overlap_markers
         {
-            let mut ov_alleles = Vec::with_capacity(range.len() * n_haps);
-            let mut phased = BitArray::new(range.len() * n_samples);
-            for old_m in range {
-                for h in 0..n_haps {
-                    ov_alleles.push(sp.phased_overlap.allele(old_m, h) as i16);
-                }
-            }
-            for i in 0..phased.len() {
-                phased.set(i);
-            }
-            return Self::new(sub_markers, self.samples.clone(), ov_alleles, phased);
-        }
-
-        let mut out = match &self.storage {
-            TargetStorage::Dense { alleles, .. } => {
-                let mut sub_alleles = Vec::with_capacity(range.len() * n_haps);
-                let mut phased = BitArray::new(range.len() * n_samples);
-                for (new_m, old_m) in range.clone().enumerate() {
-                    let base = old_m * n_haps;
-                    sub_alleles.extend_from_slice(&alleles[base..base + n_haps]);
-                    for s in 0..n_samples {
-                        if self.is_phased(old_m, s) {
-                            phased.set(new_m * n_samples + s);
+            let mut ov_rows = Vec::with_capacity(range.len());
+            for (new_m, old_m) in range.enumerate() {
+                if sub_markers.n_alleles(new_m) <= 2 {
+                    let mut bytes = vec![0u8; n_samples.div_ceil(4)];
+                    for h in 0..n_haps {
+                        if sp.phased_overlap.allele(old_m, h) != 0 {
+                            bytes[h >> 3] |= 1u8 << (h & 7);
                         }
                     }
+                    ov_rows.push(Arc::new(TargetRow::PhasedBiallelic(bytes.into_boxed_slice())));
+                } else {
+                    let mut ov_alleles = Vec::with_capacity(n_haps);
+                    for h in 0..n_haps {
+                        ov_alleles.push(sp.phased_overlap.allele(old_m, h) as i16);
+                    }
+                    let mut phased = BitArray::new(n_samples);
+                    for s in 0..n_samples {
+                        phased.set(s);
+                    }
+                    ov_rows.push(Arc::new(TargetRow::dense(ov_alleles, phased)));
                 }
-                Self::new(sub_markers, self.samples.clone(), sub_alleles, phased)?
             }
-            TargetStorage::PackedBed {
-                bytes_per_snp,
-                rows,
-            } => {
-                let start_off = range.start * *bytes_per_snp;
-                let end_off = range.end * *bytes_per_snp;
-                Self::from_packed_bed(
-                    sub_markers,
-                    self.samples.clone(),
-                    rows[start_off..end_off].to_vec(),
-                )?
-            }
-        };
+            return Self::from_rows(sub_markers, self.samples.clone(), ov_rows);
+        }
+
+        let sub_rows = self.rows[range.clone()].to_vec();
+        let mut out = Self::from_rows(sub_markers, self.samples.clone(), sub_rows)?;
 
         if let Some(ref sp) = self.spliced
             && range.start < sp.overlap_markers
@@ -971,59 +1365,25 @@ impl TargetGT {
         Ok(out)
     }
 
-    /// Slices a contiguous sample range `start..end`, keeping `PackedBed` storage compact.
+    /// Slices a contiguous sample range `start..end`, preserving compact per-marker representations.
     pub fn slice_samples(&self, start: usize, end: usize) -> Result<Self> {
         let indices: Vec<usize> = (start..end).collect();
         let sub_samples = Arc::new(self.samples.restrict(&indices)?);
         let n_markers = self.n_markers();
         let chunk_n = end - start;
 
-        if self.spliced.is_none()
-            && let TargetStorage::PackedBed {
-                bytes_per_snp,
-                rows,
-            } = &self.storage
-        {
-            let chunk_bytes = chunk_n.div_ceil(4);
-            let mut sub_rows = vec![0u8; n_markers * chunk_bytes];
-            let rem = chunk_n & 3;
-            let tail_mask = if rem == 0 { 0xFFu8 } else { (1u8 << (rem << 1)) - 1 };
-
-            if (start & 3) == 0 && chunk_bytes > 0 {
-                let byte_start = start >> 2;
-                for m in 0..n_markers {
-                    let src = &rows[m * *bytes_per_snp + byte_start
-                        ..m * *bytes_per_snp + byte_start + chunk_bytes];
-                    let dst = &mut sub_rows[m * chunk_bytes..(m + 1) * chunk_bytes];
-                    dst.copy_from_slice(src);
-                    dst[chunk_bytes - 1] &= tail_mask;
-                }
-            } else {
-                for m in 0..n_markers {
-                    let src_row = &rows[m * *bytes_per_snp..(m + 1) * *bytes_per_snp];
-                    let dst_row = &mut sub_rows[m * chunk_bytes..(m + 1) * chunk_bytes];
-                    for (local_s, s) in (start..end).enumerate() {
-                        let code = (src_row[s >> 2] >> ((s & 3) << 1)) & 0b11;
-                        dst_row[local_s >> 2] |= code << ((local_s & 3) << 1);
-                    }
-                }
-            }
-            return Self::from_packed_bed(self.markers.clone(), sub_samples, sub_rows);
-        }
-
-        let mut alleles = Vec::with_capacity(n_markers * chunk_n * 2);
-        let mut phased = BitArray::new(n_markers * chunk_n);
-        for m in 0..n_markers {
-            for (local_s, s) in (start..end).enumerate() {
-                let h = s << 1;
-                alleles.push(self.allele(m, h));
-                alleles.push(self.allele(m, h + 1));
-                if self.is_phased(m, s) {
-                    phased.set(m * chunk_n + local_s);
-                }
-            }
-        }
-        let mut out = Self::new(self.markers.clone(), sub_samples, alleles, phased)?;
+        let sub_rows: Vec<Arc<TargetRow>> = if n_markers.saturating_mul(chunk_n) >= (1 << 18) {
+            self.rows
+                .par_iter()
+                .map(|r| Arc::new(r.slice_samples(start, end)))
+                .collect()
+        } else {
+            self.rows
+                .iter()
+                .map(|r| Arc::new(r.slice_samples(start, end)))
+                .collect()
+        };
+        let mut out = Self::from_rows(self.markers.clone(), sub_samples, sub_rows)?;
         if let Some(ref sp) = self.spliced {
             let n_ov_m = sp.overlap_markers;
             let mut ov_alleles = Vec::with_capacity(n_ov_m * chunk_n * 2);
@@ -1043,43 +1403,15 @@ impl TargetGT {
         Ok(out)
     }
 
-    /// Restricts markers to arbitrary strictly increasing `indices`, preserving `PackedBed` storage.
+    /// Restricts markers to arbitrary strictly increasing `indices`, preserving compact `Arc<TargetRow>` storage.
     pub fn restrict_markers(
         &self,
         restricted_markers: Arc<MarkerTable>,
         indices: &[usize],
     ) -> Result<Self> {
-        let n_new = indices.len();
-        let n_samples = self.n_samples();
-        let n_haps = self.n_haps();
-
-        if self.spliced.is_none()
-            && let TargetStorage::PackedBed {
-                bytes_per_snp,
-                rows,
-            } = &self.storage
-        {
-            let mut sub_rows = Vec::with_capacity(n_new * *bytes_per_snp);
-            for &old_m in indices {
-                let base = old_m * *bytes_per_snp;
-                sub_rows.extend_from_slice(&rows[base..base + *bytes_per_snp]);
-            }
-            return Self::from_packed_bed(restricted_markers, self.samples.clone(), sub_rows);
-        }
-
-        let mut alleles = Vec::with_capacity(n_new * n_haps);
-        let mut phased = BitArray::new(n_new * n_samples);
-        for (new_m, &old_m) in indices.iter().enumerate() {
-            for h in 0..n_haps {
-                alleles.push(self.allele(old_m, h));
-            }
-            for s in 0..n_samples {
-                if self.is_phased(old_m, s) {
-                    phased.set(new_m * n_samples + s);
-                }
-            }
-        }
-        Self::new(restricted_markers, self.samples.clone(), alleles, phased)
+        let sub_rows: Vec<Arc<TargetRow>> =
+            indices.iter().map(|&old_m| Arc::clone(&self.rows[old_m])).collect();
+        Self::from_rows(restricted_markers, self.samples.clone(), sub_rows)
     }
 
     /// Computes per-marker, per-allele carrier sample lists matching `beagle5/vcf/Window.java:carriers`.
@@ -1629,5 +1961,132 @@ mod tests {
         let sr = spliced.restrict_range(0..2).unwrap();
         assert!(sr.is_phased(0, 0));
         assert!(!sr.is_phased(1, 0));
+    }
+
+    #[test]
+    fn biallelic_row_builder_and_target_row_preserve_compact_encodings_across_slice_and_flip() {
+        let n_samples = 11usize; // odd tail sample
+
+        // 1. All-phased biallelic -> PhasedBiallelic (ceil(11 / 4) = 3 bytes)
+        let mut b_phased = BiallelicRowBuilder::new(n_samples);
+        let phased_calls = [
+            (0i16, 0i16, true),
+            (0, 1, true),
+            (1, 0, true),
+            (1, 1, true),
+            (0, 0, true),
+            (1, 0, true),
+            (0, 1, true),
+            (1, 1, true),
+            (1, 0, true),
+            (0, 0, true),
+            (1, 1, true),
+        ];
+        for (s, &(a1, a2, p)) in phased_calls.iter().enumerate() {
+            b_phased.push(s, a1, a2, p);
+        }
+        let r_phased = b_phased.finish();
+        assert!(matches!(r_phased, TargetRow::PhasedBiallelic(ref b) if b.len() == 3));
+        assert!(r_phased.is_all_phased());
+        assert!(!r_phased.has_missing(n_samples));
+        for (s, &(a1, a2, _)) in phased_calls.iter().enumerate() {
+            assert_eq!(r_phased.allele(2 * s), a1);
+            assert_eq!(r_phased.allele(2 * s + 1), a2);
+            assert!(r_phased.is_phased(s));
+        }
+
+        let flipped_phased = r_phased.flip_biallelic(n_samples);
+        assert!(matches!(flipped_phased, TargetRow::PhasedBiallelic(_)));
+        for (s, &(a1, a2, _)) in phased_calls.iter().enumerate() {
+            assert_eq!(flipped_phased.allele(2 * s), 1 - a1);
+            assert_eq!(flipped_phased.allele(2 * s + 1), 1 - a2);
+            assert!(flipped_phased.is_phased(s));
+        }
+        // Double flip must restore exact bytes (including masked tail bits)
+        assert_eq!(flipped_phased.flip_biallelic(n_samples), r_phased);
+
+        let sliced_phased = r_phased.slice_samples(1, 9);
+        assert!(matches!(sliced_phased, TargetRow::PhasedBiallelic(ref b) if b.len() == 2));
+        for (ls, s) in (1..9).enumerate() {
+            assert_eq!(sliced_phased.allele(2 * ls), r_phased.allele(2 * s));
+            assert_eq!(sliced_phased.allele(2 * ls + 1), r_phased.allele(2 * s + 1));
+        }
+
+        // 2. Promotion Phased2Bit -> General4Bit at sample 0, mid-byte sample 3, and odd tail sample 10
+        for (trigger_idx, trigger) in [
+            (0usize, (0i16, 1i16, false)),
+            (3usize, (-1i16, -1i16, false)),
+            (10usize, (1i16, 0i16, false)),
+        ] {
+            let mut b = BiallelicRowBuilder::new(n_samples);
+            let mut expected = phased_calls;
+            expected[trigger_idx] = trigger;
+            if trigger_idx == 3 {
+                expected[8] = (0, 1, false);
+            } else {
+                expected[7] = (-1, -1, false);
+            }
+            for (s, &(a1, a2, p)) in expected.iter().enumerate() {
+                b.push(s, a1, a2, p);
+            }
+            let r4 = b.finish();
+            assert!(
+                matches!(r4, TargetRow::Biallelic4Bit { ref data, all_phased: false, .. } if data.len() == 6)
+            );
+            assert!(!r4.is_all_phased());
+            assert!(r4.has_missing(n_samples));
+            for (s, &(a1, a2, p)) in expected.iter().enumerate() {
+                assert_eq!(r4.allele(2 * s), a1, "s={s} trigger={trigger_idx}");
+                assert_eq!(r4.allele(2 * s + 1), a2, "s={s} trigger={trigger_idx}");
+                assert_eq!(r4.is_phased(s), p, "s={s} trigger={trigger_idx}");
+            }
+
+            let fl4 = r4.flip_biallelic(n_samples);
+            for (s, &(a1, a2, p)) in expected.iter().enumerate() {
+                assert_eq!(fl4.allele(2 * s), if a1 < 0 { -1 } else { 1 - a1 });
+                assert_eq!(fl4.allele(2 * s + 1), if a2 < 0 { -1 } else { 1 - a2 });
+                assert_eq!(fl4.is_phased(s), p);
+            }
+            assert_eq!(fl4.flip_biallelic(n_samples), r4);
+
+            // Slice a clean phased window if trigger_idx == 10 && missing at 7 -> 0..7 is all phased, no missing!
+            let s0_7 = r4.slice_samples(0, 7);
+            if trigger_idx == 10 {
+                assert!(s0_7.is_all_phased());
+                assert!(!s0_7.has_missing(7));
+            }
+            let s3_10 = r4.slice_samples(3, 10);
+            for (ls, s) in (3..10).enumerate() {
+                assert_eq!(s3_10.allele(2 * ls), r4.allele(2 * s));
+                assert_eq!(s3_10.allele(2 * ls + 1), r4.allele(2 * s + 1));
+                assert_eq!(s3_10.is_phased(ls), r4.is_phased(s));
+            }
+        }
+
+        // 3. Zero-copy TargetGT::from_rows + restrict_range + restrict_markers + HaplotypeMatrix packing
+        let mut mt = MarkerTable::new();
+        mt.push(0, 100, -1, "m0", "A", &["G"], None).unwrap();
+        mt.push(0, 200, -1, "m1", "C", &["T"], None).unwrap();
+        let markers = Arc::new(mt);
+        let ids: Vec<String> = (0..n_samples).map(|i| format!("S{i}")).collect();
+        let samples = Arc::new(SampleTable::all_diploid(ids).unwrap());
+        let row0 = Arc::new(r_phased);
+        let row1 = Arc::new(row0.flip_biallelic(n_samples));
+        let tgt = TargetGT::from_rows(markers.clone(), samples.clone(), vec![row0.clone(), row1.clone()])
+            .unwrap();
+        assert!(tgt.is_all_phased());
+        assert!(!tgt.has_missing_alleles());
+
+        let r_rng = tgt.restrict_range(1..2).unwrap();
+        assert!(Arc::ptr_eq(&r_rng.rows[0], &row1));
+        let sub_m = Arc::new(markers.restrict(&[0]).unwrap());
+        let r_idx = tgt.restrict_markers(sub_m, &[0]).unwrap();
+        assert!(Arc::ptr_eq(&r_idx.rows[0], &row0));
+
+        let hm = HaplotypeMatrix::from_unphased_or_phased(&tgt).unwrap();
+        for s in 0..n_samples {
+            assert_eq!(hm.allele(0, 2 * s) as i16, tgt.allele(0, 2 * s));
+            assert_eq!(hm.allele(1, 2 * s + 1) as i16, tgt.allele(1, 2 * s + 1));
+        }
     }
 }

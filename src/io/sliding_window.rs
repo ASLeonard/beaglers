@@ -512,17 +512,7 @@ fn run_ref_targ_loop<R: RefRecordIter, T: TargetRecordIter>(
                             let mut adj_t = t_rec.clone();
                             adj_t.marker = r_rec.marker.clone();
                             if m_res.needs_dosage_flip() {
-                                if let Some(ref mut packed) = adj_t.packed_bed {
-                                    for b in packed.iter_mut() {
-                                        *b = crate::io::plink_bed::BED_FLIP_LUT[*b as usize];
-                                    }
-                                } else {
-                                    for a in &mut adj_t.alleles {
-                                        if *a >= 0 {
-                                            *a = 1 - *a;
-                                        }
-                                    }
-                                }
+                                adj_t.row = Arc::new(t_rec.row.flip_biallelic(targ_samples.len()));
                             }
                             targ_recs.push(adj_t);
                             ref_recs.push(r_rec.clone());

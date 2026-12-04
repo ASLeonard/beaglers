@@ -682,6 +682,16 @@ pub struct CliArgs {
     #[arg(long, value_name = "INT", help_heading = "Performance & HPC I/O")]
     pub max_state_probs: Option<usize>,
 
+    /// Target WindowStateProbs memory budget in GiB for zero-shard sub-window streaming (0 = unlimited)
+    #[arg(
+        long,
+        default_value_t = 32.0,
+        value_parser = parse_nonneg_f32,
+        value_name = "FLOAT",
+        help_heading = "Performance & HPC I/O"
+    )]
+    pub imp_state_mem_gb: f32,
+
     // ── Diagnostics ──────────────────────────────────────────────────────────
     /// Enable verbose debug logging (per-chunk, seek, and I/O details)
     #[arg(short = 'v', long, conflicts_with = "quiet", help_heading = "Diagnostics")]
@@ -809,6 +819,7 @@ impl CliArgs {
         cfg.write_index = !self.no_index;
         cfg.csi_index = self.csi;
         cfg.max_state_probs = self.max_state_probs.filter(|&v| v > 0);
+        cfg.imp_state_mem_gb = self.imp_state_mem_gb;
 
         cfg.exact = self.exact;
         cfg.profile = self.profile;

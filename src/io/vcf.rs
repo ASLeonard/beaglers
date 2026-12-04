@@ -591,8 +591,6 @@ impl TargetRecordIter for VcfTargetReader {
             .gt
             .ok_or_else(|| anyhow::anyhow!("VCF record at {}:{} lacks GT FORMAT field", marker.chrom_idx, marker.pos))?;
         let n_out = self.stream.samples.len();
-        let mut alleles = Vec::with_capacity(n_out * 2);
-        let mut phased = Vec::with_capacity(n_out);
         let line = &self.stream.line_buf;
 
         let fast_gt0 = self.stream.all_samples_included
@@ -600,21 +598,39 @@ impl TargetRecordIter for VcfTargetReader {
             && gt_idx == 0
             && self.stream.samples.is_all_diploid();
 
-        if fast_gt0 {
-            for _ in 0..n_out {
-                let (a1, a2, is_p) = match try_scan_biallelic_diploid_gt0(line, &mut cur) {
-                    Some(v) => v,
-                    None => {
-                        let cell = next_tab_slice(line, &mut cur)?;
-                        let gt = extract_colon_subfield(cell, 0);
-                        parse_gt_subfield(gt, 2, true)?
+        let row = if marker.n_alleles <= 2 {
+            let mut builder = crate::core::BiallelicRowBuilder::new(n_out);
+            if fast_gt0 {
+                for s in 0..n_out {
+                    let (a1, a2, is_p) = match try_scan_biallelic_diploid_gt0(line, &mut cur) {
+                        Some(v) => v,
+                        None => {
+                            let cell = next_tab_slice(line, &mut cur)?;
+                            let gt = extract_colon_subfield(cell, 0);
+                            parse_gt_subfield(gt, marker.n_alleles, true)?
+                        }
+                    };
+                    builder.push(s, a1, a2, is_p);
+                }
+            } else {
+                let mut out_s = 0usize;
+                for orig_s in 0..self.stream.unfiltered_n_samples {
+                    let cell = next_tab_slice(line, &mut cur)?;
+                    if !self.stream.all_samples_included && !self.stream.included_sample_mask[orig_s]
+                    {
+                        continue;
                     }
-                };
-                alleles.push(a1);
-                alleles.push(a2);
-                phased.push(is_p);
+                    let gt = extract_colon_subfield(cell, gt_idx);
+                    let is_dip = self.stream.samples.is_diploid(out_s);
+                    let (a1, a2, is_p) = parse_gt_subfield(gt, marker.n_alleles, is_dip)?;
+                    builder.push(out_s, a1, a2, is_p);
+                    out_s += 1;
+                }
             }
+            Arc::new(builder.finish())
         } else {
+            let mut alleles = Vec::with_capacity(n_out * 2);
+            let mut phased = crate::core::BitArray::new(n_out);
             let mut out_s = 0usize;
             for orig_s in 0..self.stream.unfiltered_n_samples {
                 let cell = next_tab_slice(line, &mut cur)?;
@@ -626,20 +642,18 @@ impl TargetRecordIter for VcfTargetReader {
                 let (a1, a2, is_p) = parse_gt_subfield(gt, marker.n_alleles, is_dip)?;
                 alleles.push(a1);
                 alleles.push(a2);
-                phased.push(is_p);
+                if is_p {
+                    phased.set(out_s);
+                }
                 out_s += 1;
             }
-        }
+            Arc::new(crate::core::TargetRow::dense(alleles, phased))
+        };
         if cur <= line.len() {
             bail!("too many sample columns in VCF record at pos {}", marker.pos);
         }
 
-        Ok(Some(TargetRecord {
-            marker,
-            alleles,
-            phased,
-            packed_bed: None,
-        }))
+        Ok(Some(TargetRecord { marker, row }))
     }
 }
 
@@ -3265,8 +3279,7 @@ mod tests {
         let mut reader = VcfTargetReader::open(&targ_vcf).unwrap();
         let r1 = TargetRecordIter::next_record(&mut reader).unwrap().unwrap();
         let r2 = TargetRecordIter::next_record(&mut reader).unwrap().unwrap();
-        assert_eq!(r1.alleles, r2.alleles);
-        assert_eq!(r1.phased, r2.phased);
+        assert_eq!(r1.row, r2.row);
         assert!(TargetRecordIter::next_record(&mut reader).unwrap().is_none());
 
         // Reference VCF fast scanner + unphased fallback rejection
@@ -3288,6 +3301,27 @@ mod tests {
         assert_eq!(rr1.record.allele(7), 1);
         // Line 2 has unphased 0/1 -> must bail cleanly
         assert!(RefRecordIter::next_record(&mut ref_r).is_err());
+
+        // Mixed biallelic-phased, biallelic-unphased/missing, and multiallelic TargetRow packing
+        let mix_vcf = dir.path().join("mix_targ.vcf");
+        let mix_txt = concat!(
+            "##fileformat=VCFv4.2\n",
+            "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS0\tS1\tS2\tS3\n",
+            "22\t100\tm_ph\tA\tG\t.\tPASS\t.\tGT\t0|0\t0|1\t1|0\t1|1\n",
+            "22\t200\tm_un\tA\tG\t.\tPASS\t.\tGT\t0|0\t0/1\t./.\t1|1\n",
+            "22\t300\tm_mu\tA\tG,T\t.\tPASS\t.\tGT\t0|0\t0|2\t1/2\t./.\n",
+        );
+        std::fs::write(&mix_vcf, mix_txt).unwrap();
+        let mut mr = VcfTargetReader::open(&mix_vcf).unwrap();
+        let tr0 = TargetRecordIter::next_record(&mut mr).unwrap().unwrap();
+        let tr1 = TargetRecordIter::next_record(&mut mr).unwrap().unwrap();
+        let tr2 = TargetRecordIter::next_record(&mut mr).unwrap().unwrap();
+        assert!(matches!(*tr0.row, crate::core::TargetRow::PhasedBiallelic(_)));
+        assert!(matches!(*tr1.row, crate::core::TargetRow::Biallelic4Bit { .. }));
+        assert!(matches!(*tr2.row, crate::core::TargetRow::Dense { .. }));
+        assert_eq!(tr2.row.allele(3), 2);
+        assert_eq!(tr2.row.allele(6), -1);
     }
 
     #[test]

@@ -880,9 +880,7 @@ impl TargetRecordIter for PlinkBedReader {
         };
         Ok(Some(TargetRecord {
             marker,
-            alleles: Vec::new(),
-            phased: Vec::new(),
-            packed_bed: Some(packed),
+            row: Arc::new(crate::core::TargetRow::PackedBed(packed.into_boxed_slice())),
         }))
     }
 }
@@ -1900,7 +1898,7 @@ mod tests {
         assert_eq!(r.n_markers(), 3);
         let mut got = Vec::new();
         while let Some(rec) = TargetRecordIter::next_record(&mut r).unwrap() {
-            got.push((rec.marker.pos, rec.packed_bed.unwrap()));
+            got.push((rec.marker.pos, rec.row.packed_bed_bytes().unwrap().to_vec()));
         }
         assert_eq!(
             got,
@@ -1938,9 +1936,9 @@ mod tests {
         let h2 = r_gap.compute_run_hint_end();
         assert_eq!(h2, 3 + 5 * 2); // second run covers idx 4
         let rec2 = TargetRecordIter::next_record(&mut r_gap).unwrap().unwrap();
-        assert_eq!(rec0.packed_bed.unwrap(), vec![0, 100]);
-        assert_eq!(rec1.packed_bed.unwrap(), vec![1, 101]);
-        assert_eq!(rec2.packed_bed.unwrap(), vec![4, 104]);
+        assert_eq!(rec0.row.packed_bed_bytes().unwrap(), &[0, 100]);
+        assert_eq!(rec1.row.packed_bed_bytes().unwrap(), &[1, 101]);
+        assert_eq!(rec2.row.packed_bed_bytes().unwrap(), &[4, 104]);
         assert!(TargetRecordIter::next_record(&mut r_gap).unwrap().is_none());
     }
 }

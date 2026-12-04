@@ -467,22 +467,39 @@ impl TargetRecordIter for BcfTargetReader {
             })??;
 
         let n_out = self.stream.samples.len();
-        let mut alleles = Vec::with_capacity(n_out * 2);
-        let mut phased = Vec::with_capacity(n_out);
-
         let mut out_s = 0usize;
-        for (orig_s, val_res) in gt_series.iter(&self.stream.header).enumerate() {
-            let val_opt = val_res?;
-            if !self.stream.all_samples_included && !self.stream.included_sample_mask[orig_s] {
-                continue;
+        let row = if marker.n_alleles <= 2 {
+            let mut builder = crate::core::BiallelicRowBuilder::new(n_out);
+            for (orig_s, val_res) in gt_series.iter(&self.stream.header).enumerate() {
+                let val_opt = val_res?;
+                if !self.stream.all_samples_included && !self.stream.included_sample_mask[orig_s] {
+                    continue;
+                }
+                let is_dip = self.stream.samples.is_diploid(out_s);
+                let (a1, a2, is_p) = decode_bcf_sample_gt(val_opt, marker.n_alleles, is_dip)?;
+                builder.push(out_s, a1, a2, is_p);
+                out_s += 1;
             }
-            let is_dip = self.stream.samples.is_diploid(out_s);
-            let (a1, a2, is_p) = decode_bcf_sample_gt(val_opt, marker.n_alleles, is_dip)?;
-            alleles.push(a1);
-            alleles.push(a2);
-            phased.push(is_p);
-            out_s += 1;
-        }
+            Arc::new(builder.finish())
+        } else {
+            let mut alleles = Vec::with_capacity(n_out * 2);
+            let mut phased = crate::core::BitArray::new(n_out);
+            for (orig_s, val_res) in gt_series.iter(&self.stream.header).enumerate() {
+                let val_opt = val_res?;
+                if !self.stream.all_samples_included && !self.stream.included_sample_mask[orig_s] {
+                    continue;
+                }
+                let is_dip = self.stream.samples.is_diploid(out_s);
+                let (a1, a2, is_p) = decode_bcf_sample_gt(val_opt, marker.n_alleles, is_dip)?;
+                alleles.push(a1);
+                alleles.push(a2);
+                if is_p {
+                    phased.set(out_s);
+                }
+                out_s += 1;
+            }
+            Arc::new(crate::core::TargetRow::dense(alleles, phased))
+        };
         if out_s != n_out {
             bail!(
                 "BCF GT sample count mismatch at pos {}: expected {n_out}, got {out_s}",
@@ -490,12 +507,7 @@ impl TargetRecordIter for BcfTargetReader {
             );
         }
 
-        Ok(Some(TargetRecord {
-            marker,
-            alleles,
-            phased,
-            packed_bed: None,
-        }))
+        Ok(Some(TargetRecord { marker, row }))
     }
 }
 
@@ -2528,12 +2540,12 @@ mod tests {
         assert_eq!(rec1.marker.id, "rs1");
         for s in 0..n_samples {
             if s == 67 {
-                assert_eq!(rec1.alleles[2 * s], -1);
-                assert_eq!(rec1.alleles[2 * s + 1], -1);
+                assert_eq!(rec1.row.allele(2 * s), -1);
+                assert_eq!(rec1.row.allele(2 * s + 1), -1);
             } else {
-                assert_eq!(rec1.alleles[2 * s], h1[2 * s] as i16);
-                assert_eq!(rec1.alleles[2 * s + 1], h1[2 * s + 1] as i16);
-                assert!(rec1.phased[s]);
+                assert_eq!(rec1.row.allele(2 * s), h1[2 * s] as i16);
+                assert_eq!(rec1.row.allele(2 * s + 1), h1[2 * s + 1] as i16);
+                assert!(rec1.row.is_phased(s));
             }
         }
         let rec2 = TargetRecordIter::next_record(&mut reader).unwrap().unwrap();

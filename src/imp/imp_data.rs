@@ -259,6 +259,11 @@ impl<'a> ImpData<'a> {
     }
 
     #[inline]
+    pub fn cluster_gen_pos(&self, cluster: usize) -> f64 {
+        self.pos[cluster]
+    }
+
+    #[inline]
     pub fn positions(&self) -> &[f64] {
         &self.pos
     }

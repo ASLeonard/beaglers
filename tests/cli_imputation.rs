@@ -1716,3 +1716,146 @@ fn vcf_auto_upgrades_tbi_to_csi_above_512mbp_and_multi_contig_bcf_bgzf_blocks() 
         assert_eq!(t_keys, b_keys, "tabix vs bcftools mismatch on {region}");
     }
 }
+
+#[test]
+fn imp_state_mem_gb_subwindow_streaming_matches_single_pass_and_exact_unchanged() {
+    use beaglers::io::bgzip::open_maybe_gzip;
+    use std::io::Read;
+
+    let tmp = TempDir::new().unwrap();
+    let gt = fixture("targ_chr22_phased.vcf.gz");
+    let bref = fixture("ref_chr22.bref3");
+    let map = fixture("plink_chr22.map");
+
+    // 1. Default single-pass vs tiny --imp-state-mem-gb 0.00005 (~52 KiB) for VCF & BCF
+    let out_single_vcf = tmp.path().join("single_vcf");
+    let out_sub_vcf = tmp.path().join("sub_vcf");
+    let out_sub_bcf = tmp.path().join("sub_bcf");
+
+    let r1 = run_beaglers(&[
+        "--gt",
+        gt.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out",
+        out_single_vcf.to_str().unwrap(),
+        "--threads",
+        "2",
+    ]);
+    assert!(
+        r1.status.success(),
+        "single-pass VCF failed: {}",
+        String::from_utf8_lossy(&r1.stderr)
+    );
+
+    let r2 = run_beaglers(&[
+        "--gt",
+        gt.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out",
+        out_sub_vcf.to_str().unwrap(),
+        "--imp-state-mem-gb",
+        "0.00005",
+        "--threads",
+        "2",
+    ]);
+    assert!(
+        r2.status.success(),
+        "subwindow VCF failed: {}",
+        String::from_utf8_lossy(&r2.stderr)
+    );
+
+    let r3 = run_beaglers(&[
+        "--gt",
+        gt.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out",
+        out_sub_bcf.to_str().unwrap(),
+        "--out-format",
+        "bcf",
+        "--imp-state-mem-gb",
+        "0.00005",
+        "--threads",
+        "2",
+    ]);
+    assert!(
+        r3.status.success(),
+        "subwindow BCF failed: {}",
+        String::from_utf8_lossy(&r3.stderr)
+    );
+
+    let single_vcf = tmp.path().join("single_vcf.vcf.gz");
+    let sub_vcf = tmp.path().join("sub_vcf.vcf.gz");
+    let sub_bcf = tmp.path().join("sub_bcf.bcf");
+    assert!(tmp.path().join("sub_vcf.vcf.gz.tbi").exists());
+    assert!(tmp.path().join("sub_bcf.bcf.csi").exists());
+
+    let (m_single, d_single) = read_vcf_positions_and_dosages(&single_vcf);
+    let (m_sub, d_sub) = read_vcf_positions_and_dosages(&sub_vcf);
+    assert_eq!(m_single.len(), 600);
+    assert_eq!(m_sub, m_single);
+    let r2_dosage = pearson_r2(&d_single, &d_sub);
+    assert!(
+        r2_dosage > 0.9999,
+        "sub-window dosage r^2 vs single-pass too low: {r2_dosage}"
+    );
+
+    let mut bcf_r = BcfTargetReader::open(&sub_bcf).unwrap();
+    let bcf_gt = bcf_r.read_all().unwrap();
+    let mut vcf_r = VcfTargetReader::open(&sub_vcf).unwrap();
+    let vcf_gt = vcf_r.read_all().unwrap();
+    assert_eq!(bcf_gt.n_markers(), 600);
+    for m in 0..600 {
+        assert_eq!(bcf_gt.markers().pos(m), vcf_gt.markers().pos(m));
+        for h in 0..vcf_gt.n_haps() {
+            assert_eq!(bcf_gt.allele(m, h), vcf_gt.allele(m, h));
+        }
+    }
+
+    // 2. --exact + --imp-state-mem-gb 0.00005 must remain 100% single-pass & byte-identical to --exact
+    let exact_a = tmp.path().join("exact_a");
+    let exact_b = tmp.path().join("exact_b");
+    for (out, extra) in [(&exact_a, None), (&exact_b, Some("0.00005"))] {
+        let mut args = vec![
+            "--gt",
+            gt.to_str().unwrap(),
+            "--ref",
+            bref.to_str().unwrap(),
+            "--map",
+            map.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--exact",
+            "--threads",
+            "2",
+        ];
+        if let Some(v) = extra {
+            args.push("--imp-state-mem-gb");
+            args.push(v);
+        }
+        let res = run_beaglers(&args);
+        assert!(res.status.success());
+    }
+    let mut exact_a_bytes = Vec::new();
+    let mut exact_b_bytes = Vec::new();
+    open_maybe_gzip(&tmp.path().join("exact_a.vcf.gz"))
+        .unwrap()
+        .read_to_end(&mut exact_a_bytes)
+        .unwrap();
+    open_maybe_gzip(&tmp.path().join("exact_b.vcf.gz"))
+        .unwrap()
+        .read_to_end(&mut exact_b_bytes)
+        .unwrap();
+    assert_eq!(
+        exact_a_bytes, exact_b_bytes,
+        "--exact must ignore sub-window splitting and stay byte-identical"
+    );
+}

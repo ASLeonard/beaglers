@@ -1202,14 +1202,54 @@ impl BlockStateStaging {
         max_state_probs: Option<usize>,
         candidates_scratch: &mut Vec<(u32, f32)>,
     ) {
+        let total_clusters = state_probs.len() / n_states;
+        self.compact_hap_subwindow(
+            lh,
+            0..total_clusters,
+            active_clusters,
+            total_clusters,
+            n_states,
+            n_ref_haps,
+            states,
+            state_probs,
+            exact,
+            max_state_probs,
+            candidates_scratch,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compact_hap_subwindow(
+        &mut self,
+        lh: usize,
+        hmm_range: Range<usize>,
+        active_clusters: Range<usize>,
+        total_clusters: usize,
+        n_states: usize,
+        n_ref_haps: usize,
+        states: &mut ImpStates,
+        state_probs: &[f32],
+        exact: bool,
+        max_state_probs: Option<usize>,
+        candidates_scratch: &mut Vec<(u32, f32)>,
+    ) {
         let active_start = active_clusters.start;
         let active_end = active_clusters.end;
         let active_len = active_end.saturating_sub(active_start);
         if active_len == 0 {
             return;
         }
-        let total_clusters = state_probs.len() / n_states;
-        let n_clusters_m1 = total_clusters - 1;
+        assert!(
+            hmm_range.start <= active_start && active_end <= hmm_range.end,
+            "active_clusters {active_clusters:?} outside hmm_range {hmm_range:?}"
+        );
+        assert!(
+            active_end == total_clusters || hmm_range.end > active_end,
+            "hmm_range {hmm_range:?} must include right-flank cluster {active_end} (< {total_clusters})"
+        );
+        let hmm_len = hmm_range.len();
+        debug_assert_eq!(state_probs.len(), hmm_len * n_states);
+        let hmm_m1 = hmm_len - 1;
         let threshold = CsrStateProbs::threshold(n_states);
         let use_u16_haps = !exact && n_ref_haps <= (u16::MAX as usize) + 1;
 
@@ -1221,9 +1261,10 @@ impl BlockStateStaging {
         for m in active_start..active_end {
             states.advance_to_cluster(m, n_states);
             let active_haps = states.active_haps(n_states);
-            let m_p1 = if m < n_clusters_m1 { m + 1 } else { m };
-            let row_m = &state_probs[m * n_states..(m + 1) * n_states];
-            let row_p1 = &state_probs[m_p1 * n_states..(m_p1 + 1) * n_states];
+            let local_m = m - hmm_range.start;
+            let local_p1 = if local_m < hmm_m1 { local_m + 1 } else { local_m };
+            let row_m = &state_probs[local_m * n_states..(local_m + 1) * n_states];
+            let row_p1 = &state_probs[local_p1 * n_states..(local_p1 + 1) * n_states];
             let lc_abs = m - active_start;
             let count_slot = &mut self.counts[lh * active_len + lc_abs];
 

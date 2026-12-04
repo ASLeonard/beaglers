@@ -251,6 +251,10 @@ HotSpot C2 JIT already optimizes simple scalar loops well, so achieving **2×–
   - **End-to-End Wiring & CLI Flags (`--direct-io`, `--io-buffer-mb`):** Wired `IoOptions` through `bgzip.rs`, `bref3.rs`, `vcf.rs`, `bcf.rs`, `plink_bed.rs`, `plink_pgen.rs`, `beaglers-cli/src/lib.rs`, and `beaglers-cli/src/chunked.rs` (keeping intermediate `--sample-chunk` shard temp files buffered with `1 MiB` write / `256 KiB` merge buffers). Added `--direct-io` (default `false`) and `--io-buffer-mb <1..=256>` (default `4` MiB) to `Config`.
   - **Lustre Audit Hardening (`Stage 10e`):** Runtime OS page-size alignment via `direct_align()` (`sysconf(_SC_PAGESIZE)`), `IoOptions.io_threads` wired to `--nthreads`, `DirectPositionalReader` 1 MiB Lustre-stripe offset alignment & strict `max_slab_bytes` cap, `DirectBufWriter` buffer-multiple buffered fast path + `finish_into_file` `O_DIRECT` clear on page-aligned ends + unaligned-short-write fallback, `DirectBufReader` non-regular-file (FIFO) guard & `POSIX_FADV_DONTNEED` buffered page eviction, unified `EINVAL|EOPNOTSUPP|EPERM` fallback, zero-double-buffering `flate2::bufread::MultiGzDecoder` (`1 MiB` outer buffer), `PlinkPgenWriter::with_tmp_dir` (`$TMPDIR`) + `POSIX_FADV_DONTNEED` copy loop, and `1–16 MiB` `.psam`/`.fam`/`.bim`/`.pvar`/`.dr2.tsv` buffers.
   - **Verification:** Workspace `cargo clippy -j 10 --workspace --all-targets --no-deps --offline -- -D warnings`: 0 errors (0 crate warnings); workspace tests (`--locked --offline`): **109 passed, 0 failed** (including `direct_buf_writer_large_unaligned_chunks_and_followups`, `direct_positional_reader_parallel_pread_and_boundary_reads`, `direct_buf_writer_and_reader_roundtrip_unaligned_and_header_patch`, `direct_io_bed_to_pgen_gt_and_vcf_byte_identical_to_buffered`, and `bit_exact_parity_stage2_and_stage3_vs_beagle5`).
+- **Stage 11 (`27e49f2`, `5dd8563`, `a1c7936` — Single-Package Flattening & Barrier-Free Fused L2-Tiled Emit -> VCF -> BGZF):** Flattened workspace into single `beaglers` crate (`src/{core,io,phase,gl,imp,cli}`, `examples/{fast_parity,gen_synth_cohort}.rs`); added sparse `imp_emit` + overlapped emit-write pipeline + expanded `--profile` telemetry (`27e49f2`); then fused L2-tiled (`FUSED_S_TILE = 256`) emission, VCF formatting, and BGZF compression across barrier-free workers with `ReorderCoordinator` + `AsyncStreamWriter` (`a1c7936`).
+- **Euler HPC 24-Core Benchmark (`a1c7936`, pre-phased `CHR1`, `74,193` samples × `1,216,663` variants, `37,361` typed, 5 windows, `--bgzf-level 3 --direct-io`):** Completed in **`316.03 s` (`5m 16s`)** wall-clock, `93.6%` CPU util (`22.46/24` cores), `39.5 GiB` resident memory (`35.9 GiB` output, `14.61x` compression) vs reference 30-thread run (`5,416.99 s` / `1h 30m 17s`, `301.4 GiB` RSS) — **`17.1x` faster wall-clock, `18.2x` less CPU time, and `7.5x` lower RSS**.
+- **Stage 12 (`b476041` — Indexing, Native BCF Output, Parallel BGZF Input, Multi-ISA SIMD & `WindowStateProbs`):** Added on-the-fly `.tbi`/`.csi` indexing (`src/io/index.rs`, `--csi`, `--no-index`, auto-upgrade above $2^{29}$), native binary BCF v2.2 output (`--out-format bcf` / `-o <prefix>.bcf`, fused `BcfFusedEncoder`, `.bcf.csi`, `--sample-chunk` support), `ParallelBgzfReader` (`src/io/bgzip.rs`, up to 8 threads with plain-gzip fallback) + `AsyncStreamWriter` `bounded(32)`, multi-ISA runtime SIMD (`AVX-512`/`AVX2`/`NEON`) in VCF `GT:DS`, BCF `GT`, and `collect_simd_above`, and cluster-major `WindowStateProbs` with progressive 64-cluster bucket deallocation and `OnceLock` cached unique-hap lookup across split sub-tasks. Verified `cargo clippy --all-targets --offline -- -D warnings` (0 warnings) and `cargo test --offline --locked` (128 tests passing, including `tabix` / `bcftools view` interoperability).
+- **Stage 13 (Section 10.8 — Zero-Shard 800k-Sample Memory Scaling):** Replaced dense `TargetRecord` allele/phase vectors with per-marker bit-packed `TargetRow` (`PhasedBiallelic` 2-bit/sample, `Biallelic4Bit` 4-bit/sample, `PackedBed` 2-bit/sample, `Dense` fallback only for multiallelic sites) and streaming `BiallelicRowBuilder` (`Arc<TargetRow>` shared zero-copy with `TargetGT::from_rows` across VCF/BCF/PLINK BED readers), and added adaptive bucket-aligned flanked sub-window `ImpLS` streaming (`--imp-state-mem-gb`, default `32.0` GiB; zero-overhead single-pass when under budget or `--exact`, otherwise splitting `ImpLSBaum` + `WindowStateProbs` + fused emission across flanked sub-windows reusing `ImpData` and `ImpIbs`). Verified `cargo clippy --all-targets --offline -- -D warnings` (0 warnings) and `cargo test --offline --locked` (131 tests passing, including `bit_exact_parity_stage2_and_stage3_vs_beagle5` and VCF/BCF/CLI sub-window parity tests).
 
 ### Stage 7 Baseline 10-Core Results (`profiler-bench`, `/usr/bin/time -l`, macOS M-series 10-core)
 
@@ -395,3 +399,51 @@ Ref: 500 samples × 2,000 markers (`.bref3`); target: 500 typed -> 2,000 imputed
 | 2000×2000 (PGEN `0x10`, t=8) | 6.37 s | 270.1 MiB | — | — |
 | 200×500 GL `--gl-ref-dag --sample-chunk 100` (t=8) | 3.33 s | 111.0 MiB | 99.82 s (`beagle4.jar`) | 669.4 MiB |
 | 500×500 GL `--gl-ref-dag --sample-chunk 250` (t=8) | 39.95 s | 144.5 MiB | >180 s (`beagle4.jar`) | — |
+
+---
+
+## 10. Remaining Untested & Unoptimized Paths (Next Priorities)
+
+While pre-phased VCF+GT imputation and native BCF output now use the barrier-free L2-tiled `FusedEncoder` pipeline + `WindowStateProbs`, several major input/output modes remain unbenchmarked at HPC scale, untested on `x86_64`/external tools, or still on the legacy batched writer path:
+
+### 10.1 PLINK1 BED Input (`--bed`) & Unphased Phasing (`PhaseLS`) at Scale
+Euler HPC runs so far (`a1c7936`) only exercised pre-phased `.vcf.gz` (`phase_pbwt_ibs_s = 0`, `phase_baum_s = 0`). Untested or unbenchmarked at large-cohort / Lustre scale:
+- [ ] Benchmark `PlinkBedReader` (`DirectPositionalReader` + `TargetStorage::PackedBed` + `--direct-io` on Lustre), including multi-GB exact `--chrom` BED seeking, `--exclude-samples`, and allele reconciliation (`--allow-strand-flip`, swaps, dropped ambiguous `A/T`/`C/G` SNPs).
+- [ ] Profile and scale full unphased `PhaseLS` (`PbwtDivUpdater`, `EM`, `BasicPhaseStates`, `PhaseBaum2`, `Stage2Baum`) on 24–96 cores and 74k–800k samples.
+- [ ] Note: standalone `reconcile_target_gt` (`src/io/plink_bed.rs`) still materializes dense `Vec<i16>` (whereas `RefTargSlidingWindow` reconciles directly into 2-bit `TargetStorage::PackedBed`).
+
+### 10.2 PLINK1 BED Output (`--out-format bed`)
+Architecture gap: `PlinkBedWriter` (`src/io/plink_bed.rs`) does **not** implement `FusedEncoder`; it still runs on the legacy batched `stream_imputed_window` path (`ImputedSiteSummary` allocations per site, `bounded(1)` pipeline, Rayon batch barriers, synchronous `DirectBufWriter` writes) and scalar `encode_bed_row_biallelic_fast`.
+- [ ] Fuse `PlinkBedWriter` onto `FusedEncoder::Bed` + `AsyncStreamWriter` (encoding L2-tiled `slab_hap` directly into 2-bit `.bed` + `.bim`/`.dr2.tsv` buffers in barrier-free workers).
+- [ ] Add multi-ISA runtime SIMD (`AVX-512`/`AVX2`/`NEON`) for 2-bit `.bed` packing (`encode_bed_row_biallelic_fast`) and hardcall-thresholded (`--hardcall-thresh`) encoding.
+- [ ] Validate emitted `.bed`/`.bim`/`.fam` + `.dr2.tsv` with real `plink` / `plink2 --bfile ... --freq --missing` and downstream Rust GCTA GRM ingestion, and benchmark on Euler (24–96 cores) across `--bed-multiallelic skip|split`, `--hardcall-thresh`, and `--min-dr2`/`--min-maf`.
+
+### 10.3 PLINK2 PGEN Output (`--out-format pgen` Mode `0x10` & `--out-format pgen-gt` Mode `0x02`)
+Architecture gap: `PlinkPgenWriter` (`src/io/plink_pgen.rs`) also does **not** implement `FusedEncoder` (still uses batched `stream_imputed_window` + per-site `ImputedSiteSummary` + synchronous writes).
+- [ ] Eliminate or optimize the full-body `NamedTempFile` serial copy in `PlinkPgenWriter::finish()` for mode `0x10` (currently doubles disk I/O and temp space on large cohorts — hundreds of GiB to multi-TB at 74k–800k samples).
+- [ ] Fuse `PlinkPgenWriter` (`mode 0x02` and `mode 0x10`) onto `FusedEncoder::Pgen` + `AsyncStreamWriter`.
+- [ ] Upgrade `quantize_pgen_dosage_slice` from `wide::f32x8` to multi-ISA runtime SIMD (`AVX-512`/`AVX2`/`NEON`) and vectorize `encode_pgen_gt_row_fast`.
+- [ ] Add automated `plink2 --pfile ... --freq --missing` / `--export vcf` interoperability tests for both mode `0x02` and mode `0x10`, explicitly including **`> 65,536` variants** to exercise multi-block `PGEN_BLOCK_VARIANTS` header offset tables (currently untested above 1 block), plus Euler HPC benchmarks.
+
+### 10.4 `x86_64` AVX-512/AVX2 Build, Native BCF I/O & Indexing on Euler HPC
+- [ ] Compile and test `b476041` on `x86_64` (Euler) to verify all `#[cfg(target_arch = "x86_64")]` `AVX-512` and `AVX2` intrinsics (`format_biallelic_ds_avx512`/`avx2`, `encode_bcf_diploid_gt_int8_avx512`/`avx2`, `collect_simd_above_avx512`/`avx2`) that cannot be compiled locally on `aarch64-apple-darwin`.
+- [ ] Benchmark `b476041` on Euler (`CHR1` 74k × 1.2M on 24 and 96 cores): compare `.vcf.gz` + `.tbi` vs `.bcf` + `.bcf.csi` wall-clock, RSS reduction from `WindowStateProbs`, and `ParallelBgzfReader` cold-start `window_read_s`.
+- [ ] Stress-test and benchmark multi-GB `.bcf` **inputs** (`--gt`, `--ref`, `--gl` as `.bcf`) through `ParallelBgzfReader` + `noodles-bcf`.
+
+### 10.5 `--sample-chunk` Multi-Level Coalescing & Large-Cohort Scaling
+- [ ] Add integration tests exercising `> 256` chunks (`MAX_OPEN_SHARDS = 256`) to cover `coalesce_shards` (`src/cli/chunked.rs`) across all four `ChunkAssemblyWriter` variants (`Bed`, `Pgen`, `Vcf`, `Bcf`).
+- [ ] Benchmark `--sample-chunk` + `--tmp-dir $TMPDIR` (node-local NVMe) vs Lustre at 74k–800k samples across BED, PGEN, VCF, and BCF outputs (profiling shard write and assembly overhead).
+
+### 10.6 GL / GTGL Mode (`--gl`, `--gtgl`, `--gl-ref-dag`)
+- [ ] Test and benchmark larger sequencing cohorts (2k–50k+ samples), multi-window splicing, `.bcf` GL inputs, and `.bcf`/`.bed`/`.pgen` outputs.
+- [ ] Profile `GL Baum` (`~95%` of S4 runtime) for SIMD / memory-layout improvements and evaluate a diploid Li & Stephens fallback if reference-free large-cohort GL scaling is needed.
+
+### 10.7 Cross-Cutting Edge-Case & Interop Coverage
+- [ ] Mixed-ploidy / haploid (chrX non-PAR) end-to-end tests across fused VCF, fused BCF, BED, PGEN, and `.tbi`/`.csi` indexing.
+- [ ] Unphased `.bed` -> phased `.bcf` / `.vcf.gz` / `.bed` / `.pgen` multi-window parity tests against Java Beagle 5.5.
+- [ ] 96-core Euler thread-scaling benchmark verifying zero starvation across `WindowStateProbs`, `ReorderCoordinator`, and `AsyncStreamWriter` (`bounded(32)`).
+
+### 10.8 Zero-Shard 800k-Sample Memory Scaling
+Even though emission and VCF/BCF compression are tiled (`FUSED_S_TILE = 256`), whole-window target storage (VCF/BCF `--gt`) and whole-window `WindowStateProbs` still scale with $N_{\text{samples}}$ when `--sample-chunk` is not used (while `--sample-chunk` avoids fused encoding and writes large temporary VCF/BCF shards). Two targeted upgrades eliminate both bottlenecks:
+- [x] **Bit-packed biallelic VCF/BCF `TargetRecord` / `TargetGT`** (`src/io/mod.rs`, `src/core/gt.rs`, `src/io/vcf.rs`, `src/io/bcf.rs`): store biallelic VCF/BCF target inputs in `TargetRow` (`PhasedBiallelic` 2-bit/sample or `Biallelic4Bit` 4-bit/sample, sharing `Arc<TargetRow>` zero-copy with `TargetGT::from_rows`) instead of dense `Vec<i16>`, shrinking 800k-sample × 10k-typed window memory from **~90–100 GiB to ~4.5–6 GiB** (matching `TargetRow::PackedBed` and shrinking `full_targ_gt` under `--sample-chunk` as well).
+- [x] **Adaptive flanked sub-window bucket streaming in `ImpLS`** (`src/imp/imp_ls_baum.rs`, `src/imp/state_probs.rs`, `src/imp/imp_states.rs`, `src/imp/imp_data.rs`, `src/imp/mod.rs`, `src/core/config.rs`, `src/cli/cli.rs`): controlled by `--imp-state-mem-gb` (default `32.0` GiB, `0` = unlimited), stays single-pass with zero overhead when estimated `WindowStateProbs` fits budget or under `--exact`, and otherwise splits into bucket-aligned flanked sub-windows reusing `ImpData` and `ImpIbs` so `WindowStateProbs` + fused emission stream bounded memory across all 800k samples with zero `--sample-chunk` temporary disk shards and 100% fused `FusedEncoder` throughput.

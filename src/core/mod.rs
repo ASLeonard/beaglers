@@ -14,7 +14,10 @@ pub mod window;
 pub use config::{BedMultiallelic, Config, OutFormat, Par};
 pub use genmap::{GeneticMap, MarkerMap, PlinkGenMap, PositionMap, Steps};
 pub use gl::{GlMatrix, GlMatrixBuilder, MaskedEndsGL, PL_TO_LIKE_LUT, genotype_index};
-pub use gt::{BitArray, CarrierList, HaplotypeMatrix, RefPanel, RefRecord, TargetGT};
+pub use gt::{
+    BiallelicRowBuilder, BitArray, CarrierList, HaplotypeMatrix, RefPanel, RefRecord, TargetGT,
+    TargetRow,
+};
 pub use heap::JavaMinHeap;
 pub use marker::{ChromIds, ChromInterval, MarkerTable, bits_per_allele, n_genotypes};
 pub use rng::JavaRng;

@@ -2105,7 +2105,8 @@ fn stream_imputed_window_fused<S: StateProbsAccess + ?Sized>(
 
     if let Some(t0) = t_wall0 {
         let wall_ns = t0.elapsed().as_nanos() as u64;
-        profiler::add_emit_tasks(n_tasks, imp_data.n_clusters());
+        let active_clusters_emitted = task_counts.iter().filter(|&&c| c > 0).count();
+        profiler::add_emit_tasks(n_tasks, active_clusters_emitted);
         profiler::record_fused_window_timings(
             wall_ns,
             emit_cpu_ns_acc.load(Ordering::Relaxed),

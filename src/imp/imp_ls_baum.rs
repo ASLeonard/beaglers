@@ -53,29 +53,38 @@ pub struct ImpLSBaum;
 
 impl ImpLSBaum {
     #[inline]
-    fn run_hap_forward_backward(
+    fn run_hap_forward_backward_range(
         imp_data: &ImpData<'_>,
         ibs_haps: &ImpIbs,
         targ_hap: usize,
+        hmm_range: Range<usize>,
         scratch: &mut ImpWorkerScratch,
     ) -> (usize, usize) {
-        let n_clusters = imp_data.n_clusters();
-        let n_states = scratch.states.ibs_states_bits(
+        let total_clusters = imp_data.n_clusters();
+        let hmm_start = hmm_range.start;
+        let hmm_len = hmm_range.len();
+        let n_states = scratch.states.ibs_states_bits_range(
             imp_data,
             ibs_haps,
             targ_hap,
+            hmm_range.clone(),
             &mut scratch.alleles_match_bits,
         );
 
-        let needed = n_clusters * n_states;
+        let needed = hmm_len * n_states;
         scratch.fwd_val.resize(needed, 0.0);
         scratch.bwd_val.resize(n_states, 0.0);
 
         let exact = imp_data.config().exact;
         if exact {
+            assert_eq!(
+                hmm_range,
+                0..total_clusters,
+                "exact mode requires full 0..n_clusters range"
+            );
             set_fwd_values_exact_bits(
                 imp_data,
-                n_clusters,
+                total_clusters,
                 n_states,
                 &scratch.alleles_match_bits,
                 &mut scratch.fwd_val,
@@ -83,11 +92,11 @@ impl ImpLSBaum {
             let inv_n_states = 1.0_f32 / (n_states as f32);
             scratch.bwd_val[..n_states].fill(inv_n_states);
             let mut last_sum = 1.0_f32;
-            for m in (0..n_clusters).rev() {
+            for m in (0..total_clusters).rev() {
                 last_sum = set_bwd_value_exact_bits(
                     imp_data,
                     m,
-                    n_clusters,
+                    total_clusters,
                     n_states,
                     last_sum,
                     &scratch.alleles_match_bits,
@@ -96,24 +105,26 @@ impl ImpLSBaum {
                 );
             }
         } else {
-            set_fwd_values(
-                imp_data,
-                n_clusters,
+            set_fwd_values_raw_bits(
+                hmm_len,
                 n_states,
+                |lm| imp_data.err_prob(hmm_start + lm),
+                |lm| imp_data.p_recomb(hmm_start + lm),
                 &scratch.alleles_match_bits,
                 &mut scratch.fwd_val,
             );
-            set_bwd_values(
-                imp_data,
-                n_clusters,
+            set_bwd_values_raw_bits(
+                hmm_len,
                 n_states,
+                |lm| imp_data.err_prob(hmm_start + lm),
+                |lm| imp_data.p_recomb(hmm_start + lm),
                 &scratch.alleles_match_bits,
                 &mut scratch.fwd_val,
                 &mut scratch.bwd_val,
             );
         }
 
-        (n_clusters, n_states)
+        (hmm_len, n_states)
     }
 
     /// Runs composite-state construction + forward-backward HMM for `targ_hap` using `scratch`,
@@ -124,14 +135,20 @@ impl ImpLSBaum {
         targ_hap: usize,
         scratch: &mut ImpWorkerScratch,
     ) -> CsrStateProbs {
-        let (n_clusters, n_states) =
-            Self::run_hap_forward_backward(imp_data, ibs_haps, targ_hap, scratch);
-        let needed = n_clusters * n_states;
+        let total_clusters = imp_data.n_clusters();
+        let (hmm_len, n_states) = Self::run_hap_forward_backward_range(
+            imp_data,
+            ibs_haps,
+            targ_hap,
+            0..total_clusters,
+            scratch,
+        );
+        let needed = hmm_len * n_states;
         let exact = imp_data.config().exact;
 
         CsrStateProbs::from_imp_states_and_baum(
             targ_hap,
-            n_clusters,
+            hmm_len,
             n_states,
             imp_data.n_ref_haps(),
             &mut scratch.states,
@@ -142,24 +159,33 @@ impl ImpLSBaum {
         )
     }
 
-    /// Runs composite-state construction + full `0..n_clusters` forward-backward HMM for
-    /// `targ_hap`, writing compacted entries for `active_clusters` directly into `staging`.
+    /// Runs composite-state construction + flanked `hmm_range` forward-backward HMM for `targ_hap`,
+    /// writing compacted entries for `active_clusters` directly into `staging`.
     #[allow(clippy::too_many_arguments)]
     pub fn impute_hap_into_staging(
         imp_data: &ImpData<'_>,
         ibs_haps: &ImpIbs,
         targ_hap: usize,
         lh: usize,
+        hmm_range: Range<usize>,
         active_clusters: Range<usize>,
         scratch: &mut ImpWorkerScratch,
         staging: &mut BlockStateStaging,
     ) {
-        let (n_clusters, n_states) =
-            Self::run_hap_forward_backward(imp_data, ibs_haps, targ_hap, scratch);
-        let needed = n_clusters * n_states;
-        staging.compact_hap_active(
+        let total_clusters = imp_data.n_clusters();
+        let (hmm_len, n_states) = Self::run_hap_forward_backward_range(
+            imp_data,
+            ibs_haps,
+            targ_hap,
+            hmm_range.clone(),
+            scratch,
+        );
+        let needed = hmm_len * n_states;
+        staging.compact_hap_subwindow(
             lh,
+            hmm_range,
             active_clusters,
+            total_clusters,
             n_states,
             imp_data.n_ref_haps(),
             &mut scratch.states,
@@ -169,42 +195,6 @@ impl ImpLSBaum {
             &mut scratch.csr_candidates,
         );
     }
-}
-
-fn set_fwd_values(
-    imp_data: &ImpData<'_>,
-    n_clusters: usize,
-    n_states: usize,
-    alleles_match_bits: &[u64],
-    fwd_val: &mut [f32],
-) {
-    set_fwd_values_raw_bits(
-        n_clusters,
-        n_states,
-        |m| imp_data.err_prob(m),
-        |m| imp_data.p_recomb(m),
-        alleles_match_bits,
-        fwd_val,
-    );
-}
-
-fn set_bwd_values(
-    imp_data: &ImpData<'_>,
-    n_clusters: usize,
-    n_states: usize,
-    alleles_match_bits: &[u64],
-    fwd_val: &mut [f32],
-    bwd_val: &mut [f32],
-) {
-    set_bwd_values_raw_bits(
-        n_clusters,
-        n_states,
-        |m| imp_data.err_prob(m),
-        |m| imp_data.p_recomb(m),
-        alleles_match_bits,
-        fwd_val,
-        bwd_val,
-    );
 }
 
 fn set_fwd_values_raw_bits(
@@ -1708,6 +1698,18 @@ impl ImpLS {
             let _prof = profiler::guard_imp_setup();
             ImpIbs::new(imp_data)
         };
+        let n_clusters = imp_data.n_clusters();
+        Self::window_state_probs_with_ibs(imp_data, &ibs_haps, 0..n_clusters, active_clusters)
+    }
+
+    /// Computes [`WindowStateProbs`] over `active_clusters` using pre-built `ibs_haps` and running
+    /// the forward-backward HMM over `hmm_range` (enabling zero-shard flanked sub-window streaming).
+    pub fn window_state_probs_with_ibs(
+        imp_data: &ImpData<'_>,
+        ibs_haps: &ImpIbs,
+        hmm_range: Range<usize>,
+        active_clusters: Range<usize>,
+    ) -> WindowStateProbs {
         let n_targ_haps = imp_data.n_targ_haps();
         let n_clusters = imp_data.n_clusters();
         let max_states = imp_data.config().imp_states;
@@ -1731,6 +1733,7 @@ impl ImpLS {
         let n_blocks = n_targ_haps.div_ceil(hap_block_size);
         let n_ref_haps = imp_data.n_ref_haps();
         let exact = imp_data.config().exact;
+        let hmm_len = hmm_range.len();
 
         let block_bricks: Vec<Vec<BucketBrick>> = {
             let _prof = profiler::guard_imp_baum();
@@ -1739,7 +1742,7 @@ impl ImpLS {
                 .map_init(
                     || {
                         (
-                            ImpWorkerScratch::new(n_clusters, max_states),
+                            ImpWorkerScratch::new(hmm_len, max_states),
                             BlockStateStaging::new(),
                         )
                     },
@@ -1751,9 +1754,10 @@ impl ImpLS {
                         for lh in 0..block_haps {
                             ImpLSBaum::impute_hap_into_staging(
                                 imp_data,
-                                &ibs_haps,
+                                ibs_haps,
                                 h0 + lh,
                                 lh,
+                                hmm_range.clone(),
                                 active_clusters.clone(),
                                 scratch,
                                 staging,
@@ -1772,6 +1776,50 @@ impl ImpLS {
             hap_block_size,
             block_bricks,
         )
+    }
+
+    /// Estimates `WindowStateProbs` memory (bytes per target-haplotype × active-cluster) by
+    /// probing up to 8 evenly-spaced target haplotypes across the full window.
+    pub fn estimate_state_probs_bytes_per_hap_cluster(
+        imp_data: &ImpData<'_>,
+        ibs_haps: &ImpIbs,
+        active_clusters: Range<usize>,
+    ) -> f64 {
+        let n_targ_haps = imp_data.n_targ_haps();
+        let active_len = active_clusters.len();
+        if n_targ_haps == 0 || active_len == 0 {
+            return 8.0;
+        }
+        let n_clusters = imp_data.n_clusters();
+        let max_states = imp_data.config().imp_states;
+        let n_probe = n_targ_haps.min(8);
+
+        let total_states: usize = {
+            let _prof = profiler::guard_imp_baum();
+            (0..n_probe)
+                .into_par_iter()
+                .map_init(
+                    || ImpWorkerScratch::new(n_clusters, max_states),
+                    |scratch, i| {
+                        let h = if n_probe == 1 {
+                            0
+                        } else {
+                            (i * n_targ_haps) / n_probe
+                        };
+                        let csr = ImpLSBaum::impute_hap(imp_data, ibs_haps, h, scratch);
+                        active_clusters.clone().map(|c| csr.n_states(c)).sum::<usize>()
+                    },
+                )
+                .sum()
+        };
+
+        let avg_states = (total_states as f64) / ((n_probe * active_len) as f64);
+        let entry_bytes = if imp_data.n_ref_haps() <= (u16::MAX as usize) + 1 {
+            6.0
+        } else {
+            8.0
+        };
+        ((avg_states * entry_bytes) + 4.0).max(8.0)
     }
 }
 

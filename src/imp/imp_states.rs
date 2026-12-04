@@ -7,6 +7,7 @@ use crate::imp::imp_data::ImpData;
 use crate::imp::imp_ibs::ImpIbs;
 use crate::core::{JavaMinHeap, JavaRng};
 use std::cmp::Ordering;
+use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 struct CompHapSegment {
@@ -78,10 +79,29 @@ impl ImpStates {
         targ_hap: usize,
         alleles_match_bits: &mut Vec<u64>,
     ) -> usize {
+        self.ibs_states_bits_range(
+            imp_data,
+            ibs_haps,
+            targ_hap,
+            0..imp_data.n_clusters(),
+            alleles_match_bits,
+        )
+    }
+
+    /// Populates packed 64-state `u64` `alleles_match_bits` for `hmm_range` clusters
+    /// (`hmm_range.len() * n_states.div_ceil(64)`), building full-window mosaic segments once.
+    pub fn ibs_states_bits_range(
+        &mut self,
+        imp_data: &ImpData<'_>,
+        ibs_haps: &ImpIbs,
+        targ_hap: usize,
+        hmm_range: Range<usize>,
+        alleles_match_bits: &mut Vec<u64>,
+    ) -> usize {
         let n_states = self.build_segments(imp_data, ibs_haps, targ_hap);
         let n_words = n_states.div_ceil(64);
-        alleles_match_bits.resize(imp_data.n_clusters() * n_words, 0);
-        self.copy_data_bits(imp_data, targ_hap, n_states, alleles_match_bits);
+        alleles_match_bits.resize(hmm_range.len() * n_words, 0);
+        self.copy_data_bits_range(imp_data, targ_hap, n_states, hmm_range, alleles_match_bits);
         n_states
     }
 
@@ -227,22 +247,27 @@ impl ImpStates {
         }
     }
 
-    fn copy_data_bits(
+    fn copy_data_bits_range(
         &mut self,
         imp_data: &ImpData<'_>,
         targ_hap: usize,
         n_comp_haps: usize,
+        hmm_range: Range<usize>,
         alleles_match_bits: &mut [u64],
     ) {
-        let n_clusters = imp_data.n_clusters();
         let n_words = n_comp_haps.div_ceil(64);
         let shifted_targ_hap = imp_data.n_ref_haps() + targ_hap;
         self.reset_segment_cursor(n_comp_haps);
 
-        for m in 0..n_clusters {
+        for m in 0..hmm_range.start {
             self.advance_to_cluster(m, n_comp_haps);
+        }
+
+        for m in hmm_range.clone() {
+            self.advance_to_cluster(m, n_comp_haps);
+            let local_m = m - hmm_range.start;
             let h2s = imp_data.hap_to_seq(m);
-            let row_bits = &mut alleles_match_bits[m * n_words..(m + 1) * n_words];
+            let row_bits = &mut alleles_match_bits[local_m * n_words..(local_m + 1) * n_words];
             let active_haps = &self.comp_hap_to_hap[..n_comp_haps];
             match h2s {
                 ClusterSeqs::SeqCodedRef {
