@@ -285,7 +285,7 @@ fn validate_config(cfg: &Config) -> Result<()> {
                 }
             }
         }
-        OutFormat::Pgen | OutFormat::PgenHardcall => {
+        OutFormat::Pgen | OutFormat::PgenDosage => {
             let _ = crate::io::resolve_pgen_output_paths(out_path);
         }
     }
@@ -1026,7 +1026,7 @@ fn create_writer(
         OutFormat::Pgen => Ok(Box::new(
             PlinkPgenWriter::with_options(
                 Path::new(&cfg.out),
-                PgenWriteMode::Auto,
+                PgenWriteMode::HardcallOnly,
                 cfg.hardcall_thresh,
                 cfg.bed_multiallelic,
                 cfg.min_dr2,
@@ -1037,10 +1037,10 @@ fn create_writer(
             .with_tmp_dir(cfg.tmp_dir.clone())
             .with_io_options(io_opts),
         )),
-        OutFormat::PgenHardcall => Ok(Box::new(
+        OutFormat::PgenDosage => Ok(Box::new(
             PlinkPgenWriter::with_options(
                 Path::new(&cfg.out),
-                PgenWriteMode::HardcallOnly,
+                PgenWriteMode::HardcallAndDosage,
                 cfg.hardcall_thresh,
                 cfg.bed_multiallelic,
                 cfg.min_dr2,

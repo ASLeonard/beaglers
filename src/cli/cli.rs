@@ -17,12 +17,12 @@ pub enum CliOutFormat {
     /// Uncompressed PLINK1 binary `.bed` + `.bim` + `.fam` + `.dr2.tsv`.
     #[value(name = "bed")]
     Bed,
-    /// Uncompressed PLINK2 `.pgen` (auto `0x02`/`0x10`) + `.pvar` + `.psam`.
+    /// Uncompressed PLINK2 mode `0x02` hardcall-only `.pgen` + `.pvar` + `.psam` (default).
     #[value(name = "pgen")]
     Pgen,
-    /// Uncompressed PLINK2 mode `0x02` hardcall-only `.pgen` + `.pvar` + `.psam`.
-    #[value(name = "pgen-gt", aliases = ["pgen-hardcall", "pgen-hc"])]
-    PgenGt,
+    /// Uncompressed PLINK2 mode `0x10` `.pgen` with 16-bit dosages + `.pvar` + `.psam`.
+    #[value(name = "pgen-dosages", aliases = ["pgen-dosage", "pgen-ds"])]
+    PgenDosages,
 }
 
 impl From<CliOutFormat> for OutFormat {
@@ -32,7 +32,7 @@ impl From<CliOutFormat> for OutFormat {
             CliOutFormat::Bcf => OutFormat::Bcf,
             CliOutFormat::Bed => OutFormat::Bed,
             CliOutFormat::Pgen => OutFormat::Pgen,
-            CliOutFormat::PgenGt => OutFormat::PgenHardcall,
+            CliOutFormat::PgenDosages => OutFormat::PgenDosage,
         }
     }
 }
@@ -222,9 +222,9 @@ pub struct CliArgs {
     )]
     pub out_format: Option<CliOutFormat>,
 
-    /// Force mode 0x02 hardcall-only PLINK2 .pgen without temp-body staging
+    /// Emit PLINK2 mode 0x10 .pgen with 16-bit dosages (default .pgen output is hardcall-only mode 0x02)
     #[arg(long, help_heading = "Input / Output")]
-    pub pgen_hardcall: bool,
+    pub pgen_dosages: bool,
 
     /// Pedigree file for duos/trios and output .fam/.psam parent IDs
     #[arg(long, value_name = "PATH", help_heading = "Input / Output")]
@@ -753,9 +753,9 @@ impl CliArgs {
                 }
             }
         };
-        cfg.pgen_hardcall = self.pgen_hardcall || cfg.out_format == OutFormat::PgenHardcall;
-        if cfg.pgen_hardcall && cfg.out_format == OutFormat::Pgen {
-            cfg.out_format = OutFormat::PgenHardcall;
+        cfg.pgen_dosages = self.pgen_dosages || cfg.out_format == OutFormat::PgenDosage;
+        if cfg.pgen_dosages && cfg.out_format == OutFormat::Pgen {
+            cfg.out_format = OutFormat::PgenDosage;
         }
 
         cfg.ped = self.ped;
@@ -947,16 +947,26 @@ mod tests {
         .unwrap();
         assert!(q.quiet);
         assert!(!q.verbose);
-        assert_eq!(q.into_config(&mut chrom_ids).unwrap().out_format, OutFormat::Pgen);
+        let q_cfg = q.into_config(&mut chrom_ids).unwrap();
+        assert_eq!(q_cfg.out_format, OutFormat::Pgen);
+        assert!(!q_cfg.pgen_dosages);
 
-        let pgen_hc = CliArgs::try_parse_from([
-            "beaglers", "--bed", "in", "-o", "out.pgen", "--pgen-hardcall",
+        let pgen_ds = CliArgs::try_parse_from([
+            "beaglers", "--bed", "in", "-o", "out.pgen", "--pgen-dosages",
         ])
         .unwrap();
-        assert_eq!(
-            pgen_hc.into_config(&mut chrom_ids).unwrap().out_format,
-            OutFormat::PgenHardcall
-        );
+        let ds_cfg = pgen_ds.into_config(&mut chrom_ids).unwrap();
+        assert_eq!(ds_cfg.out_format, OutFormat::PgenDosage);
+        assert!(ds_cfg.pgen_dosages);
+
+        for fmt_flag in ["pgen-dosages", "pgen-dosage", "pgen-ds"] {
+            let f_cfg = parse(&["--bed", "in", "-o", "out", "-F", fmt_flag]).unwrap();
+            assert_eq!(f_cfg.out_format, OutFormat::PgenDosage);
+            assert!(f_cfg.pgen_dosages);
+        }
+
+        assert!(parse(&["--bed", "in", "-o", "out.pgen", "--pgen-hardcall"]).is_err());
+        assert!(parse(&["--bed", "in", "-o", "out", "-F", "pgen-gt"]).is_err());
 
         let vcf_gz = parse(&["--bed", "in", "-o", "out.vcf.gz"]).unwrap();
         assert_eq!(vcf_gz.out_format, OutFormat::Vcf);

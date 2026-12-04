@@ -972,7 +972,7 @@ fn sample_chunk_15_qc_bed_vcf_and_pgen_integration() {
     assert_eq!(m_vf, m_vc);
     assert_eq!(d_vf, d_vc);
 
-    // 3. PGEN chunked vs unchunked
+    // 3. PGEN with --pgen-dosages chunked vs unchunked (sparse mode 0x10)
     let out_pgen_full = tmp.path().join("pgen_full");
     let out_pgen_chunk = tmp.path().join("pgen_chunk15");
     for (out, chunk) in [(&out_pgen_full, None), (&out_pgen_chunk, Some("15"))] {
@@ -987,6 +987,7 @@ fn sample_chunk_15_qc_bed_vcf_and_pgen_integration() {
             out.to_str().unwrap(),
             "--out-format",
             "pgen",
+            "--pgen-dosages",
             "--nthreads",
             "2",
         ];
@@ -997,16 +998,24 @@ fn sample_chunk_15_qc_bed_vcf_and_pgen_integration() {
         let r = run_beaglers(&args);
         assert!(
             r.status.success(),
-            "PGEN run failed: {}",
+            "PGEN dosage run failed: {}",
             String::from_utf8_lossy(&r.stderr)
         );
     }
     let pgen_bytes = fs::read(tmp.path().join("pgen_full.pgen")).unwrap();
     assert_eq!(&pgen_bytes[0..3], &[0x6c, 0x1b, 0x10]);
-    let n_vars = u32::from_le_bytes(pgen_bytes[3..7].try_into().unwrap());
-    let n_samp = u32::from_le_bytes(pgen_bytes[7..11].try_into().unwrap());
+    let n_vars = u32::from_le_bytes(pgen_bytes[3..7].try_into().unwrap()) as usize;
+    let n_samp = u32::from_le_bytes(pgen_bytes[7..11].try_into().unwrap()) as usize;
     assert_eq!(n_samp, 40);
     assert!(n_vars > 500 && n_vars <= 600);
+    // Verify sparse compression shrinks below unconditional dense mode-0x10 size.
+    let dense_expected = 12 + 8 + 5 * n_vars + n_vars * (n_samp.div_ceil(4) + n_samp * 2);
+    assert!(
+        pgen_bytes.len() < dense_expected,
+        "expected sparse PGEN ({}) < dense ({})",
+        pgen_bytes.len(),
+        dense_expected
+    );
     assert_eq!(
         pgen_bytes,
         fs::read(tmp.path().join("pgen_chunk15.pgen")).unwrap(),
@@ -1023,17 +1032,27 @@ fn sample_chunk_15_qc_bed_vcf_and_pgen_integration() {
 }
 
 #[test]
-fn pgen_hardcall_mode_02_direct_and_bed_chunked_tmp_dir_byte_identical() {
+fn pgen_default_hardcall_mode_02_dosages_flag_and_chunked_byte_identical() {
     let tmp = TempDir::new().unwrap();
     let bed_in = fixture("targ_chr22_plink");
     let bref = fixture("ref_chr22.bref3");
     let map = fixture("plink_chr22.map");
 
-    // 1. Direct --out-format pgen-gt from PLINK1 .bed (no temp body files left behind)
+    // 1. Removed --pgen-hardcall flag must be rejected
+    let r_removed = run_beaglers(&[
+        "--bed",
+        bed_in.to_str().unwrap(),
+        "--out",
+        tmp.path().join("bad").to_str().unwrap(),
+        "--pgen-hardcall",
+    ]);
+    assert!(!r_removed.status.success());
+
+    // 2. Default --out-format pgen (and extension .pgen) from PLINK1 .bed emits mode 0x02 directly
     let out_dir_direct = tmp.path().join("direct_out");
     fs::create_dir_all(&out_dir_direct).unwrap();
-    let out_gt = out_dir_direct.join("hc_gt");
-    let r_gt = run_beaglers(&[
+    let out_hc = out_dir_direct.join("hc_default");
+    let r_hc = run_beaglers(&[
         "--bed",
         bed_in.to_str().unwrap(),
         "--ref",
@@ -1041,45 +1060,44 @@ fn pgen_hardcall_mode_02_direct_and_bed_chunked_tmp_dir_byte_identical() {
         "--map",
         map.to_str().unwrap(),
         "--out",
-        out_gt.to_str().unwrap(),
+        out_hc.to_str().unwrap(),
         "--out-format",
-        "pgen-gt",
+        "pgen",
         "--allow-strand-flip",
         "--nthreads",
         "2",
     ]);
     assert!(
-        r_gt.status.success(),
-        "pgen-gt failed: {}",
-        String::from_utf8_lossy(&r_gt.stderr)
+        r_hc.status.success(),
+        "default pgen failed: {}",
+        String::from_utf8_lossy(&r_hc.stderr)
     );
 
-    // Verify no temporary files remain in direct_out and exact mode 0x02 byte length (12 + M * ceil(N/4))
     let mut entries: Vec<String> = fs::read_dir(&out_dir_direct)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     entries.sort();
-    assert_eq!(entries, vec!["hc_gt.pgen", "hc_gt.psam", "hc_gt.pvar"]);
+    assert_eq!(entries, vec!["hc_default.pgen", "hc_default.psam", "hc_default.pvar"]);
 
-    let pgen_gt_bytes = fs::read(out_gt.with_extension("pgen")).unwrap();
-    assert_eq!(&pgen_gt_bytes[0..3], &[0x6c, 0x1b, 0x02]);
-    assert_eq!(pgen_gt_bytes[11], 0x00);
-    let n_vars = u32::from_le_bytes(pgen_gt_bytes[3..7].try_into().unwrap()) as usize;
-    let n_samp = u32::from_le_bytes(pgen_gt_bytes[7..11].try_into().unwrap()) as usize;
+    let pgen_hc_bytes = fs::read(out_hc.with_extension("pgen")).unwrap();
+    assert_eq!(&pgen_hc_bytes[0..3], &[0x6c, 0x1b, 0x02]);
+    assert_eq!(pgen_hc_bytes[11], 0x00);
+    let n_vars = u32::from_le_bytes(pgen_hc_bytes[3..7].try_into().unwrap()) as usize;
+    let n_samp = u32::from_le_bytes(pgen_hc_bytes[7..11].try_into().unwrap()) as usize;
     assert_eq!(n_samp, 40);
     assert!(n_vars > 500 && n_vars <= 600);
-    assert_eq!(pgen_gt_bytes.len(), 12 + n_vars * n_samp.div_ceil(4));
+    assert_eq!(pgen_hc_bytes.len(), 12 + n_vars * n_samp.div_ceil(4));
 
-    let pvar_gt = fs::read_to_string(out_gt.with_extension("pvar")).unwrap();
-    assert!(pvar_gt.contains("#CHROM\tPOS\tID\tREF\tALT\tINFO"));
-    assert!(pvar_gt.contains(";IMP"));
-    let psam_gt = fs::read_to_string(out_gt.with_extension("psam")).unwrap();
-    assert!(psam_gt.contains("#FID\tIID\tPAT\tMAT\tSEX"));
+    let pvar_hc = fs::read_to_string(out_hc.with_extension("pvar")).unwrap();
+    assert!(pvar_hc.contains("#CHROM\tPOS\tID\tREF\tALT\tINFO"));
+    assert!(pvar_hc.contains(";IMP"));
+    let psam_hc = fs::read_to_string(out_hc.with_extension("psam")).unwrap();
+    assert!(psam_hc.contains("#FID\tIID\tPAT\tMAT\tSEX"));
 
-    // 2. --out-format pgen --pgen-hardcall produces byte-identical mode 0x02 output
-    let out_flag = tmp.path().join("hc_flag");
-    let r_flag = run_beaglers(&[
+    // 3. --out hc_ext.pgen without --out-format infers default mode 0x02 identical output
+    let out_ext = tmp.path().join("hc_ext.pgen");
+    let r_ext = run_beaglers(&[
         "--bed",
         bed_in.to_str().unwrap(),
         "--ref",
@@ -1087,26 +1105,53 @@ fn pgen_hardcall_mode_02_direct_and_bed_chunked_tmp_dir_byte_identical() {
         "--map",
         map.to_str().unwrap(),
         "--out",
-        out_flag.to_str().unwrap(),
-        "--out-format",
-        "pgen",
-        "--pgen-hardcall",
+        out_ext.to_str().unwrap(),
         "--allow-strand-flip",
         "--nthreads",
         "2",
     ]);
-    assert!(
-        r_flag.status.success(),
-        "pgen --pgen-hardcall failed: {}",
-        String::from_utf8_lossy(&r_flag.stderr)
-    );
-    assert_eq!(pgen_gt_bytes, fs::read(out_flag.with_extension("pgen")).unwrap());
-    assert_eq!(pvar_gt, fs::read_to_string(out_flag.with_extension("pvar")).unwrap());
-    assert_eq!(psam_gt, fs::read_to_string(out_flag.with_extension("psam")).unwrap());
+    assert!(r_ext.status.success());
+    assert_eq!(pgen_hc_bytes, fs::read(&out_ext).unwrap());
 
-    // 3. --sample-chunk 15 with custom --tmp-dir from PLINK1 .bed (PackedBed slicing + flips)
-    // (Unphased targets phase per chunk so calls can differ slightly between chunk=15 and chunk=40,
-    //  so verify valid mode 0x02 header/size and matching .psam here, and strict byte-identity on phased --gt below.)
+    // 4. --out ds.pgen --pgen-dosages matches -F pgen-dosages (mode 0x10)
+    let out_ds_flag = tmp.path().join("ds_flag.pgen");
+    let out_ds_fmt = tmp.path().join("ds_fmt");
+    let r_ds1 = run_beaglers(&[
+        "--bed",
+        bed_in.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out",
+        out_ds_flag.to_str().unwrap(),
+        "--pgen-dosages",
+        "--allow-strand-flip",
+        "--nthreads",
+        "2",
+    ]);
+    assert!(r_ds1.status.success());
+    let r_ds2 = run_beaglers(&[
+        "--bed",
+        bed_in.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out",
+        out_ds_fmt.to_str().unwrap(),
+        "--out-format",
+        "pgen-dosages",
+        "--allow-strand-flip",
+        "--nthreads",
+        "2",
+    ]);
+    assert!(r_ds2.status.success());
+    let ds_bytes = fs::read(&out_ds_flag).unwrap();
+    assert_eq!(&ds_bytes[0..3], &[0x6c, 0x1b, 0x10]);
+    assert_eq!(ds_bytes, fs::read(out_ds_fmt.with_extension("pgen")).unwrap());
+
+    // 5. --sample-chunk 15 with custom --tmp-dir from PLINK1 .bed
     let custom_tmp = tmp.path().join("scratch_shards");
     let out_chunk = tmp.path().join("hc_chunk15");
     let r_chunk = run_beaglers(&[
@@ -1119,7 +1164,7 @@ fn pgen_hardcall_mode_02_direct_and_bed_chunked_tmp_dir_byte_identical() {
         "--out",
         out_chunk.to_str().unwrap(),
         "--out-format",
-        "pgen-gt",
+        "pgen",
         "--allow-strand-flip",
         "--sample-chunk",
         "15",
@@ -1130,19 +1175,19 @@ fn pgen_hardcall_mode_02_direct_and_bed_chunked_tmp_dir_byte_identical() {
     ]);
     assert!(
         r_chunk.status.success(),
-        "chunked bed->pgen-gt failed: {}",
+        "chunked bed->pgen failed: {}",
         String::from_utf8_lossy(&r_chunk.stderr)
     );
     assert!(custom_tmp.exists());
     let bed_chunk_bytes = fs::read(out_chunk.with_extension("pgen")).unwrap();
-    assert_eq!(&bed_chunk_bytes[0..12], &pgen_gt_bytes[0..12]);
-    assert_eq!(bed_chunk_bytes.len(), pgen_gt_bytes.len());
-    assert_eq!(psam_gt, fs::read_to_string(out_chunk.with_extension("psam")).unwrap());
+    assert_eq!(&bed_chunk_bytes[0..12], &pgen_hc_bytes[0..12]);
+    assert_eq!(bed_chunk_bytes.len(), pgen_hc_bytes.len());
+    assert_eq!(psam_hc, fs::read_to_string(out_chunk.with_extension("psam")).unwrap());
 
-    // 4. Byte-identical mode 0x02 .pgen / .pvar / .psam under --sample-chunk 15 + --tmp-dir on phased --gt
+    // 6. Byte-identical mode 0x02 .pgen / .pvar / .psam under --sample-chunk 15 + --tmp-dir on phased --gt
     let gt_phased = fixture("targ_chr22_phased.vcf.gz");
-    let phased_full = tmp.path().join("phased_pgen_gt_full");
-    let phased_chunk = tmp.path().join("phased_pgen_gt_chunk15");
+    let phased_full = tmp.path().join("phased_pgen_full");
+    let phased_chunk = tmp.path().join("phased_pgen_chunk15");
     for (out, chunk) in [(&phased_full, None), (&phased_chunk, Some("15"))] {
         let mut args = vec![
             "--gt",
@@ -1154,7 +1199,7 @@ fn pgen_hardcall_mode_02_direct_and_bed_chunked_tmp_dir_byte_identical() {
             "--out",
             out.to_str().unwrap(),
             "--out-format",
-            "pgen-gt",
+            "pgen",
             "--nthreads",
             "2",
         ];
@@ -1167,7 +1212,7 @@ fn pgen_hardcall_mode_02_direct_and_bed_chunked_tmp_dir_byte_identical() {
         let r = run_beaglers(&args);
         assert!(
             r.status.success(),
-            "phased pgen-gt run failed: {}",
+            "phased pgen run failed: {}",
             String::from_utf8_lossy(&r.stderr)
         );
     }
@@ -1191,7 +1236,7 @@ fn pgen_hardcall_mode_02_direct_and_bed_chunked_tmp_dir_byte_identical() {
 }
 
 #[test]
-fn direct_io_bed_to_pgen_gt_and_vcf_byte_identical_to_buffered() {
+fn direct_io_bed_to_pgen_and_vcf_byte_identical_to_buffered() {
     let tmp = TempDir::new().unwrap();
     let bed_in = fixture("targ_chr22_plink");
     let bref = fixture("ref_chr22.bref3");
@@ -1211,7 +1256,7 @@ fn direct_io_bed_to_pgen_gt_and_vcf_byte_identical_to_buffered() {
             "--out",
             out.to_str().unwrap(),
             "--out-format",
-            "pgen-gt",
+            "pgen",
             "--allow-strand-flip",
             "--io-buffer-mb",
             "1",
@@ -1224,7 +1269,7 @@ fn direct_io_bed_to_pgen_gt_and_vcf_byte_identical_to_buffered() {
         let r = run_beaglers(&args);
         assert!(
             r.status.success(),
-            "pgen-gt direct={direct} failed: {}",
+            "pgen direct={direct} failed: {}",
             String::from_utf8_lossy(&r.stderr)
         );
     }

@@ -6,6 +6,7 @@ use crossbeam_channel::{Sender, bounded};
 use flate2::read::MultiGzDecoder;
 use libdeflater::{CompressionLvl, Compressor, Decompressor, crc32};
 use rayon::prelude::*;
+use std::fs::File;
 use std::io::{self, BufRead, BufReader, Chain, Cursor, Read, Write};
 use std::path::Path;
 use std::thread::JoinHandle;
@@ -623,7 +624,7 @@ pub fn flush_stage_as_bgzf(
 /// Dedicated background disk-I/O writer thread backed by a bounded queue over [`DirectBufWriter`].
 pub struct AsyncStreamWriter {
     tx: Option<Sender<Vec<Vec<u8>>>>,
-    handle: Option<JoinHandle<Result<()>>>,
+    handle: Option<JoinHandle<Result<File>>>,
 }
 
 impl AsyncStreamWriter {
@@ -632,7 +633,7 @@ impl AsyncStreamWriter {
         let (tx, rx) = bounded::<Vec<Vec<u8>>>(32);
         let handle = std::thread::Builder::new()
             .name("beaglers-io-wr".into())
-            .spawn(move || -> Result<()> {
+            .spawn(move || -> Result<File> {
                 while let Ok(chunks) = rx.recv() {
                     let prof = profiler::is_enabled();
                     let t0 = prof.then(Instant::now);
@@ -656,7 +657,7 @@ impl AsyncStreamWriter {
                     inner.write_all(&BGZF_EOF_BLOCK)?;
                     profiler::add_disk_bytes_out(BGZF_EOF_BLOCK.len() as u64);
                 }
-                let res = inner.finish();
+                let res = inner.finish_into_file();
                 if let Some(t) = t0 {
                     profiler::add_io_thread_write_ns(t.elapsed().as_nanos() as u64);
                 }
@@ -682,7 +683,7 @@ impl AsyncStreamWriter {
             if let Some(handle) = self.handle.take() {
                 match handle.join() {
                     Ok(Err(e)) => return Err(e),
-                    Ok(Ok(())) => bail!("background I/O writer exited unexpectedly"),
+                    Ok(Ok(_)) => bail!("background I/O writer exited unexpectedly"),
                     Err(_) => bail!("background I/O writer thread panicked"),
                 }
             }
@@ -691,8 +692,9 @@ impl AsyncStreamWriter {
         Ok(())
     }
 
-    /// Closes the channel, waits for the writer thread to finish and flush, and propagates any error.
-    pub fn finish(mut self) -> Result<()> {
+    /// Closes the channel, waits for the writer thread to finish and flush, and returns the
+    /// underlying [`File`] (useful when seeking back to patch a fixed-size header).
+    pub fn finish_into_file(mut self) -> Result<File> {
         let _wait = profiler::guard_io_wait();
         drop(self.tx.take());
         if let Some(handle) = self.handle.take() {
@@ -701,7 +703,12 @@ impl AsyncStreamWriter {
                 Err(_) => bail!("background I/O writer thread panicked"),
             }
         }
-        Ok(())
+        bail!("AsyncStreamWriter already finished");
+    }
+
+    /// Closes the channel, waits for the writer thread to finish and flush, and propagates any error.
+    pub fn finish(self) -> Result<()> {
+        self.finish_into_file().map(|_| ())
     }
 }
 

@@ -36,13 +36,13 @@ pub use index::{
     reg2bin_depth6,
 };
 pub use plink_bed::{
-    AlleleMatch, PlinkBedReader, PlinkBedWriter, ReconcileStats, bit_interleave_2bit_rows,
-    reconcile_biallelic_alleles, reconcile_target_gt,
+    AlleleMatch, BedFusedEncoder, BedWorkerBufs, PlinkBedReader, PlinkBedWriter, ReconcileStats,
+    bit_interleave_2bit_rows, reconcile_biallelic_alleles, reconcile_target_gt,
 };
 pub use plink_pgen::{
-    PGEN_DOSAGE_MISSING, PgenWriteMode, PlinkPgenWriter, encode_pgen_biallelic_row,
-    quantize_pgen_dosage, quantize_pgen_dosage_slice, resolve_pgen_output_paths,
-    sample_pgen_gt_and_dosage,
+    PGEN_DOSAGE_MISSING, PgenFusedEncoder, PgenWriteMode, PgenWorkerBufs, PlinkPgenWriter,
+    encode_pgen_biallelic_row, quantize_pgen_dosage, quantize_pgen_dosage_slice,
+    resolve_pgen_output_paths, sample_pgen_gt_and_dosage,
 };
 pub use sliding_window::{GlSlidingWindow, RefTargSlidingWindow, TargSlidingWindow};
 pub use vcf::{
@@ -130,17 +130,44 @@ pub trait GlReader: Send {
         -> Result<Option<GlMatrix>>;
 }
 
-/// Thread-local worker formatting + BGZF compression buffers for fused streaming writers.
+/// Pre-encoded worker output chunk drained in task order by [`ImputedWriter::write_preencoded_chunk`].
+#[derive(Default)]
+pub struct PreencodedChunk {
+    pub primary: Vec<u8>,
+    pub sidecar_primary: Vec<u8>,
+    pub sidecar_secondary: Vec<u8>,
+    pub index_records: Vec<SiteIndexRecord>,
+    pub pgen_vrtypes: Vec<u8>,
+    pub pgen_vrec_lens: Vec<u32>,
+    pub pgen_any_dosage: bool,
+    pub written_sites: usize,
+    pub skipped_qc: usize,
+    pub skipped_multiallelic: usize,
+    pub uncomp_bytes: u64,
+}
+
+impl PreencodedChunk {
+    #[inline]
+    pub fn total_bytes(&self) -> usize {
+        self.primary.len() + self.sidecar_primary.len() + self.sidecar_secondary.len()
+    }
+}
+
+/// Thread-local worker formatting/compression buffers for fused streaming writers.
 pub enum FusedWorkerBufs {
     Vcf(VcfWorkerBufs),
     Bcf(BcfWorkerBufs),
+    Bed(BedWorkerBufs),
+    Pgen(PgenWorkerBufs),
 }
 
-/// Shareable format/QC/BGZF encoder used by worker threads in the zero-barrier fused emitter.
+/// Shareable format/QC/encoding encoder used by worker threads in the zero-barrier fused emitter.
 #[derive(Clone)]
 pub enum FusedEncoder {
     Vcf(VcfFusedEncoder),
     Bcf(BcfFusedEncoder),
+    Bed(BedFusedEncoder),
+    Pgen(PgenFusedEncoder),
 }
 
 impl FusedEncoder {
@@ -148,6 +175,8 @@ impl FusedEncoder {
         match self {
             Self::Vcf(e) => FusedWorkerBufs::Vcf(e.new_worker_bufs()),
             Self::Bcf(e) => FusedWorkerBufs::Bcf(e.new_worker_bufs()),
+            Self::Bed(e) => FusedWorkerBufs::Bed(e.new_worker_bufs()),
+            Self::Pgen(e) => FusedWorkerBufs::Pgen(e.new_worker_bufs()),
         }
     }
 
@@ -157,14 +186,34 @@ impl FusedEncoder {
         hap_alleles: &[u8],
         dosages: Option<&[f32]>,
         bufs: &mut FusedWorkerBufs,
-        out: &mut Vec<u8>,
-    ) -> Result<Option<(u64, SiteIndexRecord)>> {
+        chunk: &mut PreencodedChunk,
+    ) -> Result<()> {
         match (self, bufs) {
             (Self::Vcf(e), FusedWorkerBufs::Vcf(b)) => {
-                e.encode_raw_site(meta, hap_alleles, dosages, b, out)
+                match e.encode_raw_site(meta, hap_alleles, dosages, b, &mut chunk.primary)? {
+                    Some((u, rec)) => {
+                        chunk.written_sites += 1;
+                        chunk.uncomp_bytes += u;
+                        chunk.index_records.push(rec);
+                    }
+                    None => chunk.skipped_qc += 1,
+                }
+                Ok(())
             }
             (Self::Bcf(e), FusedWorkerBufs::Bcf(b)) => {
-                e.encode_raw_site(meta, hap_alleles, dosages, b, out)
+                match e.encode_raw_site(meta, hap_alleles, dosages, b, &mut chunk.primary)? {
+                    Some((u, rec)) => {
+                        chunk.written_sites += 1;
+                        chunk.uncomp_bytes += u;
+                        chunk.index_records.push(rec);
+                    }
+                    None => chunk.skipped_qc += 1,
+                }
+                Ok(())
+            }
+            (Self::Bed(e), FusedWorkerBufs::Bed(b)) => e.encode_raw_site(meta, hap_alleles, b, chunk),
+            (Self::Pgen(e), FusedWorkerBufs::Pgen(b)) => {
+                e.encode_raw_site(meta, hap_alleles, dosages, b, chunk)
             }
             _ => bail!("mismatched FusedEncoder and FusedWorkerBufs"),
         }
@@ -174,19 +223,47 @@ impl FusedEncoder {
         &self,
         site: &ImputedSiteSummary,
         bufs: &mut FusedWorkerBufs,
-        out: &mut Vec<u8>,
-    ) -> Result<Option<(u64, SiteIndexRecord)>> {
+        chunk: &mut PreencodedChunk,
+    ) -> Result<()> {
         match (self, bufs) {
-            (Self::Vcf(e), FusedWorkerBufs::Vcf(b)) => e.encode_site_summary(site, b, out),
-            (Self::Bcf(e), FusedWorkerBufs::Bcf(b)) => e.encode_site_summary(site, b, out),
+            (Self::Vcf(e), FusedWorkerBufs::Vcf(b)) => {
+                match e.encode_site_summary(site, b, &mut chunk.primary)? {
+                    Some((u, rec)) => {
+                        chunk.written_sites += 1;
+                        chunk.uncomp_bytes += u;
+                        chunk.index_records.push(rec);
+                    }
+                    None => chunk.skipped_qc += 1,
+                }
+                Ok(())
+            }
+            (Self::Bcf(e), FusedWorkerBufs::Bcf(b)) => {
+                match e.encode_site_summary(site, b, &mut chunk.primary)? {
+                    Some((u, rec)) => {
+                        chunk.written_sites += 1;
+                        chunk.uncomp_bytes += u;
+                        chunk.index_records.push(rec);
+                    }
+                    None => chunk.skipped_qc += 1,
+                }
+                Ok(())
+            }
+            (Self::Bed(e), FusedWorkerBufs::Bed(b)) => e.encode_site_summary(site, b, chunk),
+            (Self::Pgen(e), FusedWorkerBufs::Pgen(b)) => e.encode_site_summary(site, b, chunk),
             _ => bail!("mismatched FusedEncoder and FusedWorkerBufs"),
         }
     }
 
-    pub fn finish_chunk(&self, bufs: &mut FusedWorkerBufs, out: &mut Vec<u8>) -> Result<()> {
+    pub fn finish_chunk(
+        &self,
+        bufs: &mut FusedWorkerBufs,
+        chunk: &mut PreencodedChunk,
+    ) -> Result<()> {
         match (self, bufs) {
-            (Self::Vcf(e), FusedWorkerBufs::Vcf(b)) => e.finish_chunk(b, out),
-            (Self::Bcf(e), FusedWorkerBufs::Bcf(b)) => e.finish_chunk(b, out),
+            (Self::Vcf(e), FusedWorkerBufs::Vcf(b)) => e.finish_chunk(b, &mut chunk.primary),
+            (Self::Bcf(e), FusedWorkerBufs::Bcf(b)) => e.finish_chunk(b, &mut chunk.primary),
+            (Self::Bed(_), FusedWorkerBufs::Bed(_)) => Ok(()),
+            (Self::Pgen(_), FusedWorkerBufs::Pgen(_)) => Ok(()),
             _ => bail!("mismatched FusedEncoder and FusedWorkerBufs"),
         }
     }
@@ -205,21 +282,14 @@ pub trait ImputedWriter: Send {
         Ok(())
     }
 
-    /// Returns a shareable fused VCF/BCF+BGZF encoder if this writer supports zero-barrier
+    /// Returns a shareable fused encoder if this writer supports zero-barrier
     /// pre-encoded chunk streaming.
     fn fused_encoder(&self) -> Option<FusedEncoder> {
         None
     }
 
-    /// Writes a pre-formatted / pre-compressed byte chunk produced by [`Self::fused_encoder`].
-    fn write_preencoded_chunk(
-        &mut self,
-        _chunk: Vec<u8>,
-        _index_records: &[SiteIndexRecord],
-        _written_sites: usize,
-        _skipped_qc: usize,
-        _uncomp_bytes: u64,
-    ) -> Result<()> {
+    /// Writes a pre-formatted / pre-encoded chunk produced by [`Self::fused_encoder`].
+    fn write_preencoded_chunk(&mut self, _chunk: PreencodedChunk) -> Result<()> {
         bail!("write_preencoded_chunk is not supported by this ImputedWriter")
     }
 

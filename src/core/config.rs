@@ -12,7 +12,7 @@ pub enum OutFormat {
     Bcf,
     Bed,
     Pgen,
-    PgenHardcall,
+    PgenDosage,
 }
 
 impl OutFormat {
@@ -22,10 +22,9 @@ impl OutFormat {
             "bcf" => Ok(Self::Bcf),
             "bed" => Ok(Self::Bed),
             "pgen" => Ok(Self::Pgen),
-            "pgen-gt" | "pgen-hardcall" | "pgen-hc" | "pgen_gt" | "pgen_hardcall" | "pgen_hc" => {
-                Ok(Self::PgenHardcall)
-            }
-            _ => bail!("invalid out-format '{s}': expected bed, vcf, bcf, pgen, or pgen-gt"),
+            "pgen-dosages" | "pgen-dosage" | "pgen-ds" | "pgen_dosages" | "pgen_dosage"
+            | "pgen_ds" => Ok(Self::PgenDosage),
+            _ => bail!("invalid out-format '{s}': expected bed, vcf, bcf, pgen, or pgen-dosages"),
         }
     }
 }
@@ -126,7 +125,7 @@ pub struct Config {
     pub tmp_dir: Option<PathBuf>,
     pub max_state_probs: Option<usize>,
     pub imp_state_mem_gb: f32,
-    pub pgen_hardcall: bool,
+    pub pgen_dosages: bool,
     pub direct_io: bool,
     pub io_buffer_mb: usize,
     pub bgzf_level: u8,
@@ -215,7 +214,7 @@ impl Default for Config {
             tmp_dir: None,
             max_state_probs: None,
             imp_state_mem_gb: 32.0,
-            pgen_hardcall: false,
+            pgen_dosages: false,
             direct_io: false,
             io_buffer_mb: 4,
             bgzf_level: 3,

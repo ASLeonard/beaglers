@@ -2010,26 +2010,19 @@ impl ImputedWriter for VcfImputedWriter {
         }))
     }
 
-    fn write_preencoded_chunk(
-        &mut self,
-        chunk: Vec<u8>,
-        index_records: &[SiteIndexRecord],
-        written_sites: usize,
-        skipped_qc: usize,
-        uncomp_bytes: u64,
-    ) -> Result<()> {
+    fn write_preencoded_chunk(&mut self, chunk: crate::io::PreencodedChunk) -> Result<()> {
         // Wall-clock emission + formatting time is apportioned once per fused window via
         // `profiler::record_fused_window_timings`; `send_preencoded_chunk` tracks `io_wait_s`.
-        self.skipped_qc += skipped_qc;
-        self.written_sites += written_sites;
-        if uncomp_bytes > 0 {
-            profiler::add_uncompressed_bytes_out(uncomp_bytes);
+        self.skipped_qc += chunk.skipped_qc;
+        self.written_sites += chunk.written_sites;
+        if chunk.uncomp_bytes > 0 {
+            profiler::add_uncompressed_bytes_out(chunk.uncomp_bytes);
         }
         let sink = self
             .sink
             .as_mut()
             .context("VcfImputedWriter::write_header must be called before writing chunks")?;
-        sink.send_preencoded_chunk(chunk, index_records)
+        sink.send_preencoded_chunk(chunk.primary, &chunk.index_records)
     }
 
     fn finish(&mut self) -> Result<()> {

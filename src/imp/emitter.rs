@@ -11,7 +11,7 @@ use crate::core::{
     profiler,
 };
 use crate::io::{
-    FusedEncoder, FusedWorkerBufs, ImputedSiteSummary, ImputedWriter, RawSiteMeta, SiteIndexRecord,
+    FusedEncoder, FusedWorkerBufs, ImputedSiteSummary, ImputedWriter, PreencodedChunk, RawSiteMeta,
 };
 use crossbeam_channel::bounded;
 use rayon::prelude::*;
@@ -48,10 +48,13 @@ impl Default for EmitOptions {
 
 impl EmitOptions {
     /// Derives emission options from `Config` (enabling `GP` when `gp` or `hardcall_thresh > 0`,
-    /// and skipping `DS` allocation for hardcall-only `Bed` / `PgenHardcall` outputs).
+    /// and skipping `DS` allocation for hardcall-only `Bed` / `Pgen` outputs).
     pub fn from_config(cfg: &Config) -> Self {
         Self {
-            include_ds: matches!(cfg.out_format, OutFormat::Vcf | OutFormat::Bcf | OutFormat::Pgen),
+            include_ds: matches!(
+                cfg.out_format,
+                OutFormat::Vcf | OutFormat::Bcf | OutFormat::PgenDosage
+            ),
             include_ap: cfg.ap,
             include_gp: cfg.gp || cfg.hardcall_thresh > 0.0,
             min_dr2: cfg.min_dr2,
@@ -1380,12 +1383,8 @@ struct FusedTask {
 }
 
 struct CompletedFusedTask {
-    bytes: Vec<u8>,
-    index_records: Vec<SiteIndexRecord>,
+    chunk: PreencodedChunk,
     stats: EmitStats,
-    written_sites: usize,
-    skipped_qc: usize,
-    uncomp_bytes: u64,
 }
 
 fn plan_fused_tasks(
@@ -1468,31 +1467,19 @@ fn emit_and_encode_task<S: StateProbsAccess + ?Sized>(
         );
         let emit_ns = t_emit0.map_or(0, |t| t.elapsed().as_nanos() as u64);
         let t_vcf0 = prof.then(Instant::now);
-        let mut out = Vec::with_capacity((cluster.sites.len() * n_samples.max(1)) / 2 + 4096);
-        let mut index_records = Vec::with_capacity(cluster.sites.len());
-        let mut written_sites = 0usize;
-        let mut skipped_qc = 0usize;
-        let mut uncomp_bytes = 0u64;
+        let mut chunk = PreencodedChunk::default();
+        chunk
+            .primary
+            .reserve((cluster.sites.len() * n_samples.max(1)) / 2 + 4096);
         for site in &cluster.sites {
-            match encoder.encode_site_summary(site, enc_bufs, &mut out)? {
-                Some((u, rec)) => {
-                    written_sites += 1;
-                    uncomp_bytes += u;
-                    index_records.push(rec);
-                }
-                None => skipped_qc += 1,
-            }
+            encoder.encode_site_summary(site, enc_bufs, &mut chunk)?;
         }
-        encoder.finish_chunk(enc_bufs, &mut out)?;
+        encoder.finish_chunk(enc_bufs, &mut chunk)?;
         let vcf_ns = t_vcf0.map_or(0, |t| t.elapsed().as_nanos() as u64);
         return Ok((
             CompletedFusedTask {
-                bytes: out,
-                index_records,
+                chunk,
                 stats: cluster.stats,
-                written_sites,
-                skipped_qc,
-                uncomp_bytes,
             },
             emit_ns,
             vcf_ns,
@@ -1514,12 +1501,8 @@ fn emit_and_encode_task<S: StateProbsAccess + ?Sized>(
         let emit_ns = t_emit0.map_or(0, |t| t.elapsed().as_nanos() as u64);
         return Ok((
             CompletedFusedTask {
-                bytes: Vec::new(),
-                index_records: Vec::new(),
+                chunk: PreencodedChunk::default(),
                 stats,
-                written_sites: 0,
-                skipped_qc: 0,
-                uncomp_bytes: 0,
             },
             emit_ns,
             0,
@@ -1722,11 +1705,10 @@ fn emit_and_encode_task<S: StateProbsAccess + ?Sized>(
     let emit_ns = t_emit0.map_or(0, |t| t.elapsed().as_nanos() as u64);
     let t_vcf0 = prof.then(Instant::now);
 
-    let mut out = Vec::with_capacity((n_kept * n_samples.max(1)) / 2 + 4096);
-    let mut index_records = Vec::with_capacity(n_kept);
-    let mut written_sites = 0usize;
-    let mut skipped_qc = 0usize;
-    let mut uncomp_bytes = 0u64;
+    let mut chunk = PreencodedChunk::default();
+    chunk
+        .primary
+        .reserve((n_kept * n_samples.max(1)) / 2 + 4096);
 
     for slot in 0..n_kept {
         let mm = if has_qc { qc_kept[slot] } else { slot };
@@ -1776,31 +1758,13 @@ fn emit_and_encode_task<S: StateProbsAccess + ?Sized>(
         } else {
             None
         };
-        match encoder.encode_raw_site(&meta, hap_slice, ds_slice, enc_bufs, &mut out)? {
-            Some((u, rec)) => {
-                written_sites += 1;
-                uncomp_bytes += u;
-                index_records.push(rec);
-            }
-            None => skipped_qc += 1,
-        }
+        encoder.encode_raw_site(&meta, hap_slice, ds_slice, enc_bufs, &mut chunk)?;
     }
-    encoder.finish_chunk(enc_bufs, &mut out)?;
+    encoder.finish_chunk(enc_bufs, &mut chunk)?;
     stats.emitted_sites = n_kept;
     let vcf_ns = t_vcf0.map_or(0, |t| t.elapsed().as_nanos() as u64);
 
-    Ok((
-        CompletedFusedTask {
-            bytes: out,
-            index_records,
-            stats,
-            written_sites,
-            skipped_qc,
-            uncomp_bytes,
-        },
-        emit_ns,
-        vcf_ns,
-    ))
+    Ok((CompletedFusedTask { chunk, stats }, emit_ns, vcf_ns))
 }
 
 struct ReorderInner {
@@ -1896,7 +1860,7 @@ impl ReorderCoordinator {
         if g.aborted {
             return Ok(());
         }
-        g.buffered_bytes += task.bytes.len();
+        g.buffered_bytes += task.chunk.total_bytes();
         g.pending.insert(idx, task);
         if g.draining || !g.pending.contains_key(&g.next_expected) {
             return Ok(());
@@ -1925,7 +1889,7 @@ impl ReorderCoordinator {
                     let Some(t) = g.pending.remove(&next_exp) else {
                         break;
                     };
-                    freed_bytes += t.bytes.len();
+                    freed_bytes += t.chunk.total_bytes();
                     g.next_expected += 1;
                     ready.push(t);
                 }
@@ -1942,13 +1906,7 @@ impl ReorderCoordinator {
 
             for t in ready {
                 local_stats.merge(&t.stats);
-                if let Err(e) = writer.write_preencoded_chunk(
-                    t.bytes,
-                    &t.index_records,
-                    t.written_sites,
-                    t.skipped_qc,
-                    t.uncomp_bytes,
-                ) {
+                if let Err(e) = writer.write_preencoded_chunk(t.chunk) {
                     let mut g = self.mu.lock().unwrap();
                     g.aborted = true;
                     g.draining = false;

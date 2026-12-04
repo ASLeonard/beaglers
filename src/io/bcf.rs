@@ -2204,24 +2204,17 @@ impl ImputedWriter for BcfImputedWriter {
         self.make_fused_encoder().ok().map(FusedEncoder::Bcf)
     }
 
-    fn write_preencoded_chunk(
-        &mut self,
-        chunk: Vec<u8>,
-        index_records: &[SiteIndexRecord],
-        written_sites: usize,
-        skipped_qc: usize,
-        uncomp_bytes: u64,
-    ) -> Result<()> {
-        self.skipped_qc += skipped_qc;
-        self.written_sites += written_sites;
-        if uncomp_bytes > 0 {
-            profiler::add_uncompressed_bytes_out(uncomp_bytes);
+    fn write_preencoded_chunk(&mut self, chunk: crate::io::PreencodedChunk) -> Result<()> {
+        self.skipped_qc += chunk.skipped_qc;
+        self.written_sites += chunk.written_sites;
+        if chunk.uncomp_bytes > 0 {
+            profiler::add_uncompressed_bytes_out(chunk.uncomp_bytes);
         }
         let sink = self
             .sink
             .as_mut()
             .context("BcfImputedWriter::write_header must be called before writing chunks")?;
-        sink.send_preencoded_chunk(chunk, index_records)
+        sink.send_preencoded_chunk(chunk.primary, &chunk.index_records)
     }
 
     fn finish(&mut self) -> Result<()> {

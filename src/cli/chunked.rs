@@ -31,6 +31,7 @@ use crate::io::RefTargSlidingWindow;
 const MAX_OPEN_SHARDS: usize = 256;
 
 /// Concrete writer wrapper supporting both unchunked streaming and chunked prebuilt-row assembly.
+#[allow(clippy::large_enum_variant)]
 pub enum ChunkAssemblyWriter {
     Vcf {
         writer: VcfImputedWriter,
@@ -133,25 +134,6 @@ impl ChunkAssemblyWriter {
             crate::core::OutFormat::Pgen => Self::Pgen {
                 writer: PlinkPgenWriter::with_options(
                     Path::new(&cfg.out),
-                    crate::io::PgenWriteMode::Auto,
-                    cfg.hardcall_thresh,
-                    cfg.bed_multiallelic,
-                    cfg.min_dr2,
-                    cfg.min_maf,
-                )
-                .with_pedigree(pedigree.clone())
-                .with_genetic_map(gen_map.clone())
-                .with_tmp_dir(cfg.tmp_dir.clone())
-                .with_io_options(io_opts),
-                hardcall_only: false,
-                hardcall_thresh: cfg.hardcall_thresh,
-                multiallelic: cfg.bed_multiallelic,
-                min_dr2: cfg.min_dr2,
-                min_maf: cfg.min_maf,
-            },
-            crate::core::OutFormat::PgenHardcall => Self::Pgen {
-                writer: PlinkPgenWriter::with_options(
-                    Path::new(&cfg.out),
                     crate::io::PgenWriteMode::HardcallOnly,
                     cfg.hardcall_thresh,
                     cfg.bed_multiallelic,
@@ -163,6 +145,25 @@ impl ChunkAssemblyWriter {
                 .with_tmp_dir(cfg.tmp_dir.clone())
                 .with_io_options(io_opts),
                 hardcall_only: true,
+                hardcall_thresh: cfg.hardcall_thresh,
+                multiallelic: cfg.bed_multiallelic,
+                min_dr2: cfg.min_dr2,
+                min_maf: cfg.min_maf,
+            },
+            crate::core::OutFormat::PgenDosage => Self::Pgen {
+                writer: PlinkPgenWriter::with_options(
+                    Path::new(&cfg.out),
+                    crate::io::PgenWriteMode::HardcallAndDosage,
+                    cfg.hardcall_thresh,
+                    cfg.bed_multiallelic,
+                    cfg.min_dr2,
+                    cfg.min_maf,
+                )
+                .with_pedigree(pedigree.clone())
+                .with_genetic_map(gen_map.clone())
+                .with_tmp_dir(cfg.tmp_dir.clone())
+                .with_io_options(io_opts),
+                hardcall_only: false,
                 hardcall_thresh: cfg.hardcall_thresh,
                 multiallelic: cfg.bed_multiallelic,
                 min_dr2: cfg.min_dr2,
