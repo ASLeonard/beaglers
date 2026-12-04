@@ -11,7 +11,7 @@ pub mod rng;
 pub mod sample;
 pub mod window;
 
-pub use config::{BedMultiallelic, Config, OutFormat, Par};
+pub use config::{BedMultiallelic, Config, DEFAULT_SAMPLE_CHUNK, OutFormat, Par};
 pub use genmap::{GeneticMap, MarkerMap, PlinkGenMap, PositionMap, Steps};
 pub use gl::{GlMatrix, GlMatrixBuilder, MaskedEndsGL, PL_TO_LIKE_LUT, genotype_index};
 pub use gt::{

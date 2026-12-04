@@ -633,14 +633,14 @@ pub struct CliArgs {
     )]
     pub threads: Option<usize>,
 
-    /// Process target samples in chunks of N for bounded memory at biobank scale
+    /// Process target samples in chunks of N for bounded memory at biobank scale (0 = disable chunking)
     #[arg(
         long,
-        value_parser = parse_pos_usize,
+        default_value_t = crate::core::DEFAULT_SAMPLE_CHUNK,
         value_name = "INT",
         help_heading = "Performance & HPC I/O"
     )]
-    pub sample_chunk: Option<usize>,
+    pub sample_chunk: usize,
 
     /// Node-local scratch directory (e.g. $TMPDIR) for chunk shards and PGEN staging
     #[arg(long, value_name = "DIR", help_heading = "Performance & HPC I/O")]
@@ -811,7 +811,7 @@ impl CliArgs {
         cfg.allow_strand_flip = self.allow_strand_flip;
         cfg.bed_multiallelic = self.bed_multiallelic.into();
 
-        cfg.sample_chunk = self.sample_chunk;
+        cfg.sample_chunk = (self.sample_chunk > 0).then_some(self.sample_chunk);
         cfg.tmp_dir = self.tmp_dir;
         cfg.direct_io = self.direct_io;
         cfg.io_buffer_mb = self.io_buffer_mb;
@@ -1004,6 +1004,11 @@ mod tests {
     fn bgzf_level_defaults_and_bounds() {
         let def = parse(&["--gt", "in.vcf.gz", "--out", "imputed"]).unwrap();
         assert_eq!(def.bgzf_level, 3);
+        assert_eq!(def.sample_chunk, Some(crate::core::DEFAULT_SAMPLE_CHUNK));
+        let off = parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--sample-chunk", "0"]).unwrap();
+        assert_eq!(off.sample_chunk, None);
+        let custom = parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--sample-chunk", "50000"]).unwrap();
+        assert_eq!(custom.sample_chunk, Some(50_000));
         let low = parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--bgzf-level", "1"]).unwrap();
         assert_eq!(low.bgzf_level, 1);
         let high = parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--bgzf-level", "12"]).unwrap();

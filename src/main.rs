@@ -38,10 +38,12 @@ fn main() -> Result<()> {
         .context("failed to initialize global rayon thread pool")?;
 
     log::info!(
-        "Starting beaglers: out='{}', format={:?}, threads={}, ne={}, window={} cM, overlap={} cM, bgzf_level={}, direct_io={}",
+        "Starting beaglers: out='{}', format={:?}, threads={}, sample_chunk={}, ne={}, window={} cM, overlap={} cM, bgzf_level={}, direct_io={}",
         cfg.out,
         cfg.out_format,
         cfg.nthreads,
+        cfg.sample_chunk
+            .map_or_else(|| "off".to_owned(), |n| n.to_string()),
         cfg.ne,
         cfg.window,
         cfg.overlap,

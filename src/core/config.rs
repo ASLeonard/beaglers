@@ -5,6 +5,9 @@ use crate::core::marker::ChromInterval;
 use anyhow::{Result, bail};
 use std::path::PathBuf;
 
+/// Default `--sample-chunk` size to keep biobank-scale unphased phasing and sharding bounded.
+pub const DEFAULT_SAMPLE_CHUNK: usize = 100_000;
+
 /// Output file format for imputed/phased genotypes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutFormat {
@@ -210,7 +213,7 @@ impl Default for Config {
             allow_strand_flip: false,
             bed_multiallelic: BedMultiallelic::Skip,
             gl_ref_dag: false,
-            sample_chunk: None,
+            sample_chunk: Some(DEFAULT_SAMPLE_CHUNK),
             tmp_dir: None,
             max_state_probs: None,
             imp_state_mem_gb: 32.0,
@@ -289,6 +292,7 @@ mod tests {
         assert_eq!(cfg.bgzf_level, 3);
         assert!(cfg.write_index);
         assert!(!cfg.csi_index);
+        assert_eq!(cfg.sample_chunk, Some(DEFAULT_SAMPLE_CHUNK));
         assert_eq!(cfg.max_state_probs, None);
     }
 

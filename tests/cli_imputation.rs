@@ -1904,3 +1904,116 @@ fn imp_state_mem_gb_subwindow_streaming_matches_single_pass_and_exact_unchanged(
         "--exact must ignore sub-window splitting and stay byte-identical"
     );
 }
+
+#[test]
+fn chunked_bed_imputation_with_tight_imp_state_mem_gb_matches_single_pass() {
+    let tmp = TempDir::new().unwrap();
+    let bed = fixture("targ_chr22_plink.bed");
+    let bref = fixture("ref_chr22.bref3");
+    let map = fixture("plink_chr22.map");
+
+    let out_single = tmp.path().join("chunk_bed_single");
+    let out_sub = tmp.path().join("chunk_bed_sub");
+
+    for (out, mem_gb) in [(&out_single, "0"), (&out_sub, "0.00001")] {
+        let r = run_beaglers(&[
+            "--bed",
+            bed.to_str().unwrap(),
+            "--ref",
+            bref.to_str().unwrap(),
+            "--map",
+            map.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--out-format",
+            "bed",
+            "--sample-chunk",
+            "15",
+            "--imp-state-mem-gb",
+            mem_gb,
+            "--threads",
+            "2",
+        ]);
+        assert!(
+            r.status.success(),
+            "chunked BED run (imp-state-mem-gb={mem_gb}) failed: {}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+    }
+
+    assert_eq!(
+        fs::read(tmp.path().join("chunk_bed_single.bed")).unwrap(),
+        fs::read(tmp.path().join("chunk_bed_sub.bed")).unwrap(),
+        "chunked .bed must match under tight --imp-state-mem-gb sub-window streaming"
+    );
+    assert_eq!(
+        fs::read(tmp.path().join("chunk_bed_single.bim")).unwrap(),
+        fs::read(tmp.path().join("chunk_bed_sub.bim")).unwrap(),
+        "chunked .bim must match under tight --imp-state-mem-gb"
+    );
+    assert_eq!(
+        fs::read(tmp.path().join("chunk_bed_single.fam")).unwrap(),
+        fs::read(tmp.path().join("chunk_bed_sub.fam")).unwrap(),
+        "chunked .fam must match under tight --imp-state-mem-gb"
+    );
+}
+
+#[test]
+fn target_only_bed_phasing_with_sample_chunk_vcf_and_bed() {
+    let tmp = TempDir::new().unwrap();
+    let bed = fixture("targ_chr22_plink.bed");
+    let map = fixture("plink_chr22.map");
+
+    let mut bed_r = PlinkBedReader::open(&bed).unwrap();
+    let input_gt = bed_r.read_all().unwrap();
+    let expected_markers = input_gt.n_markers();
+    let expected_samples = input_gt.n_samples();
+    assert!(expected_samples > 10);
+
+    let out_vcf = tmp.path().join("targ_only_chunk.vcf.gz");
+    let r_vcf = run_beaglers(&[
+        "--bed",
+        bed.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out",
+        out_vcf.to_str().unwrap(),
+        "--sample-chunk",
+        "10",
+        "--threads",
+        "2",
+    ]);
+    assert!(
+        r_vcf.status.success(),
+        "target-only chunked VCF phasing failed: {}",
+        String::from_utf8_lossy(&r_vcf.stderr)
+    );
+    let mut vcf_reader = VcfTargetReader::open(&out_vcf).unwrap();
+    let vcf_gt = vcf_reader.read_all().unwrap();
+    assert_eq!(vcf_gt.n_markers(), expected_markers);
+    assert_eq!(vcf_gt.n_samples(), expected_samples);
+    assert!(vcf_gt.is_all_phased());
+
+    let out_bed = tmp.path().join("targ_only_chunk_out.bed");
+    let r_bed = run_beaglers(&[
+        "--bed",
+        bed.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out",
+        out_bed.to_str().unwrap(),
+        "--sample-chunk",
+        "10",
+        "--threads",
+        "2",
+    ]);
+    assert!(
+        r_bed.status.success(),
+        "target-only chunked BED phasing failed: {}",
+        String::from_utf8_lossy(&r_bed.stderr)
+    );
+    let mut out_bed_r = PlinkBedReader::open(&out_bed).unwrap();
+    let out_bed_gt = out_bed_r.read_all().unwrap();
+    assert_eq!(out_bed_gt.n_markers(), expected_markers);
+    assert_eq!(out_bed_gt.n_samples(), expected_samples);
+}

@@ -475,7 +475,7 @@ fn run_targ_only_pipeline<T: TargetRecordIter + 'static>(
     ped: Option<Pedigree>,
     targ_it: T,
 ) -> Result<RunSummary> {
-    let mut sw = {
+    let sw = {
         let _prof = profiler::guard_window_read();
         TargSlidingWindow::new(
             targ_it,
@@ -487,6 +487,13 @@ fn run_targ_only_pipeline<T: TargetRecordIter + 'static>(
         )?
     };
 
+    if let Some(chunk_size) = cfg.sample_chunk
+        && chunk_size < sw.targ_samples().len()
+    {
+        return chunked::run_targ_only_chunked(cfg, &chrom_ids, &gen_map, sw, chunk_size);
+    }
+
+    let mut sw = sw;
     let ped_owned = sw.ped().clone();
     let mut writer = create_writer(cfg, &ped_owned, &gen_map, false)?;
     let mut next_window = sw.next_window()?;
