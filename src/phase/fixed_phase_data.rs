@@ -5,7 +5,7 @@ use crate::phase::ibs2::Ibs2;
 use anyhow::{Result, bail};
 use crate::core::{
     BitArray, CarrierList, Config, HaplotypeMatrix, JavaRng, MarkerMap, MarkerTable, Pedigree,
-    RefPanel, RefRecord, Steps, TargetGT, Window,
+    RefPanel, RefRecord, SampleTable, Steps, TargetGT, Window,
 };
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -30,6 +30,7 @@ pub struct FixedPhaseData {
     pub stage1_targ_gt: TargetGT,
     pub stage1_ref_gt: Option<RefPanel>,
     pub stage1_xref_gt: Option<HaplotypeMatrix>,
+    pub stage1_all_samples: Arc<SampleTable>,
     pub stage1_maf: Vec<f32>,
     pub stage1_overlap: usize,
     pub stage1_ibs2: Ibs2,
@@ -160,6 +161,10 @@ impl FixedPhaseData {
             max_maf_haps,
             config.seed,
         );
+        let stage1_all_samples = match &stage1_xref_gt {
+            Some(ref_haps) => Arc::new(stage1_targ_gt.samples().combine(ref_haps.samples())?),
+            None => stage1_targ_gt.samples_arc().clone(),
+        };
         let stage1_ibs2 = Ibs2::new(&stage1_targ_gt, &stage1_map, &stage1_maf);
 
         Ok(Self {
@@ -176,6 +181,7 @@ impl FixedPhaseData {
             stage1_targ_gt,
             stage1_ref_gt,
             stage1_xref_gt,
+            stage1_all_samples,
             stage1_maf,
             stage1_overlap,
             stage1_ibs2,

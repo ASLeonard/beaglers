@@ -1296,6 +1296,16 @@ impl TargetGT {
         }
     }
 
+    #[inline]
+    pub fn row(&self, marker: usize) -> &TargetRow {
+        &self.rows[marker]
+    }
+
+    #[inline]
+    pub fn spliced_overlap_markers(&self) -> usize {
+        self.spliced.as_ref().map_or(0, |sp| sp.overlap_markers)
+    }
+
     /// Returns whether `sample` is phased at `marker`.
     #[inline]
     pub fn is_phased(&self, marker: usize, sample: usize) -> bool {
@@ -1426,43 +1436,132 @@ impl TargetGT {
         let n_markers = self.n_markers();
         let n_targ_samples = self.n_samples();
         let n_ref_samples = restrict_ref_gt.map_or(0, |r| r.n_samples());
-        let mut result = Vec::with_capacity(n_markers);
+        let spliced_ov = self.spliced_overlap_markers();
 
-        for m in 0..n_markers {
+        let compute_marker = |m: usize| -> Vec<CarrierList> {
             let n_alleles = self.markers.n_alleles(m) as usize;
             let mut lists: Vec<Vec<u32>> = vec![Vec::new(); n_alleles];
-            for s in 0..n_targ_samples {
-                let h1 = s << 1;
-                let a1 = self.allele(m, h1);
-                let a2 = self.allele(m, h1 | 1);
-                if a1 >= 0 {
-                    let al = a1 as usize;
-                    if lists[al].len() <= max_carriers {
-                        lists[al].push(s as u32);
-                    }
-                }
-                if a2 >= 0 && a2 != a1 {
-                    let al = a2 as usize;
-                    if lists[al].len() <= max_carriers {
-                        lists[al].push(s as u32);
+            let mut hi_freq_alleles = 0usize;
+
+            #[inline(always)]
+            fn push_carrier(
+                lists: &mut [Vec<u32>],
+                al: usize,
+                sample: u32,
+                max_carriers: usize,
+                hi_freq_alleles: &mut usize,
+            ) {
+                let l = &mut lists[al];
+                if l.len() <= max_carriers {
+                    l.push(sample);
+                    if l.len() > max_carriers {
+                        *hi_freq_alleles += 1;
                     }
                 }
             }
-            if let Some(ref_gt) = restrict_ref_gt {
+
+            if n_alleles == 2
+                && m >= spliced_ov
+                && let TargetRow::PackedBed(bytes) = self.rows[m].as_ref()
+            {
+                let full_bytes = n_targ_samples >> 2;
+                for (byte_idx, &b) in bytes[..full_bytes].iter().enumerate() {
+                    let base_s = (byte_idx << 2) as u32;
+                    let mut raw = b;
+                    for k in 0..4u32 {
+                        let code = raw & 0b11;
+                        let s = base_s + k;
+                        match code {
+                            0b00 => push_carrier(&mut lists, 1, s, max_carriers, &mut hi_freq_alleles),
+                            0b10 => {
+                                push_carrier(&mut lists, 0, s, max_carriers, &mut hi_freq_alleles);
+                                push_carrier(&mut lists, 1, s, max_carriers, &mut hi_freq_alleles);
+                            }
+                            0b11 => push_carrier(&mut lists, 0, s, max_carriers, &mut hi_freq_alleles),
+                            _ => {}
+                        }
+                        raw >>= 2;
+                    }
+                    if hi_freq_alleles == 2 {
+                        break;
+                    }
+                }
+                if hi_freq_alleles < 2 {
+                    let rem = n_targ_samples & 3;
+                    if rem > 0 {
+                        let base_s = (full_bytes << 2) as u32;
+                        let mut raw = bytes[full_bytes];
+                        for k in 0..(rem as u32) {
+                            let code = raw & 0b11;
+                            let s = base_s + k;
+                            match code {
+                                0b00 => {
+                                    push_carrier(&mut lists, 1, s, max_carriers, &mut hi_freq_alleles)
+                                }
+                                0b10 => {
+                                    push_carrier(&mut lists, 0, s, max_carriers, &mut hi_freq_alleles);
+                                    push_carrier(&mut lists, 1, s, max_carriers, &mut hi_freq_alleles);
+                                }
+                                0b11 => {
+                                    push_carrier(&mut lists, 0, s, max_carriers, &mut hi_freq_alleles)
+                                }
+                                _ => {}
+                            }
+                            if hi_freq_alleles == 2 {
+                                break;
+                            }
+                            raw >>= 2;
+                        }
+                    }
+                }
+            } else if n_alleles > 0 {
+                for s in 0..n_targ_samples {
+                    let h1 = s << 1;
+                    let a1 = self.allele(m, h1);
+                    let a2 = self.allele(m, h1 | 1);
+                    if a1 >= 0 {
+                        push_carrier(
+                            &mut lists,
+                            a1 as usize,
+                            s as u32,
+                            max_carriers,
+                            &mut hi_freq_alleles,
+                        );
+                    }
+                    if a2 >= 0 && a2 != a1 {
+                        push_carrier(
+                            &mut lists,
+                            a2 as usize,
+                            s as u32,
+                            max_carriers,
+                            &mut hi_freq_alleles,
+                        );
+                    }
+                    if hi_freq_alleles == n_alleles {
+                        break;
+                    }
+                }
+            }
+
+            if hi_freq_alleles < n_alleles
+                && let Some(ref_gt) = restrict_ref_gt
+            {
                 for s in 0..n_ref_samples {
                     let h1 = s << 1;
                     let a1 = ref_gt.allele(m, h1) as usize;
                     let a2 = ref_gt.allele(m, h1 | 1) as usize;
                     let shifted = (n_targ_samples + s) as u32;
-                    if lists[a1].len() <= max_carriers {
-                        lists[a1].push(shifted);
+                    push_carrier(&mut lists, a1, shifted, max_carriers, &mut hi_freq_alleles);
+                    if a2 != a1 {
+                        push_carrier(&mut lists, a2, shifted, max_carriers, &mut hi_freq_alleles);
                     }
-                    if a2 != a1 && lists[a2].len() <= max_carriers {
-                        lists[a2].push(shifted);
+                    if hi_freq_alleles == n_alleles {
+                        break;
                     }
                 }
             }
-            let marker_carriers = lists
+
+            lists
                 .into_iter()
                 .map(|l| {
                     if l.is_empty() {
@@ -1473,10 +1572,14 @@ impl TargetGT {
                         CarrierList::HighFreq
                     }
                 })
-                .collect();
-            result.push(marker_carriers);
+                .collect()
+        };
+
+        if n_markers.saturating_mul(n_targ_samples + n_ref_samples) >= (1 << 16) {
+            (0..n_markers).into_par_iter().map(compute_marker).collect()
+        } else {
+            (0..n_markers).map(compute_marker).collect()
         }
-        result
     }
 }
 
@@ -2088,5 +2191,92 @@ mod tests {
             assert_eq!(hm.allele(0, 2 * s) as i16, tgt.allele(0, 2 * s));
             assert_eq!(hm.allele(1, 2 * s + 1) as i16, tgt.allele(1, 2 * s + 1));
         }
+    }
+
+    #[test]
+    fn carriers_packed_bed_parallel_early_exit_matches_naive() {
+        let mut mt = MarkerTable::new();
+        // m0: both high freq; m1: allele 1 rare + missing + ref carriers; m2: monomorphic ref
+        for (m, pos) in [(0usize, 100u32), (1, 200), (2, 300)] {
+            mt.push(0, pos, -1, &format!("m{m}"), "A", &["G"], None).unwrap();
+        }
+        let markers = Arc::new(mt);
+        let n_targ = 21usize; // non-multiple of 4
+        let targ_ids: Vec<String> = (0..n_targ).map(|i| format!("T{i}")).collect();
+        let targ_samples = Arc::new(SampleTable::all_diploid(targ_ids).unwrap());
+        let bytes_per_snp = n_targ.div_ceil(4);
+        let mut bed = vec![0xFFu8; 3 * bytes_per_snp]; // 0b11 = 0/0 (A2/A2)
+
+        let set_bed = |row: &mut [u8], s: usize, code: u8| {
+            row[s >> 2] &= !(0b11 << ((s & 3) << 1));
+            row[s >> 2] |= (code & 0b11) << ((s & 3) << 1);
+        };
+        // m0: many 1/1 (0b00), 0/1 (0b10), and 0/0 (0b11) -> both alleles > max_carriers=3
+        for s in 0..6 {
+            set_bed(&mut bed[0..bytes_per_snp], s, 0b00);
+        }
+        set_bed(&mut bed[0..bytes_per_snp], 6, 0b10);
+        // m1: sample 2 missing (0b01), samples 5 and 20 het (0b10), rest 0/0 (0b11)
+        set_bed(&mut bed[bytes_per_snp..2 * bytes_per_snp], 2, 0b01);
+        set_bed(&mut bed[bytes_per_snp..2 * bytes_per_snp], 5, 0b10);
+        set_bed(&mut bed[bytes_per_snp..2 * bytes_per_snp], 20, 0b10);
+
+        let tgt = TargetGT::from_packed_bed(markers.clone(), targ_samples, bed).unwrap();
+
+        let ref_ids: Vec<String> = (0..4).map(|i| format!("R{i}")).collect();
+        let ref_samples = Arc::new(SampleTable::all_diploid(ref_ids).unwrap());
+        let ref_recs = vec![
+            RefRecord::dense_from_alleles(2, &[0, 0, 1, 1, 0, 0, 0, 0]),
+            RefRecord::dense_from_alleles(2, &[0, 1, 0, 0, 0, 0, 0, 0]), // ref sample 0 carries alt
+            RefRecord::dense_from_alleles(2, &[0; 8]),
+        ];
+        let ref_panel = RefPanel::new(markers, ref_samples, ref_recs).unwrap();
+
+        let naive = |max_c: usize, rpanel: Option<&RefPanel>| -> Vec<Vec<CarrierList>> {
+            (0..tgt.n_markers())
+                .map(|m| {
+                    let mut lists = vec![Vec::new(); 2];
+                    for s in 0..tgt.n_samples() {
+                        let a1 = tgt.allele(m, 2 * s);
+                        let a2 = tgt.allele(m, 2 * s + 1);
+                        if a1 >= 0 && lists[a1 as usize].len() <= max_c {
+                            lists[a1 as usize].push(s as u32);
+                        }
+                        if a2 >= 0 && a2 != a1 && lists[a2 as usize].len() <= max_c {
+                            lists[a2 as usize].push(s as u32);
+                        }
+                    }
+                    if let Some(rp) = rpanel {
+                        for s in 0..rp.n_samples() {
+                            let a1 = rp.allele(m, 2 * s) as usize;
+                            let a2 = rp.allele(m, 2 * s + 1) as usize;
+                            let sh = (tgt.n_samples() + s) as u32;
+                            if lists[a1].len() <= max_c {
+                                lists[a1].push(sh);
+                            }
+                            if a2 != a1 && lists[a2].len() <= max_c {
+                                lists[a2].push(sh);
+                            }
+                        }
+                    }
+                    lists
+                        .into_iter()
+                        .map(|l| {
+                            if l.is_empty() {
+                                CarrierList::ZeroFreq
+                            } else if l.len() <= max_c {
+                                CarrierList::Carriers(l)
+                            } else {
+                                CarrierList::HighFreq
+                            }
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+
+        assert_eq!(tgt.carriers(3, None), naive(3, None));
+        assert_eq!(tgt.carriers(3, Some(&ref_panel)), naive(3, Some(&ref_panel)));
+        assert_eq!(tgt.carriers(1, Some(&ref_panel)), naive(1, Some(&ref_panel)));
     }
 }

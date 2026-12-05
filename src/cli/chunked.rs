@@ -282,7 +282,7 @@ pub fn run_ref_targ_chunked(
             let start = c_idx * chunk_size;
             let end = (start + chunk_size).min(n_samples);
             let n_c = end - start;
-            log::debug!(
+            log::info!(
                 "Window {} ({span}): processing chunk {}/{} (samples {}..{}, n={n_c})",
                 window.window_index,
                 c_idx + 1,
@@ -480,7 +480,7 @@ pub fn run_ref_gl_chunked(
             let start = c_idx * chunk_size;
             let end = (start + chunk_size).min(n_samples);
             let n_c = end - start;
-            log::debug!(
+            log::info!(
                 "GL window {} ({span}): processing chunk {}/{} (samples {}..{}, n={n_c})",
                 window.window_index,
                 c_idx + 1,
@@ -621,7 +621,7 @@ pub fn run_targ_only_chunked(
             let start = c_idx * chunk_size;
             let end = (start + chunk_size).min(n_samples);
             let n_c = end - start;
-            log::debug!(
+            log::info!(
                 "Target-only window {} ({span}): processing chunk {}/{} (samples {}..{}, n={n_c})",
                 window.window_index,
                 c_idx + 1,

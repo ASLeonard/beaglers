@@ -17,7 +17,7 @@ pub use ibs2::{Ibs2, Ibs2Markers, Ibs2Sets, SampleSeg};
 pub use pbwt::{FwdPbwtPhaser, PbwtDivUpdater, PbwtPhaser, PbwtRecPhaser, PbwtUpdater, RevPbwtPhaser};
 pub use phase_baum2::PhaseBaum2;
 pub use phase_data::{ClustType, EstPhase, MarkerCluster, PhaseData, SamplePhase, SwapRate};
-pub use phase_ibs::{CodedStep, CodedSteps, PbwtIbsData, PbwtPhaseIbs};
+pub use phase_ibs::{CodedStep, CodedSteps, HapToSeq, PbwtIbsData, PbwtPhaseIbs};
 pub use phase_states::{BasicPhaseStates, CompHapSegment};
 pub use stage2::{
     HmmStateProbs, LowFreqPhaseIbs, LowFreqPhaseStates, Stage2Baum, Stage2Haps,

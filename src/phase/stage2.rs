@@ -84,12 +84,14 @@ impl LowFreqPhaseIbs {
         let mut idx_scratch = Vec::new();
 
         for j in (end_step..buffer_end_step).rev() {
-            let cs = coded_steps.get(j);
-            pbwt.bwd_update(&cs.hap_to_seq, cs.n_seqs, j as i32, &mut a, &mut d);
+            coded_steps
+                .get(j)
+                .bwd_update(&mut pbwt, j as i32, &mut a, &mut d);
         }
         for j in (start_step..end_step).rev() {
-            let cs = coded_steps.get(j);
-            pbwt.bwd_update(&cs.hap_to_seq, cs.n_seqs, j as i32, &mut a, &mut d);
+            coded_steps
+                .get(j)
+                .bwd_update(&mut pbwt, j as i32, &mut a, &mut d);
             set_inv(&a, &mut a_inv);
             set_i_to_prev_next_i(
                 fpd,
@@ -135,12 +137,14 @@ impl LowFreqPhaseIbs {
         let mut idx_scratch = Vec::new();
 
         for j in buffer_start_step..start_step {
-            let cs = coded_steps.get(j);
-            pbwt.fwd_update(&cs.hap_to_seq, cs.n_seqs, j as i32, &mut a, &mut d);
+            coded_steps
+                .get(j)
+                .fwd_update(&mut pbwt, j as i32, &mut a, &mut d);
         }
         for j in start_step..end_step {
-            let cs = coded_steps.get(j);
-            pbwt.fwd_update(&cs.hap_to_seq, cs.n_seqs, j as i32, &mut a, &mut d);
+            coded_steps
+                .get(j)
+                .fwd_update(&mut pbwt, j as i32, &mut a, &mut d);
             set_inv(&a, &mut a_inv);
             set_i_to_prev_next_i(
                 fpd,

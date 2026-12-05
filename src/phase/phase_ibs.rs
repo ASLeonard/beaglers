@@ -16,11 +16,48 @@ const MIN_PHASE_CANDIDATES: usize = 5;
 const STAGE2_CANDIDATES: usize = 10;
 const MAX_BACKOFF_CM: f32 = 0.3;
 
+/// Compact sequence index buffer for a coded step (`u16` when `n_seqs <= 65_536`).
+#[derive(Debug, Clone)]
+pub enum HapToSeq {
+    U16(Vec<u16>),
+    U32(Vec<u32>),
+}
+
 /// Map from haplotype index to unique sequence index for a single step.
 #[derive(Debug, Clone)]
 pub struct CodedStep {
-    pub hap_to_seq: Vec<u32>,
+    pub hap_to_seq: HapToSeq,
     pub n_seqs: usize,
+}
+
+impl CodedStep {
+    #[inline]
+    pub(crate) fn fwd_update(
+        &self,
+        pbwt: &mut PbwtDivUpdater,
+        marker: i32,
+        prefix: &mut [u32],
+        div: &mut [i32],
+    ) {
+        match &self.hap_to_seq {
+            HapToSeq::U16(seq) => pbwt.fwd_update_u16(seq, self.n_seqs, marker, prefix, div),
+            HapToSeq::U32(seq) => pbwt.fwd_update(seq, self.n_seqs, marker, prefix, div),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn bwd_update(
+        &self,
+        pbwt: &mut PbwtDivUpdater,
+        marker: i32,
+        prefix: &mut [u32],
+        div: &mut [i32],
+    ) {
+        match &self.hap_to_seq {
+            HapToSeq::U16(seq) => pbwt.bwd_update_u16(seq, self.n_seqs, marker, prefix, div),
+            HapToSeq::U32(seq) => pbwt.bwd_update(seq, self.n_seqs, marker, prefix, div),
+        }
+    }
 }
 
 /// Partition of phased haplotypes into deduplicated allele sequences per step
@@ -34,11 +71,7 @@ pub struct CodedSteps {
 impl CodedSteps {
     pub fn new(phase_data: &PhaseData) -> Result<Self> {
         let fpd = phase_data.fpd();
-        let targ_haps = phase_data.est_phase().phased_haps()?;
-        let all_haps = match &fpd.stage1_xref_gt {
-            Some(ref_haps) => Arc::new(targ_haps.combine_owned(ref_haps)?),
-            None => Arc::new(targ_haps),
-        };
+        let all_haps = Arc::new(phase_data.est_phase().phased_haps_with_ref()?);
         let steps = &fpd.stage1_steps;
         let coded_steps = Self::build_coded_steps(&all_haps, steps);
         Ok(Self {
@@ -73,8 +106,66 @@ impl CodedSteps {
         let to = markers.cum_hap_bits(m_end) as usize;
         if from == to {
             return CodedStep {
-                hap_to_seq: vec![0u32; n_haps],
+                hap_to_seq: HapToSeq::U16(vec![0u16; n_haps]),
                 n_seqs: 1,
+            };
+        }
+
+        let bit_len = to - from;
+        if bit_len <= 12 {
+            let table_len = 1usize << bit_len;
+            if scratch.lut_gen.len() < table_len {
+                scratch.lut_gen.resize(4096, 0);
+                scratch.lut_val.resize(4096, 0);
+            }
+            scratch.cur_gen = scratch.cur_gen.wrapping_add(1);
+            if scratch.cur_gen == 0 {
+                scratch.lut_gen.fill(0);
+                scratch.cur_gen = 1;
+            }
+            let cur_gen = scratch.cur_gen;
+            let word = from >> 6;
+            let shift = from & 63;
+            let mask = table_len - 1;
+
+            let mut hap_to_seq = Vec::with_capacity(n_haps);
+            let mut next_id = 0u16;
+            if shift + bit_len <= 64 {
+                for h in 0..n_haps {
+                    let idx = ((gt.hap_bits(h).words()[word] >> shift) as usize) & mask;
+                    let seq = if scratch.lut_gen[idx] == cur_gen {
+                        scratch.lut_val[idx]
+                    } else {
+                        scratch.lut_gen[idx] = cur_gen;
+                        let id = next_id;
+                        next_id += 1;
+                        scratch.lut_val[idx] = id;
+                        id
+                    };
+                    hap_to_seq.push(seq);
+                }
+            } else {
+                let rshift = shift;
+                let lshift = 64 - shift;
+                for h in 0..n_haps {
+                    let words = gt.hap_bits(h).words();
+                    let raw = (words[word] >> rshift) | (words[word + 1] << lshift);
+                    let idx = (raw as usize) & mask;
+                    let seq = if scratch.lut_gen[idx] == cur_gen {
+                        scratch.lut_val[idx]
+                    } else {
+                        scratch.lut_gen[idx] = cur_gen;
+                        let id = next_id;
+                        next_id += 1;
+                        scratch.lut_val[idx] = id;
+                        id
+                    };
+                    hap_to_seq.push(seq);
+                }
+            }
+            return CodedStep {
+                hap_to_seq: HapToSeq::U16(hap_to_seq),
+                n_seqs: next_id as usize,
             };
         }
 
@@ -89,8 +180,7 @@ impl CodedSteps {
         };
 
         let mut hap_to_seq = Vec::with_capacity(n_haps);
-
-        if start_word == end_word {
+        let n_seqs = if start_word == end_word {
             let mask = start_mask & end_mask;
             scratch.map_u64.clear();
             let mut next_id = 0u32;
@@ -106,13 +196,8 @@ impl CodedSteps {
                 };
                 hap_to_seq.push(id);
             }
-            return CodedStep {
-                hap_to_seq,
-                n_seqs: next_id as usize,
-            };
-        }
-
-        if end_word == start_word + 1 {
+            next_id as usize
+        } else if end_word == start_word + 1 {
             scratch.map_u128.clear();
             let mut next_id = 0u32;
             for h in 0..n_haps {
@@ -130,60 +215,64 @@ impl CodedSteps {
                 };
                 hap_to_seq.push(id);
             }
-            return CodedStep {
-                hap_to_seq,
-                n_seqs: next_id as usize,
-            };
-        }
-
-        const MUL: u64 = 0x9E37_79B9_7F4A_7C15;
-        scratch.map_poly.clear();
-        scratch.rep_hap.clear();
-        scratch.next_same.clear();
-        for h in 0..n_haps {
-            let words = gt.hap_bits(h).words();
-            let mut key = (words[start_word] & start_mask).wrapping_mul(MUL);
-            for &w in &words[start_word + 1..end_word] {
-                key = key.wrapping_mul(MUL).wrapping_add(w);
-            }
-            key = key.wrapping_mul(MUL).wrapping_add(words[end_word] & end_mask);
-
-            let seq_id = if let Some(&head_seq) = scratch.map_poly.get(&key) {
-                let mut cur = head_seq;
-                let mut found = None;
-                while cur != usize::MAX {
-                    let rep_words = gt.hap_bits(scratch.rep_hap[cur]).words();
-                    if ((words[start_word] ^ rep_words[start_word]) & start_mask) == 0
-                        && words[start_word + 1..end_word] == rep_words[start_word + 1..end_word]
-                        && ((words[end_word] ^ rep_words[end_word]) & end_mask) == 0
-                    {
-                        found = Some(cur);
-                        break;
-                    }
-                    cur = scratch.next_same[cur];
+            next_id as usize
+        } else {
+            const MUL: u64 = 0x9E37_79B9_7F4A_7C15;
+            scratch.map_poly.clear();
+            scratch.rep_hap.clear();
+            scratch.next_same.clear();
+            for h in 0..n_haps {
+                let words = gt.hap_bits(h).words();
+                let mut key = (words[start_word] & start_mask).wrapping_mul(MUL);
+                for &w in &words[start_word + 1..end_word] {
+                    key = key.wrapping_mul(MUL).wrapping_add(w);
                 }
-                if let Some(id) = found {
-                    id
+                key = key.wrapping_mul(MUL).wrapping_add(words[end_word] & end_mask);
+
+                let seq_id = if let Some(&head_seq) = scratch.map_poly.get(&key) {
+                    let mut cur = head_seq;
+                    let mut found = None;
+                    while cur != usize::MAX {
+                        let rep_words = gt.hap_bits(scratch.rep_hap[cur]).words();
+                        if ((words[start_word] ^ rep_words[start_word]) & start_mask) == 0
+                            && words[start_word + 1..end_word]
+                                == rep_words[start_word + 1..end_word]
+                            && ((words[end_word] ^ rep_words[end_word]) & end_mask) == 0
+                        {
+                            found = Some(cur);
+                            break;
+                        }
+                        cur = scratch.next_same[cur];
+                    }
+                    if let Some(id) = found {
+                        id
+                    } else {
+                        let id = scratch.rep_hap.len();
+                        scratch.rep_hap.push(h);
+                        scratch.next_same.push(head_seq);
+                        scratch.map_poly.insert(key, id);
+                        id
+                    }
                 } else {
                     let id = scratch.rep_hap.len();
                     scratch.rep_hap.push(h);
-                    scratch.next_same.push(head_seq);
+                    scratch.next_same.push(usize::MAX);
                     scratch.map_poly.insert(key, id);
                     id
-                }
-            } else {
-                let id = scratch.rep_hap.len();
-                scratch.rep_hap.push(h);
-                scratch.next_same.push(usize::MAX);
-                scratch.map_poly.insert(key, id);
-                id
-            };
-            hap_to_seq.push(seq_id as u32);
-        }
+                };
+                hap_to_seq.push(seq_id as u32);
+            }
+            scratch.rep_hap.len()
+        };
 
+        let compact = if n_seqs <= (u16::MAX as usize) + 1 {
+            HapToSeq::U16(hap_to_seq.into_iter().map(|v| v as u16).collect())
+        } else {
+            HapToSeq::U32(hap_to_seq)
+        };
         CodedStep {
-            hap_to_seq,
-            n_seqs: scratch.rep_hap.len(),
+            hap_to_seq: compact,
+            n_seqs,
         }
     }
 
@@ -215,6 +304,9 @@ struct CodeStepScratch {
     map_poly: FxHashMap<u64, usize>,
     rep_hap: Vec<usize>,
     next_same: Vec<usize>,
+    lut_gen: Vec<u32>,
+    lut_val: Vec<u16>,
+    cur_gen: u32,
 }
 
 /// Parameters and batch partition for PBWT IBS discovery (`beagle5/phase/PbwtIbsData.java`).
@@ -301,7 +393,9 @@ pub struct PbwtPhaseIbs {
     seed: i64,
     it: usize,
     all_haps: Arc<HaplotypeMatrix>,
-    ibs_haps: Vec<Vec<i32>>,
+    steps_per_batch: usize,
+    n_targ_haps: usize,
+    batches: Vec<Vec<i32>>,
 }
 
 impl PbwtPhaseIbs {
@@ -311,7 +405,7 @@ impl PbwtPhaseIbs {
         let it = phase_data.it();
         let all_haps = coded_steps.all_haps_arc().clone();
         let data = PbwtIbsData::new(phase_data, coded_steps);
-        let batches: Vec<Vec<Vec<i32>>> = (0..data.n_batches)
+        let batches: Vec<Vec<i32>> = (0..data.n_batches)
             .into_par_iter()
             .map(|b| {
                 if use_bwd {
@@ -321,16 +415,14 @@ impl PbwtPhaseIbs {
                 }
             })
             .collect();
-        let mut ibs_haps = Vec::with_capacity(data.n_steps);
-        for b in batches {
-            ibs_haps.extend(b);
-        }
         Self {
             fpd,
             seed,
             it,
             all_haps,
-            ibs_haps,
+            steps_per_batch: data.steps_per_batch.max(1),
+            n_targ_haps: data.n_targ_haps,
+            batches,
         }
     }
 
@@ -340,25 +432,38 @@ impl PbwtPhaseIbs {
         coded_steps: &CodedSteps,
         data: &PbwtIbsData,
         batch: usize,
-    ) -> Vec<Vec<i32>> {
+    ) -> Vec<i32> {
         let start_step = data.start_step(batch);
         let end_step = data.end_step(batch);
         let buffer_end_step = data.buffer_end_step(end_step);
+        let n_local = end_step - start_step;
+        let n_targ_haps = data.n_targ_haps;
 
-        let mut ibs_haps = vec![Vec::new(); end_step - start_step];
+        let mut ibs_haps = vec![-1i32; n_local * n_targ_haps];
         let n_haps = data.n_haps;
         let mut pbwt = PbwtDivUpdater::new(n_haps);
         let mut a: Vec<u32> = (0..n_haps as u32).collect();
         let mut d: Vec<i32> = vec![(buffer_end_step as i32) - 1; n_haps + 1];
 
         for j in (end_step..buffer_end_step).rev() {
-            let cs = coded_steps.get(j);
-            pbwt.bwd_update(&cs.hap_to_seq, cs.n_seqs, j as i32, &mut a, &mut d);
+            coded_steps
+                .get(j)
+                .bwd_update(&mut pbwt, j as i32, &mut a, &mut d);
         }
         for j in (start_step..end_step).rev() {
-            let cs = coded_steps.get(j);
-            pbwt.bwd_update(&cs.hap_to_seq, cs.n_seqs, j as i32, &mut a, &mut d);
-            ibs_haps[j - start_step] = Self::select_bwd(fpd, seed, data, j, &a, &mut d);
+            coded_steps
+                .get(j)
+                .bwd_update(&mut pbwt, j as i32, &mut a, &mut d);
+            let local_off = (j - start_step) * n_targ_haps;
+            Self::select_bwd(
+                fpd,
+                seed,
+                data,
+                j,
+                &a,
+                &mut d,
+                &mut ibs_haps[local_off..local_off + n_targ_haps],
+            );
         }
         ibs_haps
     }
@@ -369,25 +474,38 @@ impl PbwtPhaseIbs {
         coded_steps: &CodedSteps,
         data: &PbwtIbsData,
         batch: usize,
-    ) -> Vec<Vec<i32>> {
+    ) -> Vec<i32> {
         let start_step = data.start_step(batch);
         let end_step = data.end_step(batch);
         let buffer_start_step = data.buffer_start_step(start_step);
+        let n_local = end_step - start_step;
+        let n_targ_haps = data.n_targ_haps;
 
-        let mut ibs_haps = Vec::with_capacity(end_step - start_step);
+        let mut ibs_haps = vec![-1i32; n_local * n_targ_haps];
         let n_haps = data.n_haps;
         let mut pbwt = PbwtDivUpdater::new(n_haps);
         let mut a: Vec<u32> = (0..n_haps as u32).collect();
         let mut d: Vec<i32> = vec![buffer_start_step as i32; n_haps + 1];
 
         for j in buffer_start_step..start_step {
-            let cs = coded_steps.get(j);
-            pbwt.fwd_update(&cs.hap_to_seq, cs.n_seqs, j as i32, &mut a, &mut d);
+            coded_steps
+                .get(j)
+                .fwd_update(&mut pbwt, j as i32, &mut a, &mut d);
         }
         for j in start_step..end_step {
-            let cs = coded_steps.get(j);
-            pbwt.fwd_update(&cs.hap_to_seq, cs.n_seqs, j as i32, &mut a, &mut d);
-            ibs_haps.push(Self::select_fwd(fpd, seed, data, j, &a, &mut d));
+            coded_steps
+                .get(j)
+                .fwd_update(&mut pbwt, j as i32, &mut a, &mut d);
+            let local_off = (j - start_step) * n_targ_haps;
+            Self::select_fwd(
+                fpd,
+                seed,
+                data,
+                j,
+                &a,
+                &mut d,
+                &mut ibs_haps[local_off..local_off + n_targ_haps],
+            );
         }
         ibs_haps
     }
@@ -399,13 +517,13 @@ impl PbwtPhaseIbs {
         step: usize,
         a: &[u32],
         d: &mut [i32],
-    ) -> Vec<i32> {
+        selected: &mut [i32],
+    ) {
         let mut rng = JavaRng::new(seed.wrapping_add(step as i64));
         let steps = &fpd.stage1_steps;
         let m_start = steps.start(step);
         let m_incl_end = steps.end(step) - 1;
         let n_targ_haps = data.n_targ_haps;
-        let mut selected = vec![-1i32; n_targ_haps];
         let ibs2 = &fpd.stage1_ibs2;
         let step_i32 = step as i32;
         d[0] = step_i32 - 2;
@@ -415,6 +533,7 @@ impl PbwtPhaseIbs {
             let hap = a[i] as usize;
             if hap < n_targ_haps {
                 let s1 = hap >> 1;
+                let s1_has_ibs2 = ibs2.has_segments(s1);
                 let mut u = i;
                 let mut v = i + 1;
                 let mut u_next_end = d[u];
@@ -439,7 +558,15 @@ impl PbwtPhaseIbs {
                         }
                         if idx != i {
                             let cand = a[idx] as usize;
-                            if !ibs2.are_ibs2_range(s1, cand >> 1, m_start, m_incl_end) {
+                            let cand_s = cand >> 1;
+                            let is_ibs2 = if cand_s == s1 {
+                                true
+                            } else if cand >= n_targ_haps || !s1_has_ibs2 {
+                                false
+                            } else {
+                                ibs2.are_ibs2_range(s1, cand_s, m_start, m_incl_end)
+                            };
+                            if !is_ibs2 {
                                 selected[hap] = cand as i32;
                                 break;
                             }
@@ -449,7 +576,6 @@ impl PbwtPhaseIbs {
                 }
             }
         }
-        selected
     }
 
     fn select_fwd(
@@ -459,13 +585,13 @@ impl PbwtPhaseIbs {
         step: usize,
         a: &[u32],
         d: &mut [i32],
-    ) -> Vec<i32> {
+        selected: &mut [i32],
+    ) {
         let mut rng = JavaRng::new(seed.wrapping_add(step as i64));
         let steps = &fpd.stage1_steps;
         let m_start = steps.start(step);
         let m_incl_end = steps.end(step) - 1;
         let n_targ_haps = data.n_targ_haps;
-        let mut selected = vec![-1i32; n_targ_haps];
         let ibs2 = &fpd.stage1_ibs2;
         let step_i32 = step as i32;
         d[0] = step_i32 + 2;
@@ -475,6 +601,7 @@ impl PbwtPhaseIbs {
             let hap = a[i] as usize;
             if hap < n_targ_haps {
                 let s1 = hap >> 1;
+                let s1_has_ibs2 = ibs2.has_segments(s1);
                 let mut u = i;
                 let mut v = i + 1;
                 let mut u_next_start = d[u];
@@ -499,7 +626,15 @@ impl PbwtPhaseIbs {
                         }
                         if idx != i {
                             let cand = a[idx] as usize;
-                            if !ibs2.are_ibs2_range(s1, cand >> 1, m_start, m_incl_end) {
+                            let cand_s = cand >> 1;
+                            let is_ibs2 = if cand_s == s1 {
+                                true
+                            } else if cand >= n_targ_haps || !s1_has_ibs2 {
+                                false
+                            } else {
+                                ibs2.are_ibs2_range(s1, cand_s, m_start, m_incl_end)
+                            };
+                            if !is_ibs2 {
                                 selected[hap] = cand as i32;
                                 break;
                             }
@@ -509,7 +644,6 @@ impl PbwtPhaseIbs {
                 }
             }
         }
-        selected
     }
 
     #[inline]
@@ -534,6 +668,8 @@ impl PbwtPhaseIbs {
 
     #[inline]
     pub fn ibs_hap(&self, hap: usize, step: usize) -> i32 {
-        self.ibs_haps[step][hap]
+        let b = step / self.steps_per_batch;
+        let local_step = step - b * self.steps_per_batch;
+        self.batches[b][local_step * self.n_targ_haps + hap]
     }
 }

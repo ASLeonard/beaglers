@@ -5,6 +5,7 @@ use crate::phase::fixed_phase_data::FixedPhaseData;
 use crate::phase::pbwt::PbwtPhaser;
 use anyhow::Result;
 use crate::core::{BitArray, Config, HaplotypeMatrix, MarkerMap, MarkerTable};
+use rayon::prelude::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -530,14 +531,65 @@ impl EstPhase {
     }
 
     pub fn phased_haps(&self) -> Result<HaplotypeMatrix> {
-        let mut haps = Vec::with_capacity(self.samples.len() * 2);
-        for sp in &self.samples {
-            haps.push(sp.hap1().clone());
-            haps.push(sp.hap2().clone());
-        }
+        let haps: Vec<BitArray> = if self.samples.len() >= 1024 {
+            self.samples
+                .par_iter()
+                .flat_map_iter(|sp| [sp.hap1().clone(), sp.hap2().clone()])
+                .collect()
+        } else {
+            let mut haps = Vec::with_capacity(self.samples.len() * 2);
+            for sp in &self.samples {
+                haps.push(sp.hap1().clone());
+                haps.push(sp.hap2().clone());
+            }
+            haps
+        };
         HaplotypeMatrix::from_haps(
             self.fpd.stage1_targ_gt.markers_arc().clone(),
             self.fpd.stage1_targ_gt.samples_arc().clone(),
+            haps,
+        )
+    }
+
+    pub fn phased_haps_with_ref(&self) -> Result<HaplotypeMatrix> {
+        let n_targ = self.samples.len();
+        let n_ref_haps = self
+            .fpd
+            .stage1_xref_gt
+            .as_ref()
+            .map_or(0, HaplotypeMatrix::n_haps);
+        let total_haps = n_targ * 2 + n_ref_haps;
+        let haps = if n_targ >= 1024 {
+            let mut haps = Vec::with_capacity(total_haps);
+            haps.par_extend(
+                self.samples
+                    .par_iter()
+                    .flat_map_iter(|sp| [sp.hap1().clone(), sp.hap2().clone()]),
+            );
+            if let Some(ref ref_haps) = self.fpd.stage1_xref_gt {
+                haps.par_extend(
+                    (0..n_ref_haps)
+                        .into_par_iter()
+                        .map(|h| ref_haps.hap_bits(h).clone()),
+                );
+            }
+            haps
+        } else {
+            let mut haps = Vec::with_capacity(total_haps);
+            for sp in &self.samples {
+                haps.push(sp.hap1().clone());
+                haps.push(sp.hap2().clone());
+            }
+            if let Some(ref ref_haps) = self.fpd.stage1_xref_gt {
+                for h in 0..n_ref_haps {
+                    haps.push(ref_haps.hap_bits(h).clone());
+                }
+            }
+            haps
+        };
+        HaplotypeMatrix::from_haps(
+            self.fpd.stage1_targ_gt.markers_arc().clone(),
+            self.fpd.stage1_all_samples.clone(),
             haps,
         )
     }

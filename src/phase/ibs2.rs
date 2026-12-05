@@ -1,10 +1,33 @@
 //! IBS2 segment discovery and homozygosity-mismatch constraints,
 //! matching `beagle5/phase/{Ibs2,Ibs2Markers,Ibs2Sets,SampleSeg}.java`.
 
-use crate::core::{MarkerMap, TargetGT};
+use crate::core::{MarkerMap, TargetGT, TargetRow};
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::sync::Arc;
+
+const BED_MISSING_HAPS_LUT: [u8; 256] = {
+    let mut lut = [0u8; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let mut m = 0u8;
+        if (b & 0b11) == 0b01 {
+            m += 2;
+        }
+        if ((b >> 2) & 0b11) == 0b01 {
+            m += 2;
+        }
+        if ((b >> 4) & 0b11) == 0b01 {
+            m += 2;
+        }
+        if ((b >> 6) & 0b11) == 0b01 {
+            m += 2;
+        }
+        lut[b] = m;
+        b += 1;
+    }
+    lut
+};
 
 const MAX_MISS_FREQ: f32 = 0.1;
 const MIN_MINOR_FREQ: f32 = 0.1;
@@ -72,19 +95,47 @@ impl Ibs2Markers {
 
         let n_markers = targ_gt.n_markers();
         let n_haps = targ_gt.n_haps();
+        let n_samples = targ_gt.n_samples();
+        let spliced_ov = targ_gt.spliced_overlap_markers();
         let max_miss = (MAX_MISS_FREQ * (n_haps as f32)).ceil() as usize;
 
         let mut use_marker: Vec<bool> = (0..n_markers)
             .into_par_iter()
             .map(|m| {
                 if maf[m] >= MIN_MINOR_FREQ {
-                    let mut miss_cnt = 0usize;
-                    for h in 0..n_haps {
-                        if targ_gt.allele(m, h) < 0 {
-                            miss_cnt += 1;
+                    if m >= spliced_ov
+                        && let TargetRow::PackedBed(bytes) = targ_gt.row(m)
+                    {
+                        let full_bytes = n_samples >> 2;
+                        let mut miss_cnt = 0usize;
+                        for &b in &bytes[..full_bytes] {
+                            miss_cnt += BED_MISSING_HAPS_LUT[b as usize] as usize;
+                            if miss_cnt > max_miss {
+                                return false;
+                            }
                         }
+                        let rem = n_samples & 3;
+                        if rem > 0 {
+                            let last = bytes[full_bytes];
+                            for k in 0..rem {
+                                if ((last >> (k << 1)) & 0b11) == 0b01 {
+                                    miss_cnt += 2;
+                                }
+                            }
+                        }
+                        miss_cnt <= max_miss
+                    } else {
+                        let mut miss_cnt = 0usize;
+                        for h in 0..n_haps {
+                            if targ_gt.allele(m, h) < 0 {
+                                miss_cnt += 1;
+                                if miss_cnt > max_miss {
+                                    return false;
+                                }
+                            }
+                        }
+                        miss_cnt <= max_miss
                     }
-                    miss_cnt <= max_miss
                 } else {
                     false
                 }
@@ -331,6 +382,14 @@ impl Ibs2Sets {
     }
 
     pub fn seg_list(&self, sample: usize) -> Vec<SampleSeg> {
+        self.seg_list_filtered(sample, 0)
+    }
+
+    fn seg_list_upper(&self, sample: usize) -> Vec<SampleSeg> {
+        self.seg_list_filtered(sample, sample + 1)
+    }
+
+    fn seg_list_filtered(&self, sample: usize, min_other: usize) -> Vec<SampleSeg> {
         let mut list = Vec::new();
         let mut merged_scratch: Vec<u32> = Vec::new();
         for (w, w_sets) in self.ibs2_sets.iter().enumerate() {
@@ -345,7 +404,7 @@ impl Ibs2Sets {
                 SampleClusterRef::Single(ia) => {
                     for &s2 in ia.iter() {
                         let s2_usize = s2 as usize;
-                        if s2_usize != sample {
+                        if s2_usize >= min_other && s2_usize != sample {
                             list.push(SampleSeg::new(s2_usize, start, incl_end));
                         }
                     }
@@ -359,7 +418,7 @@ impl Ibs2Sets {
                     merged_scratch.dedup();
                     for &s2 in &merged_scratch {
                         let s2_usize = s2 as usize;
-                        if s2_usize != sample {
+                        if s2_usize >= min_other && s2_usize != sample {
                             list.push(SampleSeg::new(s2_usize, start, incl_end));
                         }
                     }
@@ -380,12 +439,217 @@ fn is_hom_gt_index(gt_idx: usize, n_alleles: usize) -> bool {
     false
 }
 
+struct BiallelicGenotypePlanes {
+    n_markers: usize,
+    words_per_sample: usize,
+    last_word_mask: u64,
+    b0: Vec<u64>,
+    b1: Vec<u64>,
+}
+
+impl BiallelicGenotypePlanes {
+    fn try_build(targ_gt: &TargetGT) -> Option<Self> {
+        let n_markers = targ_gt.n_markers();
+        let n_samples = targ_gt.n_samples();
+        if n_markers == 0 || n_samples == 0 {
+            return None;
+        }
+        let spliced_ov = targ_gt.spliced_overlap_markers();
+        let markers = targ_gt.markers();
+        for m in 0..n_markers {
+            if markers.n_alleles(m) > 2 {
+                return None;
+            }
+            if m >= spliced_ov && matches!(targ_gt.row(m), TargetRow::Dense { .. }) {
+                return None;
+            }
+        }
+
+        let words_per_sample = n_markers.div_ceil(64);
+        let tail_bits = n_markers & 63;
+        let last_word_mask = if tail_bits == 0 {
+            u64::MAX
+        } else {
+            (1u64 << tail_bits) - 1
+        };
+
+        let total_words = n_samples * words_per_sample;
+        let mut b0 = vec![0u64; total_words];
+        let mut b1 = vec![0u64; total_words];
+
+        const SAMPLE_BLOCK: usize = 256;
+        let block_words = SAMPLE_BLOCK * words_per_sample;
+
+        let fill_block = |(block_idx, (b0_blk, b1_blk)): (usize, (&mut [u64], &mut [u64]))| {
+            let s_start = block_idx * SAMPLE_BLOCK;
+            let block_samples = b0_blk.len() / words_per_sample;
+            let s_end = s_start + block_samples;
+            let mut w_b0 = [0u64; SAMPLE_BLOCK];
+            let mut w_b1 = [0u64; SAMPLE_BLOCK];
+
+            for w in 0..words_per_sample {
+                let m_start = w << 6;
+                let m_end = (m_start + 64).min(n_markers);
+                w_b0[..block_samples].fill(0);
+                w_b1[..block_samples].fill(0);
+
+                for (bit, m) in (m_start..m_end).enumerate() {
+                    let bit_mask = 1u64 << bit;
+                    if m < spliced_ov {
+                        for ls in 0..block_samples {
+                            let s = s_start + ls;
+                            let h1 = s << 1;
+                            let a1 = targ_gt.allele(m, h1);
+                            let a2 = targ_gt.allele(m, h1 | 1);
+                            if a1 < 0 || a2 < 0 {
+                                w_b0[ls] |= bit_mask;
+                                w_b1[ls] |= bit_mask;
+                            } else {
+                                if a1 != a2 {
+                                    w_b0[ls] |= bit_mask;
+                                }
+                                if (a1 & a2) != 0 {
+                                    w_b1[ls] |= bit_mask;
+                                }
+                            }
+                        }
+                    } else {
+                        match targ_gt.row(m) {
+                            TargetRow::PackedBed(bytes) => {
+                                for ls in 0..block_samples {
+                                    let s = s_start + ls;
+                                    let code = (bytes[s >> 2] >> ((s & 3) << 1)) & 0b11;
+                                    if ((code ^ (code >> 1)) & 1) != 0 {
+                                        w_b0[ls] |= bit_mask;
+                                    }
+                                    if (code & 2) == 0 {
+                                        w_b1[ls] |= bit_mask;
+                                    }
+                                }
+                            }
+                            TargetRow::PhasedBiallelic(bytes) => {
+                                for ls in 0..block_samples {
+                                    let s = s_start + ls;
+                                    let code = (bytes[s >> 2] >> ((s & 3) << 1)) & 0b11;
+                                    if code == 1 || code == 2 {
+                                        w_b0[ls] |= bit_mask;
+                                    } else if code == 3 {
+                                        w_b1[ls] |= bit_mask;
+                                    }
+                                }
+                            }
+                            TargetRow::Biallelic4Bit { data, .. } => {
+                                for ls in 0..block_samples {
+                                    let s = s_start + ls;
+                                    let code = (data[s >> 1] >> ((s & 1) << 2)) & 0x0F;
+                                    if code >= 8 {
+                                        w_b0[ls] |= bit_mask;
+                                        w_b1[ls] |= bit_mask;
+                                    } else {
+                                        let c2 = code & 0b11;
+                                        if c2 == 1 || c2 == 2 {
+                                            w_b0[ls] |= bit_mask;
+                                        } else if c2 == 3 {
+                                            w_b1[ls] |= bit_mask;
+                                        }
+                                    }
+                                }
+                            }
+                            TargetRow::Dense { .. } => unreachable!(),
+                        }
+                    }
+                }
+
+                let _ = s_end;
+                for ls in 0..block_samples {
+                    let dst = ls * words_per_sample + w;
+                    b0_blk[dst] = w_b0[ls];
+                    b1_blk[dst] = w_b1[ls];
+                }
+            }
+        };
+
+        if n_samples * words_per_sample >= 4096 {
+            b0.par_chunks_mut(block_words)
+                .zip(b1.par_chunks_mut(block_words))
+                .enumerate()
+                .for_each(fill_block);
+        } else {
+            b0.chunks_mut(block_words)
+                .zip(b1.chunks_mut(block_words))
+                .enumerate()
+                .for_each(fill_block);
+        }
+
+        Some(Self {
+            n_markers,
+            words_per_sample,
+            last_word_mask,
+            b0,
+            b1,
+        })
+    }
+
+    #[inline(always)]
+    fn mismatch_word(&self, base1: usize, base2: usize, w: usize) -> u64 {
+        let a0 = self.b0[base1 + w];
+        let a1 = self.b1[base1 + w];
+        let c0 = self.b0[base2 + w];
+        let c1 = self.b1[base2 + w];
+        ((a0 ^ c0) | (a1 ^ c1)) & !((a0 & a1) | (c0 & c1))
+    }
+
+    fn extend(&self, s1: usize, ss: SampleSeg) -> SampleSeg {
+        let s2 = ss.sample as usize;
+        let base1 = s1 * self.words_per_sample;
+        let base2 = s2 * self.words_per_sample;
+
+        let mut incl_start = ss.start as usize;
+        while incl_start > 0 {
+            let prev = incl_start - 1;
+            let w = prev >> 6;
+            let bit = prev & 63;
+            let mask = u64::MAX >> (63 - bit);
+            let mm = self.mismatch_word(base1, base2, w) & mask;
+            if mm == 0 {
+                incl_start = w << 6;
+            } else {
+                let high_bit = 63 - (mm.leading_zeros() as usize);
+                incl_start = (w << 6) + high_bit + 1;
+                break;
+            }
+        }
+
+        let mut excl_end = ss.incl_end as usize + 1;
+        while excl_end < self.n_markers {
+            let w = excl_end >> 6;
+            let bit = excl_end & 63;
+            let mut mask = u64::MAX << bit;
+            if w + 1 == self.words_per_sample {
+                mask &= self.last_word_mask;
+            }
+            let mm = self.mismatch_word(base1, base2, w) & mask;
+            if mm == 0 {
+                excl_end = ((w + 1) << 6).min(self.n_markers);
+            } else {
+                let low_bit = mm.trailing_zeros() as usize;
+                excl_end = (w << 6) + low_bit;
+                break;
+            }
+        }
+
+        SampleSeg::new(s2, incl_start, excl_end - 1)
+    }
+}
+
 /// Immutable IBS2 segments shared between pairs of target samples
-/// (`beagle5/phase/Ibs2.java`).
+/// (`beagle5/phase/Ibs2.java`), stored in symmetric flat CSR SoA arrays.
 #[derive(Debug, Clone)]
 pub struct Ibs2 {
     n_markers: usize,
-    sample_segs: Vec<Vec<SampleSeg>>,
+    offsets: Vec<usize>,
+    seg_sample: Vec<u32>,
+    seg_span: Vec<u64>,
 }
 
 impl Ibs2 {
@@ -394,27 +658,84 @@ impl Ibs2 {
         let ibs2_sets = Ibs2Sets::new(targ_gt, &ibs2_markers);
         let gen_pos = map.gen_pos();
         let n_markers = targ_gt.n_markers();
-        let sample_segs: Vec<Vec<SampleSeg>> = (0..targ_gt.n_samples())
+        let n_samples = targ_gt.n_samples();
+        let planes = BiallelicGenotypePlanes::try_build(targ_gt);
+
+        let upper_segs: Vec<Vec<SampleSeg>> = (0..n_samples)
             .into_par_iter()
-            .map(|s| Self::ibs2_segments(targ_gt, gen_pos, &ibs2_sets, s))
+            .map(|s| Self::ibs2_upper_segments(targ_gt, gen_pos, &ibs2_sets, planes.as_ref(), s))
             .collect();
+
+        Self::from_upper_segs(n_markers, n_samples, &upper_segs)
+    }
+
+    fn from_upper_segs(
+        n_markers: usize,
+        n_samples: usize,
+        upper_segs: &[Vec<SampleSeg>],
+    ) -> Self {
+        let mut lower_cnt = vec![0usize; n_samples];
+        for segs in upper_segs {
+            for ss in segs {
+                lower_cnt[ss.sample as usize] += 1;
+            }
+        }
+
+        let mut offsets = Vec::with_capacity(n_samples + 1);
+        let mut acc = 0usize;
+        offsets.push(0);
+        for s in 0..n_samples {
+            acc += lower_cnt[s] + upper_segs[s].len();
+            offsets.push(acc);
+        }
+
+        let mut seg_sample = vec![0u32; acc];
+        let mut seg_span = vec![0u64; acc];
+        let mut lower_cursor = offsets[..n_samples].to_vec();
+
+        for (s1, segs) in upper_segs.iter().enumerate() {
+            let s1_u32 = s1 as u32;
+            for ss in segs {
+                let s2 = ss.sample as usize;
+                let dst = lower_cursor[s2];
+                lower_cursor[s2] = dst + 1;
+                seg_sample[dst] = s1_u32;
+                seg_span[dst] = ((ss.start as u64) & 0xFFFF_FFFF) | ((ss.incl_end as u64) << 32);
+            }
+            let upper_start = offsets[s1] + lower_cnt[s1];
+            for (k, ss) in segs.iter().enumerate() {
+                let dst = upper_start + k;
+                seg_sample[dst] = ss.sample;
+                seg_span[dst] = ((ss.start as u64) & 0xFFFF_FFFF) | ((ss.incl_end as u64) << 32);
+            }
+        }
+
         Self {
             n_markers,
-            sample_segs,
+            offsets,
+            seg_sample,
+            seg_span,
         }
     }
 
-    fn ibs2_segments(
+    fn ibs2_upper_segments(
         targ_gt: &TargetGT,
         gen_pos: &[f64],
         ibs2_sets: &Ibs2Sets,
+        planes: Option<&BiallelicGenotypePlanes>,
         sample: usize,
     ) -> Vec<SampleSeg> {
-        let mut seg_list = ibs2_sets.seg_list(sample);
+        let mut seg_list = ibs2_sets.seg_list_upper(sample);
         seg_list.sort_by(SampleSeg::cmp_by_sample);
         seg_list = Self::merge_segments(seg_list, gen_pos);
-        for ss in &mut seg_list {
-            *ss = Self::extend(targ_gt, sample, *ss);
+        if let Some(p) = planes {
+            for ss in &mut seg_list {
+                *ss = p.extend(sample, *ss);
+            }
+        } else {
+            for ss in &mut seg_list {
+                *ss = Self::extend(targ_gt, sample, *ss);
+            }
         }
         seg_list = Self::merge_segments(seg_list, gen_pos);
         seg_list
@@ -483,33 +804,31 @@ impl Ibs2 {
 
     #[inline]
     pub fn n_targ_samples(&self) -> usize {
-        self.sample_segs.len()
+        self.offsets.len().saturating_sub(1)
     }
 
     #[inline]
     pub fn n_ibs2_segments(&self, targ_sample: usize) -> usize {
-        self.sample_segs[targ_sample].len()
+        self.offsets[targ_sample + 1] - self.offsets[targ_sample]
+    }
+
+    #[inline]
+    pub fn has_segments(&self, targ_sample: usize) -> bool {
+        self.offsets[targ_sample] < self.offsets[targ_sample + 1]
     }
 
     #[inline]
     pub fn are_ibs2(&self, targ_sample: usize, other_sample: usize, marker: usize) -> bool {
-        assert!(targ_sample < self.sample_segs.len());
+        let n_targ = self.n_targ_samples();
+        assert!(targ_sample < n_targ);
         assert!(marker < self.n_markers);
         if targ_sample == other_sample {
             return true;
         }
-        let segs = &self.sample_segs[targ_sample];
-        if segs.is_empty() || other_sample >= self.sample_segs.len() {
+        if other_sample >= n_targ {
             return false;
         }
-        let Ok(other_u32) = u32::try_from(other_sample) else {
-            return false;
-        };
-        let Ok(marker_u32) = u32::try_from(marker) else {
-            return false;
-        };
-        segs.iter()
-            .any(|ss| ss.sample == other_u32 && ss.start <= marker_u32 && marker_u32 <= ss.incl_end)
+        self.are_ibs2_range_unchecked(targ_sample, other_sample, marker, marker)
     }
 
     #[inline]
@@ -524,31 +843,61 @@ impl Ibs2 {
         if targ_sample == other_sample {
             return true;
         }
-        if other_sample >= self.sample_segs.len() {
+        if other_sample >= self.n_targ_samples() {
             return false;
         }
-        let segs = &self.sample_segs[targ_sample];
-        if segs.is_empty() {
+        self.are_ibs2_range_unchecked(targ_sample, other_sample, start, incl_end)
+    }
+
+    #[inline]
+    fn are_ibs2_range_unchecked(
+        &self,
+        s1: usize,
+        s2: usize,
+        start: usize,
+        incl_end: usize,
+    ) -> bool {
+        let lo1 = self.offsets[s1];
+        let hi1 = self.offsets[s1 + 1];
+        let lo2 = self.offsets[s2];
+        let hi2 = self.offsets[s2 + 1];
+        if lo1 == hi1 || lo2 == hi2 {
             return false;
         }
-        let Ok(other_u32) = u32::try_from(other_sample) else {
-            return false;
+        let (lo, hi, target_u32) = if (hi1 - lo1) <= (hi2 - lo2) {
+            (lo1, hi1, s2 as u32)
+        } else {
+            (lo2, hi2, s1 as u32)
         };
         let Ok(start_u32) = u32::try_from(start) else {
             return false;
         };
         let incl_end_u32 = u32::try_from(incl_end).unwrap_or(u32::MAX);
-        if segs.len() <= 8 {
-            segs.iter().any(|ss| {
-                ss.sample == other_u32 && start_u32 <= ss.incl_end && ss.start <= incl_end_u32
-            })
+
+        let samples = &self.seg_sample[lo..hi];
+        let spans = &self.seg_span[lo..hi];
+        if samples.len() <= 16 {
+            for (idx, &cand) in samples.iter().enumerate() {
+                if cand == target_u32 {
+                    let packed = spans[idx];
+                    let seg_start = packed as u32;
+                    let seg_end = (packed >> 32) as u32;
+                    if start_u32 <= seg_end && seg_start <= incl_end_u32 {
+                        return true;
+                    }
+                }
+            }
+            false
         } else {
-            let pos = segs.partition_point(|ss| ss.sample < other_u32);
-            for ss in &segs[pos..] {
-                if ss.sample != other_u32 {
+            let pos = samples.partition_point(|&cand| cand < target_u32);
+            for idx in pos..samples.len() {
+                if samples[idx] != target_u32 {
                     break;
                 }
-                if start_u32 <= ss.incl_end && ss.start <= incl_end_u32 {
+                let packed = spans[idx];
+                let seg_start = packed as u32;
+                let seg_end = (packed >> 32) as u32;
+                if start_u32 <= seg_end && seg_start <= incl_end_u32 {
                     return true;
                 }
             }
@@ -679,5 +1028,162 @@ mod tests {
         assert!(ibs2.are_ibs2(5, 0, 10));
         assert!(ibs2.are_ibs2(5, 6, 10));
         assert!(!ibs2.are_ibs2(0, 7, 10));
+    }
+
+    #[test]
+    fn bit_parallel_planes_and_symmetric_csr_match_scalar_across_row_types() {
+        let mut chrom_ids = ChromIds::new();
+        let c0 = chrom_ids.get_or_insert("1").unwrap();
+        let n_markers = 150usize; // > 2 u64 words (150 = 64 + 64 + 22)
+        let n_samples = 22usize;
+
+        let mut mt = MarkerTable::new();
+        for m in 0..n_markers {
+            mt.push(
+                c0,
+                (m as u32 + 1) * 50_000,
+                -1,
+                &format!("m{m}"),
+                "A",
+                &["G"],
+                None,
+            )
+            .unwrap();
+        }
+        let mt = Arc::new(mt);
+        let map = MarkerMap::create(&GeneticMap::default(), &mt).unwrap();
+        let sample_ids: Vec<String> = (0..n_samples).map(|i| format!("S{i}")).collect();
+        let samples = Arc::new(SampleTable::all_diploid(sample_ids).unwrap());
+
+        // Construct mixed TargetRow representations: PackedBed, Biallelic4Bit, PhasedBiallelic.
+        let mut rows: Vec<Arc<TargetRow>> = Vec::with_capacity(n_markers);
+        let bytes_4 = n_samples.div_ceil(4);
+        let bytes_8 = n_samples.div_ceil(2);
+        for m in 0..n_markers {
+            // Two breaks for S0/S1 at m=64 and m=135 so they share two separate IBS2 segments,
+            // plus missingness across word boundaries (63, 64, 65).
+            let mut calls = vec![(0i16, 0i16, false); n_samples];
+            calls[0] = (0, 1, false);
+            calls[1] = if m == 64 || m == 135 {
+                (1, 1, false)
+            } else {
+                (0, 1, false)
+            };
+            calls[2] = if m == 63 || m == 64 {
+                (-1, -1, false)
+            } else {
+                (0, 1, false)
+            };
+            for (s, slot) in calls.iter_mut().enumerate().skip(3) {
+                let a = if (s + m) % 2 == 0 { 0 } else { 1 };
+                *slot = (a, a, true);
+            }
+
+            let row = match m % 3 {
+                0 => {
+                    let mut packed = vec![0u8; bytes_4];
+                    for (s, &(a1, a2, _)) in calls.iter().enumerate() {
+                        let code = if a1 < 0 || a2 < 0 {
+                            0b01
+                        } else if a1 == 1 && a2 == 1 {
+                            0b00
+                        } else if a1 == 0 && a2 == 0 {
+                            0b11
+                        } else {
+                            0b10
+                        };
+                        packed[s >> 2] |= code << ((s & 3) << 1);
+                    }
+                    TargetRow::PackedBed(packed.into_boxed_slice())
+                }
+                1 => {
+                    let mut data = vec![0u8; bytes_8];
+                    let mut has_missing = false;
+                    let mut all_phased = true;
+                    for (s, &(a1, a2, p)) in calls.iter().enumerate() {
+                        let code = if a1 < 0 || a2 < 0 {
+                            has_missing = true;
+                            all_phased = false;
+                            8u8
+                        } else {
+                            if !p {
+                                all_phased = false;
+                            }
+                            (if p { 0 } else { 4 }) | ((a1 as u8) & 1) | (((a2 as u8) & 1) << 1)
+                        };
+                        data[s >> 1] |= code << ((s & 1) << 2);
+                    }
+                    TargetRow::Biallelic4Bit {
+                        data: data.into_boxed_slice(),
+                        all_phased,
+                        has_missing,
+                    }
+                }
+                _ => {
+                    let mut b = crate::core::BiallelicRowBuilder::new(n_samples);
+                    for (s, &(a1, a2, _)) in calls.iter().enumerate() {
+                        if a1 < 0 || a2 < 0 {
+                            b.push(s, a1, a2, false);
+                        } else {
+                            b.push(s, a1, a2, true);
+                        }
+                    }
+                    b.finish()
+                }
+            };
+            rows.push(Arc::new(row));
+        }
+
+        let targ_gt = TargetGT::from_rows(mt, samples, rows).unwrap();
+        let maf = vec![0.4f32; n_markers];
+        let ibs2 = Ibs2::new(&targ_gt, &map, &maf);
+        let planes = BiallelicGenotypePlanes::try_build(&targ_gt).expect("all biallelic non-dense");
+        let ibs2_markers = Ibs2Markers::new(&targ_gt, &map, &maf);
+        let sets = Ibs2Sets::new(&targ_gt, &ibs2_markers);
+
+        // Build reference per-sample segments using scalar `extend` on all pairs.
+        let scalar_segs: Vec<Vec<SampleSeg>> = (0..n_samples)
+            .map(|s| {
+                let mut seg_list = sets.seg_list(s);
+                seg_list.sort_by(SampleSeg::cmp_by_sample);
+                seg_list = Ibs2::merge_segments(seg_list, map.gen_pos());
+                for ss in &mut seg_list {
+                    let scalar_ext = Ibs2::extend(&targ_gt, s, *ss);
+                    let fast_ext = planes.extend(s, *ss);
+                    assert_eq!(scalar_ext, fast_ext);
+                    *ss = scalar_ext;
+                }
+                seg_list = Ibs2::merge_segments(seg_list, map.gen_pos());
+                seg_list.retain(|ss| {
+                    (map.gen_pos()[ss.incl_end as usize] - map.gen_pos()[ss.start as usize])
+                        >= MIN_IBS2_CM
+                });
+                seg_list
+            })
+            .collect();
+
+        for (s1, exp_segs) in scalar_segs.iter().enumerate() {
+            assert_eq!(ibs2.n_ibs2_segments(s1), exp_segs.len());
+            for s2 in 0..n_samples {
+                for m in [0usize, 10, 62, 63, 64, 65, 127, 128, 134, 135, 136, 149] {
+                    let exp = s1 == s2
+                        || exp_segs
+                            .iter()
+                            .any(|ss| ss.sample as usize == s2 && ss.start as usize <= m && m <= ss.incl_end as usize);
+                    assert_eq!(ibs2.are_ibs2(s1, s2, m), exp, "s1={s1} s2={s2} m={m}");
+                }
+                for (a, b) in [(0, 63), (64, 64), (60, 70), (130, 149)] {
+                    let exp = s1 == s2
+                        || exp_segs.iter().any(|ss| {
+                            ss.sample as usize == s2 && a <= ss.incl_end as usize && ss.start as usize <= b
+                        });
+                    assert_eq!(
+                        ibs2.are_ibs2_range(s1, s2, a, b),
+                        exp,
+                        "range s1={s1} s2={s2} [{a},{b}]"
+                    );
+                }
+            }
+        }
     }
 }
