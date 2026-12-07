@@ -26,7 +26,6 @@ fn bit_at(bits: &[u64], j: usize) -> u64 {
 pub struct ImpWorkerScratch {
     states: ImpStates,
     alleles_match_bits: Vec<u64>,
-    fwd_val: Vec<f32>,
     bwd_val: Vec<f32>,
     chk_rows: Vec<f32>,
     chk_sums: Vec<f32>,
@@ -46,7 +45,6 @@ impl ImpWorkerScratch {
         Self {
             states: ImpStates::new(max_states),
             alleles_match_bits: Vec::with_capacity(bit_cap),
-            fwd_val: Vec::new(),
             bwd_val: Vec::with_capacity(max_states),
             chk_rows: Vec::with_capacity(chk_blocks.saturating_mul(max_states)),
             chk_sums: Vec::with_capacity(chk_blocks),
@@ -64,60 +62,6 @@ impl ImpWorkerScratch {
 pub struct ImpLSBaum;
 
 impl ImpLSBaum {
-    #[inline]
-    fn run_hap_forward_backward_exact(
-        imp_data: &ImpData<'_>,
-        ibs_haps: &ImpIbs,
-        targ_hap: usize,
-        hmm_range: Range<usize>,
-        scratch: &mut ImpWorkerScratch,
-    ) -> (usize, usize) {
-        assert!(imp_data.config().exact, "full-matrix HMM path is only used in --exact mode");
-        let total_clusters = imp_data.n_clusters();
-        assert_eq!(
-            hmm_range,
-            0..total_clusters,
-            "exact mode requires full 0..n_clusters range"
-        );
-        let hmm_len = hmm_range.len();
-        let n_states = scratch.states.ibs_states_bits_range(
-            imp_data,
-            ibs_haps,
-            targ_hap,
-            hmm_range,
-            &mut scratch.alleles_match_bits,
-        );
-
-        let needed = hmm_len * n_states;
-        scratch.fwd_val.resize(needed, 0.0);
-        scratch.bwd_val.resize(n_states, 0.0);
-
-        set_fwd_values_exact_bits(
-            imp_data,
-            total_clusters,
-            n_states,
-            &scratch.alleles_match_bits,
-            &mut scratch.fwd_val,
-        );
-        let inv_n_states = 1.0_f32 / (n_states as f32);
-        scratch.bwd_val[..n_states].fill(inv_n_states);
-        let mut last_sum = 1.0_f32;
-        for m in (0..total_clusters).rev() {
-            last_sum = set_bwd_value_exact_bits(
-                imp_data,
-                m,
-                total_clusters,
-                n_states,
-                last_sum,
-                &scratch.alleles_match_bits,
-                &mut scratch.fwd_val,
-                &mut scratch.bwd_val,
-            );
-        }
-
-        (hmm_len, n_states)
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn run_hap_checkpointed_q16(
         imp_data: &ImpData<'_>,
@@ -192,28 +136,6 @@ impl ImpLSBaum {
         scratch: &mut ImpWorkerScratch,
     ) -> CsrStateProbs {
         let total_clusters = imp_data.n_clusters();
-        if imp_data.config().exact {
-            let (hmm_len, n_states) = Self::run_hap_forward_backward_exact(
-                imp_data,
-                ibs_haps,
-                targ_hap,
-                0..total_clusters,
-                scratch,
-            );
-            let needed = hmm_len * n_states;
-            return CsrStateProbs::from_imp_states_and_baum(
-                targ_hap,
-                hmm_len,
-                n_states,
-                imp_data.n_ref_haps(),
-                &mut scratch.states,
-                &scratch.fwd_val[..needed],
-                true,
-                imp_data.config().max_state_probs,
-                &mut scratch.csr_candidates,
-            );
-        }
-
         let n_states = Self::run_hap_checkpointed_q16(
             imp_data,
             ibs_haps,
@@ -247,31 +169,6 @@ impl ImpLSBaum {
         staging: &mut BlockStateStaging,
     ) {
         let total_clusters = imp_data.n_clusters();
-        if imp_data.config().exact {
-            let (hmm_len, n_states) = Self::run_hap_forward_backward_exact(
-                imp_data,
-                ibs_haps,
-                targ_hap,
-                hmm_range.clone(),
-                scratch,
-            );
-            let needed = hmm_len * n_states;
-            staging.compact_hap_subwindow(
-                lh,
-                hmm_range,
-                active_clusters,
-                total_clusters,
-                n_states,
-                imp_data.n_ref_haps(),
-                &mut scratch.states,
-                &scratch.fwd_val[..needed],
-                true,
-                imp_data.config().max_state_probs,
-                &mut scratch.csr_candidates,
-            );
-            return;
-        }
-
         let active_start = active_clusters.start;
         let active_end = active_clusters.end;
         assert!(
@@ -421,123 +318,6 @@ fn set_bwd_values_raw_bits(
             bwd_val,
         )
     );
-}
-
-fn set_fwd_values_exact_bits(
-    imp_data: &ImpData<'_>,
-    n_clusters: usize,
-    n_states: usize,
-    alleles_match_bits: &[u64],
-    fwd_val: &mut [f32],
-) {
-    let n_words = n_states.div_ceil(64);
-    let n_states_f = n_states as f32;
-    let mut last_sum = 1.0_f32;
-
-    // m == 0
-    {
-        let p_err = imp_data.err_prob(0);
-        let p_no_err = 1.0_f32 - p_err;
-        let match_bits = &alleles_match_bits[..n_words];
-        let fwd_row = &mut fwd_val[..n_states];
-        let mut sum = 0.0_f32;
-        for (j, slot) in fwd_row.iter_mut().enumerate() {
-            let em = if bit_at(match_bits, j) != 0 {
-                p_no_err
-            } else {
-                p_err
-            };
-            *slot = em;
-            sum += em;
-        }
-        if sum > 0.0 {
-            last_sum = sum;
-        }
-    }
-
-    for m in 1..n_clusters {
-        let p_recomb = imp_data.p_recomb(m);
-        let p_err = imp_data.err_prob(m);
-        let p_no_err = 1.0_f32 - p_err;
-        let shift = p_recomb / n_states_f;
-        let scale = (1.0_f32 - p_recomb) / last_sum;
-        let match_bits = &alleles_match_bits[m * n_words..(m + 1) * n_words];
-        let (prev_slice, cur_slice) = fwd_val.split_at_mut(m * n_states);
-        let prev_row = &prev_slice[(m - 1) * n_states..m * n_states];
-        let cur_row = &mut cur_slice[..n_states];
-        let mut sum = 0.0_f32;
-        for j in 0..n_states {
-            let em = if bit_at(match_bits, j) != 0 {
-                p_no_err
-            } else {
-                p_err
-            };
-            let v = em * (scale * prev_row[j] + shift);
-            cur_row[j] = v;
-            sum += v;
-        }
-        if sum == 0.0 {
-            cur_row.fill(1.0_f32 / n_states_f);
-            last_sum = 1.0_f32;
-        } else {
-            last_sum = sum;
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn set_bwd_value_exact_bits(
-    imp_data: &ImpData<'_>,
-    m: usize,
-    n_clusters: usize,
-    n_states: usize,
-    last_sum: f32,
-    alleles_match_bits: &[u64],
-    fwd_val: &mut [f32],
-    bwd_val: &mut [f32],
-) -> f32 {
-    let n_words = n_states.div_ceil(64);
-    let m_p1 = m + 1;
-    let p_recomb = if m_p1 < n_clusters {
-        imp_data.p_recomb(m_p1)
-    } else {
-        0.0_f32
-    };
-    let p_err = imp_data.err_prob(m);
-    let p_no_err = 1.0_f32 - p_err;
-    let n_states_f = n_states as f32;
-    let scale = (1.0_f32 - p_recomb) / last_sum;
-    let shift = p_recomb / n_states_f;
-    let match_bits = &alleles_match_bits[m * n_words..(m + 1) * n_words];
-    let fwd_row = &mut fwd_val[m * n_states..(m + 1) * n_states];
-    let mut bwd_val_sum = 0.0_f32;
-    let mut state_sum = 0.0_f32;
-    for j in 0..n_states {
-        let b = scale * bwd_val[j] + shift;
-        let post = fwd_row[j] * b;
-        fwd_row[j] = post;
-        state_sum += post;
-        let em = if bit_at(match_bits, j) != 0 {
-            p_no_err
-        } else {
-            p_err
-        };
-        let b_em = b * em;
-        bwd_val[j] = b_em;
-        bwd_val_sum += b_em;
-    }
-    if state_sum > 0.0 {
-        for v in fwd_row[..n_states].iter_mut() {
-            *v /= state_sum;
-        }
-    } else {
-        fwd_row[..n_states].fill(1.0_f32 / n_states_f);
-    }
-    if bwd_val_sum > 0.0 {
-        bwd_val_sum
-    } else {
-        1.0
-    }
 }
 
 macro_rules! impl_imp_baum_isa {
@@ -1352,7 +1132,6 @@ impl ImpLS {
 
         let n_blocks = n_targ_haps.div_ceil(hap_block_size);
         let n_ref_haps = imp_data.n_ref_haps();
-        let exact = imp_data.config().exact;
         let hmm_len = hmm_range.len();
 
         let block_bricks: Vec<Vec<BucketBrick>> = {
@@ -1383,7 +1162,7 @@ impl ImpLS {
                                 staging,
                             );
                         }
-                        staging.into_bucket_bricks(block_haps, active_len, n_ref_haps, exact)
+                        staging.into_bucket_bricks(block_haps, active_len, n_ref_haps)
                     },
                 )
                 .collect()
@@ -1416,7 +1195,6 @@ impl ImpLS {
 
         let total_states: usize = {
             let _prof = profiler::guard_imp_baum();
-            let exact = imp_data.config().exact;
             (0..n_probe)
                 .into_par_iter()
                 .map_init(
@@ -1427,20 +1205,15 @@ impl ImpLS {
                         } else {
                             (i * n_targ_haps) / n_probe
                         };
-                        if exact {
-                            let csr = ImpLSBaum::impute_hap(imp_data, ibs_haps, h, scratch);
-                            active_clusters.clone().map(|c| csr.n_states(c)).sum::<usize>()
-                        } else {
-                            ImpLSBaum::run_hap_checkpointed_q16(
-                                imp_data,
-                                ibs_haps,
-                                h,
-                                0..n_clusters,
-                                active_clusters.clone(),
-                                scratch,
-                            );
-                            scratch.rev_cand_q16.len()
-                        }
+                        ImpLSBaum::run_hap_checkpointed_q16(
+                            imp_data,
+                            ibs_haps,
+                            h,
+                            0..n_clusters,
+                            active_clusters.clone(),
+                            scratch,
+                        );
+                        scratch.rev_cand_q16.len()
                     },
                 )
                 .sum()
@@ -1764,7 +1537,6 @@ mod tests {
                             n_ref_haps,
                             &mut ref_states,
                             &fwd_full,
-                            false,
                             max_sp,
                             &mut ref_cands,
                         );
@@ -1772,7 +1544,6 @@ mod tests {
                             1,
                             active_clusters.len(),
                             n_ref_haps,
-                            false,
                         );
 
                         let local_need_last = local_active_end.min(hmm_len - 1);
@@ -1823,7 +1594,6 @@ mod tests {
                             1,
                             active_clusters.len(),
                             n_ref_haps,
-                            false,
                         );
 
                         assert_eq!(chk_bricks, ref_bricks);
@@ -1835,7 +1605,6 @@ mod tests {
                                 n_ref_haps,
                                 &mut ref_states,
                                 &fwd_full,
-                                false,
                                 max_sp,
                                 &mut ref_cands,
                             );
@@ -1886,7 +1655,6 @@ mod tests {
                             n_ref_haps,
                             &mut ref_states,
                             &fwd_wide,
-                            false,
                             max_sp,
                             &mut ref_cands,
                         );
@@ -1894,7 +1662,6 @@ mod tests {
                             1,
                             active_clusters.len(),
                             n_ref_haps,
-                            false,
                         );
                         rev_cand_q16.clear();
                         unsafe {
@@ -1935,7 +1702,6 @@ mod tests {
                             1,
                             active_clusters.len(),
                             n_ref_haps,
-                            false,
                         );
                         assert_eq!(chk_wide_bricks, ref_wide_bricks);
 
@@ -1947,7 +1713,6 @@ mod tests {
                                 n_ref_haps,
                                 &mut ref_states,
                                 &fwd_wide,
-                                false,
                                 max_sp,
                                 &mut ref_cands,
                             );

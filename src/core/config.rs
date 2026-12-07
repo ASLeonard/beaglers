@@ -134,7 +134,6 @@ pub struct Config {
     pub bgzf_level: u8,
     pub write_index: bool,
     pub csi_index: bool,
-    pub exact: bool,
     pub profile: bool,
 }
 
@@ -222,7 +221,6 @@ impl Default for Config {
             bgzf_level: 3,
             write_index: true,
             csi_index: false,
-            exact: false,
             profile: false,
         }
     }
@@ -285,7 +283,6 @@ mod tests {
         assert_eq!(cfg.gl_ne, 1_000_000.0);
         assert_eq!(cfg.gl_err, 0.0001);
         assert_eq!(cfg.bed_multiallelic, BedMultiallelic::Skip);
-        assert!(!cfg.exact);
         assert_eq!(cfg.bgzf_level, 3);
         assert!(cfg.write_index);
         assert!(!cfg.csi_index);

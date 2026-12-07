@@ -17,7 +17,7 @@ pub struct CompHapSegment {
 }
 
 impl Ord for CompHapSegment {
-    /// Ascending ordering on `last_ibs_step` for `JavaMinHeap` (matching `CompHapSegment.java`).
+    /// Ascending ordering on `last_ibs_step`.
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
         self.last_ibs_step.cmp(&other.last_ibs_step)

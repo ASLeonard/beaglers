@@ -10,7 +10,7 @@ use crate::core::{
 use crate::gl::gl_phase_window;
 use crate::imp::{
     EmitOptions, EmitStats, ImpData, ImpIbs, ImpLS, ShardSiteRaw, ShardTaskOutput,
-    beagle_dr2_f64, cluster_ref_bounds, compute_site_dr2_and_maf_f64, plan_imp_subwindows,
+    beagle_dr2, cluster_ref_bounds, compute_site_dr2_and_maf, plan_imp_subwindows,
     stream_imputed_window_shard,
 };
 use crate::io::{
@@ -2035,7 +2035,7 @@ fn finalize_site_stats(
         return (1.0, maf, af, vec![1.0; na - 1]);
     }
 
-    let (dr2, maf) = compute_site_dr2_and_maf_f64(
+    let (dr2, maf) = compute_site_dr2_and_maf(
         &meta.sum_al_probs,
         &meta.sum_al_probs2,
         n_input_targ_haps_total,
@@ -2044,7 +2044,7 @@ fn finalize_site_stats(
     let mut allele_dr2 = Vec::with_capacity(na - 1);
     for a in 1..na {
         af.push((meta.sum_al_probs[a] / n_input_targ_haps_total) as f32);
-        let d = beagle_dr2_f64(
+        let d = beagle_dr2(
             meta.sum_al_probs[a],
             meta.sum_al_probs2[a],
             n_input_targ_haps_total,

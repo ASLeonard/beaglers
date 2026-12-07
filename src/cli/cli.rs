@@ -701,10 +701,6 @@ pub struct CliArgs {
     #[arg(short = 'q', long, conflicts_with = "verbose", help_heading = "Diagnostics")]
     pub quiet: bool,
 
-    /// Force strict IEEE-754 scalar Beagle 5.5 parity mode
-    #[arg(long, help_heading = "Diagnostics")]
-    pub exact: bool,
-
     /// Emit subsystem wall-clock profile JSON and summary to stderr
     #[arg(long, help_heading = "Diagnostics")]
     pub profile: bool,
@@ -817,7 +813,6 @@ impl CliArgs {
         cfg.max_state_probs = self.max_state_probs.filter(|&v| v > 0);
         cfg.imp_state_mem_gb = self.imp_state_mem_gb;
 
-        cfg.exact = self.exact;
         cfg.profile = self.profile;
 
         Ok(cfg)
@@ -906,18 +901,16 @@ mod tests {
         assert!(!cfg.lowmem);
         assert!(cfg.profile);
 
-        let exact_cfg = parse(&[
+        let uncapped_cfg = parse(&[
             "--gt",
             "in.vcf.gz",
             "--out",
             "out",
-            "--exact",
             "--max-state-probs",
             "0",
         ])
         .unwrap();
-        assert!(exact_cfg.exact);
-        assert_eq!(exact_cfg.max_state_probs, None);
+        assert_eq!(uncapped_cfg.max_state_probs, None);
     }
 
     #[test]

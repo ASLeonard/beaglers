@@ -69,25 +69,25 @@ fn csr_state_probs_round_trip_and_threshold() {
     assert_eq!(csr.n_states(0), 2);
     assert_eq!(csr.ref_hap(0, 0), 10);
     assert_eq!(csr.ref_hap(0, 1), 11);
-    assert!((csr.probs(0, 0) - 0.990).abs() < 1e-7);
-    assert!((csr.probs_p1(0, 0) - 0.001).abs() < 1e-7);
-    assert!((csr.probs(0, 1) - 0.004).abs() < 1e-7);
-    assert!((csr.probs_p1(0, 1) - 0.990).abs() < 1e-7);
+    assert!((csr.probs(0, 0) - 0.990).abs() < 2e-5);
+    assert!((csr.probs_p1(0, 0) - 0.001).abs() < 2e-5);
+    assert!((csr.probs(0, 1) - 0.004).abs() < 2e-5);
+    assert!((csr.probs_p1(0, 1) - 0.990).abs() < 2e-5);
 
     // m = 1: states 1 and 3 retained
     assert_eq!(csr.n_states(1), 2);
     assert_eq!(csr.ref_hap(1, 0), 21);
     assert_eq!(csr.ref_hap(1, 1), 23);
-    assert!((csr.probs(1, 0) - 0.990).abs() < 1e-7);
-    assert!((csr.probs_p1(1, 0) - 0.003).abs() < 1e-7);
-    assert!((csr.probs(1, 1) - 0.004).abs() < 1e-7);
-    assert!((csr.probs_p1(1, 1) - 0.991).abs() < 1e-7);
+    assert!((csr.probs(1, 0) - 0.990).abs() < 2e-5);
+    assert!((csr.probs_p1(1, 0) - 0.003).abs() < 2e-5);
+    assert!((csr.probs(1, 1) - 0.004).abs() < 2e-5);
+    assert!((csr.probs_p1(1, 1) - 0.991).abs() < 2e-5);
 
     // m = 2 (last): state 3 retained with probs_p1 == probs
     assert_eq!(csr.n_states(2), 1);
     assert_eq!(csr.ref_hap(2, 0), 33);
-    assert!((csr.probs(2, 0) - 0.991).abs() < 1e-7);
-    assert!((csr.probs_p1(2, 0) - 0.991).abs() < 1e-7);
+    assert!((csr.probs(2, 0) - 0.991).abs() < 2e-5);
+    assert!((csr.probs_p1(2, 0) - 0.991).abs() < 2e-5);
 }
 
 #[test]
@@ -99,12 +99,12 @@ fn dr2_formula_matches_beagle_definition() {
     assert!((beagle_dr2(25.0, 25.0, 100.0) - 1.0).abs() < 1e-6);
 
     // Hand-calculated fractional dosages: N=4 haps, probs = [0.8, 0.2, 0.6, 0.0]
-    let probs = [0.8_f32, 0.2, 0.6, 0.0];
-    let sum: f32 = probs.iter().sum(); // 1.6
-    let sum2: f32 = probs.iter().map(|p| p * p).sum(); // 0.64 + 0.04 + 0.36 = 1.04
+    let probs = [0.8_f64, 0.2, 0.6, 0.0];
+    let sum: f64 = probs.iter().sum(); // 1.6
+    let sum2: f64 = probs.iter().map(|p| p * p).sum(); // 0.64 + 0.04 + 0.36 = 1.04
     let _mean_term = sum * sum / 4.0; // 2.56 / 4 = 0.64
     let expected = (1.04 - 0.64) / (1.6 - 0.64); // 0.40 / 0.96 = 0.41666666
-    assert!((beagle_dr2(sum, sum2, 4.0) - expected).abs() < 1e-6);
+    assert!((beagle_dr2(sum, sum2, 4.0) - expected as f32).abs() < 1e-6);
 
     // Constant uninformative probability p = 0.25 across 4 haps => sum = 1.0, sum2 = 0.25, mean_term = 0.25 => 0.0
     assert_eq!(beagle_dr2(1.0, 0.25, 4.0), 0.0);
@@ -871,10 +871,8 @@ fn compact_csr_state_probs_caps_fallback_and_quantization() {
         n_states,
         &hap_indices,
         &state_probs,
-        false,
         Some(64),
     );
-    assert!(!csr.is_exact());
     assert_eq!(csr.n_states(0), 64);
     // Slots in cluster 0 must be strictly sorted
     let h0 = csr.cluster_haps(0).to_vec();
@@ -909,7 +907,6 @@ fn compact_csr_state_probs_caps_fallback_and_quantization() {
         n_states_big,
         &hap_big,
         &probs_big,
-        false,
         Some(64),
     );
     assert_eq!(csr_big.n_states(0), 64);
@@ -918,13 +915,13 @@ fn compact_csr_state_probs_caps_fallback_and_quantization() {
     assert_eq!(csr_big.cluster_haps(0).to_vec(), expected);
 
     // Uncapped default compact mode preserves all 80 states > threshold(500)
-    let csr_big_uncapped = CsrStateProbs::from_baum_buffers_mode(0, 1, n_states_big, &hap_big, &probs_big, false);
+    let csr_big_uncapped = CsrStateProbs::from_baum_buffers(0, 1, n_states_big, &hap_big, &probs_big);
     assert_eq!(csr_big_uncapped.n_states(0), 80);
     assert_eq!(csr_big_uncapped.cluster_haps(0).to_vec(), (0..80).collect::<Vec<u32>>());
 }
 
 #[test]
-fn sparse_alt_emitter_and_o1_rhh_match_exact_within_tolerance() {
+fn sparse_alt_emitter_and_o1_rhh_consistency() {
     // 6 markers: t0 (0), imp1 (1), imp2 (2, inter-cluster gap!), imp3 (3, multiallelic), t4 (4), t5 (5)
     let mut chrom_ids = ChromIds::new();
     let c0 = chrom_ids.get_or_insert("22").unwrap();
@@ -978,60 +975,57 @@ fn sparse_alt_emitter_and_o1_rhh_match_exact_within_tolerance() {
     )
     .unwrap();
 
-    let cfg_exact = Config {
+    let cfg = Config {
         cluster: 0.005,
         ap: true,
         gp: true,
-        exact: true,
         imp_states: 8,
         seed: 11,
         ..Config::default()
     };
-    let cfg_fast = Config {
-        exact: false,
-        ..cfg_exact.clone()
-    };
 
-    let imp_exact = ImpData::new(&cfg_exact, &window, &phased_targ).unwrap();
-    let sp_exact = ImpLS::state_probs(&imp_exact);
-    let cl_exact = emit_window_clusters(
-        &imp_exact,
-        &sp_exact,
+    let imp_data = ImpData::new(&cfg, &window, &phased_targ).unwrap();
+    let sp = ImpLS::state_probs(&imp_data);
+    let clusters = emit_window_clusters(
+        &imp_data,
+        &sp,
         &chrom_ids,
         0,
         6,
-        EmitOptions::from_config(&cfg_exact),
-    );
-
-    let imp_fast = ImpData::new(&cfg_fast, &window, &phased_targ).unwrap();
-    let sp_fast = ImpLS::state_probs(&imp_fast);
-    let cl_fast = emit_window_clusters(
-        &imp_fast,
-        &sp_fast,
-        &chrom_ids,
-        0,
-        6,
-        EmitOptions::from_config(&cfg_fast),
+        EmitOptions::from_config(&cfg),
     );
 
     // Check O(1) RefHapHash rebuild across clusters with varying hap sets
     let mut rhh = RefHapHash::default();
-    for c in 0..imp_fast.n_clusters() {
-        rhh.rebuild(&sp_fast, c, &ref_panel, 0, 6);
+    for c in 0..imp_data.n_clusters() {
+        rhh.rebuild(&sp, c, &ref_panel, 0, 6);
         for i in 0..rhh.n_haps() {
             assert_eq!(rhh.hap_to_index(rhh.hap(i)), Some(i));
         }
     }
 
-    let sites_exact: Vec<_> = cl_exact.into_iter().flat_map(|c| c.sites).collect();
-    let sites_fast: Vec<_> = cl_fast.into_iter().flat_map(|c| c.sites).collect();
-    assert_eq!(sites_exact.len(), sites_fast.len());
-    for (se, sf) in sites_exact.iter().zip(sites_fast.iter()) {
-        assert!((se.dr2 - sf.dr2).abs() < 0.02, "dr2 diff: {} vs {}", se.dr2, sf.dr2);
-        if let (Some(de), Some(df)) = (&se.dosages, &sf.dosages) {
-            for (x, y) in de.iter().zip(df.iter()) {
-                assert!((x - y).abs() < 0.02, "ds diff: {x} vs {y}");
-            }
+    let sites: Vec<_> = clusters.into_iter().flat_map(|c| c.sites).collect();
+    assert_eq!(sites.len(), 6);
+    for site in &sites {
+        assert!((0.0..=1.0).contains(&site.dr2), "dr2 out of range: {}", site.dr2);
+        let n_alt = site.alt_alleles.len();
+        if let Some(ds) = &site.dosages {
+            assert_eq!(ds.len(), 2 * n_alt);
+            assert!(ds.iter().all(|&v| (-1e-4..=2.0001).contains(&v)));
+        }
+        let na = n_alt + 1;
+        let ap = site.hap_allele_probs.as_ref().unwrap();
+        assert_eq!(ap.len(), 4 * na);
+        for h in 0..4 {
+            let sum_ap: f32 = ap[h * na..(h + 1) * na].iter().sum();
+            assert!((sum_ap - 1.0).abs() < 1e-3, "ap sum={sum_ap}");
+        }
+        let gp = site.genotype_probs.as_ref().unwrap();
+        let n_gt = (n_alt + 1) * (n_alt + 2) / 2;
+        assert_eq!(gp.len(), 2 * n_gt);
+        for s in 0..2 {
+            let sum_gp: f32 = gp[s * n_gt..(s + 1) * n_gt].iter().sum();
+            assert!((sum_gp - 1.0).abs() < 1e-3, "gp sum={sum_gp}");
         }
     }
 }
@@ -1084,57 +1078,41 @@ fn uncapped_state_probs_and_prededup_rhh_preserve_rare_variant_dosage() {
     )
     .unwrap();
 
-    let cfg_exact = Config {
-        exact: true,
+    let cfg = Config {
         imp_states: 300,
         imp_segment: 0.1,
         ..Config::default()
     };
-    let cfg_fast = Config {
-        exact: false,
-        ..cfg_exact.clone()
-    };
 
-    let imp_exact = ImpData::new(&cfg_exact, &window, &phased_targ).unwrap();
-    let sp_exact = ImpLS::state_probs(&imp_exact);
-    let imp_fast = ImpData::new(&cfg_fast, &window, &phased_targ).unwrap();
-    let sp_fast = ImpLS::state_probs(&imp_fast);
+    let imp_data = ImpData::new(&cfg, &window, &phased_targ).unwrap();
+    let sp = ImpLS::state_probs(&imp_data);
 
     // Default uncapped CompactQ16 must retain all 300 tied haplotypes (would fail if capped at 64).
-    assert_eq!(sp_fast[0].n_states(0), 300);
+    assert_eq!(sp[0].n_states(0), 300);
 
     let mut rhh = RefHapHash::default();
-    rhh.rebuild(&sp_fast, 0, &ref_panel, 0, 4);
+    rhh.rebuild(&sp, 0, &ref_panel, 0, 4);
     assert_eq!(rhh.n_haps(), 300);
     // 300 haps collapse into 3 unique allele sequences: all-0, ALT@m1, ALT@m2.
     assert_eq!(rhh.n_unique_seqs(), 3);
 
-    let cl_exact = emit_window_clusters(
-        &imp_exact,
-        &sp_exact,
+    let clusters = emit_window_clusters(
+        &imp_data,
+        &sp,
         &chrom_ids,
         0,
         4,
-        EmitOptions::from_config(&cfg_exact),
+        EmitOptions::from_config(&cfg),
     );
-    let cl_fast = emit_window_clusters(
-        &imp_fast,
-        &sp_fast,
-        &chrom_ids,
-        0,
-        4,
-        EmitOptions::from_config(&cfg_fast),
-    );
-    let se: Vec<_> = cl_exact.into_iter().flat_map(|c| c.sites).collect();
-    let sf: Vec<_> = cl_fast.into_iter().flat_map(|c| c.sites).collect();
-    assert_eq!(se.len(), sf.len());
-    for (a, b) in se.iter().zip(sf.iter()) {
-        let de = a.dosages.as_ref().unwrap()[0];
-        let df = b.dosages.as_ref().unwrap()[0];
+    let sites: Vec<_> = clusters.into_iter().flat_map(|c| c.sites).collect();
+    assert_eq!(sites.len(), 4);
+    let expected_ds = [0.0_f32, 20.0 / 300.0, 2.0 / 300.0, 0.0_f32];
+    for (site, expected) in sites.iter().zip(expected_ds.iter()) {
+        let ds = site.dosages.as_ref().unwrap()[0];
         assert!(
-            (de - df).abs() < 5e-4,
-            "site {} exact DS={de} vs fast DS={df}",
-            a.pos
+            (ds - expected).abs() < 2e-3,
+            "site {} expected DS={expected} vs DS={ds}",
+            site.pos
         );
     }
 }
