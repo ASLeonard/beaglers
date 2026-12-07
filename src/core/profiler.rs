@@ -37,6 +37,27 @@ pub static EMIT_SPARSE_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static FUSED_EMIT_CPU_NS: AtomicU64 = AtomicU64::new(0);
 pub static FUSED_VCF_CPU_NS: AtomicU64 = AtomicU64::new(0);
 
+// Nested sub-stage phasing telemetry (sub-breakdowns of PHASE_INIT_NS and PHASE_PBWT_IBS_NS)
+pub static IBS2_BUILD_NS: AtomicU64 = AtomicU64::new(0);
+pub static IBS2_SEGS_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub static IBS2_SAMPLES_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub static PBWT_INIT_NS: AtomicU64 = AtomicU64::new(0);
+pub static PBWT_HAPS_NS: AtomicU64 = AtomicU64::new(0);
+pub static PBWT_CODE_NS: AtomicU64 = AtomicU64::new(0);
+pub static PBWT_WARMUP_NS: AtomicU64 = AtomicU64::new(0);
+pub static PBWT_UPDATE_NS: AtomicU64 = AtomicU64::new(0);
+pub static PBWT_SELECT_NS: AtomicU64 = AtomicU64::new(0);
+pub static PBWT_STEPS: AtomicU64 = AtomicU64::new(0);
+pub static PBWT_STEPS_LUT: AtomicU64 = AtomicU64::new(0);
+pub static PBWT_STEPS_LARGE_AL: AtomicU64 = AtomicU64::new(0);
+pub static PBWT_SEQS_SUM: AtomicU64 = AtomicU64::new(0);
+pub static PBWT_SELECT_TARGETS: AtomicU64 = AtomicU64::new(0);
+pub static PBWT_SELECT_PROBES: AtomicU64 = AtomicU64::new(0);
+pub static PBWT_IBS2_QUERIES: AtomicU64 = AtomicU64::new(0);
+pub static PBWT_IBS2_REJECTS: AtomicU64 = AtomicU64::new(0);
+pub static PBWT_IBS2_REF_SKIPS: AtomicU64 = AtomicU64::new(0);
+pub static PBWT_IBS2_EMPTY_SKIPS: AtomicU64 = AtomicU64::new(0);
+
 thread_local! {
     static WINDOW_READ_DEPTH: Cell<u32> = const { Cell::new(0) };
     static OUTPUT_WRITE_DEPTH: Cell<u32> = const { Cell::new(0) };
@@ -80,6 +101,26 @@ pub fn reset() {
     EMIT_SPARSE_TOTAL.store(0, Ordering::Relaxed);
     FUSED_EMIT_CPU_NS.store(0, Ordering::Relaxed);
     FUSED_VCF_CPU_NS.store(0, Ordering::Relaxed);
+
+    IBS2_BUILD_NS.store(0, Ordering::Relaxed);
+    IBS2_SEGS_TOTAL.store(0, Ordering::Relaxed);
+    IBS2_SAMPLES_TOTAL.store(0, Ordering::Relaxed);
+    PBWT_INIT_NS.store(0, Ordering::Relaxed);
+    PBWT_HAPS_NS.store(0, Ordering::Relaxed);
+    PBWT_CODE_NS.store(0, Ordering::Relaxed);
+    PBWT_WARMUP_NS.store(0, Ordering::Relaxed);
+    PBWT_UPDATE_NS.store(0, Ordering::Relaxed);
+    PBWT_SELECT_NS.store(0, Ordering::Relaxed);
+    PBWT_STEPS.store(0, Ordering::Relaxed);
+    PBWT_STEPS_LUT.store(0, Ordering::Relaxed);
+    PBWT_STEPS_LARGE_AL.store(0, Ordering::Relaxed);
+    PBWT_SEQS_SUM.store(0, Ordering::Relaxed);
+    PBWT_SELECT_TARGETS.store(0, Ordering::Relaxed);
+    PBWT_SELECT_PROBES.store(0, Ordering::Relaxed);
+    PBWT_IBS2_QUERIES.store(0, Ordering::Relaxed);
+    PBWT_IBS2_REJECTS.store(0, Ordering::Relaxed);
+    PBWT_IBS2_REF_SKIPS.store(0, Ordering::Relaxed);
+    PBWT_IBS2_EMPTY_SKIPS.store(0, Ordering::Relaxed);
 }
 
 /// Enables or disables profiling globally for the current run.
@@ -175,6 +216,94 @@ pub fn record_fused_window_timings(wall_ns: u64, emit_cpu_ns: u64, vcf_cpu_ns: u
     IMP_EMIT_NS.fetch_add(emit_share, Ordering::Relaxed);
     VCF_FMT_BGZF_NS.fetch_add(vcf_share, Ordering::Relaxed);
     PIPE_OUTPUT_WRITE_NS.fetch_add(vcf_share, Ordering::Relaxed);
+}
+
+#[inline(always)]
+pub fn guard_ibs2_build() -> ProfileGuard {
+    ProfileGuard::new(&IBS2_BUILD_NS)
+}
+
+#[inline(always)]
+pub fn guard_pbwt_init() -> ProfileGuard {
+    ProfileGuard::new(&PBWT_INIT_NS)
+}
+
+#[inline(always)]
+pub fn guard_pbwt_haps() -> ProfileGuard {
+    ProfileGuard::new(&PBWT_HAPS_NS)
+}
+
+#[inline(always)]
+pub fn guard_pbwt_code() -> ProfileGuard {
+    ProfileGuard::new(&PBWT_CODE_NS)
+}
+
+#[inline(always)]
+pub fn record_ibs2_stats(n_samples: usize, n_segs: usize) {
+    if is_enabled() {
+        IBS2_SAMPLES_TOTAL.fetch_add(n_samples as u64, Ordering::Relaxed);
+        IBS2_SEGS_TOTAL.fetch_add(n_segs as u64, Ordering::Relaxed);
+    }
+}
+
+#[inline(always)]
+pub fn record_coded_steps_stats(
+    steps: u64,
+    lut_steps: u64,
+    large_al_steps: u64,
+    seqs_sum: u64,
+) {
+    if is_enabled() {
+        PBWT_STEPS.fetch_add(steps, Ordering::Relaxed);
+        PBWT_STEPS_LUT.fetch_add(lut_steps, Ordering::Relaxed);
+        PBWT_STEPS_LARGE_AL.fetch_add(large_al_steps, Ordering::Relaxed);
+        PBWT_SEQS_SUM.fetch_add(seqs_sum, Ordering::Relaxed);
+    }
+}
+
+/// Apportions `PbwtPhaseIbs::new` wall-clock duration proportionally across warmup,
+/// PBWT divergence update, and IBS candidate selection using summed worker CPU timings.
+#[inline]
+pub fn record_pbwt_ibs_timings(
+    wall_ns: u64,
+    warmup_cpu_ns: u64,
+    update_cpu_ns: u64,
+    select_cpu_ns: u64,
+) {
+    if !is_enabled() {
+        return;
+    }
+    let tot_cpu = warmup_cpu_ns
+        .saturating_add(update_cpu_ns)
+        .saturating_add(select_cpu_ns);
+    if tot_cpu == 0 {
+        return;
+    }
+    let w_share = ((u128::from(wall_ns) * u128::from(warmup_cpu_ns)) / u128::from(tot_cpu)) as u64;
+    let u_share = ((u128::from(wall_ns) * u128::from(update_cpu_ns)) / u128::from(tot_cpu)) as u64;
+    let s_share = wall_ns.saturating_sub(w_share.saturating_add(u_share));
+    PBWT_WARMUP_NS.fetch_add(w_share, Ordering::Relaxed);
+    PBWT_UPDATE_NS.fetch_add(u_share, Ordering::Relaxed);
+    PBWT_SELECT_NS.fetch_add(s_share, Ordering::Relaxed);
+}
+
+#[inline(always)]
+pub fn record_pbwt_select_stats(
+    targets: u64,
+    probes: u64,
+    ibs2_queries: u64,
+    ibs2_rejects: u64,
+    ref_skips: u64,
+    empty_skips: u64,
+) {
+    if is_enabled() {
+        PBWT_SELECT_TARGETS.fetch_add(targets, Ordering::Relaxed);
+        PBWT_SELECT_PROBES.fetch_add(probes, Ordering::Relaxed);
+        PBWT_IBS2_QUERIES.fetch_add(ibs2_queries, Ordering::Relaxed);
+        PBWT_IBS2_REJECTS.fetch_add(ibs2_rejects, Ordering::Relaxed);
+        PBWT_IBS2_REF_SKIPS.fetch_add(ref_skips, Ordering::Relaxed);
+        PBWT_IBS2_EMPTY_SKIPS.fetch_add(empty_skips, Ordering::Relaxed);
+    }
 }
 
 /// Non-reentrant RAII scope timer adding elapsed nanoseconds to `slot` when profiling is enabled.
@@ -435,6 +564,26 @@ pub struct ProfileSnapshot {
     pub avg_cores: f64,
     pub threads_hint: usize,
     pub peak_rss_mib: f64,
+
+    pub ibs2_build_s: f64,
+    pub ibs2_segs_total: u64,
+    pub ibs2_samples_total: u64,
+    pub pbwt_init_s: f64,
+    pub pbwt_haps_s: f64,
+    pub pbwt_code_s: f64,
+    pub pbwt_warmup_s: f64,
+    pub pbwt_update_s: f64,
+    pub pbwt_select_s: f64,
+    pub pbwt_steps: u64,
+    pub pbwt_steps_lut: u64,
+    pub pbwt_steps_large_al: u64,
+    pub pbwt_seqs_sum: u64,
+    pub pbwt_select_targets: u64,
+    pub pbwt_select_probes: u64,
+    pub pbwt_ibs2_queries: u64,
+    pub pbwt_ibs2_rejects: u64,
+    pub pbwt_ibs2_ref_skips: u64,
+    pub pbwt_ibs2_empty_skips: u64,
 }
 
 impl ProfileSnapshot {
@@ -494,6 +643,26 @@ impl ProfileSnapshot {
             avg_cores,
             threads_hint: threads_hint.max(1),
             peak_rss_mib: (peak_rss_bytes as f64) / (1024.0 * 1024.0),
+
+            ibs2_build_s: to_s(IBS2_BUILD_NS.load(Ordering::Relaxed)),
+            ibs2_segs_total: IBS2_SEGS_TOTAL.load(Ordering::Relaxed),
+            ibs2_samples_total: IBS2_SAMPLES_TOTAL.load(Ordering::Relaxed),
+            pbwt_init_s: to_s(PBWT_INIT_NS.load(Ordering::Relaxed)),
+            pbwt_haps_s: to_s(PBWT_HAPS_NS.load(Ordering::Relaxed)),
+            pbwt_code_s: to_s(PBWT_CODE_NS.load(Ordering::Relaxed)),
+            pbwt_warmup_s: to_s(PBWT_WARMUP_NS.load(Ordering::Relaxed)),
+            pbwt_update_s: to_s(PBWT_UPDATE_NS.load(Ordering::Relaxed)),
+            pbwt_select_s: to_s(PBWT_SELECT_NS.load(Ordering::Relaxed)),
+            pbwt_steps: PBWT_STEPS.load(Ordering::Relaxed),
+            pbwt_steps_lut: PBWT_STEPS_LUT.load(Ordering::Relaxed),
+            pbwt_steps_large_al: PBWT_STEPS_LARGE_AL.load(Ordering::Relaxed),
+            pbwt_seqs_sum: PBWT_SEQS_SUM.load(Ordering::Relaxed),
+            pbwt_select_targets: PBWT_SELECT_TARGETS.load(Ordering::Relaxed),
+            pbwt_select_probes: PBWT_SELECT_PROBES.load(Ordering::Relaxed),
+            pbwt_ibs2_queries: PBWT_IBS2_QUERIES.load(Ordering::Relaxed),
+            pbwt_ibs2_rejects: PBWT_IBS2_REJECTS.load(Ordering::Relaxed),
+            pbwt_ibs2_ref_skips: PBWT_IBS2_REF_SKIPS.load(Ordering::Relaxed),
+            pbwt_ibs2_empty_skips: PBWT_IBS2_EMPTY_SKIPS.load(Ordering::Relaxed),
         }
     }
 
@@ -520,7 +689,7 @@ impl ProfileSnapshot {
     pub fn to_json_line(&self) -> String {
         let other_s = (self.total_s - self.tracked_sum_s()).max(0.0);
         format!(
-            "[PROFILE] {{\"window_read_s\":{:.6},\"phase_init_s\":{:.6},\"phase_pbwt_ibs_s\":{:.6},\"phase_em_s\":{:.6},\"phase_states_s\":{:.6},\"phase_baum_s\":{:.6},\"phase_stage2_s\":{:.6},\"imp_setup_s\":{:.6},\"imp_baum_s\":{:.6},\"imp_emit_s\":{:.6},\"output_write_s\":{:.6},\"gl_dag_s\":{:.6},\"gl_baum_s\":{:.6},\"other_s\":{:.6},\"total_s\":{:.6},\"emit_write_wall_s\":{:.6},\"emit_wait_s\":{:.6},\"write_wait_s\":{:.6},\"vcf_fmt_bgzf_s\":{:.6},\"io_wait_s\":{:.6},\"io_write_s\":{:.6},\"uncomp_bytes_out\":{},\"disk_bytes_out\":{},\"emit_batches\":{},\"emit_clusters\":{},\"sparse_visited\":{},\"sparse_total\":{},\"fused_emit_cpu_s\":{:.6},\"fused_vcf_cpu_s\":{:.6},\"cpu_time_s\":{:.6},\"avg_cores\":{:.3},\"peak_rss_mib\":{:.2}}}",
+            "[PROFILE] {{\"window_read_s\":{:.6},\"phase_init_s\":{:.6},\"phase_pbwt_ibs_s\":{:.6},\"phase_em_s\":{:.6},\"phase_states_s\":{:.6},\"phase_baum_s\":{:.6},\"phase_stage2_s\":{:.6},\"imp_setup_s\":{:.6},\"imp_baum_s\":{:.6},\"imp_emit_s\":{:.6},\"output_write_s\":{:.6},\"gl_dag_s\":{:.6},\"gl_baum_s\":{:.6},\"other_s\":{:.6},\"total_s\":{:.6},\"emit_write_wall_s\":{:.6},\"emit_wait_s\":{:.6},\"write_wait_s\":{:.6},\"vcf_fmt_bgzf_s\":{:.6},\"io_wait_s\":{:.6},\"io_write_s\":{:.6},\"uncomp_bytes_out\":{},\"disk_bytes_out\":{},\"emit_batches\":{},\"emit_clusters\":{},\"sparse_visited\":{},\"sparse_total\":{},\"fused_emit_cpu_s\":{:.6},\"fused_vcf_cpu_s\":{:.6},\"cpu_time_s\":{:.6},\"avg_cores\":{:.3},\"peak_rss_mib\":{:.2},\"ibs2_build_s\":{:.6},\"ibs2_segs_total\":{},\"ibs2_samples_total\":{},\"pbwt_init_s\":{:.6},\"pbwt_haps_s\":{:.6},\"pbwt_code_s\":{:.6},\"pbwt_warmup_s\":{:.6},\"pbwt_update_s\":{:.6},\"pbwt_select_s\":{:.6},\"pbwt_steps\":{},\"pbwt_steps_lut\":{},\"pbwt_steps_large_al\":{},\"pbwt_seqs_sum\":{},\"pbwt_select_targets\":{},\"pbwt_select_probes\":{},\"pbwt_ibs2_queries\":{},\"pbwt_ibs2_rejects\":{},\"pbwt_ibs2_ref_skips\":{},\"pbwt_ibs2_empty_skips\":{}}}",
             self.window_read_s,
             self.phase_init_s,
             self.phase_pbwt_ibs_s,
@@ -553,6 +722,25 @@ impl ProfileSnapshot {
             self.cpu_time_s,
             self.avg_cores,
             self.peak_rss_mib,
+            self.ibs2_build_s,
+            self.ibs2_segs_total,
+            self.ibs2_samples_total,
+            self.pbwt_init_s,
+            self.pbwt_haps_s,
+            self.pbwt_code_s,
+            self.pbwt_warmup_s,
+            self.pbwt_update_s,
+            self.pbwt_select_s,
+            self.pbwt_steps,
+            self.pbwt_steps_lut,
+            self.pbwt_steps_large_al,
+            self.pbwt_seqs_sum,
+            self.pbwt_select_targets,
+            self.pbwt_select_probes,
+            self.pbwt_ibs2_queries,
+            self.pbwt_ibs2_rejects,
+            self.pbwt_ibs2_ref_skips,
+            self.pbwt_ibs2_empty_skips,
         )
     }
 
@@ -650,6 +838,81 @@ impl ProfileSnapshot {
             self.sparse_total,
         )
     }
+
+    /// Formats nested `phase_init` and `phase_pbwt_ibs` sub-stage telemetry when active.
+    pub fn to_phase_detail_line(&self) -> Option<String> {
+        if self.phase_pbwt_ibs_s == 0.0 && self.ibs2_build_s == 0.0 && self.pbwt_init_s == 0.0 {
+            return None;
+        }
+        let ibs_tot = self.phase_pbwt_ibs_s.max(1e-9);
+        let pct_ibs = |x: f64| 100.0 * x / ibs_tot;
+        let avg_segs = if self.ibs2_samples_total > 0 {
+            (self.ibs2_segs_total as f64) / (self.ibs2_samples_total as f64)
+        } else {
+            0.0
+        };
+        let lut_pct = if self.pbwt_steps > 0 {
+            100.0 * (self.pbwt_steps_lut as f64) / (self.pbwt_steps as f64)
+        } else {
+            0.0
+        };
+        let large_al_pct = if self.pbwt_steps > 0 {
+            100.0 * (self.pbwt_steps_large_al as f64) / (self.pbwt_steps as f64)
+        } else {
+            0.0
+        };
+        let avg_seqs = if self.pbwt_steps > 0 {
+            (self.pbwt_seqs_sum as f64) / (self.pbwt_steps as f64)
+        } else {
+            0.0
+        };
+        let probes_per_hap = if self.pbwt_select_targets > 0 {
+            (self.pbwt_select_probes as f64) / (self.pbwt_select_targets as f64)
+        } else {
+            0.0
+        };
+        let rej_pct = if self.pbwt_ibs2_queries > 0 {
+            100.0 * (self.pbwt_ibs2_rejects as f64) / (self.pbwt_ibs2_queries as f64)
+        } else {
+            0.0
+        };
+        let ref_skip_pct = if self.pbwt_select_probes > 0 {
+            100.0 * (self.pbwt_ibs2_ref_skips as f64) / (self.pbwt_select_probes as f64)
+        } else {
+            0.0
+        };
+        let empty_skip_pct = if self.pbwt_select_probes > 0 {
+            100.0 * (self.pbwt_ibs2_empty_skips as f64) / (self.pbwt_select_probes as f64)
+        } else {
+            0.0
+        };
+        Some(format!(
+            "[PROFILE_PHASE] ibs2_build={:.2}s (avg_segs={:.1}/samp) pbwt_init={:.2}s | pbwt_ibs={:.2}s: haps={:.2}s ({:.1}%) code={:.2}s ({:.1}%) warmup={:.2}s ({:.1}%) update={:.2}s ({:.1}%) select={:.2}s ({:.1}%) | steps={} (lut={:.1}%, large_al={:.1}%, avg_seqs={:.1}) | probes={:.2}/hap (ibs2_q={}, rej={:.1}%, ref_skip={:.1}%, empty_skip={:.1}%)",
+            self.ibs2_build_s,
+            avg_segs,
+            self.pbwt_init_s,
+            self.phase_pbwt_ibs_s,
+            self.pbwt_haps_s,
+            pct_ibs(self.pbwt_haps_s),
+            self.pbwt_code_s,
+            pct_ibs(self.pbwt_code_s),
+            self.pbwt_warmup_s,
+            pct_ibs(self.pbwt_warmup_s),
+            self.pbwt_update_s,
+            pct_ibs(self.pbwt_update_s),
+            self.pbwt_select_s,
+            pct_ibs(self.pbwt_select_s),
+            self.pbwt_steps,
+            lut_pct,
+            large_al_pct,
+            avg_seqs,
+            probes_per_hap,
+            self.pbwt_ibs2_queries,
+            rej_pct,
+            ref_skip_pct,
+            empty_skip_pct,
+        ))
+    }
 }
 
 /// RAII session guard that resets/enables the profiler and prints the `[PROFILE]` report on finish.
@@ -707,6 +970,9 @@ impl ProfileSession {
             eprintln!("{}", snap.to_json_line());
             eprintln!("{}", snap.to_summary_line());
             eprintln!("{}", snap.to_detail_line());
+            if let Some(phase_line) = snap.to_phase_detail_line() {
+                eprintln!("{phase_line}");
+            }
             self.reported = true;
             set_enabled(false);
         }
@@ -778,6 +1044,57 @@ mod tests {
         assert_eq!(zero.emit_batches, 0);
         assert_eq!(zero.uncomp_bytes_out, 0);
         assert_eq!(zero.output_write_s, 0.0);
+        assert!(zero.to_phase_detail_line().is_none());
+        set_enabled(false);
+    }
+
+    #[test]
+    fn phase_telemetry_records_and_formats_and_resets() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        reset();
+        set_enabled(true);
+
+        PHASE_INIT_NS.store(15_000_000_000, Ordering::Relaxed);
+        IBS2_BUILD_NS.store(6_000_000_000, Ordering::Relaxed);
+        PBWT_INIT_NS.store(7_000_000_000, Ordering::Relaxed);
+        record_ibs2_stats(100, 1250);
+
+        PHASE_PBWT_IBS_NS.store(40_000_000_000, Ordering::Relaxed);
+        PBWT_HAPS_NS.store(4_000_000_000, Ordering::Relaxed);
+        PBWT_CODE_NS.store(6_000_000_000, Ordering::Relaxed);
+        record_coded_steps_stats(1000, 750, 200, 25_000);
+        record_pbwt_ibs_timings(30_000_000_000, 3_000_000_000, 12_000_000_000, 15_000_000_000);
+        record_pbwt_select_stats(1000, 2000, 1200, 300, 600, 200);
+
+        let snap = ProfileSnapshot::capture_with_rusage(60_000_000_000, 0, 0, 4);
+        // Nested phase counters must not double-count in tracked_sum_s (15 + 40 = 55s -> other_s = 5s).
+        assert!((snap.tracked_sum_s() - 55.0).abs() < 1e-6);
+        assert!((snap.pbwt_warmup_s - 3.0).abs() < 1e-6);
+        assert!((snap.pbwt_update_s - 12.0).abs() < 1e-6);
+        assert!((snap.pbwt_select_s - 15.0).abs() < 1e-6);
+
+        let json = snap.to_json_line();
+        assert!(json.contains("\"other_s\":5.000000"), "{json}");
+        assert!(json.contains("\"ibs2_build_s\":6.000000"), "{json}");
+        assert!(json.contains("\"ibs2_segs_total\":1250"), "{json}");
+        assert!(json.contains("\"pbwt_update_s\":12.000000"), "{json}");
+        assert!(json.contains("\"pbwt_ibs2_rejects\":300"), "{json}");
+
+        let phase_line = snap.to_phase_detail_line().expect("expected [PROFILE_PHASE]");
+        assert!(phase_line.contains("[PROFILE_PHASE]"), "{phase_line}");
+        assert!(phase_line.contains("avg_segs=12.5/samp"), "{phase_line}");
+        assert!(phase_line.contains("lut=75.0%, large_al=20.0%, avg_seqs=25.0"), "{phase_line}");
+        assert!(
+            phase_line.contains("probes=2.00/hap (ibs2_q=1200, rej=25.0%, ref_skip=30.0%, empty_skip=10.0%)"),
+            "{phase_line}"
+        );
+
+        reset();
+        let zero = ProfileSnapshot::capture(0);
+        assert_eq!(zero.pbwt_steps, 0);
+        assert_eq!(zero.ibs2_segs_total, 0);
+        assert_eq!(zero.pbwt_ibs2_queries, 0);
+        assert!(zero.to_phase_detail_line().is_none());
         set_enabled(false);
     }
 }

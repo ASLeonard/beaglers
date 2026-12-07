@@ -1169,6 +1169,7 @@ impl PbwtPhaser {
     }
 
     pub fn init_phase(fpd: &FixedPhaseData, seed: i64) -> Vec<SamplePhase> {
+        let _prof = crate::core::profiler::guard_pbwt_init();
         let ppa = Self::pbwt_phasers(fpd, seed);
         let n_samples = fpd.stage1_targ_gt.n_samples();
         let n_threads = fpd.config.nthreads.max(1);

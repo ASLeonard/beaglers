@@ -654,6 +654,7 @@ pub struct Ibs2 {
 
 impl Ibs2 {
     pub fn new(targ_gt: &TargetGT, map: &MarkerMap, maf: &[f32]) -> Self {
+        let _prof = crate::core::profiler::guard_ibs2_build();
         let ibs2_markers = Ibs2Markers::new(targ_gt, map, maf);
         let ibs2_sets = Ibs2Sets::new(targ_gt, &ibs2_markers);
         let gen_pos = map.gen_pos();
@@ -666,7 +667,9 @@ impl Ibs2 {
             .map(|s| Self::ibs2_upper_segments(targ_gt, gen_pos, &ibs2_sets, planes.as_ref(), s))
             .collect();
 
-        Self::from_upper_segs(n_markers, n_samples, &upper_segs)
+        let ibs2 = Self::from_upper_segs(n_markers, n_samples, &upper_segs);
+        crate::core::profiler::record_ibs2_stats(ibs2.n_targ_samples(), ibs2.seg_sample.len());
+        ibs2
     }
 
     fn from_upper_segs(

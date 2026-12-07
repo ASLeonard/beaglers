@@ -71,9 +71,15 @@ pub struct CodedSteps {
 impl CodedSteps {
     pub fn new(phase_data: &PhaseData) -> Result<Self> {
         let fpd = phase_data.fpd();
-        let all_haps = Arc::new(phase_data.est_phase().phased_haps_with_ref()?);
+        let all_haps = {
+            let _prof = crate::core::profiler::guard_pbwt_haps();
+            Arc::new(phase_data.est_phase().phased_haps_with_ref()?)
+        };
         let steps = &fpd.stage1_steps;
-        let coded_steps = Self::build_coded_steps(&all_haps, steps);
+        let coded_steps = {
+            let _prof = crate::core::profiler::guard_pbwt_code();
+            Self::build_coded_steps(&all_haps, steps)
+        };
         Ok(Self {
             all_haps,
             coded_steps,
@@ -85,13 +91,38 @@ impl CodedSteps {
         if n_steps == 0 {
             return Vec::new();
         }
-        (0..n_steps)
+        let coded: Vec<CodedStep> = (0..n_steps)
             .into_par_iter()
             .map_init(
                 CodeStepScratch::default,
                 |scratch, step| Self::code_step(gt, steps.start(step), steps.end(step), scratch),
             )
-            .collect()
+            .collect();
+        if crate::core::profiler::is_enabled() {
+            let markers = gt.markers();
+            let mut lut_steps = 0u64;
+            let mut large_al_steps = 0u64;
+            let mut seqs_sum = 0u64;
+            for (step, cs) in coded.iter().enumerate() {
+                let from = markers.cum_hap_bits(steps.start(step)) as usize;
+                let to = markers.cum_hap_bits(steps.end(step)) as usize;
+                let bit_len = to - from;
+                if (1..=12).contains(&bit_len) {
+                    lut_steps += 1;
+                }
+                if cs.n_seqs > 16 {
+                    large_al_steps += 1;
+                }
+                seqs_sum += cs.n_seqs as u64;
+            }
+            crate::core::profiler::record_coded_steps_stats(
+                coded.len() as u64,
+                lut_steps,
+                large_al_steps,
+                seqs_sum,
+            );
+        }
+        coded
     }
 
     fn code_step(
@@ -386,6 +417,19 @@ impl PbwtIbsData {
     }
 }
 
+#[derive(Default)]
+struct BatchProf {
+    warmup_ns: u64,
+    update_ns: u64,
+    select_ns: u64,
+    targets: u64,
+    probes: u64,
+    ibs2_queries: u64,
+    ibs2_rejects: u64,
+    ref_skips: u64,
+    empty_skips: u64,
+}
+
 /// PBWT-selected IBS haplotype partner per target haplotype and step
 /// (`beagle5/phase/PbwtPhaseIbs.java`).
 pub struct PbwtPhaseIbs {
@@ -405,16 +449,78 @@ impl PbwtPhaseIbs {
         let it = phase_data.it();
         let all_haps = coded_steps.all_haps_arc().clone();
         let data = PbwtIbsData::new(phase_data, coded_steps);
-        let batches: Vec<Vec<i32>> = (0..data.n_batches)
-            .into_par_iter()
-            .map(|b| {
-                if use_bwd {
-                    Self::bwd_ibs_haps(&fpd, seed, coded_steps, &data, b)
-                } else {
-                    Self::fwd_ibs_haps(&fpd, seed, coded_steps, &data, b)
-                }
-            })
-            .collect();
+        let prof = crate::core::profiler::is_enabled();
+        let wall_t0 = if prof {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        let mut batch_profs: Vec<BatchProf> = Vec::new();
+        let batches: Vec<Vec<i32>> = if prof {
+            let pair: Vec<(Vec<i32>, BatchProf)> = (0..data.n_batches)
+                .into_par_iter()
+                .map(|b| {
+                    if use_bwd {
+                        Self::bwd_ibs_haps::<true>(&fpd, seed, coded_steps, &data, b)
+                    } else {
+                        Self::fwd_ibs_haps::<true>(&fpd, seed, coded_steps, &data, b)
+                    }
+                })
+                .collect();
+            let mut res = Vec::with_capacity(pair.len());
+            batch_profs.reserve(pair.len());
+            for (v, bp) in pair {
+                res.push(v);
+                batch_profs.push(bp);
+            }
+            res
+        } else {
+            (0..data.n_batches)
+                .into_par_iter()
+                .map(|b| {
+                    let (v, _) = if use_bwd {
+                        Self::bwd_ibs_haps::<false>(&fpd, seed, coded_steps, &data, b)
+                    } else {
+                        Self::fwd_ibs_haps::<false>(&fpd, seed, coded_steps, &data, b)
+                    };
+                    v
+                })
+                .collect()
+        };
+        if let Some(t0) = wall_t0 {
+            let wall_ns = t0.elapsed().as_nanos() as u64;
+            let mut warmup_ns = 0u64;
+            let mut update_ns = 0u64;
+            let mut select_ns = 0u64;
+            let mut targets = 0u64;
+            let mut probes = 0u64;
+            let mut ibs2_queries = 0u64;
+            let mut ibs2_rejects = 0u64;
+            let mut ref_skips = 0u64;
+            let mut empty_skips = 0u64;
+            for bp in batch_profs {
+                warmup_ns += bp.warmup_ns;
+                update_ns += bp.update_ns;
+                select_ns += bp.select_ns;
+                targets += bp.targets;
+                probes += bp.probes;
+                ibs2_queries += bp.ibs2_queries;
+                ibs2_rejects += bp.ibs2_rejects;
+                ref_skips += bp.ref_skips;
+                empty_skips += bp.empty_skips;
+            }
+            crate::core::profiler::record_pbwt_ibs_timings(
+                wall_ns, warmup_ns, update_ns, select_ns,
+            );
+            crate::core::profiler::record_pbwt_select_stats(
+                targets,
+                probes,
+                ibs2_queries,
+                ibs2_rejects,
+                ref_skips,
+                empty_skips,
+            );
+        }
         Self {
             fpd,
             seed,
@@ -426,13 +532,13 @@ impl PbwtPhaseIbs {
         }
     }
 
-    fn bwd_ibs_haps(
+    fn bwd_ibs_haps<const PROF: bool>(
         fpd: &FixedPhaseData,
         seed: i64,
         coded_steps: &CodedSteps,
         data: &PbwtIbsData,
         batch: usize,
-    ) -> Vec<i32> {
+    ) -> (Vec<i32>, BatchProf) {
         let start_step = data.start_step(batch);
         let end_step = data.end_step(batch);
         let buffer_end_step = data.buffer_end_step(end_step);
@@ -440,22 +546,44 @@ impl PbwtPhaseIbs {
         let n_targ_haps = data.n_targ_haps;
 
         let mut ibs_haps = vec![-1i32; n_local * n_targ_haps];
+        let mut bp = BatchProf::default();
         let n_haps = data.n_haps;
         let mut pbwt = PbwtDivUpdater::new(n_haps);
         let mut a: Vec<u32> = (0..n_haps as u32).collect();
         let mut d: Vec<i32> = vec![(buffer_end_step as i32) - 1; n_haps + 1];
 
+        let t_warm = if PROF {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         for j in (end_step..buffer_end_step).rev() {
             coded_steps
                 .get(j)
                 .bwd_update(&mut pbwt, j as i32, &mut a, &mut d);
         }
+        if let Some(t) = t_warm {
+            bp.warmup_ns += t.elapsed().as_nanos() as u64;
+        }
         for j in (start_step..end_step).rev() {
+            let t_u = if PROF {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
             coded_steps
                 .get(j)
                 .bwd_update(&mut pbwt, j as i32, &mut a, &mut d);
+            if let Some(t) = t_u {
+                bp.update_ns += t.elapsed().as_nanos() as u64;
+            }
             let local_off = (j - start_step) * n_targ_haps;
-            Self::select_bwd(
+            let t_s = if PROF {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+            Self::select_bwd::<PROF>(
                 fpd,
                 seed,
                 data,
@@ -463,18 +591,22 @@ impl PbwtPhaseIbs {
                 &a,
                 &mut d,
                 &mut ibs_haps[local_off..local_off + n_targ_haps],
+                &mut bp,
             );
+            if let Some(t) = t_s {
+                bp.select_ns += t.elapsed().as_nanos() as u64;
+            }
         }
-        ibs_haps
+        (ibs_haps, bp)
     }
 
-    fn fwd_ibs_haps(
+    fn fwd_ibs_haps<const PROF: bool>(
         fpd: &FixedPhaseData,
         seed: i64,
         coded_steps: &CodedSteps,
         data: &PbwtIbsData,
         batch: usize,
-    ) -> Vec<i32> {
+    ) -> (Vec<i32>, BatchProf) {
         let start_step = data.start_step(batch);
         let end_step = data.end_step(batch);
         let buffer_start_step = data.buffer_start_step(start_step);
@@ -482,22 +614,44 @@ impl PbwtPhaseIbs {
         let n_targ_haps = data.n_targ_haps;
 
         let mut ibs_haps = vec![-1i32; n_local * n_targ_haps];
+        let mut bp = BatchProf::default();
         let n_haps = data.n_haps;
         let mut pbwt = PbwtDivUpdater::new(n_haps);
         let mut a: Vec<u32> = (0..n_haps as u32).collect();
         let mut d: Vec<i32> = vec![buffer_start_step as i32; n_haps + 1];
 
+        let t_warm = if PROF {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         for j in buffer_start_step..start_step {
             coded_steps
                 .get(j)
                 .fwd_update(&mut pbwt, j as i32, &mut a, &mut d);
         }
+        if let Some(t) = t_warm {
+            bp.warmup_ns += t.elapsed().as_nanos() as u64;
+        }
         for j in start_step..end_step {
+            let t_u = if PROF {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
             coded_steps
                 .get(j)
                 .fwd_update(&mut pbwt, j as i32, &mut a, &mut d);
+            if let Some(t) = t_u {
+                bp.update_ns += t.elapsed().as_nanos() as u64;
+            }
             let local_off = (j - start_step) * n_targ_haps;
-            Self::select_fwd(
+            let t_s = if PROF {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+            Self::select_fwd::<PROF>(
                 fpd,
                 seed,
                 data,
@@ -505,12 +659,17 @@ impl PbwtPhaseIbs {
                 &a,
                 &mut d,
                 &mut ibs_haps[local_off..local_off + n_targ_haps],
+                &mut bp,
             );
+            if let Some(t) = t_s {
+                bp.select_ns += t.elapsed().as_nanos() as u64;
+            }
         }
-        ibs_haps
+        (ibs_haps, bp)
     }
 
-    fn select_bwd(
+    #[allow(clippy::too_many_arguments)]
+    fn select_bwd<const PROF: bool>(
         fpd: &FixedPhaseData,
         seed: i64,
         data: &PbwtIbsData,
@@ -518,6 +677,7 @@ impl PbwtPhaseIbs {
         a: &[u32],
         d: &mut [i32],
         selected: &mut [i32],
+        bp: &mut BatchProf,
     ) {
         let mut rng = JavaRng::new(seed.wrapping_add(step as i64));
         let steps = &fpd.stage1_steps;
@@ -528,6 +688,13 @@ impl PbwtPhaseIbs {
         let step_i32 = step as i32;
         d[0] = step_i32 - 2;
         d[a.len()] = step_i32 - 2;
+
+        let mut targets = 0u64;
+        let mut probes = 0u64;
+        let mut ibs2_queries = 0u64;
+        let mut ibs2_rejects = 0u64;
+        let mut ref_skips = 0u64;
+        let mut empty_skips = 0u64;
 
         for i in 0..a.len() {
             let hap = a[i] as usize;
@@ -551,20 +718,41 @@ impl PbwtPhaseIbs {
                 }
                 let n = v - u;
                 if n > 1 {
+                    if PROF {
+                        targets += 1;
+                    }
                     let mut idx = u + (rng.next_int(n as i32) as usize);
                     for _ in 0..n {
                         if idx == v {
                             idx = u;
                         }
                         if idx != i {
+                            if PROF {
+                                probes += 1;
+                            }
                             let cand = a[idx] as usize;
                             let cand_s = cand >> 1;
                             let is_ibs2 = if cand_s == s1 {
                                 true
-                            } else if cand >= n_targ_haps || !s1_has_ibs2 {
+                            } else if cand >= n_targ_haps {
+                                if PROF {
+                                    ref_skips += 1;
+                                }
+                                false
+                            } else if !s1_has_ibs2 {
+                                if PROF {
+                                    empty_skips += 1;
+                                }
                                 false
                             } else {
-                                ibs2.are_ibs2_range(s1, cand_s, m_start, m_incl_end)
+                                let rej = ibs2.are_ibs2_range(s1, cand_s, m_start, m_incl_end);
+                                if PROF {
+                                    ibs2_queries += 1;
+                                    if rej {
+                                        ibs2_rejects += 1;
+                                    }
+                                }
+                                rej
                             };
                             if !is_ibs2 {
                                 selected[hap] = cand as i32;
@@ -576,9 +764,18 @@ impl PbwtPhaseIbs {
                 }
             }
         }
+        if PROF {
+            bp.targets += targets;
+            bp.probes += probes;
+            bp.ibs2_queries += ibs2_queries;
+            bp.ibs2_rejects += ibs2_rejects;
+            bp.ref_skips += ref_skips;
+            bp.empty_skips += empty_skips;
+        }
     }
 
-    fn select_fwd(
+    #[allow(clippy::too_many_arguments)]
+    fn select_fwd<const PROF: bool>(
         fpd: &FixedPhaseData,
         seed: i64,
         data: &PbwtIbsData,
@@ -586,6 +783,7 @@ impl PbwtPhaseIbs {
         a: &[u32],
         d: &mut [i32],
         selected: &mut [i32],
+        bp: &mut BatchProf,
     ) {
         let mut rng = JavaRng::new(seed.wrapping_add(step as i64));
         let steps = &fpd.stage1_steps;
@@ -596,6 +794,13 @@ impl PbwtPhaseIbs {
         let step_i32 = step as i32;
         d[0] = step_i32 + 2;
         d[a.len()] = step_i32 + 2;
+
+        let mut targets = 0u64;
+        let mut probes = 0u64;
+        let mut ibs2_queries = 0u64;
+        let mut ibs2_rejects = 0u64;
+        let mut ref_skips = 0u64;
+        let mut empty_skips = 0u64;
 
         for i in 0..a.len() {
             let hap = a[i] as usize;
@@ -619,20 +824,41 @@ impl PbwtPhaseIbs {
                 }
                 let n = v - u;
                 if n > 1 {
+                    if PROF {
+                        targets += 1;
+                    }
                     let mut idx = u + (rng.next_int(n as i32) as usize);
                     for _ in 0..n {
                         if idx == v {
                             idx = u;
                         }
                         if idx != i {
+                            if PROF {
+                                probes += 1;
+                            }
                             let cand = a[idx] as usize;
                             let cand_s = cand >> 1;
                             let is_ibs2 = if cand_s == s1 {
                                 true
-                            } else if cand >= n_targ_haps || !s1_has_ibs2 {
+                            } else if cand >= n_targ_haps {
+                                if PROF {
+                                    ref_skips += 1;
+                                }
+                                false
+                            } else if !s1_has_ibs2 {
+                                if PROF {
+                                    empty_skips += 1;
+                                }
                                 false
                             } else {
-                                ibs2.are_ibs2_range(s1, cand_s, m_start, m_incl_end)
+                                let rej = ibs2.are_ibs2_range(s1, cand_s, m_start, m_incl_end);
+                                if PROF {
+                                    ibs2_queries += 1;
+                                    if rej {
+                                        ibs2_rejects += 1;
+                                    }
+                                }
+                                rej
                             };
                             if !is_ibs2 {
                                 selected[hap] = cand as i32;
@@ -643,6 +869,14 @@ impl PbwtPhaseIbs {
                     }
                 }
             }
+        }
+        if PROF {
+            bp.targets += targets;
+            bp.probes += probes;
+            bp.ibs2_queries += ibs2_queries;
+            bp.ibs2_rejects += ibs2_rejects;
+            bp.ref_skips += ref_skips;
+            bp.empty_skips += empty_skips;
         }
     }
 
