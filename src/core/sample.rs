@@ -135,9 +135,6 @@ pub struct Pedigree {
     offspring: Vec<Vec<usize>>,
 }
 
-/// Alias matching Beagle 4 `NuclearFamilies`.
-pub type NuclearFamilies = Pedigree;
-
 impl Pedigree {
     /// Creates an unrelated pedigree (all samples are singles).
     pub fn unrelated(n_samples: usize) -> Self {

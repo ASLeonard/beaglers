@@ -70,12 +70,16 @@ fn dag_mergeable_invariants_and_ref_panel() {
             if lvl + 1 < n_markers {
                 assert_eq!(n_c, dag.n_parent_nodes(lvl + 1));
             }
+            let mut child_seen = vec![false; n_c];
             for p in 0..n_p {
                 let mut sum_prob = 0.0f32;
                 let mut syms = Vec::new();
                 for oe in 0..dag.n_out_edges(lvl, p) {
                     let e = dag.out_edge(lvl, p, oe);
                     assert_eq!(dag.parent_node(lvl, e), p);
+                    let c = dag.child_node(lvl, e);
+                    assert!(c < n_c);
+                    child_seen[c] = true;
                     sum_prob += dag.cond_edge_prob(lvl, e);
                     let sym = dag.symbol(lvl, e);
                     syms.push(sym);
@@ -86,13 +90,7 @@ fn dag_mergeable_invariants_and_ref_panel() {
                 syms.dedup();
                 assert_eq!(syms.len(), dag.n_out_edges(lvl, p));
             }
-            for c in 0..n_c {
-                assert!(dag.n_in_edges(lvl, c) >= 1);
-                for ie in 0..dag.n_in_edges(lvl, c) {
-                    let e = dag.in_edge(lvl, c, ie);
-                    assert_eq!(dag.child_node(lvl, e), c);
-                }
-            }
+            assert!(child_seen.into_iter().all(|s| s), "unreachable child node at level {lvl}");
         }
     }
 }

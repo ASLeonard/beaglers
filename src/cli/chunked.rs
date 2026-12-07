@@ -144,7 +144,6 @@ impl ChunkAssemblyWriter {
                     cfg.min_maf,
                 )
                 .with_pedigree(pedigree.clone())
-                .with_genetic_map(gen_map.clone())
                 .with_tmp_dir(cfg.tmp_dir.clone())
                 .with_io_options(io_opts),
                 hardcall_only: true,
@@ -163,7 +162,6 @@ impl ChunkAssemblyWriter {
                     cfg.min_maf,
                 )
                 .with_pedigree(pedigree.clone())
-                .with_genetic_map(gen_map.clone())
                 .with_tmp_dir(cfg.tmp_dir.clone())
                 .with_io_options(io_opts),
                 hardcall_only: false,

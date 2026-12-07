@@ -38,7 +38,6 @@ pub struct PbwtDivUpdater {
     n_haps: usize,
     a: Vec<Vec<u32>>,
     d: Vec<Vec<i32>>,
-    p: Vec<i32>,
     // Large-alphabet O(n_haps) scratch buffers (allocated lazily only if n_alleles > 16)
     last_seen: Vec<i32>,
     counts: Vec<u32>,
@@ -62,7 +61,6 @@ impl PbwtDivUpdater {
             n_haps,
             a: (0..init_alleles).map(|_| Vec::with_capacity(cap)).collect(),
             d: (0..init_alleles).map(|_| Vec::with_capacity(cap)).collect(),
-            p: vec![0; init_alleles],
             last_seen: Vec::new(),
             counts: Vec::new(),
             tmp_al: Vec::new(),
@@ -86,7 +84,6 @@ impl PbwtDivUpdater {
                 self.a.push(Vec::with_capacity(cap));
                 self.d.push(Vec::with_capacity(cap));
             }
-            self.p.resize(n_alleles, 0);
         }
     }
 

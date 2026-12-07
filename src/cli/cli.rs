@@ -711,10 +711,7 @@ impl CliArgs {
     pub fn into_config(self, chrom_ids: &mut ChromIds) -> Result<Config> {
         let mut cfg = Config::default();
 
-        if let Some(t) = self.threads {
-            cfg.nthreads = t;
-            cfg.no_nthreads = false;
-        }
+        cfg.nthreads = self.threads.unwrap_or(cfg.nthreads);
 
         cfg.gt = self.gt;
         cfg.bed = self.bed;
@@ -886,7 +883,6 @@ mod tests {
         assert_eq!(cfg.window, 1.5);
         assert_eq!(cfg.overlap, 0.4);
         assert_eq!(cfg.nthreads, 8);
-        assert!(!cfg.no_nthreads);
         assert_eq!(cfg.seed, -12345);
         assert_eq!(cfg.min_dr2, 0.8);
         assert!(cfg.allow_strand_flip);

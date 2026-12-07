@@ -1040,7 +1040,6 @@ fn create_writer(
                 cfg.min_maf,
             )
             .with_pedigree(pedigree.clone())
-            .with_genetic_map(gen_map.clone())
             .with_tmp_dir(cfg.tmp_dir.clone())
             .with_io_options(io_opts),
         )),
@@ -1054,7 +1053,6 @@ fn create_writer(
                 cfg.min_maf,
             )
             .with_pedigree(pedigree.clone())
-            .with_genetic_map(gen_map.clone())
             .with_tmp_dir(cfg.tmp_dir.clone())
             .with_io_options(io_opts),
         )),

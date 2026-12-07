@@ -3,11 +3,10 @@
 //! `.bed`/`.bim`/`.fam` + `.dr2.tsv` writer.
 
 use crate::io::bgzip::AsyncStreamWriter;
-use crate::io::bref3::find_overlap_start_pos;
 use crate::io::{
     DirectBufWriter, DirectPositionalReader, ExcludeFilters, ImputedSiteSummary, ImputedWriter,
     IoOptions, MarkerMeta, PreencodedChunk, SharedChromIds, TargetRecord, TargetRecordIter,
-    TargetReader, build_target_gt, intern_chrom, new_shared_chrom_ids,
+    build_target_gt, intern_chrom, new_shared_chrom_ids,
 };
 use anyhow::{Context, Result, bail};
 use crate::core::{
@@ -373,12 +372,7 @@ pub fn reconcile_target_gt(
     }
 
     let out_m = out_markers.len();
-    let mut phased = BitArray::new(out_m * n_samples);
-    // Preserve phase if all markers happened to be phased (though PLINK .bed is unphased).
-    for (new_m, _) in matched_ref_indices.iter().enumerate() {
-        // Keep unphased for PLINK.
-        let _ = (new_m, &mut phased);
-    }
+    let phased = BitArray::new(out_m * n_samples);
     let reconciled = TargetGT::new(
         Arc::new(out_markers),
         tgt.samples_arc().clone(),
@@ -418,10 +412,6 @@ pub struct PlinkBedReader {
     run_end_cursor: usize,
     run_hint_end: u64,
     gen_map_fallback: GeneticMap,
-    // State for `TargetReader::read_next_window`
-    window_overlap: Vec<TargetRecord>,
-    window_next: Option<TargetRecord>,
-    window_started: bool,
 }
 
 impl PlinkBedReader {
@@ -645,9 +635,6 @@ impl PlinkBedReader {
             run_end_cursor: 0,
             run_hint_end: 3,
             gen_map_fallback,
-            window_overlap: Vec::new(),
-            window_next: None,
-            window_started: false,
         })
     }
 
@@ -883,69 +870,6 @@ impl TargetRecordIter for PlinkBedReader {
             marker,
             row: Arc::new(crate::core::TargetRow::PackedBed(packed.into_boxed_slice())),
         }))
-    }
-}
-
-impl TargetReader for PlinkBedReader {
-    fn samples(&self) -> &SampleTable {
-        &self.samples
-    }
-
-    fn pedigree(&self) -> Option<&Pedigree> {
-        Some(&self.pedigree)
-    }
-
-    fn read_next_window(
-        &mut self,
-        gen_map: &GeneticMap,
-        window_cm: f32,
-        window_markers: usize,
-        overlap_cm: f32,
-    ) -> Result<Option<TargetGT>> {
-        if !self.window_started {
-            self.window_started = true;
-            self.window_next = TargetRecordIter::next_record(self)?;
-        }
-        let Some(first) = self.window_next.clone() else {
-            return Ok(None);
-        };
-        let chrom_idx = first.marker.chrom_idx;
-        let first_cm = gen_map.gen_pos(chrom_idx, first.marker.pos)?;
-        let end_cm = if self.window_overlap.is_empty() {
-            first_cm + window_cm as f64
-        } else {
-            first_cm + (window_cm - overlap_cm) as f64
-        };
-        let end_pos = gen_map.base_pos(chrom_idx, end_cm)? as i64;
-
-        let mut recs = std::mem::take(&mut self.window_overlap);
-        while let Some(ref cur) = self.window_next {
-            if cur.marker.chrom_idx != chrom_idx
-                || (cur.marker.pos as i64) >= end_pos
-                || recs.len() >= window_markers
-            {
-                break;
-            }
-            recs.push(self.window_next.take().unwrap());
-            self.window_next = TargetRecordIter::next_record(self)?;
-        }
-
-        let chrom_end = self
-            .window_next
-            .as_ref()
-            .is_none_or(|n| n.marker.chrom_idx != chrom_idx);
-        if !chrom_end && !recs.is_empty() {
-            let overlap_markers = window_markers >> 2;
-            let last_pos = recs.last().unwrap().marker.pos;
-            let last_cm = gen_map.gen_pos(chrom_idx, last_pos)?;
-            let start_cm = last_cm - overlap_cm as f64;
-            let key = gen_map.base_pos(chrom_idx, start_cm)? as i64;
-            let ov_start =
-                find_overlap_start_pos(&recs, |r| r.marker.pos, key, overlap_markers);
-            self.window_overlap = recs[ov_start..].to_vec();
-        }
-        let tgt = build_target_gt(&recs, Arc::clone(&self.samples))?;
-        Ok(Some(tgt))
     }
 }
 
@@ -1510,18 +1434,6 @@ impl PlinkBedWriter {
         );
         self.row_buf = row;
         res
-    }
-
-    #[inline]
-    #[allow(dead_code)]
-    fn sample_bed_code(
-        &self,
-        site: &ImputedSiteSummary,
-        sample: usize,
-        alt_idx: usize,
-        n_al: usize,
-    ) -> u8 {
-        sample_bed_code_with(site, sample, alt_idx, n_al, self.hardcall_thresh)
     }
 }
 

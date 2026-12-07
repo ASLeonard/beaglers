@@ -4,20 +4,19 @@
 use crate::io::bgzip::{
     BGZF_MAX_BLOCK_SIZE, append_slice_as_bgzf, flush_stage_as_bgzf,
 };
-use crate::io::bref3::find_overlap_start_pos;
 use crate::io::index::{BatchSiteIndex, IndexFormat, IndexedStreamSink, SiteIndexRecord};
 use crate::io::vcf::{RawSiteMeta, site_rlen};
 use crate::io::{
-    DirectBufReader, ExcludeFilters, FusedEncoder, GlMarkerRecord, GlRecordIter, GlReader,
+    DirectBufReader, ExcludeFilters, FusedEncoder, GlMarkerRecord, GlRecordIter,
     ImputedSiteSummary, ImputedWriter, IoOptions, MarkerMeta, RefMarkerRecord, RefRecordIter,
-    RefReader, SharedChromIds, TargetReader, TargetRecord, TargetRecordIter, build_gl_matrix,
-    build_ref_panel, build_target_gt, intern_chrom, new_shared_chrom_ids,
+    SharedChromIds, TargetRecord, TargetRecordIter, build_gl_matrix, build_ref_panel,
+    build_target_gt, intern_chrom, new_shared_chrom_ids,
 };
 use anyhow::{Context, Result, bail};
 use crate::core::gl::quantize_likelihoods;
 use crate::core::{
-    ChromIds, GeneticMap, GlMatrix, Pedigree, RefPanel, RefRecord, SampleTable, TargetGT,
-    n_genotypes, profiler,
+    ChromIds, GlMatrix, Pedigree, RefPanel, RefRecord, SampleTable, TargetGT, n_genotypes,
+    profiler,
 };
 use libdeflater::{CompressionLvl, Compressor};
 use noodles_bcf as bcf;
@@ -375,9 +374,6 @@ fn decode_bcf_sample_gt(
 pub struct BcfTargetReader {
     stream: BcfStream,
     pedigree: Option<Pedigree>,
-    window_overlap: Vec<TargetRecord>,
-    window_next: Option<TargetRecord>,
-    window_started: bool,
 }
 
 impl BcfTargetReader {
@@ -419,9 +415,6 @@ impl BcfTargetReader {
         Ok(Self {
             stream,
             pedigree,
-            window_overlap: Vec::new(),
-            window_next: None,
-            window_started: false,
         })
     }
 
@@ -511,76 +504,10 @@ impl TargetRecordIter for BcfTargetReader {
     }
 }
 
-impl TargetReader for BcfTargetReader {
-    fn samples(&self) -> &SampleTable {
-        &self.stream.samples
-    }
-
-    fn pedigree(&self) -> Option<&Pedigree> {
-        self.pedigree.as_ref()
-    }
-
-    fn read_next_window(
-        &mut self,
-        gen_map: &GeneticMap,
-        window_cm: f32,
-        window_markers: usize,
-        overlap_cm: f32,
-    ) -> Result<Option<TargetGT>> {
-        if !self.window_started {
-            self.window_started = true;
-            self.window_next = TargetRecordIter::next_record(self)?;
-        }
-        let Some(first) = self.window_next.clone() else {
-            return Ok(None);
-        };
-        let chrom_idx = first.marker.chrom_idx;
-        let first_cm = gen_map.gen_pos(chrom_idx, first.marker.pos)?;
-        let end_cm = if self.window_overlap.is_empty() {
-            first_cm + window_cm as f64
-        } else {
-            first_cm + (window_cm - overlap_cm) as f64
-        };
-        let end_pos = gen_map.base_pos(chrom_idx, end_cm)? as i64;
-
-        let mut recs = std::mem::take(&mut self.window_overlap);
-        while let Some(ref cur) = self.window_next {
-            if cur.marker.chrom_idx != chrom_idx
-                || (cur.marker.pos as i64) >= end_pos
-                || recs.len() >= window_markers
-            {
-                break;
-            }
-            recs.push(self.window_next.take().unwrap());
-            self.window_next = TargetRecordIter::next_record(self)?;
-        }
-
-        let chrom_end = self
-            .window_next
-            .as_ref()
-            .is_none_or(|n| n.marker.chrom_idx != chrom_idx);
-        if !chrom_end && !recs.is_empty() {
-            let overlap_markers = window_markers >> 2;
-            let last_pos = recs.last().unwrap().marker.pos;
-            let last_cm = gen_map.gen_pos(chrom_idx, last_pos)?;
-            let start_cm = last_cm - overlap_cm as f64;
-            let key = gen_map.base_pos(chrom_idx, start_cm)? as i64;
-            let ov_start =
-                find_overlap_start_pos(&recs, |r| r.marker.pos, key, overlap_markers);
-            self.window_overlap = recs[ov_start..].to_vec();
-        }
-        let tgt = build_target_gt(&recs, Arc::clone(&self.stream.samples))?;
-        Ok(Some(tgt))
-    }
-}
-
 /// Binary `.bcf` reader for phased, non-missing reference panels (`RefPanel`).
 pub struct BcfRefReader {
     stream: BcfStream,
     hap_scratch: Vec<u8>,
-    window_overlap: Vec<RefMarkerRecord>,
-    window_next: Option<RefMarkerRecord>,
-    window_started: bool,
 }
 
 impl BcfRefReader {
@@ -610,9 +537,6 @@ impl BcfRefReader {
         Ok(Self {
             stream,
             hap_scratch: Vec::with_capacity(n_haps),
-            window_overlap: Vec::new(),
-            window_next: None,
-            window_started: false,
         })
     }
 
@@ -723,65 +647,6 @@ impl RefRecordIter for BcfRefReader {
     }
 }
 
-impl RefReader for BcfRefReader {
-    fn samples(&self) -> &SampleTable {
-        &self.stream.samples
-    }
-
-    fn read_next_window(
-        &mut self,
-        gen_map: &GeneticMap,
-        window_cm: f32,
-        window_markers: usize,
-        overlap_cm: f32,
-    ) -> Result<Option<RefPanel>> {
-        if !self.window_started {
-            self.window_started = true;
-            self.window_next = RefRecordIter::next_record(self)?;
-        }
-        let Some(first) = self.window_next.clone() else {
-            return Ok(None);
-        };
-        let chrom_idx = first.marker.chrom_idx;
-        let first_cm = gen_map.gen_pos(chrom_idx, first.marker.pos)?;
-        let end_cm = if self.window_overlap.is_empty() {
-            first_cm + window_cm as f64
-        } else {
-            first_cm + (window_cm - overlap_cm) as f64
-        };
-        let end_pos = gen_map.base_pos(chrom_idx, end_cm)? as i64;
-
-        let mut recs = std::mem::take(&mut self.window_overlap);
-        while let Some(ref cur) = self.window_next {
-            if cur.marker.chrom_idx != chrom_idx
-                || (cur.marker.pos as i64) >= end_pos
-                || recs.len() >= window_markers
-            {
-                break;
-            }
-            recs.push(self.window_next.take().unwrap());
-            self.window_next = RefRecordIter::next_record(self)?;
-        }
-
-        let chrom_end = self
-            .window_next
-            .as_ref()
-            .is_none_or(|n| n.marker.chrom_idx != chrom_idx);
-        if !chrom_end && !recs.is_empty() {
-            let overlap_markers = window_markers >> 2;
-            let last_pos = recs.last().unwrap().marker.pos;
-            let last_cm = gen_map.gen_pos(chrom_idx, last_pos)?;
-            let start_cm = last_cm - overlap_cm as f64;
-            let key = gen_map.base_pos(chrom_idx, start_cm)? as i64;
-            let ov_start =
-                find_overlap_start_pos(&recs, |r| r.marker.pos, key, overlap_markers);
-            self.window_overlap = recs[ov_start..].to_vec();
-        }
-        let panel = build_ref_panel(&recs, Arc::clone(&self.stream.samples))?;
-        Ok(Some(panel))
-    }
-}
-
 /// Binary `.bcf` reader for genotype likelihoods (`GL`/`PL` and `gtgl=` mode).
 pub struct BcfGlReader {
     stream: BcfStream,
@@ -790,9 +655,6 @@ pub struct BcfGlReader {
     use_gl: bool,
     maxlr: f32,
     likes_scratch: Vec<f64>,
-    window_overlap: Vec<GlMarkerRecord>,
-    window_next: Option<GlMarkerRecord>,
-    window_started: bool,
 }
 
 impl BcfGlReader {
@@ -878,9 +740,6 @@ impl BcfGlReader {
             use_gl,
             maxlr,
             likes_scratch: Vec::with_capacity(16),
-            window_overlap: Vec::new(),
-            window_next: None,
-            window_started: false,
         })
     }
 
@@ -1060,72 +919,6 @@ impl GlRecordIter for BcfGlReader {
             gt_alleles,
             gt_phased,
         }))
-    }
-}
-
-impl GlReader for BcfGlReader {
-    fn samples(&self) -> &SampleTable {
-        &self.stream.samples
-    }
-
-    fn pedigree(&self) -> Option<&Pedigree> {
-        self.pedigree.as_ref()
-    }
-
-    fn read_next_window(
-        &mut self,
-        max_markers: usize,
-        overlap_markers: usize,
-    ) -> Result<Option<GlMatrix>> {
-        if max_markers == 0 || overlap_markers >= max_markers {
-            bail!(
-                "invalid GlReader window sizes: max_markers={max_markers}, overlap_markers={overlap_markers}"
-            );
-        }
-        if !self.window_started {
-            self.window_started = true;
-            self.window_next = GlRecordIter::next_record(self)?;
-        }
-        if self.window_next.is_none() {
-            return Ok(None);
-        }
-
-        let mut recs = std::mem::take(&mut self.window_overlap);
-        let chrom_idx = if let Some(first) = recs.first() {
-            first.marker.chrom_idx
-        } else {
-            self.window_next.as_ref().unwrap().marker.chrom_idx
-        };
-
-        while let Some(ref cur) = self.window_next {
-            if recs.len() >= max_markers || cur.marker.chrom_idx != chrom_idx {
-                break;
-            }
-            recs.push(self.window_next.take().unwrap());
-            self.window_next = GlRecordIter::next_record(self)?;
-        }
-        if let Some(last) = recs.last() {
-            let last_pos = last.marker.pos;
-            while let Some(ref cur) = self.window_next {
-                if cur.marker.chrom_idx == chrom_idx && cur.marker.pos == last_pos {
-                    recs.push(self.window_next.take().unwrap());
-                    self.window_next = GlRecordIter::next_record(self)?;
-                } else {
-                    break;
-                }
-            }
-        }
-
-        let chrom_end = self
-            .window_next
-            .as_ref()
-            .is_none_or(|n| n.marker.chrom_idx != chrom_idx);
-        if !chrom_end && overlap_markers > 0 {
-            let keep = overlap_markers.min(recs.len());
-            self.window_overlap = recs[recs.len() - keep..].to_vec();
-        }
-        let mat = build_gl_matrix(&recs, Arc::clone(&self.stream.samples), self.use_gt)?;
-        Ok(Some(mat))
     }
 }
 

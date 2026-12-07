@@ -5,7 +5,7 @@
 use crate::io::bgzip::AsyncStreamWriter;
 use crate::io::{DirectBufWriter, ImputedSiteSummary, ImputedWriter, IoOptions, PreencodedChunk};
 use anyhow::{Context, Result, bail};
-use crate::core::{BedMultiallelic, ChromIds, GeneticMap, Pedigree, SampleTable, profiler};
+use crate::core::{BedMultiallelic, ChromIds, Pedigree, SampleTable, profiler};
 use rayon::prelude::*;
 use std::fmt::Write as _;
 use std::fs::File;
@@ -805,7 +805,6 @@ pub struct PlinkPgenWriter {
     min_dr2: f32,
     min_maf: f32,
     pedigree: Option<Pedigree>,
-    gen_map: Option<GeneticMap>,
     tmp_dir: Option<PathBuf>,
     io_opts: IoOptions,
     n_samples: usize,
@@ -1173,7 +1172,6 @@ impl PlinkPgenWriter {
             min_dr2,
             min_maf,
             pedigree: None,
-            gen_map: None,
             tmp_dir: None,
             io_opts: IoOptions::default(),
             n_samples: 0,
@@ -1199,12 +1197,6 @@ impl PlinkPgenWriter {
     /// Attaches a `Pedigree` so `.psam` preserves `PAT` and `MAT` columns.
     pub fn with_pedigree(mut self, pedigree: Pedigree) -> Self {
         self.pedigree = Some(pedigree);
-        self
-    }
-
-    /// Attaches a `GeneticMap` (kept for API symmetry with `PlinkBedWriter`).
-    pub fn with_genetic_map(mut self, gen_map: GeneticMap) -> Self {
-        self.gen_map = Some(gen_map);
         self
     }
 

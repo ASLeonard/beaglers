@@ -375,81 +375,6 @@ impl GlMatrixBuilder {
     }
 }
 
-/// View over a `GlMatrix` masking genotype emission probabilities outside `[start, end)`
-/// (`beagle4/vcf/MaskedEndsGL.java`).
-#[derive(Debug, Clone)]
-pub struct MaskedEndsGL<'a> {
-    gl: &'a GlMatrix,
-    start: usize,
-    end: usize,
-}
-
-impl<'a> MaskedEndsGL<'a> {
-    pub fn new(gl: &'a GlMatrix, start: usize, end: usize) -> Result<Self> {
-        if start > end || end > gl.n_markers() {
-            bail!(
-                "invalid MaskedEndsGL range {start}..{end} (n_markers={})",
-                gl.n_markers()
-            );
-        }
-        Ok(Self { gl, start, end })
-    }
-
-    #[inline]
-    pub fn is_ref_data(&self) -> bool {
-        if (self.start > 0 || self.end < self.gl.n_markers()) && self.start < self.end {
-            false
-        } else {
-            self.gl.is_ref_data()
-        }
-    }
-
-    #[inline]
-    pub fn gl(&self, marker: usize, sample: usize, a1: usize, a2: usize) -> f32 {
-        if marker < self.start || marker >= self.end {
-            1.0
-        } else {
-            self.gl.gl(marker, sample, a1, a2)
-        }
-    }
-
-    #[inline]
-    pub fn is_phased(&self, marker: usize, sample: usize) -> bool {
-        if marker < self.start || marker >= self.end {
-            false
-        } else {
-            self.gl.is_phased(marker, sample)
-        }
-    }
-
-    #[inline]
-    pub fn allele1(&self, marker: usize, sample: usize) -> i16 {
-        if marker < self.start || marker >= self.end {
-            -1
-        } else {
-            self.gl.allele1(marker, sample)
-        }
-    }
-
-    #[inline]
-    pub fn allele2(&self, marker: usize, sample: usize) -> i16 {
-        if marker < self.start || marker >= self.end {
-            -1
-        } else {
-            self.gl.allele2(marker, sample)
-        }
-    }
-
-    #[inline]
-    pub fn allele(&self, marker: usize, hap: usize) -> i16 {
-        if marker < self.start || marker >= self.end {
-            -1
-        } else {
-            self.gl.allele(marker, hap)
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,7 +393,7 @@ mod tests {
     }
 
     #[test]
-    fn gl_matrix_quantization_maxlr_gtgl_and_masked_ends() {
+    fn gl_matrix_quantization_and_gtgl() {
         let mut mt = MarkerTable::new();
         mt.push(0, 100, -1, "g0", "A", &["G"], None).unwrap(); // biallelic
         mt.push(0, 200, -1, "g1", "C", &["T", "A"], None).unwrap(); // triallelic
@@ -500,11 +425,6 @@ mod tests {
         assert!((mat.gl(1, 0, 0, 2) - 1.0).abs() < 1e-6);
         assert!((mat.gl(1, 0, 0, 1) - 10f32.powf(-0.3)).abs() < 0.01);
         assert_eq!(mat.gl(1, 0, 2, 2), 0.0); // 10^-5 clamped
-
-        let masked = MaskedEndsGL::new(&mat, 1, 2).unwrap();
-        assert_eq!(masked.gl(0, 0, 0, 0), 1.0);
-        assert_eq!(masked.allele1(0, 0), -1);
-        assert!((masked.gl(1, 0, 0, 2) - 1.0).abs() < 1e-6);
     }
 
     #[test]

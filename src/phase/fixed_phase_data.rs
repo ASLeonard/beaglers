@@ -4,8 +4,7 @@
 use crate::phase::ibs2::Ibs2;
 use anyhow::{Result, bail};
 use crate::core::{
-    BeagleRng, BitArray, CarrierList, Config, HaplotypeMatrix, MarkerMap, MarkerTable, Pedigree,
-    RefPanel, RefRecord, SampleTable, Steps, TargetGT, Window,
+    BeagleRng, BitArray, CarrierList, Config, HaplotypeMatrix, MarkerMap, Pedigree, RefPanel, RefRecord, SampleTable, Steps, TargetGT, Window,
 };
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -128,7 +127,7 @@ impl FixedPhaseData {
             let s1_map = map.restrict(&hi_freq_ind)?;
             let step = config.step_scale * median_diff(s1_map.gen_pos());
             let steps = Steps::new(s1_map.clone(), step)?;
-            let s1_targ = restrict_target_gt(&targ_gt, hi_freq_markers.clone(), &hi_freq_ind)?;
+            let s1_targ = targ_gt.restrict_markers(hi_freq_markers.clone(), &hi_freq_ind)?;
             let s1_ref = match &restricted_ref_gt {
                 Some(r) => Some(r.restrict(hi_freq_markers, &hi_freq_ind)?),
                 None => None,
@@ -241,16 +240,6 @@ fn check_overlap(targ: &TargetGT, ov: &HaplotypeMatrix) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Restricts `TargetGT` to strictly increasing marker `indices`, preserving `PackedBed` storage
-/// and spliced overlap semantics.
-pub fn restrict_target_gt(
-    targ_gt: &TargetGT,
-    restricted_markers: Arc<MarkerTable>,
-    indices: &[usize],
-) -> Result<TargetGT> {
-    targ_gt.restrict_markers(restricted_markers, indices)
 }
 
 /// Converts a phased `RefPanel` into haplotype-major `HaplotypeMatrix` (`XRefGT`).

@@ -73,24 +73,6 @@ impl ImpStates {
         self.max_states
     }
 
-    /// Populates packed 64-state `u64` `alleles_match_bits` (`n_clusters * n_states.div_ceil(64)`)
-    /// without materializing `hap_indices`, keeping mosaic segments ready for forward traversal.
-    pub fn ibs_states_bits(
-        &mut self,
-        imp_data: &ImpData<'_>,
-        ibs_haps: &ImpIbs,
-        targ_hap: usize,
-        alleles_match_bits: &mut Vec<u64>,
-    ) -> usize {
-        self.ibs_states_bits_range(
-            imp_data,
-            ibs_haps,
-            targ_hap,
-            0..imp_data.n_clusters(),
-            alleles_match_bits,
-        )
-    }
-
     /// Populates packed 64-state `u64` `alleles_match_bits` for `hmm_range` clusters
     /// (`hmm_range.len() * n_states.div_ceil(64)`), building full-window mosaic segments once.
     pub fn ibs_states_bits_range(
@@ -105,24 +87,6 @@ impl ImpStates {
         let n_words = n_states.div_ceil(64);
         alleles_match_bits.resize(hmm_range.len() * n_words, 0);
         self.copy_data_bits_range(imp_data, targ_hap, n_states, hmm_range, alleles_match_bits);
-        n_states
-    }
-
-    /// Populates flat `(n_clusters * n_states)` `hap_indices` and `alleles_match` buffers
-    /// for `targ_hap` and returns `n_states`.
-    pub fn ibs_states(
-        &mut self,
-        imp_data: &ImpData<'_>,
-        ibs_haps: &ImpIbs,
-        targ_hap: usize,
-        hap_indices: &mut Vec<u32>,
-        alleles_match: &mut Vec<u8>,
-    ) -> usize {
-        let n_states = self.build_segments(imp_data, ibs_haps, targ_hap);
-        let needed = imp_data.n_clusters() * n_states;
-        hap_indices.resize(needed, 0);
-        alleles_match.resize(needed, 0);
-        self.copy_data(imp_data, targ_hap, n_states, hap_indices, alleles_match);
         n_states
     }
 
@@ -177,12 +141,6 @@ impl ImpStates {
             next_switch = next_switch.min(self.comp_hap_to_end[j]);
         }
         self.next_switch_cluster = next_switch;
-    }
-
-    /// Returns the active reference haplotype index for state `j` at the current cursor cluster.
-    #[inline]
-    pub fn current_hap(&self, j: usize) -> u32 {
-        self.comp_hap_to_hap[j]
     }
 
     /// Returns the active reference haplotype slice for states `0..n_states` at the current cursor cluster.
@@ -304,31 +262,6 @@ impl ImpStates {
                         }
                     }
                 }
-            }
-        }
-    }
-
-    fn copy_data(
-        &mut self,
-        imp_data: &ImpData<'_>,
-        targ_hap: usize,
-        n_comp_haps: usize,
-        hap_indices: &mut [u32],
-        alleles_match: &mut [u8],
-    ) {
-        let n_clusters = imp_data.n_clusters();
-        let shifted_targ_hap = imp_data.n_ref_haps() + targ_hap;
-        self.reset_segment_cursor(n_comp_haps);
-
-        for m in 0..n_clusters {
-            self.advance_to_cluster(m, n_comp_haps);
-            let h2s = imp_data.hap_to_seq(m);
-            let targ_allele = h2s.get(shifted_targ_hap);
-            let row = m * n_comp_haps;
-            for j in 0..n_comp_haps {
-                let ref_hap = self.comp_hap_to_hap[j];
-                hap_indices[row + j] = ref_hap;
-                alleles_match[row + j] = u8::from(h2s.get(ref_hap as usize) == targ_allele);
             }
         }
     }

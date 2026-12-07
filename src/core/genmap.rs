@@ -166,26 +166,6 @@ impl PlinkGenMap {
         Ok(self.base_pos[c].len())
     }
 
-    /// Returns the map index closest to `base_position` (`PlinkGenMap.closestIndex`).
-    pub fn closest_index(&self, chrom_idx: u16, base_position: i32) -> Result<usize> {
-        let c = self.check_chrom(chrom_idx)?;
-        let bps = &self.base_pos[c];
-        match bps.binary_search(&base_position) {
-            Ok(idx) => Ok(idx),
-            Err(ins) => {
-                if ins == 0 {
-                    Ok(0)
-                } else if ins == bps.len() {
-                    Ok(bps.len() - 1)
-                } else {
-                    let d_hi = bps[ins] - base_position;
-                    let d_lo = base_position - bps[ins - 1];
-                    Ok(if d_hi <= d_lo { ins } else { ins - 1 })
-                }
-            }
-        }
-    }
-
     /// Piecewise-linear interpolation (with 5.0 cM boundary-slope extrapolation)
     /// matching `PlinkGenMap.genPos(int chrom, int basePosition)`.
     pub fn gen_pos(&self, chrom_idx: u16, base_position: u32) -> Result<f64> {

@@ -21,8 +21,6 @@ pub trait Dag: Sync {
     fn parent_node(&self, level: usize, edge: usize) -> usize;
     fn child_node(&self, level: usize, edge: usize) -> usize;
     fn symbol(&self, level: usize, edge: usize) -> usize;
-    fn edge_weight(&self, level: usize, edge: usize) -> f32;
-    fn parent_weight(&self, level: usize, parent_node: usize) -> f32;
     fn cond_edge_prob(&self, level: usize, edge: usize) -> f32;
     fn edge_prob(&self, level: usize, edge: usize) -> f32;
     fn parent_prob(&self, level: usize, parent_node: usize) -> f32;
@@ -33,9 +31,6 @@ pub trait Dag: Sync {
     fn n_out_edges(&self, level: usize, parent_node: usize) -> usize;
     fn out_edge(&self, level: usize, parent_node: usize, out_edge: usize) -> usize;
     fn out_edge_by_symbol(&self, level: usize, parent_node: usize, symbol: usize) -> Option<usize>;
-    fn n_in_edges(&self, level: usize, child_node: usize) -> usize;
-    fn in_edge(&self, level: usize, child_node: usize, in_edge: usize) -> usize;
-    fn is_child_of(&self, parent_level: usize, parent_edge: usize, child_edge: usize) -> bool;
     fn pos_array(&self) -> Vec<f64>;
 }
 
@@ -46,7 +41,6 @@ struct LevelMeta {
     parent_offset: u32,
     n_parent_nodes: u32,
     parent_csr_offset: u32,
-    child_csr_offset: u32,
     n_child_nodes: u32,
 }
 
@@ -60,19 +54,14 @@ pub struct ImmutableDag {
     edge_parent_node: Vec<u32>,
     edge_child_node: Vec<u32>,
     edge_symbol: Vec<u16>,
-    edge_weight: Vec<f32>,
     edge_prob: Vec<f32>,
     cond_edge_prob: Vec<f32>,
     // Parent-node-indexed arena (length = total_parent_nodes)
-    parent_weight: Vec<f32>,
     parent_prob: Vec<f32>,
     inv_parent_prob: Vec<f32>,
     // CSR outgoing edges per parent node
     parent_csr_offsets: Vec<u32>,
     parent_csr_edges: Vec<u32>,
-    // CSR incoming edges per child node
-    child_csr_offsets: Vec<u32>,
-    child_csr_edges: Vec<u32>,
     // Cumulative -log10(meanScore) distance from root
     pos_array: Vec<f64>,
     n_nodes: usize,
@@ -204,20 +193,6 @@ impl Dag for ImmutableDag {
     }
 
     #[inline]
-    fn edge_weight(&self, level: usize, edge: usize) -> f32 {
-        let meta = &self.levels[level];
-        debug_assert!(edge < meta.n_edges as usize);
-        self.edge_weight[meta.edge_offset as usize + edge]
-    }
-
-    #[inline]
-    fn parent_weight(&self, level: usize, parent_node: usize) -> f32 {
-        let meta = &self.levels[level];
-        debug_assert!(parent_node < meta.n_parent_nodes as usize);
-        self.parent_weight[meta.parent_offset as usize + parent_node]
-    }
-
-    #[inline]
     fn cond_edge_prob(&self, level: usize, edge: usize) -> f32 {
         let meta = &self.levels[level];
         debug_assert!(edge < meta.n_edges as usize);
@@ -291,31 +266,6 @@ impl Dag for ImmutableDag {
             }
         }
         None
-    }
-
-    #[inline]
-    fn n_in_edges(&self, level: usize, child_node: usize) -> usize {
-        let meta = &self.levels[level];
-        debug_assert!(child_node < meta.n_child_nodes as usize);
-        let off = meta.child_csr_offset as usize + child_node;
-        (self.child_csr_offsets[off + 1] - self.child_csr_offsets[off]) as usize
-    }
-
-    #[inline]
-    fn in_edge(&self, level: usize, child_node: usize, in_edge: usize) -> usize {
-        let meta = &self.levels[level];
-        debug_assert!(child_node < meta.n_child_nodes as usize);
-        let off = meta.child_csr_offset as usize + child_node;
-        let start = self.child_csr_offsets[off] as usize;
-        let end = self.child_csr_offsets[off + 1] as usize;
-        debug_assert!(in_edge < end - start);
-        self.child_csr_edges[start + in_edge] as usize
-    }
-
-    #[inline]
-    fn is_child_of(&self, parent_level: usize, parent_edge: usize, child_edge: usize) -> bool {
-        self.parent_node(parent_level + 1, child_edge)
-            == self.child_node(parent_level, parent_edge)
     }
 
     fn pos_array(&self) -> Vec<f64> {
@@ -442,16 +392,6 @@ impl Dag for LinkageEquilibriumDag {
     }
 
     #[inline]
-    fn edge_weight(&self, level: usize, edge: usize) -> f32 {
-        self.allele_freq[level][edge]
-    }
-
-    #[inline]
-    fn parent_weight(&self, _level: usize, _parent_node: usize) -> f32 {
-        1.0
-    }
-
-    #[inline]
     fn cond_edge_prob(&self, level: usize, edge: usize) -> f32 {
         self.allele_freq[level][edge]
     }
@@ -503,21 +443,6 @@ impl Dag for LinkageEquilibriumDag {
         } else {
             None
         }
-    }
-
-    #[inline]
-    fn n_in_edges(&self, level: usize, _child_node: usize) -> usize {
-        self.allele_freq[level].len()
-    }
-
-    #[inline]
-    fn in_edge(&self, _level: usize, _child_node: usize, in_edge: usize) -> usize {
-        in_edge
-    }
-
-    #[inline]
-    fn is_child_of(&self, _parent_level: usize, _parent_edge: usize, _child_edge: usize) -> bool {
-        true
     }
 
     fn pos_array(&self) -> Vec<f64> {
@@ -1309,24 +1234,21 @@ struct ArenaDagBuilder {
     edge_parent_node: Vec<u32>,
     edge_child_node: Vec<u32>,
     edge_symbol: Vec<u16>,
-    edge_weight: Vec<f32>,
     edge_prob: Vec<f32>,
     cond_edge_prob: Vec<f32>,
-    parent_weight: Vec<f32>,
     parent_prob: Vec<f32>,
     inv_parent_prob: Vec<f32>,
     parent_csr_offsets: Vec<u32>,
     parent_csr_edges: Vec<u32>,
-    child_csr_offsets: Vec<u32>,
-    child_csr_edges: Vec<u32>,
     pos_array: Vec<f64>,
     n_nodes: usize,
     max_nodes: usize,
     max_edges: usize,
-    // Reusable scratch buffers for ranking nodes
+    // Reusable scratch buffers for level construction & node ranking
     rank_buf: Vec<i32>,
     p_cursor: Vec<u32>,
-    c_cursor: Vec<u32>,
+    level_edge_weight: Vec<f32>,
+    level_parent_weight: Vec<f32>,
 }
 
 impl ArenaDagBuilder {
@@ -1338,31 +1260,27 @@ impl ArenaDagBuilder {
             edge_parent_node: Vec::new(),
             edge_child_node: Vec::new(),
             edge_symbol: Vec::new(),
-            edge_weight: Vec::new(),
             edge_prob: Vec::new(),
             cond_edge_prob: Vec::new(),
-            parent_weight: Vec::new(),
             parent_prob: Vec::new(),
             inv_parent_prob: Vec::new(),
             parent_csr_offsets: Vec::new(),
             parent_csr_edges: Vec::new(),
-            child_csr_offsets: Vec::new(),
-            child_csr_edges: Vec::new(),
             pos_array: Vec::with_capacity(n_markers),
             n_nodes: 1, // root node
             max_nodes: 0,
             max_edges: 0,
             rank_buf: Vec::new(),
             p_cursor: Vec::new(),
-            c_cursor: Vec::new(),
+            level_edge_weight: Vec::new(),
+            level_parent_weight: Vec::new(),
         }
     }
 
     fn push_level(&mut self, level: &MergeableDagLevel) -> Result<()> {
-        let edge_offset = self.edge_weight.len() as u32;
-        let parent_offset = self.parent_weight.len() as u32;
+        let edge_offset = self.edge_parent_node.len() as u32;
+        let parent_offset = self.parent_prob.len() as u32;
         let parent_csr_offset = self.parent_csr_offsets.len() as u32;
-        let child_csr_offset = self.child_csr_offsets.len() as u32;
 
         // Collect active edges
         let mut n_edges = 0usize;
@@ -1387,13 +1305,14 @@ impl ArenaDagBuilder {
         self.edge_parent_node.reserve(n_edges);
         self.edge_child_node.reserve(n_edges);
         self.edge_symbol.reserve(n_edges);
-        self.edge_weight.reserve(n_edges);
+        self.level_edge_weight.clear();
+        self.level_edge_weight.reserve(n_edges);
         for (idx, &w) in level.counts.iter().enumerate() {
             if w != 0.0 {
                 self.edge_parent_node
                     .push(self.rank_buf[level.parent_nodes[idx] as usize] as u32);
                 self.edge_symbol.push(level.symbols[idx] as u16);
-                self.edge_weight.push(w);
+                self.level_edge_weight.push(w);
             }
         }
         let n_child_nodes = self.rank_nodes(&level.child_nodes, &level.counts, max_c as usize);
@@ -1415,36 +1334,30 @@ impl ArenaDagBuilder {
             );
         }
 
-        // Parent weights & CSR counts
-        let p_base = self.parent_weight.len();
-        self.parent_weight.resize(p_base + n_parent_nodes, 0.0);
+        // Parent weights & outgoing CSR counts
+        self.level_parent_weight.clear();
+        self.level_parent_weight.resize(n_parent_nodes, 0.0);
         self.p_cursor.clear();
         self.p_cursor.resize(n_parent_nodes, 0);
-        self.c_cursor.clear();
-        self.c_cursor.resize(n_child_nodes, 0);
 
         for e in 0..n_edges {
             let p = self.edge_parent_node[start_e + e] as usize;
-            let c = self.edge_child_node[start_e + e] as usize;
-            let w = self.edge_weight[start_e + e];
-            self.parent_weight[p_base + p] += w;
+            let w = self.level_edge_weight[e];
+            self.level_parent_weight[p] += w;
             self.p_cursor[p] += 1;
-            self.c_cursor[c] += 1;
         }
 
-        let total_weight: f32 = self.parent_weight[p_base..p_base + n_parent_nodes]
-            .iter()
-            .sum();
+        let total_weight: f32 = self.level_parent_weight.iter().sum();
 
         self.parent_prob.reserve(n_parent_nodes);
         self.inv_parent_prob.reserve(n_parent_nodes);
-        for &pw in &self.parent_weight[p_base..p_base + n_parent_nodes] {
+        for &pw in &self.level_parent_weight {
             let pp = pw / total_weight;
             self.parent_prob.push(pp);
             self.inv_parent_prob.push(if pp > 0.0 { 1.0 / pp } else { 0.0 });
         }
 
-        // Build global offsets into parent_csr_edges / child_csr_edges
+        // Build global offsets into parent_csr_edges
         let mut p_acc = edge_offset;
         self.parent_csr_offsets.push(p_acc);
         for p in 0..n_parent_nodes {
@@ -1454,27 +1367,16 @@ impl ArenaDagBuilder {
             self.parent_csr_offsets.push(p_acc);
         }
 
-        let mut c_acc = edge_offset;
-        self.child_csr_offsets.push(c_acc);
-        for c in 0..n_child_nodes {
-            let cnt = self.c_cursor[c];
-            self.c_cursor[c] = c_acc;
-            c_acc += cnt;
-            self.child_csr_offsets.push(c_acc);
-        }
-
         let csr_start = self.parent_csr_edges.len();
         self.parent_csr_edges.resize(csr_start + n_edges, 0);
-        self.child_csr_edges.resize(csr_start + n_edges, 0);
         self.cond_edge_prob.reserve(n_edges);
         self.edge_prob.reserve(n_edges);
 
         let mut mean_score = 0.0f32;
         for e in 0..n_edges {
             let p = self.edge_parent_node[start_e + e] as usize;
-            let c = self.edge_child_node[start_e + e] as usize;
-            let w = self.edge_weight[start_e + e];
-            let cond = w / self.parent_weight[p_base + p];
+            let w = self.level_edge_weight[e];
+            let cond = w / self.level_parent_weight[p];
             let ep = w / total_weight;
             self.cond_edge_prob.push(cond);
             self.edge_prob.push(ep);
@@ -1483,10 +1385,6 @@ impl ArenaDagBuilder {
             let p_slot = self.p_cursor[p] as usize;
             self.parent_csr_edges[p_slot] = e as u32;
             self.p_cursor[p] += 1;
-
-            let c_slot = self.c_cursor[c] as usize;
-            self.child_csr_edges[c_slot] = e as u32;
-            self.c_cursor[c] += 1;
         }
 
         let d = -(mean_score as f64).log10();
@@ -1504,7 +1402,6 @@ impl ArenaDagBuilder {
             parent_offset,
             n_parent_nodes: n_parent_nodes as u32,
             parent_csr_offset,
-            child_csr_offset,
             n_child_nodes: n_child_nodes as u32,
         });
 
@@ -1530,7 +1427,7 @@ impl ArenaDagBuilder {
     }
 
     fn finish(self) -> ImmutableDag {
-        let n_edges = self.edge_weight.len();
+        let n_edges = self.edge_parent_node.len();
         ImmutableDag {
             markers: self.markers,
             reversed: self.reversed,
@@ -1538,16 +1435,12 @@ impl ArenaDagBuilder {
             edge_parent_node: self.edge_parent_node,
             edge_child_node: self.edge_child_node,
             edge_symbol: self.edge_symbol,
-            edge_weight: self.edge_weight,
             edge_prob: self.edge_prob,
             cond_edge_prob: self.cond_edge_prob,
-            parent_weight: self.parent_weight,
             parent_prob: self.parent_prob,
             inv_parent_prob: self.inv_parent_prob,
             parent_csr_offsets: self.parent_csr_offsets,
             parent_csr_edges: self.parent_csr_edges,
-            child_csr_offsets: self.child_csr_offsets,
-            child_csr_edges: self.child_csr_edges,
             pos_array: self.pos_array,
             n_nodes: self.n_nodes,
             n_edges,

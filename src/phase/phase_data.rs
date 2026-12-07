@@ -143,11 +143,6 @@ impl SamplePhase {
     }
 
     #[inline]
-    pub fn n_hom_clusters(&self) -> usize {
-        self.clust_type_cnt[ClustType::HomozygousGt as usize]
-    }
-
-    #[inline]
     pub fn hap1(&self) -> &BitArray {
         &self.hap1
     }
@@ -155,16 +150,6 @@ impl SamplePhase {
     #[inline]
     pub fn hap2(&self) -> &BitArray {
         &self.hap2
-    }
-
-    pub fn clust_ends(&self) -> Vec<usize> {
-        let mut ends = Vec::with_capacity(self.clust_size.len());
-        let mut cum = 0usize;
-        for &sz in &self.clust_size {
-            cum += sz as usize;
-            ends.push(cum);
-        }
-        ends
     }
 
     /// Masks trailing unphased heterozygotes in maximal runs of size 2 or 3 spanning <= 3000 bp.
@@ -549,27 +534,6 @@ impl EstPhase {
     #[inline]
     pub fn samples_mut(&mut self) -> &mut [SamplePhase] {
         &mut self.samples
-    }
-
-    pub fn phased_haps(&self) -> Result<HaplotypeMatrix> {
-        let haps: Vec<BitArray> = if self.samples.len() >= 1024 {
-            self.samples
-                .par_iter()
-                .flat_map_iter(|sp| [sp.hap1().clone(), sp.hap2().clone()])
-                .collect()
-        } else {
-            let mut haps = Vec::with_capacity(self.samples.len() * 2);
-            for sp in &self.samples {
-                haps.push(sp.hap1().clone());
-                haps.push(sp.hap2().clone());
-            }
-            haps
-        };
-        HaplotypeMatrix::from_haps(
-            self.fpd.stage1_targ_gt.markers_arc().clone(),
-            self.fpd.stage1_targ_gt.samples_arc().clone(),
-            haps,
-        )
     }
 
     pub fn into_phased_haps(self) -> Result<HaplotypeMatrix> {

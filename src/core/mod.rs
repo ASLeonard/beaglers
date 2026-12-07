@@ -11,14 +11,14 @@ pub mod sample;
 pub mod simd;
 pub mod window;
 
-pub use config::{BedMultiallelic, Config, DEFAULT_SAMPLE_CHUNK, OutFormat, Par};
+pub use config::{BedMultiallelic, Config, DEFAULT_SAMPLE_CHUNK, OutFormat};
 pub use genmap::{GeneticMap, MarkerMap, PlinkGenMap, PositionMap, Steps};
-pub use gl::{GlMatrix, GlMatrixBuilder, MaskedEndsGL, PL_TO_LIKE_LUT, genotype_index};
+pub use gl::{GlMatrix, GlMatrixBuilder, PL_TO_LIKE_LUT, genotype_index};
 pub use gt::{
     BiallelicRowBuilder, BitArray, CarrierList, HaplotypeMatrix, RefPanel, RefRecord, TargetGT,
     TargetRow,
 };
 pub use marker::{ChromIds, ChromInterval, MarkerTable, bits_per_allele, n_genotypes};
 pub use rng::BeagleRng;
-pub use sample::{NuclearFamilies, Pedigree, SampleTable};
+pub use sample::{Pedigree, SampleTable};
 pub use window::{MarkerIndices, Window};

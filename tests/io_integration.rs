@@ -7,7 +7,7 @@ use beaglers::io::plink_bed::{
 };
 use beaglers::io::sliding_window::{GlSlidingWindow, RefTargSlidingWindow, TargSlidingWindow};
 use beaglers::io::vcf::{VcfGlReader, VcfImputedWriter, VcfRefReader, VcfTargetReader};
-use beaglers::io::{ExcludeFilters, ImputedWriter, TargetReader, new_shared_chrom_ids};
+use beaglers::io::{ExcludeFilters, ImputedWriter, new_shared_chrom_ids};
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -489,7 +489,7 @@ fn gtgl_mode_and_fam_pedigree_and_target_reader_trait() {
     assert!((mat.gl(0, 1, 0, 0) - 0.001).abs() < 1e-4);
     assert_eq!(mat.gl(0, 1, 1, 1), 0.0); // 10^-4 < 1/5000 clamped to 255 -> 0.0
 
-    // 2. .fam Pedigree PAT/MAT test + TargetReader trait test
+    // 2. .fam Pedigree PAT/MAT test + TargSlidingWindow test
     let bed_prefix = tmp.path().join("ped_test");
     std::fs::write(
         bed_prefix.with_extension("fam"),
@@ -508,17 +508,19 @@ fn gtgl_mode_and_fam_pedigree_and_target_reader_trait() {
     )
     .unwrap();
 
-    let mut bed_reader = PlinkBedReader::open(&bed_prefix).unwrap();
-    let ped = TargetReader::pedigree(&bed_reader).unwrap().clone();
+    let bed_reader = PlinkBedReader::open(&bed_prefix).unwrap();
+    let ped = bed_reader.pedigree().clone();
     assert_eq!(ped.n_trios(), 1);
     assert_eq!(ped.father(2), Some(0));
     assert_eq!(ped.mother(2), Some(1));
 
-    let gm = GeneticMap::default();
-    let win = bed_reader.read_next_window(&gm, 10.0, 1000, 1.0).unwrap().unwrap();
-    assert_eq!(win.n_markers(), 2);
-    assert_eq!(win.n_samples(), 3);
-    assert!(bed_reader.read_next_window(&gm, 10.0, 1000, 1.0).unwrap().is_none());
+    let gm = Arc::new(GeneticMap::default());
+    let mut sw = TargSlidingWindow::new(bed_reader, gm, None, 10.0, 1000, 1.0).unwrap();
+    let win = sw.next_window().unwrap().unwrap();
+    let tgt = win.targ_gt.unwrap();
+    assert_eq!(tgt.n_markers(), 2);
+    assert_eq!(tgt.n_samples(), 3);
+    assert!(sw.next_window().unwrap().is_none());
 
     // Verify PlinkBedWriter preserves Pedigree in .fam
     let out_prefix = tmp.path().join("ped_out");

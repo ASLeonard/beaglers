@@ -89,48 +89,6 @@ pub struct ImputedSiteSummary {
     pub genotype_probs: Option<Vec<f32>>,
 }
 
-/// Reader for target hard-called genotypes (`.bed/.bim/.fam` or `.vcf/.vcf.gz`).
-pub trait TargetReader: Send {
-    fn samples(&self) -> &SampleTable;
-
-    fn pedigree(&self) -> Option<&Pedigree> {
-        None
-    }
-
-    fn read_next_window(
-        &mut self,
-        gen_map: &GeneticMap,
-        window_cm: f32,
-        window_markers: usize,
-        overlap_cm: f32,
-    ) -> Result<Option<TargetGT>>;
-}
-
-/// Reader for phased, non-missing reference panels (`.bref3`, `.vcf/.vcf.gz`, `.bcf`).
-pub trait RefReader: Send {
-    fn samples(&self) -> &SampleTable;
-
-    fn read_next_window(
-        &mut self,
-        gen_map: &GeneticMap,
-        window_cm: f32,
-        window_markers: usize,
-        overlap_cm: f32,
-    ) -> Result<Option<RefPanel>>;
-}
-
-/// Reader for target genotype likelihoods (`GL`/`PL`, or `gtgl=` mode from VCF/BCF).
-pub trait GlReader: Send {
-    fn samples(&self) -> &SampleTable;
-
-    fn pedigree(&self) -> Option<&Pedigree> {
-        None
-    }
-
-    fn read_next_window(&mut self, max_markers: usize, overlap_markers: usize)
-        -> Result<Option<GlMatrix>>;
-}
-
 /// Pre-encoded worker output chunk drained in task order by [`ImputedWriter::write_preencoded_chunk`].
 #[derive(Default)]
 pub struct PreencodedChunk {

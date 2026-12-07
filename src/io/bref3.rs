@@ -3,10 +3,10 @@
 
 use crate::io::{
     DirectBufReader, ExcludeFilters, IoOptions, MarkerMeta, RefMarkerRecord, RefRecordIter,
-    RefReader, SharedChromIds, build_ref_panel, intern_chrom, new_shared_chrom_ids,
+    SharedChromIds, build_ref_panel, intern_chrom, new_shared_chrom_ids,
 };
 use anyhow::{Context, Result, bail};
-use crate::core::{GeneticMap, RefPanel, RefRecord, SampleTable};
+use crate::core::{RefPanel, RefRecord, SampleTable};
 use std::collections::VecDeque;
 use std::io::Read;
 use std::path::Path;
@@ -60,10 +60,6 @@ pub struct Bref3Reader<R: Read + Send = DirectBufReader> {
     next_block_id: u32,
     eof: bool,
     entered_interval: bool,
-    // State for standalone `RefReader::read_next_window`
-    window_overlap: Vec<RefMarkerRecord>,
-    window_next: Option<RefMarkerRecord>,
-    window_started: bool,
 }
 
 impl Bref3Reader<DirectBufReader> {
@@ -149,9 +145,6 @@ impl<R: Read + Send> Bref3Reader<R> {
             next_block_id: 0,
             eof: false,
             entered_interval: false,
-            window_overlap: Vec::new(),
-            window_next: None,
-            window_started: false,
         })
     }
 
@@ -354,69 +347,6 @@ impl<R: Read + Send> RefRecordIter for Bref3Reader<R> {
         }
         self.read_next_block()?;
         Ok(self.block_buffer.pop_front())
-    }
-}
-
-impl<R: Read + Send> RefReader for Bref3Reader<R> {
-    fn samples(&self) -> &SampleTable {
-        &self.samples
-    }
-
-    fn read_next_window(
-        &mut self,
-        gen_map: &GeneticMap,
-        window_cm: f32,
-        window_markers: usize,
-        overlap_cm: f32,
-    ) -> Result<Option<RefPanel>> {
-        if !self.window_started {
-            self.window_started = true;
-            self.window_next = RefRecordIter::next_record(self)?;
-        }
-        let Some(first) = self.window_next.clone() else {
-            return Ok(None);
-        };
-        let chrom_idx = first.marker.chrom_idx;
-        let first_cm = gen_map.gen_pos(chrom_idx, first.marker.pos)?;
-        let end_cm = if self.window_overlap.is_empty() {
-            first_cm + window_cm as f64
-        } else {
-            first_cm + (window_cm - overlap_cm) as f64
-        };
-        let end_pos = gen_map.base_pos(chrom_idx, end_cm)? as i64;
-
-        let mut recs = std::mem::take(&mut self.window_overlap);
-        while let Some(ref cur) = self.window_next {
-            if cur.marker.chrom_idx != chrom_idx
-                || (cur.marker.pos as i64) >= end_pos
-                || recs.len() >= window_markers
-            {
-                break;
-            }
-            recs.push(self.window_next.take().unwrap());
-            self.window_next = RefRecordIter::next_record(self)?;
-        }
-
-        let chrom_end = self
-            .window_next
-            .as_ref()
-            .is_none_or(|n| n.marker.chrom_idx != chrom_idx);
-        if !chrom_end && !recs.is_empty() {
-            let overlap_markers = window_markers >> 2;
-            let last_pos = recs.last().unwrap().marker.pos;
-            let last_cm = gen_map.gen_pos(chrom_idx, last_pos)?;
-            let start_cm = last_cm - overlap_cm as f64;
-            let key = gen_map.base_pos(chrom_idx, start_cm)? as i64;
-            let ov_start = find_overlap_start_pos(
-                &recs,
-                |r| r.marker.pos,
-                key,
-                overlap_markers,
-            );
-            self.window_overlap = recs[ov_start..].to_vec();
-        }
-        let panel = build_ref_panel(&recs, Arc::clone(&self.samples))?;
-        Ok(Some(panel))
     }
 }
 

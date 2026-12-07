@@ -479,21 +479,6 @@ impl<'a> LowFreqPhaseStates<'a> {
         n_comp_haps
     }
 
-    /// Populates flat `[n_markers * stride + state]` `haps` and `n_mismatches`.
-    pub fn ibs_states(
-        &mut self,
-        targ_hap: usize,
-        haps: &mut [u32],
-        n_mismatches: &mut [u8],
-        stride: usize,
-    ) -> usize {
-        let n_comp_haps = self.set_comp_ref_haps(targ_hap);
-        if n_comp_haps > 0 {
-            self.copy_data(targ_hap, n_comp_haps, haps, n_mismatches, stride);
-        }
-        n_comp_haps
-    }
-
     fn set_comp_ref_haps(&mut self, targ_hap: usize) -> usize {
         self.q.clear();
         self.hap_to_last_ibs_step.clear();
@@ -578,31 +563,6 @@ impl<'a> LowFreqPhaseStates<'a> {
             self.comp_hap_to_end[comp_hap] = self.comp_hap_end[comp_hap][0];
         }
         n_comp_haps
-    }
-
-    fn copy_data(
-        &mut self,
-        targ_hap: usize,
-        n_comp_haps: usize,
-        haps: &mut [u32],
-        n_mismatches: &mut [u8],
-        stride: usize,
-    ) {
-        for m in 0..self.n_markers {
-            let obs_allele = self.all_haps.allele(m, targ_hap);
-            let row_off = m * stride;
-            for j in 0..n_comp_haps {
-                if m == self.comp_hap_to_end[j] {
-                    self.segment_index[j] += 1;
-                    let si = self.segment_index[j];
-                    self.comp_hap_to_hap[j] = self.comp_hap_hap[j][si];
-                    self.comp_hap_to_end[j] = self.comp_hap_end[j][si];
-                }
-                let ref_hap = self.comp_hap_to_hap[j];
-                haps[row_off + j] = ref_hap as u32;
-                n_mismatches[row_off + j] = u8::from(self.all_haps.allele(m, ref_hap) != obs_allele);
-            }
-        }
     }
 
     fn copy_data_bits(

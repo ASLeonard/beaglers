@@ -52,9 +52,6 @@ impl BedMultiallelic {
 /// Unified Beagle 5.5 + Beagle 4.1 GL + `beaglers` configuration parameters.
 #[derive(Debug, Clone)]
 pub struct Config {
-    pub raw_args: Vec<String>,
-    pub no_nthreads: bool,
-
     // Data input/output parameters
     pub gt: Option<PathBuf>,
     pub bed: Option<PathBuf>,
@@ -137,17 +134,12 @@ pub struct Config {
     pub profile: bool,
 }
 
-/// Alias matching Beagle Java's `Par` class name.
-pub type Par = Config;
-
 impl Default for Config {
     fn default() -> Self {
         let default_threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
         Self {
-            raw_args: Vec::new(),
-            no_nthreads: true,
             gt: None,
             bed: None,
             gl: None,

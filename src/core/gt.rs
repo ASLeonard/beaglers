@@ -220,78 +220,6 @@ impl BitArray {
         }
         Ok(())
     }
-
-    /// Word-level equality check on bit range `[from, to)`, matching `BitArray.equal(other, from, to)`.
-    pub fn words_equal_in_bit_range(&self, other: &Self, from: usize, to: usize) -> bool {
-        assert!(from <= to && to <= self.size && to <= other.size);
-        if from == to {
-            return true;
-        }
-        let start_word = from >> LOG2_BITS_PER_WORD;
-        let end_word = (to - 1) >> LOG2_BITS_PER_WORD;
-        let start_word_mask = u64::MAX << (from & BIT_INDEX_MASK);
-        let end_word_mask = end_mask(to);
-        if start_word == end_word {
-            let mask = start_word_mask & end_word_mask;
-            ((self.words[start_word] ^ other.words[start_word]) & mask) == 0
-        } else {
-            if ((self.words[start_word] ^ other.words[start_word]) & start_word_mask) != 0 {
-                return false;
-            }
-            if self.words[start_word + 1..end_word] != other.words[start_word + 1..end_word] {
-                return false;
-            }
-            ((self.words[end_word] ^ other.words[end_word]) & end_word_mask) == 0
-        }
-    }
-
-    /// Hash code over bits `[from, to)` matching `BitArray.hash(from, to)` (XOR-fold + `Long.hashCode`).
-    pub fn hash_range(&self, from: usize, to: usize) -> i32 {
-        assert!(from <= to && to <= self.size);
-        if from == to {
-            return 0;
-        }
-        let start_word = from >> LOG2_BITS_PER_WORD;
-        let end_word = (to - 1) >> LOG2_BITS_PER_WORD;
-        let start_word_mask = u64::MAX << (from & BIT_INDEX_MASK);
-        let end_word_mask = end_mask(to);
-        let long_hash = if start_word == end_word {
-            let mask = start_word_mask & end_word_mask;
-            self.words[start_word] & mask
-        } else {
-            let mut h = self.words[start_word] & start_word_mask;
-            for &w in &self.words[start_word + 1..end_word] {
-                h ^= w;
-            }
-            h ^ (self.words[end_word] & end_word_mask)
-        };
-        (long_hash ^ (long_hash >> 32)) as i32
-    }
-
-    /// Order-sensitive 64-bit polynomial hash over masked words in bit range `[from, to)`
-    /// for `XRefGT` / `RefHapHash` sequence deduplication.
-    pub fn poly_hash_range(&self, from: usize, to: usize) -> u64 {
-        assert!(from <= to && to <= self.size);
-        if from == to {
-            return 0;
-        }
-        const MUL: u64 = 0x9E37_79B9_7F4A_7C15;
-        let start_word = from >> LOG2_BITS_PER_WORD;
-        let end_word = (to - 1) >> LOG2_BITS_PER_WORD;
-        let start_word_mask = u64::MAX << (from & BIT_INDEX_MASK);
-        let end_word_mask = end_mask(to);
-        if start_word == end_word {
-            let w = self.words[start_word] & (start_word_mask & end_word_mask);
-            w.wrapping_mul(MUL)
-        } else {
-            let mut h = (self.words[start_word] & start_word_mask).wrapping_mul(MUL);
-            for &w in &self.words[start_word + 1..end_word] {
-                h = h.wrapping_mul(MUL).wrapping_add(w);
-            }
-            let last = self.words[end_word] & end_word_mask;
-            h.wrapping_mul(MUL).wrapping_add(last)
-        }
-    }
 }
 
 #[inline]
@@ -573,33 +501,6 @@ impl HaplotypeMatrix {
             }
         }
         allele
-    }
-
-    #[inline]
-    pub fn hash(&self, hap: usize, start_marker: usize, end_marker: usize) -> i32 {
-        let start_bit = self.markers.cum_hap_bits(start_marker) as usize;
-        let end_bit = self.markers.cum_hap_bits(end_marker) as usize;
-        self.haps[hap].hash_range(start_bit, end_bit)
-    }
-
-    #[inline]
-    pub fn poly_hash(&self, hap: usize, start_marker: usize, end_marker: usize) -> u64 {
-        let start_bit = self.markers.cum_hap_bits(start_marker) as usize;
-        let end_bit = self.markers.cum_hap_bits(end_marker) as usize;
-        self.haps[hap].poly_hash_range(start_bit, end_bit)
-    }
-
-    #[inline]
-    pub fn words_equal(
-        &self,
-        hap1: usize,
-        hap2: usize,
-        start_marker: usize,
-        end_marker: usize,
-    ) -> bool {
-        let start_bit = self.markers.cum_hap_bits(start_marker) as usize;
-        let end_bit = self.markers.cum_hap_bits(end_marker) as usize;
-        self.haps[hap1].words_equal_in_bit_range(&self.haps[hap2], start_bit, end_bit)
     }
 
     /// Slices a contiguous sample range `start..end` directly from haplotype-major `BitArray`s.
@@ -1828,10 +1729,6 @@ mod tests {
         assert!(b.get(63));
         assert!(b.get(128));
         assert!(!b.get(149));
-        assert!(a.words_equal_in_bit_range(&b, 63, 129));
-        assert!(!a.words_equal_in_bit_range(&b, 0, 150));
-        assert_eq!(a.hash_range(63, 129), b.hash_range(63, 129));
-        assert_eq!(a.poly_hash_range(63, 129), b.poly_hash_range(63, 129));
 
         // Word-aligned restrict
         let sub_aligned = a.restrict(64, 129).unwrap();
@@ -1986,11 +1883,9 @@ mod tests {
         let tgt1 = TargetGT::new(markers.clone(), s1, vec![0, 1, 1, 0], p1).unwrap();
         let hm1 = HaplotypeMatrix::from_unphased_or_phased(&tgt1).unwrap();
         let hm2 = HaplotypeMatrix::from_phased_alleles(markers, s2, &[0, 1, 1, 0]).unwrap();
-        assert!(hm1.words_equal(0, 1, 0, 0));
         let combined = hm1.combine(&hm2).unwrap();
         assert_eq!(combined.n_samples(), 2);
         assert_eq!(combined.n_haps(), 4);
-        assert!(combined.words_equal(0, 2, 0, 2));
         let r_idx = combined.restrict_marker_indices(&[1]).unwrap();
         assert_eq!(r_idx.n_markers(), 1);
         assert_eq!(r_idx.allele(0, 0), 1);

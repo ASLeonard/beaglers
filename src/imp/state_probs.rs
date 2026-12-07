@@ -805,45 +805,6 @@ impl<'a> ClusterHandle<'a> {
         }
     }
 
-    #[inline]
-    pub fn for_each_hap_in_cluster(&self, mut f: impl FnMut(u32)) {
-        match self {
-            Self::CsrSlice {
-                slice,
-                targ_cluster,
-            } => {
-                for sp in *slice {
-                    sp.for_each_hap(*targ_cluster, &mut f);
-                }
-            }
-            Self::Bucket {
-                bucket,
-                targ_cluster,
-                ..
-            } => {
-                let local_c = *targ_cluster - bucket.active_start_cluster;
-                assert!(local_c < bucket.local_cluster_count);
-                for brick in &bucket.bricks {
-                    let base_slot = local_c * brick.block_haps;
-                    let s = brick.offsets[base_slot] as usize;
-                    let e = brick.offsets[base_slot + brick.block_haps] as usize;
-                    match &brick.entries {
-                        BrickEntries::U16Q16(v) => {
-                            for &[h, _, _] in &v[s..e] {
-                                f(h as u32);
-                            }
-                        }
-                        BrickEntries::U32Q16(v) => {
-                            for &(h, _, _) in &v[s..e] {
-                                f(h);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     /// Populates `seen_words` and sorted ascending `out_i2hap` for the cluster.
     /// Uses `ClusterBucket::cached_cluster_haps` to avoid re-scanning split-cluster tasks.
     pub fn collect_unique_haps(
