@@ -103,13 +103,67 @@ impl CodedSteps {
         if n_steps == 0 {
             return Vec::new();
         }
-        let coded: Vec<CodedStep> = (0..n_steps)
+        let markers = gt.markers();
+        let is_single_word_lut = |step: usize| -> Option<usize> {
+            let from = markers.cum_hap_bits(steps.start(step)) as usize;
+            let to = markers.cum_hap_bits(steps.end(step)) as usize;
+            if from < to && (to - from) <= 12 && (from >> 6) == ((to - 1) >> 6) {
+                Some(from >> 6)
+            } else {
+                None
+            }
+        };
+
+        let mut groups: Vec<(usize, usize, Option<usize>)> = Vec::with_capacity(n_steps);
+        let mut s = 0usize;
+        while s < n_steps {
+            if let Some(w) = is_single_word_lut(s) {
+                let mut e = s + 1;
+                while e < n_steps && is_single_word_lut(e) == Some(w) {
+                    e += 1;
+                }
+                groups.push((s, e, Some(w)));
+                s = e;
+            } else {
+                groups.push((s, s + 1, None));
+                s += 1;
+            }
+        }
+
+        let group_results: Vec<Vec<CodedStep>> = groups
             .into_par_iter()
-            .map_init(
-                CodeStepScratch::default,
-                |scratch, step| Self::code_step(gt, steps.start(step), steps.end(step), scratch),
-            )
+            .map_init(CodeStepScratch::default, |scratch, (s0, s1, word_opt)| {
+                if let Some(w) = word_opt
+                    && s1 - s0 > 1
+                {
+                    let n_haps = gt.n_haps();
+                    scratch.word_buf.resize(n_haps, 0);
+                    for (h, slot) in scratch.word_buf.iter_mut().enumerate() {
+                        *slot = gt.hap_bits(h).words()[w];
+                    }
+                    let mut out = Vec::with_capacity(s1 - s0);
+                    for step in s0..s1 {
+                        let from = markers.cum_hap_bits(steps.start(step)) as usize;
+                        let to = markers.cum_hap_bits(steps.end(step)) as usize;
+                        out.push(Self::code_lut_from_word_buf(
+                            from & 63,
+                            to - from,
+                            scratch,
+                        ));
+                    }
+                    out
+                } else {
+                    (s0..s1)
+                        .map(|step| Self::code_step(gt, steps.start(step), steps.end(step), scratch))
+                        .collect()
+                }
+            })
             .collect();
+
+        let mut coded = Vec::with_capacity(n_steps);
+        for chunk in group_results {
+            coded.extend(chunk);
+        }
         if crate::core::profiler::is_enabled() {
             let markers = gt.markers();
             let mut lut_steps = 0u64;
@@ -135,6 +189,44 @@ impl CodedSteps {
             );
         }
         coded
+    }
+
+    fn code_lut_from_word_buf(
+        shift: usize,
+        bit_len: usize,
+        scratch: &mut CodeStepScratch,
+    ) -> CodedStep {
+        let table_len = 1usize << bit_len;
+        if scratch.lut_gen.len() < table_len {
+            scratch.lut_gen.resize(4096, 0);
+            scratch.lut_val.resize(4096, 0);
+        }
+        scratch.cur_gen = scratch.cur_gen.wrapping_add(1);
+        if scratch.cur_gen == 0 {
+            scratch.lut_gen.fill(0);
+            scratch.cur_gen = 1;
+        }
+        let cur_gen = scratch.cur_gen;
+        let mask = table_len - 1;
+        let mut hap_to_seq = Vec::with_capacity(scratch.word_buf.len());
+        let mut next_id = 0u16;
+        for &w in &scratch.word_buf {
+            let idx = ((w >> shift) as usize) & mask;
+            let seq = if scratch.lut_gen[idx] == cur_gen {
+                scratch.lut_val[idx]
+            } else {
+                scratch.lut_gen[idx] = cur_gen;
+                let id = next_id;
+                next_id += 1;
+                scratch.lut_val[idx] = id;
+                id
+            };
+            hap_to_seq.push(seq);
+        }
+        CodedStep {
+            hap_to_seq: HapToSeq::U16(hap_to_seq),
+            n_seqs: next_id as usize,
+        }
     }
 
     fn code_step(
@@ -349,6 +441,7 @@ struct CodeStepScratch {
     next_same: Vec<usize>,
     lut_gen: Vec<u32>,
     lut_val: Vec<u16>,
+    word_buf: Vec<u64>,
     cur_gen: u32,
 }
 
@@ -563,6 +656,7 @@ impl PbwtPhaseIbs {
         let mut pbwt = PbwtDivUpdater::new(n_haps);
         let mut a: Vec<u32> = (0..n_haps as u32).collect();
         let mut d: Vec<i32> = vec![(buffer_end_step as i32) - 1; n_haps + 1];
+        let mut st = SparseExtrema::default();
 
         let t_warm = if PROF {
             Some(std::time::Instant::now())
@@ -602,6 +696,7 @@ impl PbwtPhaseIbs {
                 j,
                 &a,
                 &mut d,
+                &mut st,
                 &mut ibs_haps[local_off..local_off + n_targ_haps],
                 &mut bp,
             );
@@ -631,6 +726,7 @@ impl PbwtPhaseIbs {
         let mut pbwt = PbwtDivUpdater::new(n_haps);
         let mut a: Vec<u32> = (0..n_haps as u32).collect();
         let mut d: Vec<i32> = vec![buffer_start_step as i32; n_haps + 1];
+        let mut st = SparseExtrema::default();
 
         let t_warm = if PROF {
             Some(std::time::Instant::now())
@@ -670,6 +766,7 @@ impl PbwtPhaseIbs {
                 j,
                 &a,
                 &mut d,
+                &mut st,
                 &mut ibs_haps[local_off..local_off + n_targ_haps],
                 &mut bp,
             );
@@ -750,6 +847,7 @@ impl PbwtPhaseIbs {
         step: usize,
         a: &[u32],
         d: &mut [i32],
+        st: &mut SparseExtrema,
         selected: &mut [i32],
         bp: &mut BatchProf,
     ) {
@@ -759,6 +857,10 @@ impl PbwtPhaseIbs {
         let step_i32 = step as i32;
         d[0] = step_i32 - 2;
         d[a.len()] = step_i32 - 2;
+        let k_max = data.n_candidates.saturating_sub(1);
+        if k_max > 12 && k_max < 128 {
+            st.build::<false>(d, k_max);
+        }
 
         let mut targets = 0u64;
         let mut probes = 0u64;
@@ -775,21 +877,7 @@ impl PbwtPhaseIbs {
             if hap < n_targ_haps {
                 let s1 = hap >> 1;
                 let s1_has_ibs2 = ibs2.has_segments(s1);
-                let mut u = i;
-                let mut v = i + 1;
-                let mut u_next_end = d[u];
-                let mut v_next_end = d[v];
-                while (v - u) < data.n_candidates
-                    && (step_i32 <= u_next_end || step_i32 <= v_next_end)
-                {
-                    if u_next_end <= v_next_end {
-                        v += 1;
-                        v_next_end = d[v].min(v_next_end);
-                    } else {
-                        u -= 1;
-                        u_next_end = d[u].min(u_next_end);
-                    }
-                }
+                let (u, v) = expand_window_bwd(i, a.len(), data.n_candidates, step_i32, d, st);
                 let n = v - u;
                 if n > 1 {
                     if PROF {
@@ -871,6 +959,7 @@ impl PbwtPhaseIbs {
         step: usize,
         a: &[u32],
         d: &mut [i32],
+        st: &mut SparseExtrema,
         selected: &mut [i32],
         bp: &mut BatchProf,
     ) {
@@ -880,6 +969,10 @@ impl PbwtPhaseIbs {
         let step_i32 = step as i32;
         d[0] = step_i32 + 2;
         d[a.len()] = step_i32 + 2;
+        let k_max = data.n_candidates.saturating_sub(1);
+        if k_max > 12 && k_max < 128 {
+            st.build::<true>(d, k_max);
+        }
 
         let mut targets = 0u64;
         let mut probes = 0u64;
@@ -896,21 +989,7 @@ impl PbwtPhaseIbs {
             if hap < n_targ_haps {
                 let s1 = hap >> 1;
                 let s1_has_ibs2 = ibs2.has_segments(s1);
-                let mut u = i;
-                let mut v = i + 1;
-                let mut u_next_start = d[u];
-                let mut v_next_start = d[v];
-                while (v - u) < data.n_candidates
-                    && (u_next_start <= step_i32 || v_next_start <= step_i32)
-                {
-                    if v_next_start <= u_next_start {
-                        v += 1;
-                        v_next_start = d[v].max(v_next_start);
-                    } else {
-                        u -= 1;
-                        u_next_start = d[u].max(u_next_start);
-                    }
-                }
+                let (u, v) = expand_window_fwd(i, a.len(), data.n_candidates, step_i32, d, st);
                 let n = v - u;
                 if n > 1 {
                     if PROF {
@@ -1009,5 +1088,356 @@ impl PbwtPhaseIbs {
         let b = step / self.steps_per_batch;
         let local_step = step - b * self.steps_per_batch;
         self.batches[b][local_step * self.n_targ_haps + hap]
+    }
+}
+
+/// Reusable 6-level sparse table (spans 2..=64) over PBWT divergence `d[0..=n_haps]`.
+#[derive(Default)]
+struct SparseExtrema {
+    stride: usize,
+    levels: Vec<i32>,
+}
+
+impl SparseExtrema {
+    fn build<const IS_MAX: bool>(&mut self, d: &[i32], k_max: usize) {
+        let n = d.len();
+        self.stride = n;
+        let mut needed_levels = 0usize;
+        while needed_levels < 6 && (2usize << needed_levels) <= k_max && (2usize << needed_levels) <= n
+        {
+            needed_levels += 1;
+        }
+        if needed_levels == 0 {
+            return;
+        }
+        self.levels.resize(needed_levels * n, 0);
+
+        // Level 0: span = 2 directly from `d`
+        {
+            let dst = &mut self.levels[..n - 1];
+            for (out, (&a, &b)) in dst.iter_mut().zip(d.iter().zip(&d[1..])) {
+                *out = if IS_MAX { a.max(b) } else { a.min(b) };
+            }
+        }
+
+        // Levels 1..needed_levels: span = 2 << lvl_idx
+        for lvl_idx in 1..needed_levels {
+            let half = 1usize << lvl_idx;
+            let span = half << 1;
+            let len = n + 1 - span;
+            let (prev_all, cur_all) = self.levels.split_at_mut(lvl_idx * n);
+            let prev = &prev_all[(lvl_idx - 1) * n..];
+            let dst = &mut cur_all[..len];
+            for ((out, &a), &b) in dst.iter_mut().zip(&prev[..len]).zip(&prev[half..half + len]) {
+                *out = if IS_MAX { a.max(b) } else { a.min(b) };
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn query<const IS_MAX: bool>(&self, d: &[i32], l: usize, r: usize) -> i32 {
+        debug_assert!(l <= r && r < self.stride);
+        let len = r - l + 1;
+        if len == 1 {
+            return d[l];
+        }
+        let lg = (usize::BITS - 1 - len.leading_zeros()) as usize;
+        let row = &self.levels[(lg - 1) * self.stride..];
+        let a = row[l];
+        let b = row[r + 1 - (1 << lg)];
+        if IS_MAX { a.max(b) } else { a.min(b) }
+    }
+}
+
+#[inline]
+fn expand_window_fwd(
+    i: usize,
+    n_haps: usize,
+    n_candidates: usize,
+    step_i32: i32,
+    d: &[i32],
+    st: &SparseExtrema,
+) -> (usize, usize) {
+    let k_max = n_candidates.saturating_sub(1);
+    if k_max == 0 {
+        return (i, i + 1);
+    }
+    if k_max <= 12 {
+        let mut u = i;
+        let mut v = i + 1;
+        let mut u_ns = d[u];
+        let mut v_ns = d[v];
+        for _ in 0..k_max {
+            if u_ns > step_i32 && v_ns > step_i32 {
+                break;
+            }
+            let go_right = v_ns <= u_ns;
+            v += usize::from(go_right);
+            u -= usize::from(!go_right);
+            v_ns = if go_right { d[v].max(v_ns) } else { v_ns };
+            u_ns = if go_right { u_ns } else { d[u].max(u_ns) };
+        }
+        return (u, v);
+    }
+    if k_max >= 128 {
+        let mut u = i;
+        let mut v = i + 1;
+        let mut u_ns = d[u];
+        let mut v_ns = d[v];
+        while (v - u) < n_candidates && (u_ns <= step_i32 || v_ns <= step_i32) {
+            if v_ns <= u_ns {
+                v += 1;
+                v_ns = d[v].max(v_ns);
+            } else {
+                u -= 1;
+                u_ns = d[u].max(u_ns);
+            }
+        }
+        return (u, v);
+    }
+
+    let max_l = k_max.min(i);
+    let n_l = if max_l == 0 || d[i] > step_i32 {
+        0
+    } else if st.query::<true>(d, i + 1 - max_l, i) <= step_i32 {
+        max_l
+    } else {
+        let mut lo = 1usize;
+        let mut hi = max_l - 1;
+        while lo < hi {
+            let mid = (lo + hi + 1) >> 1;
+            let ok = st.query::<true>(d, i + 1 - mid, i) <= step_i32;
+            lo = if ok { mid } else { lo };
+            hi = if ok { hi } else { mid - 1 };
+        }
+        lo
+    };
+
+    let max_r = k_max.min(n_haps - 1 - i);
+    let n_r = if max_r == 0 || d[i + 1] > step_i32 {
+        0
+    } else if st.query::<true>(d, i + 1, i + max_r) <= step_i32 {
+        max_r
+    } else {
+        let mut lo = 1usize;
+        let mut hi = max_r - 1;
+        while lo < hi {
+            let mid = (lo + hi + 1) >> 1;
+            let ok = st.query::<true>(d, i + 1, i + mid) <= step_i32;
+            lo = if ok { mid } else { lo };
+            hi = if ok { hi } else { mid - 1 };
+        }
+        lo
+    };
+
+    if n_l + n_r <= k_max {
+        (i - n_l, i + 1 + n_r)
+    } else {
+        let mut lo = k_max - n_r;
+        let mut hi = n_l;
+        while lo < hi {
+            let mid = (lo + hi + 1) >> 1;
+            let left_val = st.query::<true>(d, i + 1 - mid, i);
+            let right_val = st.query::<true>(d, i + 1, i + (k_max - mid + 1));
+            let left_wins = left_val < right_val;
+            lo = if left_wins { mid } else { lo };
+            hi = if left_wins { hi } else { mid - 1 };
+        }
+        (i - lo, i + 1 + (k_max - lo))
+    }
+}
+
+#[inline]
+fn expand_window_bwd(
+    i: usize,
+    n_haps: usize,
+    n_candidates: usize,
+    step_i32: i32,
+    d: &[i32],
+    st: &SparseExtrema,
+) -> (usize, usize) {
+    let k_max = n_candidates.saturating_sub(1);
+    if k_max == 0 {
+        return (i, i + 1);
+    }
+    if k_max <= 12 {
+        let mut u = i;
+        let mut v = i + 1;
+        let mut u_ne = d[u];
+        let mut v_ne = d[v];
+        for _ in 0..k_max {
+            if u_ne < step_i32 && v_ne < step_i32 {
+                break;
+            }
+            let go_right = u_ne <= v_ne;
+            v += usize::from(go_right);
+            u -= usize::from(!go_right);
+            v_ne = if go_right { d[v].min(v_ne) } else { v_ne };
+            u_ne = if go_right { u_ne } else { d[u].min(u_ne) };
+        }
+        return (u, v);
+    }
+    if k_max >= 128 {
+        let mut u = i;
+        let mut v = i + 1;
+        let mut u_ne = d[u];
+        let mut v_ne = d[v];
+        while (v - u) < n_candidates && (step_i32 <= u_ne || step_i32 <= v_ne) {
+            if u_ne <= v_ne {
+                v += 1;
+                v_ne = d[v].min(v_ne);
+            } else {
+                u -= 1;
+                u_ne = d[u].min(u_ne);
+            }
+        }
+        return (u, v);
+    }
+
+    let max_l = k_max.min(i);
+    let n_l = if max_l == 0 || d[i] < step_i32 {
+        0
+    } else if st.query::<false>(d, i + 1 - max_l, i) >= step_i32 {
+        max_l
+    } else {
+        let mut lo = 1usize;
+        let mut hi = max_l - 1;
+        while lo < hi {
+            let mid = (lo + hi + 1) >> 1;
+            let ok = st.query::<false>(d, i + 1 - mid, i) >= step_i32;
+            lo = if ok { mid } else { lo };
+            hi = if ok { hi } else { mid - 1 };
+        }
+        lo
+    };
+
+    let max_r = k_max.min(n_haps - 1 - i);
+    let n_r = if max_r == 0 || d[i + 1] < step_i32 {
+        0
+    } else if st.query::<false>(d, i + 1, i + max_r) >= step_i32 {
+        max_r
+    } else {
+        let mut lo = 1usize;
+        let mut hi = max_r - 1;
+        while lo < hi {
+            let mid = (lo + hi + 1) >> 1;
+            let ok = st.query::<false>(d, i + 1, i + mid) >= step_i32;
+            lo = if ok { mid } else { lo };
+            hi = if ok { hi } else { mid - 1 };
+        }
+        lo
+    };
+
+    if n_l + n_r <= k_max {
+        (i - n_l, i + 1 + n_r)
+    } else {
+        let mut lo = k_max - n_r;
+        let mut hi = n_l;
+        while lo < hi {
+            let mid = (lo + hi + 1) >> 1;
+            let left_val = st.query::<false>(d, i + 1 - mid, i);
+            let right_val = st.query::<false>(d, i + 1, i + (k_max - mid + 1));
+            let left_wins = left_val > right_val;
+            lo = if left_wins { mid } else { lo };
+            hi = if left_wins { hi } else { mid - 1 };
+        }
+        (i - lo, i + 1 + (k_max - lo))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ref_expand_fwd(i: usize, n_candidates: usize, step_i32: i32, d: &[i32]) -> (usize, usize) {
+        let mut u = i;
+        let mut v = i + 1;
+        let mut u_next_start = d[u];
+        let mut v_next_start = d[v];
+        while (v - u) < n_candidates && (u_next_start <= step_i32 || v_next_start <= step_i32) {
+            if v_next_start <= u_next_start {
+                v += 1;
+                v_next_start = d[v].max(v_next_start);
+            } else {
+                u -= 1;
+                u_next_start = d[u].max(u_next_start);
+            }
+        }
+        (u, v)
+    }
+
+    fn ref_expand_bwd(i: usize, n_candidates: usize, step_i32: i32, d: &[i32]) -> (usize, usize) {
+        let mut u = i;
+        let mut v = i + 1;
+        let mut u_next_end = d[u];
+        let mut v_next_end = d[v];
+        while (v - u) < n_candidates && (step_i32 <= u_next_end || step_i32 <= v_next_end) {
+            if u_next_end <= v_next_end {
+                v += 1;
+                v_next_end = d[v].min(v_next_end);
+            } else {
+                u -= 1;
+                u_next_end = d[u].min(u_next_end);
+            }
+        }
+        (u, v)
+    }
+
+    #[test]
+    fn expand_window_matches_reference_exhaustively() {
+        let mut rng = JavaRng::new(1234567);
+        let mut st_fwd = SparseExtrema::default();
+        let mut st_bwd = SparseExtrema::default();
+
+        for &n_haps in &[2usize, 5, 32, 128, 300] {
+            for &n_candidates in &[1usize, 2, 5, 12, 13, 14, 32, 64, 90, 100] {
+                let step = 50i32;
+                let mut d_fwd = vec![0i32; n_haps + 1];
+                let mut d_bwd = vec![0i32; n_haps + 1];
+                for mode in 0..4 {
+                    for x in 1..n_haps {
+                        match mode {
+                            0 => {
+                                d_fwd[x] = step - (rng.next_int(15) - 2);
+                                d_bwd[x] = step + (rng.next_int(15) - 2);
+                            }
+                            1 => {
+                                d_fwd[x] = step;
+                                d_bwd[x] = step;
+                            }
+                            2 => {
+                                d_fwd[x] = step + 10;
+                                d_bwd[x] = step - 10;
+                            }
+                            _ => {
+                                d_fwd[x] = if x % 7 == 0 { step + 5 } else { step - (x as i32 % 5) };
+                                d_bwd[x] = if x % 7 == 0 { step - 5 } else { step + (x as i32 % 5) };
+                            }
+                        }
+                    }
+                    d_fwd[0] = step + 2;
+                    d_fwd[n_haps] = step + 2;
+                    d_bwd[0] = step - 2;
+                    d_bwd[n_haps] = step - 2;
+                    let k_max = n_candidates.saturating_sub(1);
+                    if k_max > 12 && k_max < 128 {
+                        st_fwd.build::<true>(&d_fwd, k_max);
+                        st_bwd.build::<false>(&d_bwd, k_max);
+                    }
+                    for i in 0..n_haps {
+                        assert_eq!(
+                            expand_window_fwd(i, n_haps, n_candidates, step, &d_fwd, &st_fwd),
+                            ref_expand_fwd(i, n_candidates, step, &d_fwd),
+                            "fwd n_haps={n_haps} C={n_candidates} mode={mode} i={i}"
+                        );
+                        assert_eq!(
+                            expand_window_bwd(i, n_haps, n_candidates, step, &d_bwd, &st_bwd),
+                            ref_expand_bwd(i, n_candidates, step, &d_bwd),
+                            "bwd n_haps={n_haps} C={n_candidates} mode={mode} i={i}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
