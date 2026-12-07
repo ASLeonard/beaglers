@@ -360,31 +360,19 @@ pub(crate) fn find_overlap_start_pos<T, F: Fn(&T) -> u32>(
     if n == 0 {
         return 0;
     }
-    let mut low = n.saturating_sub(overlap_markers);
-    let mut high = n - 1;
-    let found = loop {
-        if low > high {
-            break high;
-        }
-        let mid = (low + high) >> 1;
-        let mid_pos = pos_fn(&recs[mid]) as i64;
-        if mid_pos < key {
-            low = mid + 1;
-        } else if mid_pos > key {
-            if mid == 0 {
-                break 0;
-            }
-            high = mid - 1;
-        } else {
-            break mid;
-        }
+    let low = n.saturating_sub(overlap_markers);
+    let idx = low + recs[low..].partition_point(|r| (pos_fn(r) as i64) < key);
+    let pick = if idx < n && (pos_fn(&recs[idx]) as i64) == key {
+        idx
+    } else {
+        idx.saturating_sub(1)
     };
-    let mut idx = found;
-    let p = pos_fn(&recs[idx]);
-    while idx > 0 && pos_fn(&recs[idx - 1]) == p {
-        idx -= 1;
+    let p = pos_fn(&recs[pick]);
+    let mut out = pick;
+    while out > 0 && pos_fn(&recs[out - 1]) == p {
+        out -= 1;
     }
-    idx
+    out
 }
 
 fn format_ref_alt<S: AsRef<str>>(alleles: &[S]) -> String {
@@ -442,8 +430,7 @@ pub fn read_java_utf<R: Read>(r: &mut R) -> Result<String> {
 pub fn decode_modified_utf8(bytes: &[u8]) -> Result<String> {
     // Fast path: pure ASCII with no NUL
     if bytes.iter().all(|&b| b > 0 && b < 0x80) {
-        // SAFETY: all bytes are 0x01..=0x7F.
-        return Ok(unsafe { String::from_utf8_unchecked(bytes.to_vec()) });
+        return Ok(String::from_utf8(bytes.to_vec())?);
     }
 
     let mut out = String::with_capacity(bytes.len());

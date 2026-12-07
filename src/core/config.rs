@@ -18,8 +18,10 @@ pub enum OutFormat {
     PgenDosage,
 }
 
-impl OutFormat {
-    pub fn parse(s: &str) -> Result<Self> {
+impl std::str::FromStr for OutFormat {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
         match s.to_ascii_lowercase().as_str() {
             "vcf" | "vcf.gz" => Ok(Self::Vcf),
             "bcf" => Ok(Self::Bcf),
@@ -39,8 +41,10 @@ pub enum BedMultiallelic {
     Split,
 }
 
-impl BedMultiallelic {
-    pub fn parse(s: &str) -> Result<Self> {
+impl std::str::FromStr for BedMultiallelic {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
         match s.to_ascii_lowercase().as_str() {
             "skip" => Ok(Self::Skip),
             "split" => Ok(Self::Split),

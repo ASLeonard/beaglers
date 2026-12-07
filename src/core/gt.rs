@@ -511,8 +511,7 @@ impl HaplotypeMatrix {
                 self.n_samples()
             );
         }
-        let indices: Vec<usize> = (start..end).collect();
-        let sub_samples = Arc::new(self.samples.restrict(&indices)?);
+        let sub_samples = Arc::new(self.samples.restrict_range(start..end)?);
         let sub_haps = self.haps[(start * 2)..(end * 2)].to_vec();
         Self::from_haps(self.markers.clone(), sub_samples, sub_haps)
     }
@@ -1298,8 +1297,7 @@ impl TargetGT {
                 self.n_samples()
             );
         }
-        let indices: Vec<usize> = (start..end).collect();
-        let sub_samples = Arc::new(self.samples.restrict(&indices)?);
+        let sub_samples = Arc::new(self.samples.restrict_range(start..end)?);
         let n_markers = self.n_markers();
         let chunk_n = end - start;
 

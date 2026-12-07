@@ -318,8 +318,8 @@ struct IntervalNode {
     center: usize,
     by_start: Vec<HapSegment>, // sorted by start ASC
     by_end: Vec<HapSegment>,   // sorted by end DESC
-    left: i32,
-    right: i32,
+    left: Option<u32>,
+    right: Option<u32>,
 }
 
 impl CenteredIntervalIndex {
@@ -332,8 +332,8 @@ impl CenteredIntervalIndex {
                 center,
                 by_start: Vec::new(),
                 by_end: Vec::new(),
-                left: -1,
-                right: -1,
+                left: None,
+                right: None,
             });
             for &seg in segments {
                 Self::insert(&mut nodes, 0, min_start, max_end, seg);
@@ -360,36 +360,42 @@ impl CenteredIntervalIndex {
         let center = nodes[node_idx].center;
         if seg.end < center {
             let child_hi = center - 1;
-            let mut left = nodes[node_idx].left;
-            if left == -1 {
-                let child_center = lo + (child_hi - lo).div_ceil(2);
-                left = nodes.len() as i32;
-                nodes[node_idx].left = left;
-                nodes.push(IntervalNode {
-                    center: child_center,
-                    by_start: Vec::new(),
-                    by_end: Vec::new(),
-                    left: -1,
-                    right: -1,
-                });
-            }
-            Self::insert(nodes, left as usize, lo, child_hi, seg);
+            let left = match nodes[node_idx].left {
+                Some(l) => l as usize,
+                None => {
+                    let child_center = lo + (child_hi - lo).div_ceil(2);
+                    let l = nodes.len();
+                    nodes[node_idx].left = Some(l as u32);
+                    nodes.push(IntervalNode {
+                        center: child_center,
+                        by_start: Vec::new(),
+                        by_end: Vec::new(),
+                        left: None,
+                        right: None,
+                    });
+                    l
+                }
+            };
+            Self::insert(nodes, left, lo, child_hi, seg);
         } else if seg.start > center {
             let child_lo = center + 1;
-            let mut right = nodes[node_idx].right;
-            if right == -1 {
-                let child_center = child_lo + (hi - child_lo).div_ceil(2);
-                right = nodes.len() as i32;
-                nodes[node_idx].right = right;
-                nodes.push(IntervalNode {
-                    center: child_center,
-                    by_start: Vec::new(),
-                    by_end: Vec::new(),
-                    left: -1,
-                    right: -1,
-                });
-            }
-            Self::insert(nodes, right as usize, child_lo, hi, seg);
+            let right = match nodes[node_idx].right {
+                Some(r) => r as usize,
+                None => {
+                    let child_center = child_lo + (hi - child_lo).div_ceil(2);
+                    let r = nodes.len();
+                    nodes[node_idx].right = Some(r as u32);
+                    nodes.push(IntervalNode {
+                        center: child_center,
+                        by_start: Vec::new(),
+                        by_end: Vec::new(),
+                        left: None,
+                        right: None,
+                    });
+                    r
+                }
+            };
+            Self::insert(nodes, right, child_lo, hi, seg);
         } else {
             nodes[node_idx].by_start.push(seg);
             nodes[node_idx].by_end.push(seg);
@@ -412,8 +418,10 @@ impl CenteredIntervalIndex {
                         break;
                     }
                 }
-                if point < node.center && node.left >= 0 {
-                    idx = node.left as usize;
+                if point < node.center
+                    && let Some(left) = node.left
+                {
+                    idx = left as usize;
                     continue;
                 }
             } else {
@@ -424,8 +432,8 @@ impl CenteredIntervalIndex {
                         break;
                     }
                 }
-                if node.right >= 0 {
-                    idx = node.right as usize;
+                if let Some(right) = node.right {
+                    idx = right as usize;
                     continue;
                 }
             }
@@ -740,29 +748,27 @@ impl RestrictedDag {
         if self.windows.is_empty() {
             return segments;
         }
-        const DEL: i32 = -67;
-        let mut prev: FxHashMap<u32, i32> = FxHashMap::default();
-        let mut next: FxHashMap<u32, i32> = FxHashMap::default();
+        let mut prev: FxHashMap<u32, usize> = FxHashMap::default();
+        let mut next: FxHashMap<u32, usize> = FxHashMap::default();
 
         self.window_matches(0, self_hap, query_alleles, &mut prev);
         for w in 1..self.windows.len() {
             self.window_matches(w, self_hap, query_alleles, &mut next);
-            let mut min_ext_start = i32::MAX;
+            let mut min_ext_start = usize::MAX;
             for (&h, start_w) in next.iter_mut() {
-                if let Some(&prev_start) = prev.get(&h) {
+                if let Some(prev_start) = prev.remove(&h) {
                     *start_w = prev_start;
-                    prev.insert(h, DEL);
                     if prev_start < min_ext_start {
                         min_ext_start = prev_start;
                     }
                 }
             }
             for (&h, &start_w) in &prev {
-                if start_w != DEL && start_w <= min_ext_start {
+                if start_w <= min_ext_start {
                     self.maybe_save_segment(
                         query_alleles,
                         h as usize,
-                        self.windows[start_w as usize].start,
+                        self.windows[start_w].start,
                         self.windows[w].start,
                         &mut segments,
                     );
@@ -771,17 +777,14 @@ impl RestrictedDag {
             prev.clear();
             std::mem::swap(&mut prev, &mut next);
         }
-        let w_last = self.windows.len() as i32;
         for (&h, &start_w) in &prev {
-            if start_w != DEL && start_w <= w_last {
-                self.maybe_save_segment(
-                    query_alleles,
-                    h as usize,
-                    self.windows[start_w as usize].start,
-                    self.n_markers,
-                    &mut segments,
-                );
-            }
+            self.maybe_save_segment(
+                query_alleles,
+                h as usize,
+                self.windows[start_w].start,
+                self.n_markers,
+                &mut segments,
+            );
         }
         segments
     }
@@ -791,7 +794,7 @@ impl RestrictedDag {
         w_idx: usize,
         self_hap: Option<usize>,
         query_alleles: &[u8],
-        out: &mut FxHashMap<u32, i32>,
+        out: &mut FxHashMap<u32, usize>,
     ) {
         out.clear();
         let win = &self.windows[w_idx];
@@ -802,7 +805,7 @@ impl RestrictedDag {
                 let e = win.group_offsets[gid as usize + 1] as usize;
                 for &h in &win.group_members[s..e] {
                     if h as usize != sh {
-                        out.insert(h, w_idx as i32);
+                        out.insert(h, w_idx);
                     }
                 }
             }
@@ -818,7 +821,7 @@ impl RestrictedDag {
                         &self.hap_alleles[rep * self.n_markers + win.start..rep * self.n_markers + win.end];
                     if rep_slice == q_slice {
                         for &h in &win.group_members[s..e] {
-                            out.insert(h, w_idx as i32);
+                            out.insert(h, w_idx);
                         }
                         break;
                     }

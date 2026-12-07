@@ -272,10 +272,10 @@ impl ImpStates {
         let n_states = n_ref_haps.min(self.max_states);
         let mut rng = BeagleRng::new(targ_hap as i64);
         for j in 0..n_states {
-            let mut h = rng.next_int(n_ref_haps as i32) as usize;
+            let mut h = rng.next_usize(n_ref_haps);
             if n_ref_haps > 1 {
                 while h == targ_hap {
-                    h = rng.next_int(n_ref_haps as i32) as usize;
+                    h = rng.next_usize(n_ref_haps);
                 }
             }
             let h_u32 = h as u32;

@@ -3,11 +3,12 @@
 
 use anyhow::{Result, bail};
 use crate::core::{GeneticMap, MarkerIndices, Pedigree, SampleTable, Window, profiler};
+use crate::io::bref3::find_overlap_start_pos;
 use crate::io::{
     GlMarkerRecord, GlRecordIter, RefMarkerRecord, RefRecordIter, build_gl_matrix, build_ref_panel,
 };
+use crossbeam_channel::{Receiver, Sender, bounded};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::{self, JoinHandle};
 
 /// Sliding window synchronizing a phased `RefRecordIter` with a target `GlRecordIter`.
@@ -15,7 +16,7 @@ pub struct RefGlSlidingWindow {
     samples: Arc<SampleTable>,
     ref_samples: Arc<SampleTable>,
     pedigree: Pedigree,
-    rx: Receiver<Result<Window>>,
+    rx: Option<Receiver<Result<Window>>>,
     cum_targ_markers: usize,
     cum_ref_markers: usize,
     no_more_windows: bool,
@@ -49,7 +50,7 @@ impl RefGlSlidingWindow {
         let pedigree = ped
             .or_else(|| gl_it.pedigree().cloned())
             .unwrap_or_else(|| Pedigree::unrelated(samples.len()));
-        let (tx, rx) = sync_channel::<Result<Window>>(1);
+        let (tx, rx) = bounded::<Result<Window>>(0);
         let gm = Arc::clone(&gen_map);
         let targ_s = Arc::clone(&samples);
         let ref_s = Arc::clone(&ref_samples);
@@ -78,7 +79,7 @@ impl RefGlSlidingWindow {
             samples,
             ref_samples,
             pedigree,
-            rx,
+            rx: Some(rx),
             cum_targ_markers: 0,
             cum_ref_markers: 0,
             no_more_windows: false,
@@ -115,7 +116,11 @@ impl RefGlSlidingWindow {
         if self.no_more_windows {
             return Ok(None);
         }
-        match self.rx.recv() {
+        let Some(rx) = self.rx.as_ref() else {
+            self.no_more_windows = true;
+            return Ok(None);
+        };
+        match rx.recv() {
             Ok(Ok(w)) => {
                 if w.last_window {
                     self.no_more_windows = true;
@@ -138,9 +143,7 @@ impl RefGlSlidingWindow {
 
 impl Drop for RefGlSlidingWindow {
     fn drop(&mut self) {
-        let (_, dummy_rx) = sync_channel(0);
-        let old_rx = std::mem::replace(&mut self.rx, dummy_rx);
-        drop(old_rx);
+        self.rx.take();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -158,7 +161,7 @@ fn run_ref_gl_loop<R: RefRecordIter, G: GlRecordIter>(
     window_markers: usize,
     overlap_cm: f32,
     impute: bool,
-    tx: &SyncSender<Result<Window>>,
+    tx: &Sender<Result<Window>>,
 ) -> Result<()> {
     let with_gt = gl_it.has_gt();
     let overlap_markers = (window_markers >> 2).max(1);
@@ -345,41 +348,4 @@ fn run_ref_gl_loop<R: RefRecordIter, G: GlRecordIter>(
     }
 
     Ok(())
-}
-
-fn find_overlap_start_pos<T, F: Fn(&T) -> u32>(
-    recs: &[T],
-    pos_fn: F,
-    key: i64,
-    overlap_markers: usize,
-) -> usize {
-    let n = recs.len();
-    if n == 0 {
-        return 0;
-    }
-    let mut low = n.saturating_sub(overlap_markers);
-    let mut high = n - 1;
-    let found = loop {
-        if low > high {
-            break high;
-        }
-        let mid = (low + high) >> 1;
-        let mid_pos = pos_fn(&recs[mid]) as i64;
-        if mid_pos < key {
-            low = mid + 1;
-        } else if mid_pos > key {
-            if mid == 0 {
-                break 0;
-            }
-            high = mid - 1;
-        } else {
-            break mid;
-        }
-    };
-    let mut idx = found;
-    let p = pos_fn(&recs[idx]);
-    while idx > 0 && pos_fn(&recs[idx - 1]) == p {
-        idx -= 1;
-    }
-    idx
 }

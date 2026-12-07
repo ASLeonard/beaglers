@@ -7,7 +7,6 @@ use anyhow::Result;
 use crate::core::{BitArray, Config, HaplotypeMatrix, MarkerMap, MarkerTable};
 use rayon::prelude::*;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_CLUSTER_CM: f64 = 0.005;
 
@@ -462,11 +461,11 @@ impl MarkerCluster {
     }
 }
 
-/// Thread-safe swap-rate accumulator (`beagle5/phase/SwapRate.java`).
+/// Swap-rate accumulator (`beagle5/phase/SwapRate.java`).
 #[derive(Debug, Default)]
 pub struct SwapRate {
-    n_swaps: AtomicU64,
-    n_unph_hets: AtomicU64,
+    n_swaps: u64,
+    n_unph_hets: u64,
 }
 
 impl SwapRate {
@@ -475,15 +474,14 @@ impl SwapRate {
     }
 
     #[inline]
-    pub fn increment(&self, n_unph_hets: usize, n_swaps: usize) {
-        self.n_swaps.fetch_add(n_swaps as u64, Ordering::Relaxed);
-        self.n_unph_hets
-            .fetch_add(n_unph_hets as u64, Ordering::Relaxed);
+    pub fn increment(&mut self, n_unph_hets: usize, n_swaps: usize) {
+        self.n_swaps += n_swaps as u64;
+        self.n_unph_hets += n_unph_hets as u64;
     }
 
-    pub fn get_and_reset(&self) -> f64 {
-        let swaps = self.n_swaps.swap(0, Ordering::SeqCst);
-        let unph = self.n_unph_hets.swap(0, Ordering::SeqCst);
+    pub fn get_and_reset(&mut self) -> f64 {
+        let swaps = std::mem::take(&mut self.n_swaps);
+        let unph = std::mem::take(&mut self.n_unph_hets);
         if unph == 0 {
             0.0
         } else {
@@ -733,10 +731,10 @@ impl PhaseData {
     }
 
     #[inline]
-    pub fn split_for_baum(&mut self) -> (&mut [SamplePhase], &SwapRate, &[f32], f32, f32) {
+    pub fn split_for_baum(&mut self) -> (&mut [SamplePhase], &mut SwapRate, &[f32], f32, f32) {
         (
             self.est_phase.samples_mut(),
-            &self.swap_rate,
+            &mut self.swap_rate,
             &self.p_recomb,
             self.p_mismatch,
             self.lr_threshold,

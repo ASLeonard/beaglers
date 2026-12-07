@@ -219,21 +219,21 @@ pub fn run_with_config(cfg: Config, chrom_ids: SharedChromIds) -> Result<RunSumm
 
 fn validate_config(cfg: &Config) -> Result<()> {
     if cfg.out.is_empty() {
-        bail!("missing required out= / --out output prefix");
+        bail!("missing required --out output prefix");
     }
     let out_path = Path::new(&cfg.out);
     if out_path.is_dir() {
-        bail!("out parameter cannot be a directory: '{}'", cfg.out);
+        bail!("--out cannot be a directory: '{}'", cfg.out);
     }
     let n_inputs = usize::from(cfg.gt.is_some())
         + usize::from(cfg.bed.is_some())
         + usize::from(cfg.gl.is_some())
         + usize::from(cfg.gtgl.is_some());
     if n_inputs == 0 {
-        bail!("missing target input: specify gt=/--gt, bed=/--bed, gl=/--gl, or gtgl=/--gtgl");
+        bail!("missing target input: specify --gt, --bed, --gl, or --gtgl");
     }
     if n_inputs > 1 {
-        bail!("specify only one target input among gt=, bed=, gl=, and gtgl=");
+        bail!("specify only one target input among --gt, --bed, --gl, and --gtgl");
     }
     if cfg.window < 1.1 * cfg.overlap {
         bail!(

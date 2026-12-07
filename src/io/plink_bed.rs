@@ -385,7 +385,6 @@ pub fn reconcile_target_gt(
 
 #[derive(Debug, Clone)]
 struct BimEntry {
-    chrom: String,
     chrom_idx: u16,
     id: String,
     cm: f64,
@@ -546,7 +545,6 @@ impl PlinkBedReader {
             }
 
             entries.push(BimEntry {
-                chrom: chrom.to_owned(),
                 chrom_idx,
                 id: id.to_owned(),
                 cm,
@@ -593,7 +591,7 @@ impl PlinkBedReader {
             );
         }
 
-        let gen_map_fallback = build_bim_genetic_map(&entries, &chrom_ids)?;
+        let gen_map_fallback = build_bim_genetic_map(&entries)?;
         if entries.is_empty() {
             log::debug!(
                 "Opened PLINK .bed {}: {} samples ({} total), 0 / {} SNPs selected",
@@ -727,82 +725,81 @@ impl PlinkBedReader {
     }
 }
 
-fn build_bim_genetic_map(entries: &[BimEntry], chrom_ids: &SharedChromIds) -> Result<GeneticMap> {
-    if entries.len() < 2 {
-        return Ok(GeneticMap::default());
-    }
-    let has_nonzero_cm = entries.iter().any(|e| e.cm != 0.0);
-    if !has_nonzero_cm {
+fn build_bim_genetic_map(entries: &[BimEntry]) -> Result<GeneticMap> {
+    if entries.len() < 2 || !entries.iter().any(|e| e.cm != 0.0) {
         return Ok(GeneticMap::default());
     }
 
-    // Check per-chrom distinct positions and monotonic non-constant cM.
-    let mut buf = String::with_capacity(entries.len() * 32);
+    let mut base_pos: Vec<Vec<i32>> = Vec::new();
+    let mut gen_pos: Vec<Vec<f64>> = Vec::new();
     let mut prev_chrom: Option<u16> = None;
-    let mut prev_bp: Option<u32> = None;
-    let mut prev_cm = f64::NEG_INFINITY;
-    let mut chrom_first_cm: Option<f64> = None;
-    let mut chrom_last_cm = 0.0f64;
-    let mut chrom_pts = 0usize;
+    let mut cbps: Vec<i32> = Vec::new();
+    let mut ccms: Vec<f64> = Vec::new();
     let mut any_valid_chrom = false;
-    let mut chrom_buf = String::new();
 
-    let flush_chrom = |out: &mut String,
-                       cbuf: &mut String,
-                       pts: usize,
-                       first_cm: Option<f64>,
-                       last_cm: f64,
+    let flush_chrom = |cidx_opt: Option<u16>,
+                       cbps: &mut Vec<i32>,
+                       ccms: &mut Vec<f64>,
+                       base_pos: &mut Vec<Vec<i32>>,
+                       gen_pos: &mut Vec<Vec<f64>>,
                        any_valid: &mut bool| {
-        if pts >= 2
-            && let Some(fc) = first_cm
-            && last_cm > fc
+        if let Some(cidx) = cidx_opt
+            && cbps.len() >= 2
+            && ccms[ccms.len() - 1] > ccms[0]
         {
-            out.push_str(cbuf);
+            let c = cidx as usize;
+            if c >= base_pos.len() {
+                base_pos.resize_with(c + 1, Vec::new);
+                gen_pos.resize_with(c + 1, Vec::new);
+            }
+            if base_pos[c].is_empty() {
+                base_pos[c] = std::mem::take(cbps);
+                gen_pos[c] = std::mem::take(ccms);
+            } else {
+                base_pos[c].append(cbps);
+                gen_pos[c].append(ccms);
+            }
             *any_valid = true;
         }
-        cbuf.clear();
+        cbps.clear();
+        ccms.clear();
     };
 
     for e in entries {
         if prev_chrom != Some(e.chrom_idx) {
             flush_chrom(
-                &mut buf,
-                &mut chrom_buf,
-                chrom_pts,
-                chrom_first_cm,
-                chrom_last_cm,
+                prev_chrom,
+                &mut cbps,
+                &mut ccms,
+                &mut base_pos,
+                &mut gen_pos,
                 &mut any_valid_chrom,
             );
             prev_chrom = Some(e.chrom_idx);
-            prev_bp = None;
-            prev_cm = f64::NEG_INFINITY;
-            chrom_first_cm = None;
-            chrom_pts = 0;
         }
-        if prev_bp == Some(e.pos) {
+        let Ok(bp) = i32::try_from(e.pos) else {
+            return Ok(GeneticMap::default());
+        };
+        if !e.cm.is_finite() {
+            return Ok(GeneticMap::default());
+        }
+        if cbps.last() == Some(&bp) {
             continue;
         }
-        if let Some(pb) = prev_bp
-            && (e.pos < pb || e.cm < prev_cm)
+        if let Some(&pb) = cbps.last()
+            && (bp < pb || e.cm < *ccms.last().unwrap())
         {
             return Ok(GeneticMap::default());
         }
-        if chrom_first_cm.is_none() {
-            chrom_first_cm = Some(e.cm);
-        }
-        chrom_last_cm = e.cm;
-        prev_bp = Some(e.pos);
-        prev_cm = e.cm;
-        chrom_pts += 1;
-        use std::fmt::Write as _;
-        let _ = writeln!(chrom_buf, "{}\t{}\t{}\t{}", e.chrom, e.id, e.cm, e.pos);
+        cbps.push(bp);
+        ccms.push(e.cm);
     }
     flush_chrom(
-        &mut buf,
-        &mut chrom_buf,
-        chrom_pts,
-        chrom_first_cm,
-        chrom_last_cm,
+        prev_chrom,
+        &mut cbps,
+        &mut ccms,
+        &mut base_pos,
+        &mut gen_pos,
         &mut any_valid_chrom,
     );
 
@@ -810,10 +807,7 @@ fn build_bim_genetic_map(entries: &[BimEntry], chrom_ids: &SharedChromIds) -> Re
         return Ok(GeneticMap::default());
     }
 
-    let mut ids_guard = chrom_ids
-        .write()
-        .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
-    match PlinkGenMap::from_reader(Cursor::new(buf.as_bytes()), &mut ids_guard, None) {
+    match PlinkGenMap::from_chrom_maps(base_pos, gen_pos) {
         Ok(pm) => Ok(GeneticMap::Plink(pm)),
         Err(_) => Ok(GeneticMap::default()),
     }

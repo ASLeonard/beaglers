@@ -16,7 +16,7 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Low-frequency-enriched forward and backward PBWT IBS haplotype pairs
 /// (`beagle5/phase/LowFreqPhaseIbs.java`).
@@ -314,7 +314,7 @@ impl LowFreqPhaseIbs {
         }
         let s1 = (a[i] as usize) >> 1;
         let ibs2 = &fpd.stage1_ibs2;
-        let mut index = i_start + (rng.next_int(i_len as i32) as usize);
+        let mut index = i_start + rng.next_usize(i_len);
         for _ in 0..i_len {
             let cand = a[index] as usize;
             if !ibs2.are_ibs2_step(s1, cand >> 1, step) {
@@ -609,9 +609,9 @@ impl<'a> LowFreqPhaseStates<'a> {
         let mut rng = BeagleRng::new(self.seed.wrapping_add(hap as i64));
         let sample = hap >> 1;
         for _ in 0..n_states {
-            let mut h = rng.next_int(n_haps as i32) as usize;
+            let mut h = rng.next_usize(n_haps);
             while (h >> 1) == sample {
-                h = rng.next_int(n_haps as i32) as usize;
+                h = rng.next_usize(n_haps);
             }
             if self.hap_to_last_ibs_step.insert(h, 0).is_none() {
                 let idx = self.q.len();
@@ -704,10 +704,10 @@ impl<'a> HmmStateProbs<'a> {
     }
 }
 
-/// Thread-safe accumulator of Stage 1 + Stage 2 phased haplotypes (`beagle5/phase/Stage2Haps.java`).
+/// Stage 1 + Stage 2 phased haplotype carrier table (`beagle5/phase/Stage2Haps.java`).
 pub struct Stage2Haps {
     fpd: Arc<FixedPhaseData>,
-    rare_carriers: Vec<Option<Mutex<Vec<u32>>>>,
+    rare_carriers: Vec<Option<Vec<u32>>>,
 }
 
 impl Stage2Haps {
@@ -715,8 +715,7 @@ impl Stage2Haps {
         let fpd = phase_data.est_phase().fpd_arc().clone();
         let markers = fpd.targ_gt.markers();
         let total_alleles = markers.total_alleles() as usize;
-        let mut rare_carriers: Vec<Option<Mutex<Vec<u32>>>> =
-            (0..total_alleles).map(|_| None).collect();
+        let mut rare_carriers: Vec<Option<Vec<u32>>> = vec![None; total_alleles];
 
         let stage1_to_2 = &fpd.stage1_to_2;
         for index in 0..=stage1_to_2.len() {
@@ -738,11 +737,10 @@ impl Stage2Haps {
                     match cl {
                         CarrierList::HighFreq => {}
                         CarrierList::ZeroFreq => {
-                            rare_carriers[offset + al] = Some(Mutex::new(Vec::new()));
+                            rare_carriers[offset + al] = Some(Vec::new());
                         }
                         CarrierList::Carriers(c) => {
-                            rare_carriers[offset + al] =
-                                Some(Mutex::new(Vec::with_capacity(c.len())));
+                            rare_carriers[offset + al] = Some(Vec::with_capacity(c.len()));
                         }
                     }
                 }
@@ -752,13 +750,16 @@ impl Stage2Haps {
         Self { fpd, rare_carriers }
     }
 
-    pub fn set_phased_gt(&self, marker: usize, sample: usize, a1: usize, a2: usize) {
-        let offset = self.fpd.targ_gt.markers().cum_alleles(marker) as usize;
-        if let Some(ref lock) = self.rare_carriers[offset + a1] {
-            lock.lock().unwrap().push((sample << 1) as u32);
-        }
-        if let Some(ref lock) = self.rare_carriers[offset + a2] {
-            lock.lock().unwrap().push(((sample << 1) | 1) as u32);
+    #[inline]
+    pub fn is_rare_slot(&self, slot: usize) -> bool {
+        self.rare_carriers[slot].is_some()
+    }
+
+    pub fn apply_carrier_entries(&mut self, entries: &[(usize, u32)]) {
+        for &(slot, hap) in entries {
+            if let Some(ref mut vec) = self.rare_carriers[slot] {
+                vec.push(hap);
+            }
         }
     }
 
@@ -768,7 +769,6 @@ impl Stage2Haps {
         let markers = self.fpd.targ_gt.markers_arc().clone();
         let samples = self.fpd.targ_gt.samples_arc().clone();
         let n_samples = samples.len();
-        let n_haps = n_samples * 2;
         let total_bits = markers.total_hap_bits() as usize;
         let stage1_to_2 = &self.fpd.stage1_to_2;
 
@@ -825,18 +825,14 @@ impl Stage2Haps {
                     }
                 }
                 let maj = major_allele.unwrap_or_else(|| {
-                    let mut best = 0usize;
-                    let mut best_len = 0usize;
-                    for al in 0..n_al {
-                        if let Some(ref lock) = self.rare_carriers[al_start + al] {
-                            let len = lock.lock().unwrap().len();
-                            if len > best_len {
-                                best_len = len;
-                                best = al;
-                            }
-                        }
-                    }
-                    best
+                    (0..n_al)
+                        .filter_map(|al| {
+                            self.rare_carriers[al_start + al]
+                                .as_ref()
+                                .map(|v| (v.len(), al))
+                        })
+                        .max_by_key(|&(len, _)| len)
+                        .map_or(0, |(_, al)| al)
                 });
 
                 if maj != 0 {
@@ -850,9 +846,8 @@ impl Stage2Haps {
                     if al == maj {
                         continue;
                     }
-                    if let Some(ref lock) = self.rare_carriers[al_start + al] {
-                        let guard = lock.lock().unwrap();
-                        for &h in guard.iter() {
+                    if let Some(ref vec) = self.rare_carriers[al_start + al] {
+                        for &h in vec {
                             let ba = &mut haps[h as usize];
                             for bit in 0..bpa {
                                 ba.set_to(start_bit + bit, ((al >> bit) & 1) == 1);
@@ -860,7 +855,6 @@ impl Stage2Haps {
                         }
                     }
                 }
-                let _ = n_haps;
             }
         }
 
@@ -915,7 +909,7 @@ impl<'a> Stage2Baum<'a> {
         }
     }
 
-    pub fn phase(&mut self, targ_sample: usize) {
+    pub fn phase(&mut self, targ_sample: usize, out_carriers: &mut Vec<(usize, u32)>) {
         let mut rng = BeagleRng::new(self.seed.wrapping_add(targ_sample as i64));
         let h1 = targ_sample << 1;
         let h2 = h1 | 1;
@@ -929,13 +923,26 @@ impl<'a> Stage2Baum<'a> {
         let mut start = 0usize;
         for j in 0..self.n_stage1_markers {
             let end = self.stage1_to_2[j];
-            self.impute_interval(targ_sample, start, end, &mut rng);
+            self.impute_interval(targ_sample, start, end, &mut rng, out_carriers);
             start = end + 1;
         }
-        self.impute_interval(targ_sample, start, self.unph_targ_gt.n_markers(), &mut rng);
+        self.impute_interval(
+            targ_sample,
+            start,
+            self.unph_targ_gt.n_markers(),
+            &mut rng,
+            out_carriers,
+        );
     }
 
-    fn impute_interval(&mut self, sample: usize, start: usize, end: usize, rng: &mut BeagleRng) {
+    fn impute_interval(
+        &mut self,
+        sample: usize,
+        start: usize,
+        end: usize,
+        rng: &mut BeagleRng,
+        out_carriers: &mut Vec<(usize, u32)>,
+    ) {
         let hap1 = sample << 1;
         let hap2 = hap1 | 1;
         for m in start..end {
@@ -991,8 +998,15 @@ impl<'a> Stage2Baum<'a> {
                 a1 = self.impute_allele(m, 0) as i16;
                 a2 = self.impute_allele(m, 1) as i16;
             }
-            self.stage2_haps
-                .set_phased_gt(m, sample, a1 as usize, a2 as usize);
+            let offset = self.fpd.targ_gt.markers().cum_alleles(m) as usize;
+            let slot1 = offset + a1 as usize;
+            if self.stage2_haps.is_rare_slot(slot1) {
+                out_carriers.push((slot1, (sample << 1) as u32));
+            }
+            let slot2 = offset + a2 as usize;
+            if self.stage2_haps.is_rare_slot(slot2) {
+                out_carriers.push((slot2, ((sample << 1) | 1) as u32));
+            }
         }
     }
 

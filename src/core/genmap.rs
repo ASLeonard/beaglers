@@ -152,6 +152,51 @@ impl PlinkGenMap {
         Ok(Self { base_pos, gen_pos })
     }
 
+    /// Constructs a `PlinkGenMap` directly from pre-grouped per-chromosome `(bp, cM)` vectors,
+    /// validating finiteness, strictly ascending base positions, non-decreasing genetic
+    /// positions, and non-constant cM span per non-empty chromosome.
+    pub fn from_chrom_maps(base_pos: Vec<Vec<i32>>, gen_pos: Vec<Vec<f64>>) -> Result<Self> {
+        if base_pos.len() != gen_pos.len() {
+            bail!(
+                "chrom map length mismatch: {} vs {}",
+                base_pos.len(),
+                gen_pos.len()
+            );
+        }
+        for (cidx, (bps, cms)) in base_pos.iter().zip(gen_pos.iter()).enumerate() {
+            if bps.len() != cms.len() {
+                bail!(
+                    "chrom {cidx} length mismatch: {} bps vs {} cms",
+                    bps.len(),
+                    cms.len()
+                );
+            }
+            if bps.is_empty() {
+                continue;
+            }
+            for w in cms.windows(2) {
+                if !w[0].is_finite() || !w[1].is_finite() || w[1] < w[0] {
+                    bail!("invalid genetic map order on chrom index {cidx}");
+                }
+            }
+            if !cms[0].is_finite() {
+                bail!("non-finite map position on chrom index {cidx}");
+            }
+            for w in bps.windows(2) {
+                if w[1] <= w[0] {
+                    bail!("base positions not strictly ascending on chrom index {cidx}");
+                }
+            }
+            if cms[0] == cms[cms.len() - 1] {
+                bail!(
+                    "all loci on chromosome index {cidx} have identical genetic position {}",
+                    cms[0]
+                );
+            }
+        }
+        Ok(Self { base_pos, gen_pos })
+    }
+
     fn check_chrom(&self, chrom_idx: u16) -> Result<usize> {
         let c = chrom_idx as usize;
         if c >= self.base_pos.len() || self.base_pos[c].len() < 2 {

@@ -120,6 +120,22 @@ impl SampleTable {
         }
         Self::new(ids, is_diploid)
     }
+
+    /// Subsets samples to the contiguous range `range`.
+    pub fn restrict_range(&self, range: std::ops::Range<usize>) -> Result<Self> {
+        if range.start > range.end || range.end > self.len() {
+            bail!(
+                "sample range {}..{} out of bounds (len={})",
+                range.start,
+                range.end,
+                self.len()
+            );
+        }
+        Self::new(
+            self.ids[range.clone()].to_vec(),
+            self.is_diploid[range].to_vec(),
+        )
+    }
 }
 
 /// Parent-offspring pedigree relationships (`beagle5/main/Pedigree.java`).
@@ -202,11 +218,88 @@ impl Pedigree {
             list.dedup();
         }
 
+        let (singles, relateds, duo_offspring, trio_offspring) =
+            Self::classify(&fathers, &mothers, &children);
+
+        Ok(Self {
+            n_samples,
+            singles,
+            relateds,
+            duo_offspring,
+            trio_offspring,
+            fathers,
+            mothers,
+            offspring: children,
+        })
+    }
+
+    /// Slices a contiguous sample range `start..end`, retaining only parent-offspring
+    /// links where both parent and child fall inside `start..end`.
+    pub fn slice_samples(&self, start: usize, end: usize) -> Result<Self> {
+        if start > end || end > self.n_samples {
+            bail!(
+                "invalid sample slice {start}..{end} for {} samples",
+                self.n_samples
+            );
+        }
+        let chunk_n = end - start;
+        if self.n_relateds() == 0 {
+            return Ok(Self::unrelated(chunk_n));
+        }
+        let mut fathers = vec![-1i32; chunk_n];
+        let mut mothers = vec![-1i32; chunk_n];
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); chunk_n];
+        let mut has_links = false;
+        for (local_s, s) in (start..end).enumerate() {
+            if let Some(f) = self.father(s)
+                && f >= start
+                && f < end
+            {
+                let lf = f - start;
+                fathers[local_s] = lf as i32;
+                children[lf].push(local_s);
+                has_links = true;
+            }
+            if let Some(m) = self.mother(s)
+                && m >= start
+                && m < end
+            {
+                let lm = m - start;
+                mothers[local_s] = lm as i32;
+                children[lm].push(local_s);
+                has_links = true;
+            }
+        }
+        if !has_links {
+            return Ok(Self::unrelated(chunk_n));
+        }
+        for list in &mut children {
+            list.dedup();
+        }
+        let (singles, relateds, duo_offspring, trio_offspring) =
+            Self::classify(&fathers, &mothers, &children);
+        Ok(Self {
+            n_samples: chunk_n,
+            singles,
+            relateds,
+            duo_offspring,
+            trio_offspring,
+            fathers,
+            mothers,
+            offspring: children,
+        })
+    }
+
+    fn classify(
+        fathers: &[i32],
+        mothers: &[i32],
+        children: &[Vec<usize>],
+    ) -> (Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>) {
+        let n_samples = fathers.len();
         let mut singles = Vec::new();
         let mut relateds = Vec::new();
         let mut duo_offspring = Vec::new();
         let mut trio_offspring = Vec::new();
-
         for s in 0..n_samples {
             let n_parents = usize::from(fathers[s] >= 0) + usize::from(mothers[s] >= 0);
             match n_parents {
@@ -228,17 +321,7 @@ impl Pedigree {
                 _ => unreachable!(),
             }
         }
-
-        Ok(Self {
-            n_samples,
-            singles,
-            relateds,
-            duo_offspring,
-            trio_offspring,
-            fathers,
-            mothers,
-            offspring: children,
-        })
+        (singles, relateds, duo_offspring, trio_offspring)
     }
 
     #[inline]
@@ -368,5 +451,19 @@ FAM3 S1 0 0 1 1
         assert!(ped.is_trio_offspring(2));
         assert!(ped.is_duo_offspring(4));
         assert!(ped.is_single(5));
+
+        let sub_trio = ped.slice_samples(0, 3).unwrap();
+        assert_eq!(sub_trio.n_samples(), 3);
+        assert_eq!(sub_trio.n_trios(), 1);
+        assert_eq!(sub_trio.father(2), Some(0));
+        assert_eq!(sub_trio.mother(2), Some(1));
+        assert_eq!(sub_trio.offspring(0), &[2]);
+
+        let sub_split = ped.slice_samples(1, 5).unwrap();
+        assert_eq!(sub_split.n_samples(), 4);
+        assert_eq!(sub_split.n_duos(), 2); // C1 (mother M1 at 0) and C2 (parent P2 at 2)
+        assert_eq!(sub_split.n_trios(), 0);
+        assert_eq!(sub_split.mother(1), Some(0));
+        assert_eq!(sub_split.father(3), Some(2));
     }
 }

@@ -17,7 +17,7 @@ pub enum CliOutFormat {
     /// Uncompressed PLINK1 binary `.bed` + `.bim` + `.fam` + `.dr2.tsv`.
     #[value(name = "bed")]
     Bed,
-    /// Uncompressed PLINK2 mode `0x02` hardcall-only `.pgen` + `.pvar` + `.psam` (default).
+    /// Uncompressed PLINK2 mode `0x02` hardcall-only `.pgen` + `.pvar` + `.psam`.
     #[value(name = "pgen")]
     Pgen,
     /// Uncompressed PLINK2 mode `0x10` `.pgen` with 16-bit dosages + `.pvar` + `.psam`.

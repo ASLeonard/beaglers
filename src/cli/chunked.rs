@@ -358,7 +358,6 @@ fn init_chunk_layout(full_samples: &SampleTable, chunk_size: usize) -> (usize, u
 fn prepare_gt_chunk_haps(
     cfg: &Config,
     ped_owned: &Pedigree,
-    full_samples: &SampleTable,
     full_targ_gt: &mut Option<TargetGT>,
     is_last_chunk: bool,
     start: usize,
@@ -370,13 +369,11 @@ fn prepare_gt_chunk_haps(
 ) -> Result<(Window, HaplotypeMatrix)> {
     let (chunk_targ_gt, chunk_ped) = {
         let _prof = profiler::guard_phase_init();
-        let chunk_targ_gt = slice_target_gt_samples(full_targ_gt.as_ref().unwrap(), start, end)?;
+        let chunk_targ_gt = full_targ_gt.as_ref().unwrap().slice_samples(start, end)?;
         if is_last_chunk {
             *full_targ_gt = None;
         }
-        let chunk_samples = chunk_targ_gt.samples_arc();
-        let chunk_ped =
-            slice_pedigree_samples(ped_owned, full_samples, chunk_samples, start, end)?;
+        let chunk_ped = ped_owned.slice_samples(start, end)?;
         (chunk_targ_gt, chunk_ped)
     };
 
@@ -522,7 +519,6 @@ pub fn run_ref_targ_chunked(
             let (mut chunk_window, phased_targ) = prepare_gt_chunk_haps(
                 cfg,
                 &ped_owned,
-                &full_samples,
                 &mut full_targ_gt,
                 c_idx + 1 == n_chunks,
                 start,
@@ -670,7 +666,7 @@ pub fn run_ref_gl_chunked(
 
             let (chunk_phased, chunk_samples) = {
                 let _prof = profiler::guard_imp_setup();
-                let chunk_phased = slice_haplotype_matrix_samples(&phased_targ, start, end)?;
+                let chunk_phased = phased_targ.slice_samples(start, end)?;
                 let chunk_samples = chunk_phased.samples_arc().clone();
                 (chunk_phased, chunk_samples)
             };
@@ -790,7 +786,6 @@ pub fn run_targ_only_chunked(
             let (chunk_window, phased_targ) = prepare_gt_chunk_haps(
                 cfg,
                 &ped_owned,
-                &full_samples,
                 &mut full_targ_gt,
                 c_idx + 1 == n_chunks,
                 start,
@@ -2050,55 +2045,4 @@ fn finalize_site_stats(
         allele_dr2.push(d);
     }
     (dr2, maf, af, allele_dr2)
-}
-
-fn slice_target_gt_samples(gt: &TargetGT, start: usize, end: usize) -> Result<TargetGT> {
-    gt.slice_samples(start, end)
-}
-
-fn slice_haplotype_matrix_samples(
-    hm: &HaplotypeMatrix,
-    start: usize,
-    end: usize,
-) -> Result<HaplotypeMatrix> {
-    hm.slice_samples(start, end)
-}
-
-fn slice_pedigree_samples(
-    ped: &Pedigree,
-    full_samples: &SampleTable,
-    chunk_samples: &SampleTable,
-    start: usize,
-    end: usize,
-) -> Result<Pedigree> {
-    let chunk_n = end - start;
-    if ped.n_relateds() == 0 {
-        return Ok(Pedigree::unrelated(chunk_n));
-    }
-    let mut fam = String::new();
-    for s in start..end {
-        let id = full_samples.id(s);
-        let pat = ped
-            .father(s)
-            .filter(|&f| f >= start && f < end)
-            .map_or("0", |f| full_samples.id(f));
-        let mat = ped
-            .mother(s)
-            .filter(|&m| m >= start && m < end)
-            .map_or("0", |m| full_samples.id(m));
-        if pat != "0" || mat != "0" {
-            fam.push_str(id);
-            fam.push('\t');
-            fam.push_str(id);
-            fam.push('\t');
-            fam.push_str(pat);
-            fam.push('\t');
-            fam.push_str(mat);
-            fam.push_str("\t0\t-9\n");
-        }
-    }
-    if fam.is_empty() {
-        return Ok(Pedigree::unrelated(chunk_n));
-    }
-    Pedigree::from_reader(chunk_samples, std::io::Cursor::new(fam.as_bytes()))
 }

@@ -176,7 +176,7 @@ impl ConsensusPhaser {
                 let gt = genotype_index(hp.allele1(m) as usize, hp.allele2(m) as usize);
                 gt_counts[gt] += 1;
             }
-            let start = rng.next_int(n_gt as i32) as usize;
+            let start = rng.next_usize(n_gt);
             let mut best_gt = start;
             for j in 1..n_gt {
                 let mut gt = start + j;

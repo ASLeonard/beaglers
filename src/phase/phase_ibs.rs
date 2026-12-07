@@ -877,7 +877,7 @@ impl PbwtPhaseIbs {
                     if PROF {
                         targets += 1;
                     }
-                    let first_idx = u + (rng.next_int(n as i32) as usize);
+                    let first_idx = u + rng.next_usize(n);
                     let p_idx = if first_idx == i {
                         if i + 1 == v { u } else { i + 1 }
                     } else {

@@ -1316,7 +1316,7 @@ mod tests {
 
             for step in 0..12 {
                 let rec: Vec<u32> = (0..n_haps)
-                    .map(|_| rng.next_int(n_alleles as i32) as u32)
+                    .map(|_| rng.next_usize(n_alleles) as u32)
                     .collect();
                 pbwt.fwd_update(&rec, n_alleles, step, &mut a_fast, &mut d_fast);
                 naive_fwd_update(&rec, n_alleles, step, &mut a_ref, &mut d_ref);
@@ -1330,7 +1330,7 @@ mod tests {
             let mut bd_ref = bd_fast.clone();
             for step in (0..12).rev() {
                 let rec: Vec<u32> = (0..n_haps)
-                    .map(|_| rng.next_int(n_alleles as i32) as u32)
+                    .map(|_| rng.next_usize(n_alleles) as u32)
                     .collect();
                 pbwt.bwd_update(&rec, n_alleles, step, &mut b_fast, &mut bd_fast);
                 naive_bwd_update(&rec, n_alleles, step, &mut b_ref, &mut bd_ref);
@@ -1356,7 +1356,7 @@ mod tests {
 
             for step in 0..10 {
                 let rec_u32: Vec<u32> = (0..n_haps)
-                    .map(|_| rng.next_int(n_alleles as i32) as u32)
+                    .map(|_| rng.next_usize(n_alleles) as u32)
                     .collect();
                 let rec_u16: Vec<u16> = rec_u32.iter().map(|&v| v as u16).collect();
                 pbwt_u32.fwd_update(&rec_u32, n_alleles, step, &mut a32, &mut d32);
@@ -1377,7 +1377,7 @@ mod tests {
 
             for step in (0..10).rev() {
                 let rec_u32: Vec<u32> = (0..n_haps)
-                    .map(|_| rng.next_int(n_alleles as i32) as u32)
+                    .map(|_| rng.next_usize(n_alleles) as u32)
                     .collect();
                 let rec_u16: Vec<u16> = rec_u32.iter().map(|&v| v as u16).collect();
                 pbwt_u32.bwd_update(&rec_u32, n_alleles, step, &mut b32, &mut bd32);

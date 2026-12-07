@@ -244,7 +244,7 @@ fn param_estimates_and_swap_rate() {
     pe.add_switch_data(30.0, 7.5);
     assert!((pe.recomb_intensity().unwrap() - 0.25).abs() < 1e-6);
 
-    let sr = SwapRate::new();
+    let mut sr = SwapRate::new();
     sr.increment(200, 1);
     assert!((sr.get_and_reset() - 0.005).abs() < 1e-9);
     assert_eq!(sr.get_and_reset(), 0.0);

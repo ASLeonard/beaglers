@@ -2,12 +2,11 @@
 //! (`beagle5/phase/PhaseBaum2.java`).
 
 use crate::phase::hmm;
-use crate::phase::phase_data::{ClustType, MarkerCluster, SamplePhase, SwapRate};
+use crate::phase::phase_data::{ClustType, MarkerCluster, SamplePhase};
 use crate::phase::phase_ibs::PbwtPhaseIbs;
 use crate::phase::phase_states::BasicPhaseStates;
 use crate::core::MarkerTable;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 /// Reusable per-thread Li & Stephens diploid phase-updating HMM (`PhaseBaum2.java`).
@@ -48,8 +47,10 @@ pub struct PhaseBaum2<'a> {
 
     swap_haps: bool,
     n_swaps: usize,
+    total_unph_hets: usize,
+    total_swaps: usize,
 
-    prof_sinks: Option<(&'a AtomicU64, &'a AtomicU64)>,
+    profile: bool,
     prof_states_ns: u64,
     prof_baum_ns: u64,
 }
@@ -60,35 +61,9 @@ impl<'a> PhaseBaum2<'a> {
         p_recomb: &'a [f32],
         p_mismatch: f32,
         lr_threshold: f32,
+        profile: bool,
     ) -> Self {
-        Self::new_inner(phase_ibs, p_recomb, p_mismatch, lr_threshold, None)
-    }
-
-    pub(crate) fn new_with_sinks(
-        phase_ibs: &'a PbwtPhaseIbs,
-        p_recomb: &'a [f32],
-        p_mismatch: f32,
-        lr_threshold: f32,
-        states_ns: &'a AtomicU64,
-        baum_ns: &'a AtomicU64,
-    ) -> Self {
-        Self::new_inner(
-            phase_ibs,
-            p_recomb,
-            p_mismatch,
-            lr_threshold,
-            Some((states_ns, baum_ns)),
-        )
-    }
-
-    fn new_inner(
-        phase_ibs: &'a PbwtPhaseIbs,
-        p_recomb: &'a [f32],
-        p_mismatch: f32,
-        lr_threshold: f32,
-        prof_sinks: Option<(&'a AtomicU64, &'a AtomicU64)>,
-    ) -> Self {
-        let t0 = prof_sinks.map(|_| Instant::now());
+        let t0 = profile.then(Instant::now);
         let fpd = phase_ibs.fpd();
         let burnin = phase_ibs.it() < fpd.config.burnin;
         let mask_trailing_hets = lr_threshold < 50.0f32;
@@ -140,15 +115,27 @@ impl<'a> PhaseBaum2<'a> {
             al_freq2: Vec::with_capacity(8),
             swap_haps: false,
             n_swaps: 0,
-            prof_sinks,
+            total_unph_hets: 0,
+            total_swaps: 0,
+            profile,
             prof_states_ns: init_states_ns,
             prof_baum_ns: 0,
         }
     }
 
-    pub fn phase(&mut self, sample_phase: &mut SamplePhase, swap_rate: &SwapRate) {
-        let prof = self.prof_sinks.is_some();
-        let t_states = if prof { Some(Instant::now()) } else { None };
+    /// Returns `(total_unph_hets, total_swaps, states_cpu_ns, baum_cpu_ns)` accumulated by this worker.
+    #[inline]
+    pub fn stats(&self) -> (usize, usize, u64, u64) {
+        (
+            self.total_unph_hets,
+            self.total_swaps,
+            self.prof_states_ns,
+            self.prof_baum_ns,
+        )
+    }
+
+    pub fn phase(&mut self, sample_phase: &mut SamplePhase) {
+        let t_states = self.profile.then(Instant::now);
         if self.mask_trailing_hets {
             sample_phase.mask_trailing_unphased_hets();
         }
@@ -178,13 +165,15 @@ impl<'a> PhaseBaum2<'a> {
             }
             if self.n_states == 0 {
                 self.mc = mc;
+                self.total_unph_hets += n_unph_hets;
                 return;
             }
             self.ensure_capacity(n_unph_hets, n_missing_or_masked);
-            let t_baum = if prof { Some(Instant::now()) } else { None };
+            let t_baum = self.profile.then(Instant::now);
             self.bwd_alg(&mc, sample_phase);
             self.fwd_alg(&mc, sample_phase);
-            swap_rate.increment(n_unph_hets, self.n_swaps);
+            self.total_unph_hets += n_unph_hets;
+            self.total_swaps += self.n_swaps;
             self.mc = mc;
             if let Some(tb) = t_baum {
                 self.prof_baum_ns += tb.elapsed().as_nanos() as u64;
@@ -538,19 +527,6 @@ impl<'a> PhaseBaum2<'a> {
             && (num >= den * self.lr_threshold || (self.swap_haps && den >= num * self.lr_threshold))
         {
             sample_phase.mark_unphased_het_cluster_as_phased(cluster);
-        }
-    }
-}
-
-impl Drop for PhaseBaum2<'_> {
-    fn drop(&mut self) {
-        if let Some((states_sink, baum_sink)) = self.prof_sinks {
-            if self.prof_states_ns > 0 {
-                states_sink.fetch_add(self.prof_states_ns, Ordering::Relaxed);
-            }
-            if self.prof_baum_ns > 0 {
-                baum_sink.fetch_add(self.prof_baum_ns, Ordering::Relaxed);
-            }
         }
     }
 }

@@ -365,7 +365,7 @@ pub struct EmitterScratch {
     sum_al_probs2_f64: Vec<f64>,
     al_offsets: Vec<usize>,
     n_alleles: Vec<usize>,
-    targ_m: Vec<i32>,
+    targ_m: Vec<Option<u32>>,
     keep_mask: Vec<bool>,
     out_slot_map: Vec<usize>,
     slab_hap: Vec<u8>,
@@ -497,12 +497,12 @@ fn prepare_subcluster_and_qc_pass1(
     for mm in 0..n_m {
         let m = ref_start + mm;
         let na = ref_markers.n_alleles(m) as usize;
-        let tm = marker_to_targ[m];
+        let tm = u32::try_from(marker_to_targ[m]).ok();
         scratch.al_offsets.push(total_al);
         scratch.n_alleles.push(na);
         scratch.targ_m.push(tm);
-        if tm >= 0 {
-            scratch.targ_markers.push((mm, tm as usize));
+        if let Some(tmu) = tm {
+            scratch.targ_markers.push((mm, tmu as usize));
         }
         total_al += na;
     }
@@ -600,8 +600,8 @@ fn prepare_subcluster_and_qc_pass1(
                 let tm = scratch.targ_m[mm];
                 let a1 = &mut scratch.a1_probs[off..off + na];
                 let a2 = &mut scratch.a2_probs[off..off + na];
-                if tm >= 0 {
-                    let tmu = tm as usize;
+                if let Some(tmu) = tm {
+                    let tmu = tmu as usize;
                     let ta1 = targ_gt.allele(tmu, h) as usize;
                     let ta2 = targ_gt.allele(tmu, h + 1) as usize;
                     a1.fill(0.0);
@@ -687,16 +687,16 @@ fn prepare_subcluster_and_qc_pass1(
                 let na = scratch.n_alleles[mm];
                 let a1 = &mut scratch.a1_probs[off..off + na];
                 let tm = scratch.targ_m[mm];
-                if tm >= 0 {
-                    let tmu = tm as usize;
+                if let Some(tmu) = tm {
+                    let tmu = tmu as usize;
                     a1.fill(0.0);
                     a1[targ_gt.allele(tmu, h) as usize] = 1.0;
                 }
 
                 if is_diploid {
                     let a2 = &mut scratch.a2_probs[off..off + na];
-                    if tm >= 0 {
-                        let tmu = tm as usize;
+                    if let Some(tmu) = tm {
+                        let tmu = tmu as usize;
                         a2.fill(0.0);
                         a2[targ_gt.allele(tmu, h + 1) as usize] = 1.0;
                     }
@@ -886,8 +886,8 @@ fn emit_subcluster(
                         continue;
                     }
                     let tm = scratch.targ_m[mm];
-                    if tm >= 0 {
-                        let tmu = tm as usize;
+                    if let Some(tmu) = tm {
+                        let tmu = tmu as usize;
                         let ta1 = targ_gt.allele(tmu, h) as usize;
                         let ta2 = targ_gt.allele(tmu, h + 1) as usize;
                         a1.fill(0.0);
@@ -965,16 +965,16 @@ fn emit_subcluster(
                     let na = scratch.n_alleles[mm];
                     let a1 = &mut scratch.a1_probs[off..off + na];
                     let tm = scratch.targ_m[mm];
-                    if tm >= 0 {
-                        let tmu = tm as usize;
+                    if let Some(tmu) = tm {
+                        let tmu = tmu as usize;
                         a1.fill(0.0);
                         a1[targ_gt.allele(tmu, h) as usize] = 1.0;
                     }
 
                     if is_diploid {
                         let a2 = &mut scratch.a2_probs[off..off + na];
-                        if tm >= 0 {
-                            let tmu = tm as usize;
+                        if let Some(tmu) = tm {
+                            let tmu = tmu as usize;
                             a2.fill(0.0);
                             a2[targ_gt.allele(tmu, h + 1) as usize] = 1.0;
                         }
@@ -1073,8 +1073,8 @@ fn emit_subcluster(
                     let a1 = &mut scratch.a1_probs[off..off + na];
                     let a2 = &mut scratch.a2_probs[off..off + na];
                     let tm = scratch.targ_m[mm];
-                    if tm >= 0 {
-                        let tmu = tm as usize;
+                    if let Some(tmu) = tm {
+                        let tmu = tmu as usize;
                         let ta1 = targ_gt.allele(tmu, h) as usize;
                         let ta2 = targ_gt.allele(tmu, h + 1) as usize;
                         a1.fill(0.0);
@@ -1161,16 +1161,16 @@ fn emit_subcluster(
                     let na = scratch.n_alleles[mm];
                     let a1 = &mut scratch.a1_probs[off..off + na];
                     let tm = scratch.targ_m[mm];
-                    if tm >= 0 {
-                        let tmu = tm as usize;
+                    if let Some(tmu) = tm {
+                        let tmu = tmu as usize;
                         a1.fill(0.0);
                         a1[targ_gt.allele(tmu, h) as usize] = 1.0;
                     }
 
                     if is_diploid {
                         let a2 = &mut scratch.a2_probs[off..off + na];
-                        if tm >= 0 {
-                            let tmu = tm as usize;
+                        if let Some(tmu) = tm {
+                            let tmu = tmu as usize;
                             a2.fill(0.0);
                             a2[targ_gt.allele(tmu, h + 1) as usize] = 1.0;
                         }
@@ -1483,7 +1483,7 @@ fn run_tiled_subcluster_slabs(
                 let na = scratch.n_alleles[mm];
                 let tm = scratch.targ_m[mm];
 
-                if na == 2 && tm < 0 {
+                if na == 2 && tm.is_none() {
                     let raw1 = scratch.a1_probs[off + 1];
                     let raw2 = scratch.a2_probs[off + 1];
                     scratch.a1_probs[off + 1] = 0.0;
@@ -1528,8 +1528,8 @@ fn run_tiled_subcluster_slabs(
                     a2.fill(0.0);
                     continue;
                 }
-                if tm >= 0 {
-                    let tmu = tm as usize;
+                if let Some(tmu) = tm {
+                    let tmu = tmu as usize;
                     let ta1 = targ_gt.allele(tmu, h) as usize;
                     let ta2 = targ_gt.allele(tmu, h + 1) as usize;
                     a1.fill(0.0);
@@ -1736,7 +1736,7 @@ fn emit_and_encode_task<S: StateProbsAccess + ?Sized>(
             af: &scratch.af_buf,
             dr2: max_dr2,
             allele_dr2: &scratch.allele_dr2_buf,
-            imputed: scratch.targ_m[mm] < 0,
+            imputed: scratch.targ_m[mm].is_none(),
         };
         let hap_slice = &scratch.slab_hap[slot * hap_stride..(slot + 1) * hap_stride];
         let ds_slice = if options.include_ds && n_alt > 0 {
@@ -2282,7 +2282,7 @@ where
                     } else {
                         None
                     };
-                    let imputed = scratch.targ_m[slot] < 0;
+                    let imputed = scratch.targ_m[slot].is_none();
                     raw_enc(
                         &ShardSiteRaw {
                             ref_marker: m,
@@ -2668,7 +2668,7 @@ fn allocate_site_summaries(
     chrom_ids: &ChromIds,
     ref_start: usize,
     kept_mm: &[usize],
-    targ_m: &[i32],
+    targ_m: &[Option<u32>],
     n_samples: usize,
     n_haps: usize,
     options: EmitOptions,
@@ -2701,7 +2701,7 @@ fn allocate_site_summaries(
             af: vec![0.0; na.saturating_sub(1)],
             dr2: 0.0,
             allele_dr2: vec![0.0; na.saturating_sub(1)],
-            imputed: targ_m[mm] < 0,
+            imputed: targ_m[mm].is_none(),
             hap_alleles: vec![0u8; n_haps],
             dosages: if options.include_ds && na >= 2 {
                 Some(vec![0.0; n_samples * (na - 1)])

@@ -441,9 +441,9 @@ impl<'a> BasicPhaseStates<'a> {
         let mut rng = BeagleRng::new(self.ibs_haps.seed().wrapping_add(sample as i64));
         let mut comp_hap_index = 0usize;
         for _ in 0..n_states {
-            let mut h = rng.next_int(n_haps as i32) as usize;
+            let mut h = rng.next_usize(n_haps);
             while (h >> 1) == sample {
-                h = rng.next_int(n_haps as i32) as usize;
+                h = rng.next_usize(n_haps);
             }
             if self.hap_state[h].0 != self.cur_gen {
                 self.q.push(Reverse(CompHapSegment {

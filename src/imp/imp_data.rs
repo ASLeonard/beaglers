@@ -280,7 +280,9 @@ impl<'a> ImpData<'a> {
 
     #[inline]
     pub fn weight_f32(&self, ref_marker: usize) -> f32 {
-        self.weight[ref_marker]
+        let w = self.weight[ref_marker];
+        debug_assert!(!w.is_nan(), "weight queried for in-cluster marker {ref_marker}");
+        w
     }
 }
 

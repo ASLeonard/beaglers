@@ -10,7 +10,7 @@ use crate::phase::stage2::{LowFreqPhaseIbs, Stage2Baum, Stage2Haps};
 use anyhow::Result;
 use crate::core::{BeagleRng, profiler};
 use rayon::prelude::*;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Accumulator for EM estimates of `p_mismatch` and `recomb_intensity`
 /// (`beagle5/phase/ParamEstimates.java`).
@@ -278,26 +278,26 @@ impl PhaseLS {
         }
 
         let (samples, swap_rate, p_recomb, p_mismatch, lr_threshold) = pd.split_for_baum();
-        if profiler::is_enabled() {
-            let states_cpu_ns = AtomicU64::new(0);
-            let baum_cpu_ns = AtomicU64::new(0);
-            let par_t0 = std::time::Instant::now();
-            samples.par_iter_mut().with_min_len(64).for_each_init(
-                || {
-                    PhaseBaum2::new_with_sinks(
-                        &phase_ibs,
-                        p_recomb,
-                        p_mismatch,
-                        lr_threshold,
-                        &states_cpu_ns,
-                        &baum_cpu_ns,
-                    )
+        let prof = profiler::is_enabled();
+        let par_t0 = prof.then(std::time::Instant::now);
+        let (tot_unph, tot_swaps, s_cpu, b_cpu) = samples
+            .par_iter_mut()
+            .with_min_len(64)
+            .fold(
+                || PhaseBaum2::new(&phase_ibs, p_recomb, p_mismatch, lr_threshold, prof),
+                |mut baum, sp| {
+                    baum.phase(sp);
+                    baum
                 },
-                |baum, sp| baum.phase(sp, swap_rate),
+            )
+            .map(|b| b.stats())
+            .reduce(
+                || (0, 0, 0, 0),
+                |(u1, sw1, s1, b1), (u2, sw2, s2, b2)| (u1 + u2, sw1 + sw2, s1 + s2, b1 + b2),
             );
-            let wall_ns = par_t0.elapsed().as_nanos() as u64;
-            let s_cpu = states_cpu_ns.load(Ordering::Relaxed);
-            let b_cpu = baum_cpu_ns.load(Ordering::Relaxed);
+        swap_rate.increment(tot_unph, tot_swaps);
+        if let Some(t0) = par_t0 {
+            let wall_ns = t0.elapsed().as_nanos() as u64;
             let tot = s_cpu + b_cpu;
             if tot > 0 {
                 let s_wall = ((wall_ns as u128 * s_cpu as u128) / (tot as u128)) as u64;
@@ -307,11 +307,6 @@ impl PhaseLS {
             } else {
                 profiler::add_phase_baum_ns(wall_ns);
             }
-        } else {
-            samples.par_iter_mut().with_min_len(64).for_each_init(
-                || PhaseBaum2::new(&phase_ibs, p_recomb, p_mismatch, lr_threshold),
-                |baum, sp| baum.phase(sp, swap_rate),
-            );
         }
         Ok(())
     }
@@ -413,11 +408,21 @@ impl PhaseLS {
     pub fn run_stage2(pd: &PhaseData) -> Result<Stage2Haps> {
         let n_samples = pd.fpd().targ_gt.n_samples();
         let phase_ibs = LowFreqPhaseIbs::new(pd)?;
-        let stage2_haps = Stage2Haps::new(pd);
-        (0..n_samples).into_par_iter().for_each_init(
-            || Stage2Baum::new(&phase_ibs, pd, &stage2_haps),
-            |baum, s| baum.phase(s),
-        );
+        let mut stage2_haps = Stage2Haps::new(pd);
+        let per_worker: Vec<Vec<(usize, u32)>> = (0..n_samples)
+            .into_par_iter()
+            .fold(
+                || (Stage2Baum::new(&phase_ibs, pd, &stage2_haps), Vec::new()),
+                |(mut baum, mut local_carriers), s| {
+                    baum.phase(s, &mut local_carriers);
+                    (baum, local_carriers)
+                },
+            )
+            .map(|(_, local_carriers)| local_carriers)
+            .collect();
+        for entries in &per_worker {
+            stage2_haps.apply_carrier_entries(entries);
+        }
         Ok(stage2_haps)
     }
 }

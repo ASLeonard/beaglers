@@ -111,15 +111,20 @@ pub fn quantize_pl_values(pl_vals: &[i32], maxlr: f32, out_pls: &mut [u8]) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarkerSlot {
+    GtOnly,
+    Biallelic(usize),
+    Sidecar(usize),
+}
+
 /// Quantized genotype likelihood matrix (`GlMatrix`) supporting biallelic inline storage
 /// (3 bytes/sample), sidecar multiallelic storage, and optional known/phased `GT` (`gtgl=` mode).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GlMatrix {
     markers: Arc<MarkerTable>,
     samples: Arc<SampleTable>,
-    /// For marker `m`: if `>= 0`, index into `biallelic_pls` (in units of `3 * n_samples`);
-    /// if `< 0`, `(-slot - 1)` is starting byte offset into `sidecar_pls`.
-    marker_slots: Vec<i64>,
+    marker_slots: Vec<MarkerSlot>,
     biallelic_pls: Vec<u8>,
     sidecar_pls: Vec<u8>,
     /// Optional known GT for `gtgl=` mode: `(a1, a2)` per `(marker, sample)`, `-1` if missing.
@@ -250,7 +255,7 @@ impl GlMatrix {
                 return if ok { 1.0 } else { 0.0 };
             }
             // If no PLs stored for this marker (GT-only mode) and partially/fully missing:
-            if self.marker_slots[marker] == i64::MIN {
+            if matches!(self.marker_slots[marker], MarkerSlot::GtOnly) {
                 if obs_a1 < 0 && obs_a2 < 0 {
                     return 1.0;
                 }
@@ -269,14 +274,19 @@ impl GlMatrix {
         }
 
         let gt_idx = genotype_index(a1, a2);
-        let slot = self.marker_slots[marker];
-        let pl = if slot >= 0 {
-            let base = (slot as usize) * 3 * self.samples.len() + sample * 3;
-            self.biallelic_pls[base + gt_idx]
-        } else {
-            let n_gt = self.markers.n_genotypes(marker) as usize;
-            let base = ((-slot - 1) as usize) + sample * n_gt;
-            self.sidecar_pls[base + gt_idx]
+        let pl = match self.marker_slots[marker] {
+            MarkerSlot::Biallelic(slot) => {
+                let base = slot * 3 * self.samples.len() + sample * 3;
+                self.biallelic_pls[base + gt_idx]
+            }
+            MarkerSlot::Sidecar(off) => {
+                let n_gt = self.markers.n_genotypes(marker) as usize;
+                let base = off + sample * n_gt;
+                self.sidecar_pls[base + gt_idx]
+            }
+            MarkerSlot::GtOnly => {
+                unreachable!("GtOnly marker missing gt_alleles or uncalled unphased/missing path")
+            }
         };
         PL_TO_LIKE_LUT[pl as usize]
     }
@@ -286,7 +296,7 @@ impl GlMatrix {
 pub struct GlMatrixBuilder {
     markers: Arc<MarkerTable>,
     samples: Arc<SampleTable>,
-    marker_slots: Vec<i64>,
+    marker_slots: Vec<MarkerSlot>,
     biallelic_pls: Vec<u8>,
     sidecar_pls: Vec<u8>,
     gt_alleles: Option<Vec<(i16, i16)>>,
@@ -308,7 +318,7 @@ impl GlMatrixBuilder {
                 if self.gt_alleles.is_none() {
                     bail!("GT-only marker requires GlMatrix with_gt=true");
                 }
-                self.marker_slots.push(i64::MIN);
+                self.marker_slots.push(MarkerSlot::GtOnly);
             }
             Some(bytes) => {
                 if bytes.len() != n_samples * n_gt {
@@ -322,14 +332,14 @@ impl GlMatrixBuilder {
                     let slot = if n_samples == 0 {
                         0
                     } else {
-                        (self.biallelic_pls.len() / (3 * n_samples)) as i64
+                        self.biallelic_pls.len() / (3 * n_samples)
                     };
                     self.biallelic_pls.extend_from_slice(bytes);
-                    self.marker_slots.push(slot);
+                    self.marker_slots.push(MarkerSlot::Biallelic(slot));
                 } else {
-                    let off = self.sidecar_pls.len() as i64;
+                    let off = self.sidecar_pls.len();
                     self.sidecar_pls.extend_from_slice(bytes);
-                    self.marker_slots.push(-off - 1);
+                    self.marker_slots.push(MarkerSlot::Sidecar(off));
                 }
             }
         }

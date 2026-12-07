@@ -1,4 +1,4 @@
-//! Bounded-channel (`crossbeam_channel::bounded(1)`) sliding windows matching
+//! Bounded-channel (`crossbeam_channel::bounded(0)`) sliding windows matching
 //! `beagle5/vcf/{TargSlidingWindow,RefTargSlidingWindow}.java` and `beagle4/vcf/VcfWindow.java`.
 
 use crate::io::bref3::find_overlap_start_pos;
@@ -20,14 +20,14 @@ pub struct TargSlidingWindow {
     samples: Arc<SampleTable>,
     pedigree: Pedigree,
     gen_map: Arc<GeneticMap>,
-    rx: Receiver<Result<Window>>,
+    rx: Option<Receiver<Result<Window>>>,
     cum_targ_markers: usize,
     no_more_windows: bool,
     handle: Option<JoinHandle<()>>,
 }
 
 impl TargSlidingWindow {
-    /// Spawns a background reader thread pushing `Window`s into a bounded(1) channel.
+    /// Spawns a background reader thread pushing `Window`s into a bounded(0) channel.
     pub fn new<T: TargetRecordIter + 'static>(
         mut targ_it: T,
         gen_map: Arc<GeneticMap>,
@@ -74,7 +74,7 @@ impl TargSlidingWindow {
             samples,
             pedigree,
             gen_map,
-            rx,
+            rx: Some(rx),
             cum_targ_markers: 0,
             no_more_windows: false,
             handle: Some(handle),
@@ -110,7 +110,11 @@ impl TargSlidingWindow {
         if self.no_more_windows {
             return Ok(None);
         }
-        match self.rx.recv() {
+        let Some(rx) = self.rx.as_ref() else {
+            self.no_more_windows = true;
+            return Ok(None);
+        };
+        match rx.recv() {
             Ok(Ok(w)) => {
                 if w.last_window {
                     self.no_more_windows = true;
@@ -132,10 +136,7 @@ impl TargSlidingWindow {
 
 impl Drop for TargSlidingWindow {
     fn drop(&mut self) {
-        // Drain/drop receiver first so sender unblocks if still active
-        let (_, dummy_rx) = bounded(0);
-        let old_rx = std::mem::replace(&mut self.rx, dummy_rx);
-        drop(old_rx);
+        self.rx.take();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -232,7 +233,7 @@ pub struct RefTargSlidingWindow {
     ref_samples: Arc<SampleTable>,
     pedigree: Pedigree,
     gen_map: Arc<GeneticMap>,
-    rx: Receiver<Result<Window>>,
+    rx: Option<Receiver<Result<Window>>>,
     cum_targ_markers: usize,
     cum_ref_markers: usize,
     no_more_windows: bool,
@@ -302,7 +303,7 @@ impl RefTargSlidingWindow {
             ref_samples,
             pedigree,
             gen_map,
-            rx,
+            rx: Some(rx),
             cum_targ_markers: 0,
             cum_ref_markers: 0,
             no_more_windows: false,
@@ -358,7 +359,12 @@ impl RefTargSlidingWindow {
             self.finish_reconcile_logging();
             return Ok(None);
         }
-        match self.rx.recv() {
+        let Some(rx) = self.rx.as_ref() else {
+            self.no_more_windows = true;
+            self.finish_reconcile_logging();
+            return Ok(None);
+        };
+        match rx.recv() {
             Ok(Ok(w)) => {
                 if w.last_window {
                     self.no_more_windows = true;
@@ -382,9 +388,7 @@ impl RefTargSlidingWindow {
 
 impl Drop for RefTargSlidingWindow {
     fn drop(&mut self) {
-        let (_, dummy_rx) = bounded(0);
-        let old_rx = std::mem::replace(&mut self.rx, dummy_rx);
-        drop(old_rx);
+        self.rx.take();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -650,12 +654,12 @@ fn run_ref_targ_loop<R: RefRecordIter, T: TargetRecordIter>(
 }
 
 /// Sliding window over genotype likelihoods (`beagle4/vcf/VcfWindow.java` marker-count mode
-/// or Beagle 5 cM mode via `crossbeam_channel::bounded(1)`).
+/// or Beagle 5 cM mode via `crossbeam_channel::bounded(0)`).
 pub struct GlSlidingWindow {
     samples: Arc<SampleTable>,
     pedigree: Pedigree,
     gen_map: Arc<GeneticMap>,
-    rx: Receiver<Result<Window>>,
+    rx: Option<Receiver<Result<Window>>>,
     cum_markers: usize,
     no_more_windows: bool,
     handle: Option<JoinHandle<()>>,
@@ -702,7 +706,7 @@ impl GlSlidingWindow {
             samples,
             pedigree,
             gen_map,
-            rx,
+            rx: Some(rx),
             cum_markers: 0,
             no_more_windows: false,
             handle: Some(handle),
@@ -734,7 +738,11 @@ impl GlSlidingWindow {
         if self.no_more_windows {
             return Ok(None);
         }
-        match self.rx.recv() {
+        let Some(rx) = self.rx.as_ref() else {
+            self.no_more_windows = true;
+            return Ok(None);
+        };
+        match rx.recv() {
             Ok(Ok(w)) => {
                 if w.last_window {
                     self.no_more_windows = true;
@@ -756,9 +764,7 @@ impl GlSlidingWindow {
 
 impl Drop for GlSlidingWindow {
     fn drop(&mut self) {
-        let (_, dummy_rx) = bounded(0);
-        let old_rx = std::mem::replace(&mut self.rx, dummy_rx);
-        drop(old_rx);
+        self.rx.take();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
