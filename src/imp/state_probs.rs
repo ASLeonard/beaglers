@@ -8,11 +8,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 pub const WINDOW_BUCKET_CLUSTERS: usize = 64;
 
-const PRIMARY_COMPACT_THRESHOLD: f32 = 0.005;
+pub(crate) const PRIMARY_COMPACT_THRESHOLD: f32 = 0.005;
 const INV_65535: f32 = 1.0_f32 / 65535.0_f32;
 
 #[inline(always)]
-fn encode_q16(p: f32) -> u16 {
+pub(crate) fn encode_q16(p: f32) -> u16 {
     (p.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16
 }
 
@@ -22,7 +22,7 @@ fn decode_q16(q: u16) -> f32 {
 }
 
 #[inline]
-fn select_top_k_slots(candidates: &mut Vec<(u32, f32)>, cap: usize) {
+pub(crate) fn select_top_k_slots(candidates: &mut Vec<(u32, f32)>, cap: usize) {
     if candidates.len() > cap {
         candidates.select_nth_unstable_by(cap - 1, |a, b| {
             b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
@@ -227,7 +227,7 @@ fn collect_simd_above(
 }
 
 /// Vectorized `!exact` candidate selection for one cluster row pair `(row_m, row_p1)`.
-fn select_compact_candidates(
+pub(crate) fn select_compact_candidates(
     row_m: &[f32],
     row_p1: &[f32],
     threshold: f32,
@@ -658,6 +658,80 @@ impl CsrStateProbs {
         }
     }
 
+    /// Builds `!exact` `CsrStateProbs` from preselected `(j_slot, q_m, q_p1)` candidates and per-cluster
+    /// `(start, count)` spans by resolving `j_slot -> ref_hap` once via `ImpStates`'s forward cursor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_imp_states_and_preselected(
+        targ_hap: usize,
+        n_targ_markers: usize,
+        n_states: usize,
+        n_ref_haps: usize,
+        states: &mut ImpStates,
+        cluster_spans: &[(u32, u32)],
+        cand_q16: &[(u32, u16, u16)],
+    ) -> Self {
+        assert!(n_targ_markers > 0, "n_targ_markers must be positive");
+        assert!(n_states > 0, "n_states must be positive");
+        assert_eq!(cluster_spans.len(), n_targ_markers);
+
+        let use_u16_haps = n_ref_haps <= (u16::MAX as usize) + 1;
+        states.reset_segment_cursor(n_states);
+
+        let est_cap = cand_q16.len();
+        let mut offsets = Vec::with_capacity(n_targ_markers + 1);
+        offsets.push(0);
+        let mut probs_q16 = Vec::with_capacity(est_cap);
+        let mut probs_p1_q16 = Vec::with_capacity(est_cap);
+
+        let haps = if use_u16_haps {
+            let mut haps_u16 = Vec::with_capacity(est_cap);
+            for (m, &(start, cnt)) in cluster_spans.iter().enumerate() {
+                states.advance_to_cluster(m, n_states);
+                let active_haps = states.active_haps(n_states);
+                for &(j_u32, qm, qp1) in &cand_q16[start as usize..(start + cnt) as usize] {
+                    haps_u16.push(active_haps[j_u32 as usize] as u16);
+                    probs_q16.push(qm);
+                    probs_p1_q16.push(qp1);
+                }
+                offsets.push(haps_u16.len() as u32);
+            }
+            StateHapIndices::U16(haps_u16)
+        } else {
+            let mut haps_u32 = Vec::with_capacity(est_cap);
+            for (m, &(start, cnt)) in cluster_spans.iter().enumerate() {
+                states.advance_to_cluster(m, n_states);
+                let active_haps = states.active_haps(n_states);
+                for &(j_u32, qm, qp1) in &cand_q16[start as usize..(start + cnt) as usize] {
+                    haps_u32.push(active_haps[j_u32 as usize]);
+                    probs_q16.push(qm);
+                    probs_p1_q16.push(qp1);
+                }
+                offsets.push(haps_u32.len() as u32);
+            }
+            StateHapIndices::U32(haps_u32)
+        };
+
+        let mut out_haps = haps;
+        out_haps.shrink_if_excess();
+        if probs_q16.capacity() > probs_q16.len().saturating_mul(2) {
+            probs_q16.shrink_to_fit();
+        }
+        if probs_p1_q16.capacity() > probs_p1_q16.len().saturating_mul(2) {
+            probs_p1_q16.shrink_to_fit();
+        }
+
+        Self {
+            targ_hap,
+            n_targ_markers,
+            offsets,
+            haps: out_haps,
+            values: StateProbValues::CompactQ16 {
+                probs_q16,
+                probs_p1_q16,
+            },
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_compact(
         targ_hap: usize,
@@ -920,6 +994,7 @@ impl CsrStateProbs {
 }
 
 /// Interleaved AoS entry buffer for a cluster-major [`BucketBrick`].
+#[derive(Debug, PartialEq)]
 pub enum BrickEntries {
     U16Q16(Box<[[u16; 3]]>),
     U32Q16(Box<[(u32, u16, u16)]>),
@@ -927,6 +1002,7 @@ pub enum BrickEntries {
 }
 
 /// One `(64-cluster x hap_block_size)` cluster-major tile inside [`ClusterBucket`].
+#[derive(Debug, PartialEq)]
 pub struct BucketBrick {
     pub(crate) block_haps: usize,
     pub(crate) offsets: Box<[u32]>,
@@ -1216,6 +1292,53 @@ impl BlockStateStaging {
             max_state_probs,
             candidates_scratch,
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_hap_preselected(
+        &mut self,
+        lh: usize,
+        active_clusters: Range<usize>,
+        n_states: usize,
+        n_ref_haps: usize,
+        states: &mut ImpStates,
+        cluster_spans: &[(u32, u32)],
+        cand_q16: &[(u32, u16, u16)],
+    ) {
+        let active_start = active_clusters.start;
+        let active_end = active_clusters.end;
+        let active_len = active_end.saturating_sub(active_start);
+        if active_len == 0 {
+            return;
+        }
+        debug_assert_eq!(cluster_spans.len(), active_len);
+        let use_u16_haps = n_ref_haps <= (u16::MAX as usize) + 1;
+
+        states.reset_segment_cursor(n_states);
+        for m in 0..active_start {
+            states.advance_to_cluster(m, n_states);
+        }
+
+        for lc in 0..active_len {
+            let m = active_start + lc;
+            states.advance_to_cluster(m, n_states);
+            let active_haps = states.active_haps(n_states);
+            let (start, cnt) = cluster_spans[lc];
+            self.counts[lh * active_len + lc] = cnt;
+            let slice = &cand_q16[start as usize..(start + cnt) as usize];
+            if use_u16_haps {
+                self.u16_tmp.reserve(slice.len());
+                for &(j_u32, qm, qp1) in slice {
+                    self.u16_tmp
+                        .push([active_haps[j_u32 as usize] as u16, qm, qp1]);
+                }
+            } else {
+                self.u32_tmp.reserve(slice.len());
+                for &(j_u32, qm, qp1) in slice {
+                    self.u32_tmp.push((active_haps[j_u32 as usize], qm, qp1));
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
