@@ -160,7 +160,6 @@ impl FixedPhaseData {
             &stage1_targ_gt,
             max_maf_haps,
             config.seed,
-            config.use_java_rng(),
         );
         let stage1_all_samples = match &stage1_xref_gt {
             Some(ref_haps) => Arc::new(stage1_targ_gt.samples().combine(ref_haps.samples())?),
@@ -366,9 +365,8 @@ fn compute_maf(
     targ_gt: &TargetGT,
     max_haps: usize,
     seed: i64,
-    use_java_rng: bool,
 ) -> Vec<f32> {
-    let mut rng = BeagleRng::new(seed, use_java_rng);
+    let mut rng = BeagleRng::new(seed);
     let targ_haps = rand_haps(targ_gt.n_haps(), max_haps, &mut rng);
     let ref_haps = if targ_haps.len() < max_haps {
         if let Some(ref_gt) = opt_ref_gt {

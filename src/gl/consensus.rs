@@ -128,18 +128,13 @@ pub struct ConsensusPhaser;
 impl ConsensusPhaser {
     /// Computes one consensus `HapPair` per sample, sorted by `sample_index`.
     pub fn run(markers: &MarkerTable, hap_pairs: &[HapPair]) -> Vec<HapPair> {
-        Self::run_with_rng(markers, hap_pairs, false)
-    }
-
-    /// Computes one consensus `HapPair` per sample, selecting `JavaRng` (`--exact`) or `fastrand`.
-    pub fn run_with_rng(markers: &MarkerTable, hap_pairs: &[HapPair], java_rng: bool) -> Vec<HapPair> {
         if hap_pairs.is_empty() {
             return Vec::new();
         }
         let mut order: Vec<usize> = (0..hap_pairs.len()).collect();
         order.sort_by_key(|&idx| hap_pairs[idx].sample_index);
 
-        let mut rng = BeagleRng::new(hap_pairs.len() as i64, java_rng);
+        let mut rng = BeagleRng::new(hap_pairs.len() as i64);
         let mut consensus = Vec::new();
         let mut group: Vec<&HapPair> = Vec::new();
 
@@ -284,11 +279,7 @@ pub struct GenotypeCorrection;
 
 impl GenotypeCorrection {
     pub fn run(hap_pairs: &mut [HapPair], gl: &GlView<'_>, seed: i64) {
-        Self::run_with_rng(hap_pairs, gl, seed, false);
-    }
-
-    pub fn run_with_rng(hap_pairs: &mut [HapPair], gl: &GlView<'_>, seed: i64, java_rng: bool) {
-        let mut rng = BeagleRng::new(seed, java_rng);
+        let mut rng = BeagleRng::new(seed);
         let n_markers = gl.n_markers();
         for hp in hap_pairs.iter_mut() {
             let sample = hp.sample_index;

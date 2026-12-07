@@ -5,8 +5,9 @@ use crate::imp::coded_steps::CodedSteps;
 use crate::imp::haplotype_coder::{ClusterSeqs, PackedSeqs};
 use crate::imp::imp_data::ImpData;
 use crate::imp::imp_ibs::ImpIbs;
-use crate::core::{BeagleRng, JavaMinHeap};
-use std::cmp::Ordering;
+use crate::core::BeagleRng;
+use std::cmp::{Ordering, Reverse};
+use std::collections::BinaryHeap;
 use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -19,7 +20,6 @@ struct CompHapSegment {
 impl Ord for CompHapSegment {
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        // Ascending order for JavaMinHeap (matching java.util.PriorityQueue)
         self.last_ibs_step.cmp(&other.last_ibs_step)
     }
 }
@@ -37,7 +37,7 @@ pub struct ImpStates {
     cur_gen: u32,
     hap_gen: Vec<u32>,
     hap_last_step: Vec<u32>,
-    q: JavaMinHeap<CompHapSegment>,
+    q: BinaryHeap<Reverse<CompHapSegment>>,
     pub(crate) comp_hap_hap: Vec<Vec<u32>>,
     pub(crate) comp_hap_end: Vec<Vec<usize>>,
     comp_hap_to_list_index: Vec<usize>,
@@ -54,7 +54,7 @@ impl ImpStates {
             cur_gen: 1,
             hap_gen: Vec::new(),
             hap_last_step: Vec::new(),
-            q: JavaMinHeap::with_capacity(max_states),
+            q: BinaryHeap::with_capacity(max_states),
             comp_hap_hap: vec![Vec::new(); max_states],
             comp_hap_end: vec![Vec::new(); max_states],
             comp_hap_to_list_index: vec![0; max_states],
@@ -211,22 +211,22 @@ impl ImpStates {
         if self.hap_gen[h_idx] != self.cur_gen {
             self.update_head_of_q();
             if self.q.len() == self.max_states {
-                let mut head = self.q.poll().expect("non-empty heap");
+                let mut head = self.q.pop().expect("non-empty heap").0;
                 let start_marker = coded_steps.step_start((head.last_ibs_step + step) >> 1);
                 self.hap_gen[head.hap as usize] = 0;
                 self.comp_hap_hap[head.comp_hap_index].push(hap);
                 self.comp_hap_end[head.comp_hap_index].push(start_marker);
                 head.hap = hap;
                 head.last_ibs_step = step;
-                self.q.offer(head);
+                self.q.push(Reverse(head));
             } else {
                 let comp_hap_index = self.q.len();
                 self.comp_hap_hap[comp_hap_index].push(hap);
-                self.q.offer(CompHapSegment {
+                self.q.push(Reverse(CompHapSegment {
                     hap,
                     last_ibs_step: step,
                     comp_hap_index,
-                });
+                }));
             }
             self.hap_gen[h_idx] = self.cur_gen;
         }
@@ -235,15 +235,15 @@ impl ImpStates {
 
     #[inline]
     fn update_head_of_q(&mut self) {
-        while let Some(&head) = self.q.peek() {
+        while let Some(&Reverse(head)) = self.q.peek() {
             debug_assert_eq!(self.hap_gen[head.hap as usize], self.cur_gen);
             let last_ibs_step = self.hap_last_step[head.hap as usize] as usize;
             if head.last_ibs_step == last_ibs_step {
                 break;
             }
-            let mut popped = self.q.poll().unwrap();
+            let mut popped = self.q.pop().unwrap().0;
             popped.last_ibs_step = last_ibs_step;
-            self.q.offer(popped);
+            self.q.push(Reverse(popped));
         }
     }
 
@@ -331,7 +331,7 @@ impl ImpStates {
         debug_assert!(self.q.is_empty());
         let n_ref_haps = imp_data.n_ref_haps();
         let n_states = n_ref_haps.min(self.max_states);
-        let mut rng = BeagleRng::new(targ_hap as i64, imp_data.config().use_java_rng());
+        let mut rng = BeagleRng::new(targ_hap as i64);
         for j in 0..n_states {
             let mut h = rng.next_int(n_ref_haps as i32) as usize;
             if n_ref_haps > 1 {
@@ -341,11 +341,11 @@ impl ImpStates {
             }
             let h_u32 = h as u32;
             self.comp_hap_hap[j].push(h_u32);
-            self.q.offer(CompHapSegment {
+            self.q.push(Reverse(CompHapSegment {
                 hap: h_u32,
                 last_ibs_step: 0,
                 comp_hap_index: j,
-            });
+            }));
         }
     }
 }

@@ -10,10 +10,12 @@ use crate::phase::phase_ibs::{CodedSteps, PbwtIbsData};
 use crate::phase::phase_states::CompHapSegment;
 use anyhow::Result;
 use crate::core::{
-    BeagleRng, BitArray, CarrierList, HaplotypeMatrix, JavaMinHeap, RefPanel, Steps, TargetGT,
+    BeagleRng, BitArray, CarrierList, HaplotypeMatrix, RefPanel, Steps, TargetGT,
 };
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::sync::{Arc, Mutex};
 
 /// Low-frequency-enriched forward and backward PBWT IBS haplotype pairs
@@ -164,7 +166,7 @@ impl LowFreqPhaseIbs {
         i_to_next_i: &[i32],
         data: &PbwtIbsData,
     ) -> Vec<i32> {
-        let mut rng = BeagleRng::new(seed.wrapping_add(step as i64), fpd.config.use_java_rng());
+        let mut rng = BeagleRng::new(seed.wrapping_add(step as i64));
         let mut selected = vec![-1i32; data.n_targ_haps];
         let step_i32 = step as i32;
         d[a.len()] = if FWD { step_i32 + 1 } else { step_i32 - 1 };
@@ -408,14 +410,13 @@ fn set_i_to_prev_next_i(
 pub struct LowFreqPhaseStates<'a> {
     ibs_haps: &'a LowFreqPhaseIbs,
     seed: i64,
-    use_java_rng: bool,
     steps: &'a Steps,
     all_haps: &'a HaplotypeMatrix,
     n_markers: usize,
     max_states: usize,
     min_steps: usize,
     hap_to_last_ibs_step: FxHashMap<usize, usize>,
-    q: JavaMinHeap<CompHapSegment>,
+    q: BinaryHeap<Reverse<CompHapSegment>>,
     comp_hap_hap: Vec<Vec<usize>>,
     comp_hap_end: Vec<Vec<usize>>,
     segment_index: Vec<usize>,
@@ -438,7 +439,6 @@ impl<'a> LowFreqPhaseStates<'a> {
         Self {
             ibs_haps,
             seed,
-            use_java_rng: fpd.config.use_java_rng(),
             steps,
             all_haps,
             n_markers,
@@ -448,7 +448,7 @@ impl<'a> LowFreqPhaseStates<'a> {
                 max_states * 2,
                 Default::default(),
             ),
-            q: JavaMinHeap::with_capacity(max_states),
+            q: BinaryHeap::with_capacity(max_states),
             comp_hap_hap: vec![Vec::new(); max_states],
             comp_hap_end: vec![Vec::new(); max_states],
             segment_index: vec![0; max_states],
@@ -524,10 +524,10 @@ impl<'a> LowFreqPhaseStates<'a> {
                 || self
                     .q
                     .peek()
-                    .is_some_and(|head| step.saturating_sub(head.last_ibs_step) >= self.min_steps);
+                    .is_some_and(|head| step.saturating_sub(head.0.last_ibs_step) >= self.min_steps);
 
             if should_evict {
-                let mut head = self.q.poll().unwrap();
+                let mut head = self.q.pop().unwrap().0;
                 let index = head.comp_hap_index;
                 let prev_hap = head.hap;
                 let next_start = self.steps.start((head.last_ibs_step + step) >> 1);
@@ -538,23 +538,23 @@ impl<'a> LowFreqPhaseStates<'a> {
                 head.hap = ibs_hap;
                 head.start_marker = next_start;
                 head.last_ibs_step = step;
-                self.q.offer(head);
+                self.q.push(Reverse(head));
             } else {
                 let index = self.q.len();
                 self.comp_hap_hap[index].push(ibs_hap);
-                self.q.offer(CompHapSegment {
+                self.q.push(Reverse(CompHapSegment {
                     hap: ibs_hap,
                     start_marker: 0,
                     last_ibs_step: step,
                     comp_hap_index: index,
-                });
+                }));
             }
         }
         self.hap_to_last_ibs_step.insert(ibs_hap, step);
     }
 
     fn update_head_of_q(&mut self) {
-        while let Some(&head) = self.q.peek() {
+        while let Some(&Reverse(head)) = self.q.peek() {
             let last_ibs_step = *self
                 .hap_to_last_ibs_step
                 .get(&head.hap)
@@ -562,15 +562,15 @@ impl<'a> LowFreqPhaseStates<'a> {
             if head.last_ibs_step == last_ibs_step {
                 break;
             }
-            let mut popped = self.q.poll().unwrap();
+            let mut popped = self.q.pop().unwrap().0;
             popped.last_ibs_step = last_ibs_step;
-            self.q.offer(popped);
+            self.q.push(Reverse(popped));
         }
     }
 
     fn set_final_ref_segs(&mut self) -> usize {
         let n_comp_haps = self.q.len();
-        while let Some(head) = self.q.poll() {
+        while let Some(Reverse(head)) = self.q.pop() {
             let comp_hap = head.comp_hap_index;
             self.comp_hap_end[comp_hap].push(self.n_markers);
             self.segment_index[comp_hap] = 0;
@@ -646,7 +646,7 @@ impl<'a> LowFreqPhaseStates<'a> {
             return;
         }
         let n_states = (n_haps - 2).min(self.max_states);
-        let mut rng = BeagleRng::new(self.seed.wrapping_add(hap as i64), self.use_java_rng);
+        let mut rng = BeagleRng::new(self.seed.wrapping_add(hap as i64));
         let sample = hap >> 1;
         for j in 0..n_states {
             let mut h = rng.next_int(n_haps as i32) as usize;
@@ -655,12 +655,12 @@ impl<'a> LowFreqPhaseStates<'a> {
             }
             let idx = self.q.len();
             self.comp_hap_hap[idx].push(h);
-            self.q.offer(CompHapSegment {
+            self.q.push(Reverse(CompHapSegment {
                 hap: h,
                 start_marker: 0,
                 last_ibs_step: 0,
                 comp_hap_index: j,
-            });
+            }));
         }
     }
 }
@@ -1020,10 +1020,7 @@ impl<'a> Stage2Baum<'a> {
     }
 
     pub fn phase(&mut self, targ_sample: usize) {
-        let mut rng = BeagleRng::new(
-            self.seed.wrapping_add(targ_sample as i64),
-            self.fpd.config.use_java_rng(),
-        );
+        let mut rng = BeagleRng::new(self.seed.wrapping_add(targ_sample as i64));
         let h1 = targ_sample << 1;
         let h2 = h1 | 1;
         self.n_states[0] = self

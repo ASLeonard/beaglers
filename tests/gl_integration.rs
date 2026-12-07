@@ -1,6 +1,6 @@
 use beaglers::core::gl::quantize_pl_values;
 use beaglers::core::{
-    Config, GeneticMap, GlMatrix, HaplotypeMatrix, JavaRng, MarkerIndices, MarkerTable, Pedigree,
+    BeagleRng, Config, GeneticMap, GlMatrix, HaplotypeMatrix, MarkerIndices, MarkerTable, Pedigree,
     RefPanel, RefRecord, SampleTable, Window,
 };
 use beaglers::gl::gl_phase_window;
@@ -27,7 +27,7 @@ fn simulate_cohort_and_pls(
     seed: i64,
     noise_rate: f64,
 ) -> SimulatedCohort {
-    let mut rng = JavaRng::new(seed);
+    let mut rng = BeagleRng::new(seed);
     let mut mt = MarkerTable::new();
     for m in 0..n_markers {
         mt.push(0, ((m + 1) * 10_000) as u32, -1, &format!("rs{m}"), "A", &["G"], None)
@@ -43,7 +43,7 @@ fn simulate_cohort_and_pls(
         }
     }
 
-    let sample_mosaic_hap = |rng: &mut JavaRng| -> Vec<u8> {
+    let sample_mosaic_hap = |rng: &mut BeagleRng| -> Vec<u8> {
         let mut h = vec![0u8; n_markers];
         let mut cur = rng.next_int(n_founders as i32) as usize;
         for m in 0..n_markers {

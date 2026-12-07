@@ -64,7 +64,7 @@ fn phase_window_inner(
         bail!("Window {} has 0 target markers", window.window_index);
     }
 
-    let mut window_rng = BeagleRng::new(config.seed, config.use_java_rng());
+    let mut window_rng = BeagleRng::new(config.seed);
     let mut window_seed = 0i64;
     for _ in 0..window.window_index.max(1) {
         window_seed = window_rng.next_long();

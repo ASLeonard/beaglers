@@ -1,6 +1,6 @@
 use anyhow::Result;
 use beaglers::core::{
-    BitArray, ChromIds, Config, GeneticMap, HaplotypeMatrix, JavaRng, MarkerIndices, MarkerTable,
+    BitArray, ChromIds, Config, GeneticMap, HaplotypeMatrix, BeagleRng, MarkerIndices, MarkerTable,
     RefPanel, RefRecord, SampleTable, TargetGT, Window,
 };
 use beaglers::imp::{
@@ -329,7 +329,6 @@ fn inline_qc_filtering_min_dr2_and_min_maf_and_gp_ap() {
     let mut cfg = Config {
         ap: true,
         gp: true,
-        java_rng: true,
         seed: 42,
         imp_states: 80,
         imp_segment: 1.0,
@@ -421,7 +420,7 @@ fn synthetic_mosaic_imputation_accuracy_r2_gt_099() {
     let ref_ids: Vec<String> = (0..n_ref_samples).map(|i| format!("REF_{i}")).collect();
     let ref_samples = Arc::new(SampleTable::all_diploid(ref_ids).unwrap());
 
-    let mut rng = JavaRng::new(20250227);
+    let mut rng = BeagleRng::new(20250228);
     // Generate 20 ancestral founder haplotypes, then sample n_ref_haps mosaic copies with rare recombination
     let n_founders = 20usize;
     let mut founders = vec![vec![0u8; n_markers]; n_founders];
@@ -553,7 +552,6 @@ fn synthetic_mosaic_imputation_accuracy_r2_gt_099() {
         imp_nsteps: 7,
         cluster: 0.005,
         ne: 1000.0,
-        java_rng: true,
         seed: 12345,
         ..Config::default()
     };
@@ -814,33 +812,30 @@ fn multiallelic_imputation_and_ibs_rng_modes() {
     )
     .unwrap();
 
-    for java_rng in [true, false] {
-        let cfg = Config {
-            ap: true,
-            gp: true,
-            imp_states: 6,
-            imp_segment: 0.2,
-            imp_step: 0.1,
-            ne: 150.0,
-            java_rng,
-            seed: 7,
-            ..Config::default()
-        };
-        let mut writer = VecWriter::default();
-        impute_window(&cfg, &window, &phased_targ, &chrom_ids, &mut writer).unwrap();
-        assert_eq!(writer.sites.len(), 3);
-        let m1 = &writer.sites[1];
-        assert!(m1.imputed);
-        assert_eq!(m1.alt_alleles, vec!["T", "G"]);
-        assert_eq!(m1.hap_alleles, vec![1, 2]);
-        assert_eq!(m1.af.len(), 2);
-        assert!((m1.af[0] - 0.5).abs() < 0.05);
-        assert!((m1.af[1] - 0.5).abs() < 0.05);
-        let gp = m1.genotype_probs.as_ref().unwrap();
-        assert_eq!(gp.len(), 6); // 3 * 4 / 2 = 6 genotypes: 0/0, 0/1, 1/1, 0/2, 1/2, 2/2
-        // Genotype (1, 2) is at index 2*(2+1)/2 + 1 = 4
-        assert!(gp[4] > 0.9, "expected GP(1/2) > 0.9, got {}", gp[4]);
-    }
+    let cfg = Config {
+        ap: true,
+        gp: true,
+        imp_states: 6,
+        imp_segment: 0.2,
+        imp_step: 0.1,
+        ne: 150.0,
+        seed: 7,
+        ..Config::default()
+    };
+    let mut writer = VecWriter::default();
+    impute_window(&cfg, &window, &phased_targ, &chrom_ids, &mut writer).unwrap();
+    assert_eq!(writer.sites.len(), 3);
+    let m1 = &writer.sites[1];
+    assert!(m1.imputed);
+    assert_eq!(m1.alt_alleles, vec!["T", "G"]);
+    assert_eq!(m1.hap_alleles, vec![1, 2]);
+    assert_eq!(m1.af.len(), 2);
+    assert!((m1.af[0] - 0.5).abs() < 0.05);
+    assert!((m1.af[1] - 0.5).abs() < 0.05);
+    let gp = m1.genotype_probs.as_ref().unwrap();
+    assert_eq!(gp.len(), 6); // 3 * 4 / 2 = 6 genotypes: 0/0, 0/1, 1/1, 0/2, 1/2, 2/2
+    // Genotype (1, 2) is at index 2*(2+1)/2 + 1 = 4
+    assert!(gp[4] > 0.9, "expected GP(1/2) > 0.9, got {}", gp[4]);
 }
 
 #[test]
@@ -994,7 +989,6 @@ fn sparse_alt_emitter_and_o1_rhh_match_exact_within_tolerance() {
     };
     let cfg_fast = Config {
         exact: false,
-        java_rng: true,
         ..cfg_exact.clone()
     };
 
@@ -1098,7 +1092,6 @@ fn uncapped_state_probs_and_prededup_rhh_preserve_rare_variant_dosage() {
     };
     let cfg_fast = Config {
         exact: false,
-        java_rng: true,
         ..cfg_exact.clone()
     };
 

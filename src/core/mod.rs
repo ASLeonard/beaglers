@@ -4,7 +4,6 @@ pub mod config;
 pub mod genmap;
 pub mod gl;
 pub mod gt;
-pub mod heap;
 pub mod marker;
 pub mod profiler;
 pub mod rng;
@@ -19,8 +18,7 @@ pub use gt::{
     BiallelicRowBuilder, BitArray, CarrierList, HaplotypeMatrix, RefPanel, RefRecord, TargetGT,
     TargetRow,
 };
-pub use heap::JavaMinHeap;
 pub use marker::{ChromIds, ChromInterval, MarkerTable, bits_per_allele, n_genotypes};
-pub use rng::{BeagleRng, JavaRng};
+pub use rng::BeagleRng;
 pub use sample::{NuclearFamilies, Pedigree, SampleTable};
 pub use window::{MarkerIndices, Window};

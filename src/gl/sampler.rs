@@ -89,8 +89,8 @@ pub fn compute_recomb_rate(
 }
 
 #[inline]
-fn per_sample_seeds(seed: i64, n_samples: usize, java_rng: bool) -> Vec<i64> {
-    let mut rng = BeagleRng::new(seed, java_rng);
+fn per_sample_seeds(seed: i64, n_samples: usize) -> Vec<i64> {
+    let mut rng = BeagleRng::new(seed);
     (0..n_samples).map(|_| rng.next_long()).collect()
 }
 
@@ -111,7 +111,6 @@ impl HapPairSampler {
             config.nsamples,
             config.lowmem,
             config.exact,
-            config.use_java_rng(),
             iter_seed,
             0..gl.n_samples(),
             None,
@@ -152,7 +151,6 @@ impl HapPairSampler {
             config.nsamples,
             config.lowmem,
             config.exact,
-            config.use_java_rng(),
             iter_seed,
             0..gl.n_samples(),
             gv,
@@ -175,7 +173,6 @@ impl HapPairSampler {
             n_copies,
             low_mem,
             false,
-            false,
             iter_seed,
             sample_range,
             gv,
@@ -191,14 +188,13 @@ impl HapPairSampler {
         n_copies: usize,
         low_mem: bool,
         exact: bool,
-        java_rng: bool,
         iter_seed: i64,
         sample_range: std::ops::Range<usize>,
         gv: Option<&mut GenotypeValues>,
     ) -> Vec<HapPair> {
         let _prof = profiler::guard_gl_baum();
         let n_total_samples = gl.n_samples();
-        let seeds = per_sample_seeds(iter_seed, n_total_samples, java_rng);
+        let seeds = per_sample_seeds(iter_seed, n_total_samples);
         let reversed = gl.is_reversed();
         let total_gt = gl.total_genotypes();
         let markers = gl.base().markers();
@@ -214,8 +210,7 @@ impl HapPairSampler {
                     .map(|(offset, dst_slice)| {
                         let sample = start + offset;
                         let mut baum = SingleBaum::new(dag, gl, seeds[sample], n_copies, low_mem)
-                            .with_exact(exact)
-                            .with_java_rng(java_rng);
+                            .with_exact(exact);
                         let mut gprobs = vec![0.0f64; total_gt];
                         let mut hps = baum.random_sample(sample, Some(&mut gprobs));
                         add_into_sample_slice(markers, dst_slice, &gprobs, reversed);
@@ -232,8 +227,7 @@ impl HapPairSampler {
                 .into_par_iter()
                 .map(|sample| {
                     let mut baum = SingleBaum::new(dag, gl, seeds[sample], n_copies, low_mem)
-                        .with_exact(exact)
-                        .with_java_rng(java_rng);
+                        .with_exact(exact);
                     let mut hps = baum.random_sample(sample, None);
                     if reversed {
                         for hp in &mut hps {
@@ -266,11 +260,10 @@ impl RecombHapPairSampler {
         gv: Option<&mut GenotypeValues>,
         iter_seed: i64,
     ) -> Result<Vec<HapPair>> {
-        let java_rng = config.use_java_rng();
         let markers = gl_fwd.base().markers_arc();
         let (p_recomb, rdag) = {
             let _prof = profiler::guard_gl_dag();
-            let consensus = ConsensusPhaser::run_with_rng(markers, hap_pairs, java_rng);
+            let consensus = ConsensusPhaser::run(markers, hap_pairs);
             let n_ref_haps = ref_panel.map_or(0, |r| r.n_haps());
             let weights = compute_weights(ped, &consensus, n_ref_haps);
             let dag = MergeableDag::from_hap_pairs(
@@ -297,7 +290,7 @@ impl RecombHapPairSampler {
         let _prof_baum = profiler::guard_gl_baum();
         let gl = gl_fwd.with_fuzzy_err(config.gl_err).with_reversed(use_rev_dag);
         let n_samples = gl.n_samples();
-        let seeds = per_sample_seeds(iter_seed, n_samples, java_rng);
+        let seeds = per_sample_seeds(iter_seed, n_samples);
         let n_copies = config.nsamples;
         let low_mem = config.lowmem;
         let exact = config.exact;
@@ -317,8 +310,7 @@ impl RecombHapPairSampler {
                             seeds[sample],
                             n_copies,
                             low_mem,
-                        )
-                        .with_java_rng(java_rng);
+                        );
                         let mut permitted = rdag.single_states(sample).with_exact(exact);
                         let mut gprobs = vec![0.0f64; total_gt];
                         let mut hps =
@@ -343,8 +335,7 @@ impl RecombHapPairSampler {
                         seeds[sample],
                         n_copies,
                         low_mem,
-                    )
-                    .with_java_rng(java_rng);
+                    );
                     let mut permitted = rdag.single_states(sample).with_exact(exact);
                     let mut hps = baum.random_sample(sample, &mut permitted, None);
                     if use_rev_dag {
@@ -383,7 +374,6 @@ impl RecombHapPairSampler {
             n_copies,
             low_mem,
             false,
-            false,
             iter_seed,
             sample_range,
             gv,
@@ -401,7 +391,6 @@ impl RecombHapPairSampler {
         n_copies: usize,
         low_mem: bool,
         exact: bool,
-        java_rng: bool,
         iter_seed: i64,
         sample_range: std::ops::Range<usize>,
         gv: Option<&mut GenotypeValues>,
@@ -410,7 +399,7 @@ impl RecombHapPairSampler {
         let reversed = gl.is_reversed();
         let n_markers = gl.n_markers();
         let n_total_samples = gl.n_samples();
-        let seeds = per_sample_seeds(iter_seed, n_total_samples, java_rng);
+        let seeds = per_sample_seeds(iter_seed, n_total_samples);
         let total_gt = gl.total_genotypes();
         let markers = gl.base().markers();
         let sample_start = sample_range.start;
@@ -449,8 +438,7 @@ impl RecombHapPairSampler {
                             seeds[sample],
                             n_copies,
                             low_mem,
-                        )
-                        .with_java_rng(java_rng);
+                        );
                         let mut gprobs = vec![0.0f64; total_gt];
                         let mut hps =
                             baum.random_sample(sample, &mut permitted, Some(&mut gprobs));
@@ -476,8 +464,7 @@ impl RecombHapPairSampler {
                         seeds[sample],
                         n_copies,
                         low_mem,
-                    )
-                    .with_java_rng(java_rng);
+                    );
                     let mut hps = baum.random_sample(sample, &mut permitted, None);
                     if reversed {
                         for hp in &mut hps {

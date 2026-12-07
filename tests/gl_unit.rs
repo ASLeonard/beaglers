@@ -1,6 +1,6 @@
 use beaglers::core::gl::{quantize_gl_values, quantize_pl_values};
 use beaglers::core::{
-    Config, GlMatrix, HaplotypeMatrix, JavaRng, MarkerTable, Pedigree, RefPanel, RefRecord,
+    BeagleRng, Config, GlMatrix, HaplotypeMatrix, MarkerTable, Pedigree, RefPanel, RefRecord,
     SampleTable,
 };
 use beaglers::gl::{
@@ -33,7 +33,7 @@ fn dag_mergeable_invariants_and_ref_panel() {
     let n_haps = 2 * samples.len();
 
     // Create 4 founder haplotypes + mosaic copies so MergeableDag actively merges nodes
-    let mut rng = JavaRng::new(12345);
+    let mut rng = BeagleRng::new(12345);
     let mut founders = vec![vec![0u8; n_markers]; 4];
     for f in &mut founders {
         for (m, dst) in f.iter_mut().enumerate() {
@@ -161,7 +161,7 @@ fn single_baum_and_recomb_baum_lowmem_matches_full_mem_exactly() {
         let markers = make_markers(n_markers, Some(4));
         let samples =
             Arc::new(SampleTable::all_diploid((0..6).map(|i| format!("S{i}")).collect()).unwrap());
-        let mut rng = JavaRng::new(9876 + n_markers as i64);
+        let mut rng = BeagleRng::new(9876 + n_markers as i64);
 
         let mut hap_pairs = Vec::new();
         for s in 0..samples.len() {
@@ -346,7 +346,7 @@ fn flat_and_hash_node_tables_and_permitted_fallback_cap() {
     let samples = Arc::new(
         SampleTable::all_diploid((0..40).map(|i| format!("R{i}")).collect()).unwrap(),
     );
-    let mut rng = JavaRng::new(2027);
+    let mut rng = BeagleRng::new(2027);
     let mut records = Vec::with_capacity(n_markers);
     for _ in 0..n_markers {
         let mut row = vec![0u8; 80];

@@ -35,7 +35,6 @@ impl ImpIbs {
     pub fn new(imp_data: &ImpData<'_>) -> Self {
         let cfg = imp_data.config();
         let seed = cfg.seed;
-        let java_rng = cfg.use_java_rng();
         let n_ref_haps = imp_data.n_ref_haps();
         let n_targ_haps = imp_data.n_targ_haps();
         let n_steps_limit = cfg.imp_nsteps;
@@ -54,7 +53,6 @@ impl ImpIbs {
                     n_steps_limit,
                     n_haps_per_step,
                     seed,
-                    java_rng,
                 )
             })
             .collect();
@@ -86,7 +84,6 @@ fn get_ibs_haps(
     n_steps_limit: usize,
     n_haps_per_step: usize,
     seed: i64,
-    java_rng: bool,
 ) -> StepIbsData {
     let mut pool = Vec::new();
     let mut offsets = Vec::new();
@@ -139,7 +136,6 @@ fn get_ibs_haps(
                         n_ref_haps,
                         n_haps_per_step,
                         seed,
-                        java_rng,
                         &mut scratch_uniq,
                         &mut scratch_ibs,
                     );
@@ -164,7 +160,7 @@ fn get_ibs_haps(
         if n_haps_per_step < n_ref {
             let child0 = child[0] as i64;
             let (ref_slice, targ_slice) = child.split_at_mut(n_ref);
-            shuffle_prefix(ref_slice, n_haps_per_step, seed.wrapping_add(child0), java_rng);
+            shuffle_prefix(ref_slice, n_haps_per_step, seed.wrapping_add(child0));
             let selected = &mut ref_slice[..n_haps_per_step];
             selected.sort_unstable();
             push_ibs_set(
@@ -280,7 +276,6 @@ fn build_ibs_haps(
     n_ref_haps: usize,
     n_haps_per_step: usize,
     seed: i64,
-    java_rng: bool,
     scratch_uniq: &mut Vec<u32>,
     out: &mut Vec<u32>,
 ) {
@@ -297,7 +292,7 @@ fn build_ibs_haps(
         let n_pick = needed.min(scratch_uniq.len());
         if n_pick > 0 {
             let rng_seed = seed.wrapping_add(parent[0] as i64);
-            shuffle_prefix(scratch_uniq, n_pick, rng_seed, java_rng);
+            shuffle_prefix(scratch_uniq, n_pick, rng_seed);
             out.extend_from_slice(&scratch_uniq[..n_pick]);
         }
     }
@@ -324,10 +319,10 @@ fn uniq_to_parent(parent_refs: &[u32], child_refs: &[u32], out: &mut Vec<u32>) {
     }
 }
 
-fn shuffle_prefix(slice: &mut [u32], n_elements: usize, seed: i64, java_rng: bool) {
+fn shuffle_prefix(slice: &mut [u32], n_elements: usize, seed: i64) {
     if n_elements == 0 || slice.is_empty() {
         return;
     }
     let k = n_elements.min(slice.len());
-    BeagleRng::new(seed, java_rng).shuffle_prefix(slice, k);
+    BeagleRng::new(seed).shuffle_prefix(slice, k);
 }

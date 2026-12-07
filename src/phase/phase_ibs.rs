@@ -844,7 +844,7 @@ impl PbwtPhaseIbs {
         selected: &mut [i32],
         bp: &mut BatchProf,
     ) {
-        let mut rng = BeagleRng::new(seed.wrapping_add(step as i64), fpd.config.use_java_rng());
+        let mut rng = BeagleRng::new(seed.wrapping_add(step as i64));
         let n_targ_haps = data.n_targ_haps;
         let ibs2 = &fpd.stage1_ibs2;
         let step_i32 = step as i32;
@@ -1163,7 +1163,7 @@ fn expand_window<const FWD: bool>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::JavaRng;
+    use crate::core::BeagleRng;
 
     fn ref_expand_fwd(i: usize, n_candidates: usize, step_i32: i32, d: &[i32]) -> (usize, usize) {
         let mut u = i;
@@ -1201,7 +1201,7 @@ mod tests {
 
     #[test]
     fn expand_window_matches_reference_exhaustively() {
-        let mut rng = JavaRng::new(1234567);
+        let mut rng = BeagleRng::new(1234567);
         let mut st_fwd = SparseExtrema::default();
         let mut st_bwd = SparseExtrema::default();
 

@@ -708,10 +708,6 @@ pub struct CliArgs {
     /// Emit subsystem wall-clock profile JSON and summary to stderr
     #[arg(long, help_heading = "Diagnostics")]
     pub profile: bool,
-
-    /// Disable Beagle/Java 48-bit LCG RNG compatibility (use native RNG where applicable)
-    #[arg(long, hide_short_help = true, help_heading = "Diagnostics")]
-    pub no_java_rng: bool,
 }
 
 impl CliArgs {
@@ -823,7 +819,6 @@ impl CliArgs {
 
         cfg.exact = self.exact;
         cfg.profile = self.profile;
-        cfg.java_rng = self.exact;
 
         Ok(cfg)
     }
@@ -881,7 +876,6 @@ mod tests {
             "--no-impute",
             "--no-em",
             "--no-lowmem",
-            "--no-java-rng",
             "--profile",
         ])
         .unwrap();
@@ -910,7 +904,6 @@ mod tests {
         assert!(!cfg.impute);
         assert!(!cfg.em);
         assert!(!cfg.lowmem);
-        assert!(!cfg.java_rng);
         assert!(cfg.profile);
 
         let exact_cfg = parse(&[
@@ -924,11 +917,7 @@ mod tests {
         ])
         .unwrap();
         assert!(exact_cfg.exact);
-        assert!(exact_cfg.java_rng);
         assert_eq!(exact_cfg.max_state_probs, None);
-
-        let compat_cfg = parse(&["--gt", "in.vcf.gz", "--out", "out", "--no-java-rng"]).unwrap();
-        assert!(!compat_cfg.java_rng);
     }
 
     #[test]

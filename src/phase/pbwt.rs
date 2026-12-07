@@ -776,7 +776,7 @@ impl RevPbwtPhaser {
     }
 
     fn run_phase(fpd: &FixedPhaseData, start: usize, end: usize, seed: i64) -> Vec<BitArray> {
-        let mut rng = BeagleRng::new(seed, fpd.config.use_java_rng());
+        let mut rng = BeagleRng::new(seed);
         let overlap = fpd.stage1_overlap;
         let targ_gt = &fpd.stage1_targ_gt;
         let mut rec_phaser = PbwtRecPhaser::new(fpd);
@@ -1236,7 +1236,7 @@ impl PbwtPhaser {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::JavaRng;
+    use crate::core::BeagleRng;
 
     fn naive_fwd_update(
         rec: &[u32],
@@ -1309,7 +1309,7 @@ mod tests {
     #[test]
     fn pbwt_div_updater_large_alphabet_matches_naive_bit_exact() {
         let n_haps = 250usize;
-        let mut rng = JavaRng::new(4242);
+        let mut rng = BeagleRng::new(4242);
         for &n_alleles in &[17usize, 64, 180] {
             let mut pbwt = PbwtDivUpdater::new(n_haps);
             let mut a_fast: Vec<u32> = (0..n_haps as u32).collect();
@@ -1346,7 +1346,7 @@ mod tests {
     #[test]
     fn pbwt_div_updater_all_alphabets_and_u16_match_naive_bit_exact() {
         let n_haps = 250usize;
-        let mut rng = JavaRng::new(98765);
+        let mut rng = BeagleRng::new(98765);
         for &n_alleles in &[1usize, 2, 5, 16, 32, 100] {
             let mut pbwt_u32 = PbwtDivUpdater::new(n_haps);
             let mut pbwt_u16 = PbwtDivUpdater::new(n_haps);

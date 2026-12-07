@@ -311,7 +311,7 @@ impl PhaseLS {
 
         if em {
             let _prof = profiler::guard_phase_em();
-            let mut rng = BeagleRng::new(pd.seed(), pd.fpd().config.use_java_rng());
+            let mut rng = BeagleRng::new(pd.seed());
             if it == 0 {
                 Self::initialize_parameters(pd, &phase_ibs, &mut rng)?;
             } else if it < n_burnin {
