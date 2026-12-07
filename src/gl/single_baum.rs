@@ -51,23 +51,65 @@ impl Default for SingleNodes {
 
 impl SingleNodes {
     pub fn new() -> Self {
-        let capacity = 1usize << 10;
+        Self::new_for_level(FLAT_NODE_LIMIT + 1)
+    }
+
+    pub(crate) fn new_for_level(n_nodes: usize) -> Self {
+        let n_nodes = n_nodes.max(1);
+        let use_flat = n_nodes <= FLAT_NODE_LIMIT;
+        let (stride, gen_stamp, flat_value, capacity, index, node1, node2, value) = if use_flat {
+            let needed = n_nodes * n_nodes;
+            (
+                n_nodes,
+                vec![0u32; needed],
+                vec![0.0f32; needed],
+                0usize,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        } else {
+            let capacity = 1usize << 10;
+            (
+                0usize,
+                Vec::new(),
+                Vec::new(),
+                capacity,
+                vec![0; capacity],
+                vec![0; capacity],
+                vec![0; capacity],
+                vec![0.0; capacity],
+            )
+        };
         let rehash_threshold = (LOAD_FACTOR * (capacity as f32)) as usize;
         Self {
-            use_flat: false,
-            level_n_nodes: 0,
-            stride: 0,
+            use_flat,
+            level_n_nodes: if use_flat { n_nodes } else { 0 },
+            stride,
             cur_gen: 1,
-            gen_stamp: Vec::new(),
-            flat_value: Vec::new(),
+            gen_stamp,
+            flat_value,
             flat_entries: Vec::with_capacity(INITIAL_LEVEL_CAPACITY),
             size: 0,
             capacity,
             rehash_threshold,
-            index: vec![0; capacity],
-            node1: vec![0; capacity],
-            node2: vec![0; capacity],
-            value: vec![0.0; capacity],
+            index,
+            node1,
+            node2,
+            value,
+        }
+    }
+
+    fn ensure_hash_allocated(&mut self) {
+        if self.capacity == 0 {
+            let capacity = 1usize << 10;
+            self.capacity = capacity;
+            self.rehash_threshold = (LOAD_FACTOR * (capacity as f32)) as usize;
+            self.index = vec![0; capacity];
+            self.node1 = vec![0; capacity];
+            self.node2 = vec![0; capacity];
+            self.value = vec![0.0; capacity];
         }
     }
 
@@ -235,6 +277,20 @@ impl SingleNodes {
         }
     }
 
+    #[inline]
+    pub(crate) fn for_each_active_pair(&self, mut f: impl FnMut(usize, usize)) {
+        if self.use_flat {
+            for e in &self.flat_entries {
+                f(e.node1 as usize, e.node2 as usize);
+            }
+        } else {
+            for j in 0..self.size {
+                let ind = self.index[j];
+                f(self.node1[ind] as usize, self.node2[ind] as usize);
+            }
+        }
+    }
+
     /// Clears all entries and configures flat-table mode when `n_nodes <= 512`,
     /// reusing allocations across levels and samples.
     #[inline]
@@ -263,6 +319,7 @@ impl SingleNodes {
         } else {
             self.use_flat = false;
             self.level_n_nodes = n_nodes;
+            self.ensure_hash_allocated();
         }
     }
 }
@@ -586,13 +643,7 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
         assert_eq!(dag.n_levels(), gl.n_markers());
         assert!(n_samples_per_individual >= 1);
         let n_markers = dag.n_levels();
-        let mut marker_gt_offsets = Vec::with_capacity(n_markers + 1);
-        let mut acc = 0usize;
-        for m in 0..n_markers {
-            marker_gt_offsets.push(acc);
-            acc += gl.n_genotypes(m);
-        }
-        marker_gt_offsets.push(acc);
+        let marker_gt_offsets = compute_marker_gt_offsets(gl);
 
         let size = if low_mem {
             (((1.0 + 8.0 * (n_markers as f64)).sqrt() / 2.0).ceil() as usize) + 1
@@ -671,15 +722,7 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
     }
 
     fn hap_list(&self, sample: usize) -> Vec<HapPair> {
-        let mut out = Vec::with_capacity(self.n_samples_per_individual);
-        for copy in 0..self.n_samples_per_individual {
-            out.push(HapPair::new(
-                sample,
-                self.alleles1[copy].clone(),
-                self.alleles2[copy].clone(),
-            ));
-        }
-        out
+        build_hap_list(sample, &self.alleles1, &self.alleles2)
     }
 
     fn init_sample_alleles(&mut self, sample: usize) {
@@ -835,4 +878,24 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
         }
         self.levels[idx].set_backward_values(self.dag, self.gl, &mut self.bwd_nodes);
     }
+}
+
+pub(crate) fn compute_marker_gt_offsets(gl: &GlView<'_>) -> Vec<usize> {
+    let n_markers = gl.n_markers();
+    let mut offsets = Vec::with_capacity(n_markers + 1);
+    let mut acc = 0usize;
+    for m in 0..n_markers {
+        offsets.push(acc);
+        acc += gl.n_genotypes(m);
+    }
+    offsets.push(acc);
+    offsets
+}
+
+pub(crate) fn build_hap_list(sample: usize, alleles1: &[Vec<u8>], alleles2: &[Vec<u8>]) -> Vec<HapPair> {
+    alleles1
+        .iter()
+        .zip(alleles2.iter())
+        .map(|(a1, a2)| HapPair::new(sample, a1.clone(), a2.clone()))
+        .collect()
 }

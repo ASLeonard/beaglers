@@ -257,41 +257,12 @@ fn encode_pgen_gt_row_multiallelic_alt(
     alt_idx: usize,
     out_row: &mut [u8],
 ) {
-    #[inline(always)]
-    fn code_for(a1: u8, a2: u8, alt_idx: usize) -> u8 {
-        if a1 == u8::MAX || a2 == u8::MAX {
-            0b11
-        } else {
-            u8::from(a1 as usize == alt_idx) + u8::from(a2 as usize == alt_idx)
-        }
-    }
-    let n_bytes = n_samples.div_ceil(4);
-    if out_row.len() > n_bytes {
-        out_row[n_bytes..].fill(0);
-    }
-    let full_end = n_samples & !3;
-    let mut s = 0usize;
-    let mut out_idx = 0usize;
-    while s < full_end {
-        let h = s * 2;
-        let c0 = code_for(hap_alleles[h], hap_alleles[h + 1], alt_idx);
-        let c1 = code_for(hap_alleles[h + 2], hap_alleles[h + 3], alt_idx);
-        let c2 = code_for(hap_alleles[h + 4], hap_alleles[h + 5], alt_idx);
-        let c3 = code_for(hap_alleles[h + 6], hap_alleles[h + 7], alt_idx);
-        out_row[out_idx] = c0 | (c1 << 2) | (c2 << 4) | (c3 << 6);
-        s += 4;
-        out_idx += 1;
-    }
-    let rem_samples = n_samples - full_end;
-    if rem_samples > 0 {
-        let mut last_byte = 0u8;
-        for i in 0..rem_samples {
-            let h = (full_end + i) * 2;
-            let code = code_for(hap_alleles[h], hap_alleles[h + 1], alt_idx);
-            last_byte |= code << (i << 1);
-        }
-        out_row[out_idx] = last_byte;
-    }
+    crate::io::plink_common::encode_2bit_multiallelic_alt::<false>(
+        hap_alleles,
+        n_samples,
+        alt_idx,
+        out_row,
+    );
 }
 
 #[inline(always)]
@@ -705,17 +676,7 @@ pub fn encode_pgen_biallelic_row(
 /// `0b00` = `0/0`, `0b01` = `0/1`, `0b10` = `1/1`, `0b11` = missing.
 #[inline]
 pub fn probs_to_pgen_code(p00: f32, p01: f32, p11: f32, hardcall_thresh: f32) -> u8 {
-    let max_p = p00.max(p01).max(p11);
-    if !max_p.is_finite() || max_p < hardcall_thresh {
-        return 0b11;
-    }
-    if p11 >= p00 && p11 >= p01 {
-        0b10
-    } else if p01 >= p00 {
-        0b01
-    } else {
-        0b00
-    }
+    crate::io::plink_common::probs_to_2bit_code::<false>(p00, p01, p11, hardcall_thresh)
 }
 
 /// Computes `(pgen_gt_code, optional_dosage_f32)` for a single sample and biallelic `alt_idx`.

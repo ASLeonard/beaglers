@@ -7,39 +7,23 @@
 use crate::gl::consensus::HapPair;
 use crate::gl::dag::{Dag, ImmutableDag};
 use crate::gl::gl_view::GlView;
+use crate::gl::single_baum::{SingleNodes, build_hap_list, compute_marker_gt_offsets};
 use crate::core::{BeagleRng, RefPanel, genotype_index};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
 const INITIAL_LEVEL_CAPACITY: usize = 400;
 const MIN_VALUE: f32 = 100.0 * f32::MIN_POSITIVE;
-const LOAD_FACTOR: f32 = 0.75;
 const END_FILTER: usize = 1;
-const FLAT_NODE_LIMIT: usize = 512;
 const EMPTY_IBS_FALLBACK_CAP: usize = 32;
 
 /// Lookup table storing ordered DAG node pairs `(node1, node2)` along with marginal
 /// `node1` sums, marginal `node2` sums, and total sum for $O(1)$ Li-Stephens
 /// recombination transitions (`beagle4/sample/RecombSingleNodes.java`).
-///
-/// Uses a generation-stamped flat lookup table + compact active-pair list when
-/// level `n_nodes <= 512`, and falls back to open-addressed double hashing otherwise.
 #[derive(Debug, Clone)]
 pub struct RecombSingleNodes {
-    use_flat: bool,
+    inner: SingleNodes,
     n_nodes: usize,
-    stride: usize,
-    cur_gen: u32,
-    gen_stamp: Vec<u32>,
-    flat_value: Vec<f32>,
-    active_pairs: Vec<(u16, u16)>,
-    size: usize,
-    capacity: usize,
-    rehash_threshold: usize,
-    index: Vec<usize>,
-    node1: Vec<u32>,
-    node2: Vec<u32>,
-    value: Vec<f32>,
     sum_node1_value: Vec<f32>,
     sum_node2_value: Vec<f32>,
     sum_value: f32,
@@ -48,119 +32,12 @@ pub struct RecombSingleNodes {
 impl RecombSingleNodes {
     pub fn new(n_nodes: usize) -> Self {
         let n_nodes = n_nodes.max(1);
-        let use_flat = n_nodes <= FLAT_NODE_LIMIT;
-        let (stride, gen_stamp, flat_value, capacity, index, node1, node2, value) = if use_flat {
-            let needed = n_nodes * n_nodes;
-            (
-                n_nodes,
-                vec![0u32; needed],
-                vec![0.0f32; needed],
-                0usize,
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-            )
-        } else {
-            let capacity = 1usize << 10;
-            (
-                0usize,
-                Vec::new(),
-                Vec::new(),
-                capacity,
-                vec![0; capacity],
-                vec![0; capacity],
-                vec![0; capacity],
-                vec![0.0; capacity],
-            )
-        };
-        let rehash_threshold = ((LOAD_FACTOR as f64) * (capacity as f64)) as usize;
         Self {
-            use_flat,
+            inner: SingleNodes::new_for_level(n_nodes),
             n_nodes,
-            stride,
-            cur_gen: 1,
-            gen_stamp,
-            flat_value,
-            active_pairs: Vec::with_capacity(INITIAL_LEVEL_CAPACITY),
-            size: 0,
-            capacity,
-            rehash_threshold,
-            index,
-            node1,
-            node2,
-            value,
             sum_node1_value: vec![0.0; n_nodes],
             sum_node2_value: vec![0.0; n_nodes],
             sum_value: 0.0,
-        }
-    }
-
-    fn ensure_hash_allocated(&mut self) {
-        if self.capacity == 0 {
-            let capacity = 1usize << 10;
-            self.capacity = capacity;
-            self.rehash_threshold = ((LOAD_FACTOR as f64) * (capacity as f64)) as usize;
-            self.index = vec![0; capacity];
-            self.node1 = vec![0; capacity];
-            self.node2 = vec![0; capacity];
-            self.value = vec![0.0; capacity];
-        }
-    }
-
-    #[inline]
-    fn hash1(node1: u32, node2: u32) -> u64 {
-        let mut hash: u64 = 5;
-        hash = hash.wrapping_mul(71).wrapping_add(node1 as u64);
-        hash = hash.wrapping_mul(71).wrapping_add(node2 as u64);
-        hash
-    }
-
-    #[inline]
-    fn hash2(node1: u32, node2: u32) -> u64 {
-        let mut hash: u64 = 7;
-        hash = hash.wrapping_mul(97).wrapping_add(node1 as u64);
-        hash = hash.wrapping_mul(97).wrapping_add(node2 as u64);
-        hash
-    }
-
-    #[inline]
-    fn slot(&self, node1: u32, node2: u32) -> usize {
-        let mask = self.capacity - 1;
-        let h1 = Self::hash1(node1, node2);
-        let mut h2 = Self::hash2(node1, node2);
-        if (h2 & 1) == 0 {
-            h2 = h2.wrapping_add(1);
-        }
-        let mut l = h1;
-        for _ in 0..self.capacity {
-            let i = (l as usize) & mask;
-            if self.value[i] == 0.0 || (self.node1[i] == node1 && self.node2[i] == node2) {
-                return i;
-            }
-            l = l.wrapping_add(h2);
-        }
-        unreachable!("RecombSingleNodes hash table full")
-    }
-
-    fn rehash(&mut self) {
-        let new_cap = self.capacity * 2;
-        let old_index = std::mem::replace(&mut self.index, vec![0; new_cap]);
-        let old_node1 = std::mem::replace(&mut self.node1, vec![0; new_cap]);
-        let old_node2 = std::mem::replace(&mut self.node2, vec![0; new_cap]);
-        let old_value = std::mem::replace(&mut self.value, vec![0.0; new_cap]);
-        self.capacity = new_cap;
-        self.rehash_threshold = ((LOAD_FACTOR as f64) * (new_cap as f64)) as usize;
-
-        for j in 0..self.size {
-            let old_ind = old_index[j];
-            let n1 = old_node1[old_ind];
-            let n2 = old_node2[old_ind];
-            let new_ind = self.slot(n1, n2);
-            self.index[j] = new_ind;
-            self.node1[new_ind] = n1;
-            self.node2[new_ind] = n2;
-            self.value[new_ind] = old_value[old_ind];
         }
     }
 
@@ -171,49 +48,12 @@ impl RecombSingleNodes {
         self.sum_node1_value[node1] += value;
         self.sum_node2_value[node2] += value;
         self.sum_value += value;
-        if self.use_flat {
-            let idx = node1 * self.stride + node2;
-            if self.gen_stamp[idx] != self.cur_gen {
-                self.gen_stamp[idx] = self.cur_gen;
-                self.flat_value[idx] = value;
-                self.active_pairs.push((node1 as u16, node2 as u16));
-                self.size += 1;
-            } else {
-                self.flat_value[idx] += value;
-            }
-            return;
-        }
-        let n1 = node1 as u32;
-        let n2 = node2 as u32;
-        let i = self.slot(n1, n2);
-        let add_node = self.value[i] == 0.0;
-        self.value[i] += value;
-        if add_node {
-            self.index[self.size] = i;
-            self.size += 1;
-            self.node1[i] = n1;
-            self.node2[i] = n2;
-            if self.size >= self.rehash_threshold {
-                self.rehash();
-            }
-        }
+        self.inner.sum_update(node1, node2, value);
     }
 
     #[inline]
     pub fn value(&self, node1: usize, node2: usize) -> f32 {
-        if self.use_flat {
-            if node1 >= self.n_nodes || node2 >= self.n_nodes {
-                return 0.0;
-            }
-            let idx = node1 * self.stride + node2;
-            if self.gen_stamp[idx] == self.cur_gen {
-                self.flat_value[idx]
-            } else {
-                0.0
-            }
-        } else {
-            self.value[self.slot(node1 as u32, node2 as u32)]
-        }
+        self.inner.value(node1, node2)
     }
 
     #[inline]
@@ -232,71 +72,39 @@ impl RecombSingleNodes {
     }
 
     #[inline]
-    fn advance_gen(&mut self) {
-        self.cur_gen = self.cur_gen.wrapping_add(1);
-        if self.cur_gen == 0 {
-            self.gen_stamp.fill(0);
-            self.cur_gen = 1;
-        }
-    }
-
-    #[inline]
-    fn clear_current(&mut self) {
-        if self.use_flat {
-            if self.active_pairs.len() * 2 < self.n_nodes {
-                for &(n1, n2) in &self.active_pairs {
-                    self.sum_node1_value[n1 as usize] = 0.0;
-                    self.sum_node2_value[n2 as usize] = 0.0;
-                }
-            } else {
-                self.sum_node1_value[..self.n_nodes].fill(0.0);
-                self.sum_node2_value[..self.n_nodes].fill(0.0);
-            }
-            self.active_pairs.clear();
+    fn clear_marginals(&mut self) {
+        if self.inner.size() * 2 < self.n_nodes {
+            let s1 = &mut self.sum_node1_value;
+            let s2 = &mut self.sum_node2_value;
+            self.inner.for_each_active_pair(|n1, n2| {
+                s1[n1] = 0.0;
+                s2[n2] = 0.0;
+            });
         } else {
-            for j in 0..self.size {
-                let ind = self.index[j];
-                self.value[ind] = 0.0;
-                self.sum_node1_value[self.node1[ind] as usize] = 0.0;
-                self.sum_node2_value[self.node2[ind] as usize] = 0.0;
-            }
+            self.sum_node1_value[..self.n_nodes].fill(0.0);
+            self.sum_node2_value[..self.n_nodes].fill(0.0);
         }
         self.sum_value = 0.0;
-        self.size = 0;
     }
 
     #[inline]
     pub fn clear(&mut self) {
-        self.clear_current();
-        if self.use_flat {
-            self.advance_gen();
-        }
+        self.clear_marginals();
+        self.inner.clear();
     }
 
-    /// Clears all entries and switches between flat lookup (`n_nodes <= 512`) and hash mode
+    /// Clears all entries and delegates flat/hash level configuration to `SingleNodes`
     /// while reusing allocations across levels and samples.
     #[inline]
     pub fn clear_for_level(&mut self, n_nodes: usize) {
         let n_nodes = n_nodes.max(1);
-        self.clear_current();
+        self.clear_marginals();
         if self.sum_node1_value.len() < n_nodes {
             self.sum_node1_value.resize(n_nodes, 0.0);
             self.sum_node2_value.resize(n_nodes, 0.0);
         }
         self.n_nodes = n_nodes;
-        if n_nodes <= FLAT_NODE_LIMIT {
-            let needed = n_nodes * n_nodes;
-            if self.gen_stamp.len() < needed {
-                self.gen_stamp.resize(needed, 0);
-                self.flat_value.resize(needed, 0.0);
-            }
-            self.use_flat = true;
-            self.stride = n_nodes;
-            self.advance_gen();
-        } else {
-            self.use_flat = false;
-            self.ensure_hash_allocated();
-        }
+        self.inner.clear_for_level(n_nodes);
     }
 }
 
@@ -1473,13 +1281,7 @@ impl<'a> RecombSingleBaum<'a> {
         assert!(n_samples_per_individual >= 1);
 
         let n_markers = dag.n_levels();
-        let mut marker_gt_offsets = Vec::with_capacity(n_markers + 1);
-        let mut acc = 0usize;
-        for m in 0..n_markers {
-            marker_gt_offsets.push(acc);
-            acc += gl.n_genotypes(m);
-        }
-        marker_gt_offsets.push(acc);
+        let marker_gt_offsets = compute_marker_gt_offsets(gl);
 
         let size = if low_mem {
             (((1.0 + 8.0 * (n_markers as f64)).sqrt() / 2.0).ceil() as usize) + 1
@@ -1566,15 +1368,7 @@ impl<'a> RecombSingleBaum<'a> {
     }
 
     fn hap_list(&self, sample: usize) -> Vec<HapPair> {
-        let mut out = Vec::with_capacity(self.n_samples_per_individual);
-        for copy in 0..self.n_samples_per_individual {
-            out.push(HapPair::new(
-                sample,
-                self.alleles1[copy].clone(),
-                self.alleles2[copy].clone(),
-            ));
-        }
-        out
+        build_hap_list(sample, &self.alleles1, &self.alleles2)
     }
 
     fn init_sample_alleles(&mut self, sample: usize) {

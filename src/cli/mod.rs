@@ -381,6 +381,42 @@ fn dispatch_ref_and_run_gl<G: GlRecordIter + 'static>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_window_loop<F>(
+    chrom_ids: &SharedChromIds,
+    targ_samples: &crate::core::SampleTable,
+    mut writer: Box<dyn ImputedWriter>,
+    mut next_window: impl FnMut() -> Result<Option<Window>>,
+    mut process_window: F,
+) -> Result<RunSummary>
+where
+    F: FnMut(&Window, &ChromIds, &mut dyn ImputedWriter) -> Result<EmitStats>,
+{
+    let mut first_win = next_window()?;
+    {
+        let ids = chrom_ids
+            .read()
+            .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
+        writer.write_header(targ_samples, &ids)?;
+    }
+
+    let mut summary = RunSummary::default();
+    while let Some(window) = first_win {
+        summary.windows += 1;
+        let w_stats = {
+            let ids = chrom_ids
+                .read()
+                .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
+            process_window(&window, &ids, writer.as_mut())?
+        };
+        summary.stats.merge(&w_stats);
+        first_win = next_window()?;
+    }
+
+    writer.finish()?;
+    Ok(summary)
+}
+
 fn run_ref_targ_pipeline<R: RefRecordIter + 'static, T: TargetRecordIter + 'static>(
     cfg: &Config,
     chrom_ids: SharedChromIds,
@@ -411,50 +447,38 @@ fn run_ref_targ_pipeline<R: RefRecordIter + 'static, T: TargetRecordIter + 'stat
     }
 
     let ped_owned = sw.ped().clone();
-    let mut writer = create_writer(cfg, &ped_owned, &gen_map, false)?;
-    // Pull first window before writing VCF/BCF header so its contigs are registered in ChromIds.
-    let mut next_window = sw.next_window()?;
-    {
-        let ids = chrom_ids
-            .read()
-            .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
-        writer.write_header(sw.targ_samples(), &ids)?;
-    }
-
-    let mut summary = RunSummary::default();
+    let targ_samples = Arc::clone(sw.targ_samples_arc());
+    let writer = create_writer(cfg, &ped_owned, &gen_map, false)?;
     let mut phased_overlap: Option<Arc<HaplotypeMatrix>> = None;
 
-    while let Some(window) = next_window {
-        summary.windows += 1;
-        let (phased_targ, next_overlap) =
-            phase_or_extract_haps(cfg, &ped_owned, &window, phased_overlap)?;
-        phased_overlap = next_overlap;
+    let mut summary = run_window_loop(
+        &chrom_ids,
+        &targ_samples,
+        writer,
+        || sw.next_window(),
+        |window, ids, w| {
+            let (phased_targ, next_overlap) =
+                phase_or_extract_haps(cfg, &ped_owned, window, phased_overlap.take())?;
+            phased_overlap = next_overlap;
+            let span = format_window_span(window, ids);
+            let do_impute =
+                cfg.impute && window.indices.n_markers() > window.indices.n_targ_markers();
+            let w_stats = if do_impute {
+                impute_window(cfg, window, &phased_targ, ids, w)?
+            } else {
+                emit_phased_target_window(cfg, window, &phased_targ, ids, w)?
+            };
+            log::info!(
+                "Window {} ({span}): {} target markers, {} reference markers, {} emitted sites",
+                window.window_index,
+                window.indices.n_targ_markers(),
+                window.indices.n_markers(),
+                w_stats.emitted_sites
+            );
+            Ok(w_stats)
+        },
+    )?;
 
-        let ids = chrom_ids
-            .read()
-            .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
-        let span = format_window_span(&window, &ids);
-
-        let do_impute =
-            cfg.impute && window.indices.n_markers() > window.indices.n_targ_markers();
-        let w_stats = if do_impute {
-            impute_window(cfg, &window, &phased_targ, &ids, writer.as_mut())?
-        } else {
-            emit_phased_target_window(cfg, &window, &phased_targ, &ids, writer.as_mut())?
-        };
-        summary.stats.merge(&w_stats);
-        log::info!(
-            "Window {} ({span}): {} target markers, {} reference markers, {} emitted sites",
-            window.window_index,
-            window.indices.n_targ_markers(),
-            window.indices.n_markers(),
-            w_stats.emitted_sites
-        );
-        drop(ids);
-        next_window = sw.next_window()?;
-    }
-
-    writer.finish()?;
     summary.cum_targ_markers = sw.cum_targ_markers();
     summary.cum_ref_markers = sw.cum_markers();
     log::info!(
@@ -475,7 +499,7 @@ fn run_targ_only_pipeline<T: TargetRecordIter + 'static>(
     ped: Option<Pedigree>,
     targ_it: T,
 ) -> Result<RunSummary> {
-    let sw = {
+    let mut sw = {
         let _prof = profiler::guard_window_read();
         TargSlidingWindow::new(
             targ_it,
@@ -493,44 +517,32 @@ fn run_targ_only_pipeline<T: TargetRecordIter + 'static>(
         return chunked::run_targ_only_chunked(cfg, &chrom_ids, &gen_map, sw, chunk_size);
     }
 
-    let mut sw = sw;
     let ped_owned = sw.ped().clone();
-    let mut writer = create_writer(cfg, &ped_owned, &gen_map, false)?;
-    let mut next_window = sw.next_window()?;
-    {
-        let ids = chrom_ids
-            .read()
-            .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
-        writer.write_header(sw.targ_samples(), &ids)?;
-    }
-
-    let mut summary = RunSummary::default();
+    let targ_samples = Arc::clone(sw.targ_samples_arc());
+    let writer = create_writer(cfg, &ped_owned, &gen_map, false)?;
     let mut phased_overlap: Option<Arc<HaplotypeMatrix>> = None;
 
-    while let Some(window) = next_window {
-        summary.windows += 1;
-        let (phased_targ, next_overlap) =
-            phase_or_extract_haps(cfg, &ped_owned, &window, phased_overlap)?;
-        phased_overlap = next_overlap;
+    let mut summary = run_window_loop(
+        &chrom_ids,
+        &targ_samples,
+        writer,
+        || sw.next_window(),
+        |window, ids, w| {
+            let (phased_targ, next_overlap) =
+                phase_or_extract_haps(cfg, &ped_owned, window, phased_overlap.take())?;
+            phased_overlap = next_overlap;
+            let span = format_window_span(window, ids);
+            let w_stats = emit_phased_target_window(cfg, window, &phased_targ, ids, w)?;
+            log::info!(
+                "Target-only window {} ({span}): {} target markers, {} emitted sites",
+                window.window_index,
+                window.indices.n_targ_markers(),
+                w_stats.emitted_sites
+            );
+            Ok(w_stats)
+        },
+    )?;
 
-        let ids = chrom_ids
-            .read()
-            .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
-        let span = format_window_span(&window, &ids);
-        let w_stats =
-            emit_phased_target_window(cfg, &window, &phased_targ, &ids, writer.as_mut())?;
-        summary.stats.merge(&w_stats);
-        log::info!(
-            "Target-only window {} ({span}): {} target markers, {} emitted sites",
-            window.window_index,
-            window.indices.n_targ_markers(),
-            w_stats.emitted_sites
-        );
-        drop(ids);
-        next_window = sw.next_window()?;
-    }
-
-    writer.finish()?;
     summary.cum_targ_markers = sw.cum_targ_markers();
     summary.cum_ref_markers = sw.cum_markers();
     log::info!(
@@ -572,49 +584,38 @@ fn run_ref_gl_pipeline<R: RefRecordIter + 'static, G: GlRecordIter + 'static>(
     }
 
     let ped_owned = sw.ped().clone();
-    let mut writer = create_writer(cfg, &ped_owned, &gen_map, !cfg.impute)?;
-    let mut next_window = sw.next_window()?;
-    {
-        let ids = chrom_ids
-            .read()
-            .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
-        writer.write_header(sw.targ_samples(), &ids)?;
-    }
-
-    let mut summary = RunSummary::default();
+    let targ_samples = Arc::clone(sw.targ_samples_arc());
+    let writer = create_writer(cfg, &ped_owned, &gen_map, !cfg.impute)?;
     let mut overlap_haps: Option<HaplotypeMatrix> = None;
 
-    while let Some(window) = next_window {
-        summary.windows += 1;
-        let (phased_targ, gv, next_overlap) =
-            gl_phase_window(cfg, &ped_owned, &window, overlap_haps.as_ref())?;
-        overlap_haps = next_overlap;
+    let mut summary = run_window_loop(
+        &chrom_ids,
+        &targ_samples,
+        writer,
+        || sw.next_window(),
+        |window, ids, w| {
+            let (phased_targ, gv, next_overlap) =
+                gl_phase_window(cfg, &ped_owned, window, overlap_haps.as_ref())?;
+            overlap_haps = next_overlap;
+            let span = format_window_span(window, ids);
+            let do_impute =
+                cfg.impute && window.indices.n_markers() > window.indices.n_targ_markers();
+            let w_stats = if do_impute {
+                impute_window(cfg, window, &phased_targ, ids, w)?
+            } else {
+                emit_gv_window(cfg, window, &phased_targ, &gv, ids, w)?
+            };
+            log::info!(
+                "GL window {} ({span}): {} target markers, {} reference markers, {} emitted sites",
+                window.window_index,
+                window.indices.n_targ_markers(),
+                window.indices.n_markers(),
+                w_stats.emitted_sites
+            );
+            Ok(w_stats)
+        },
+    )?;
 
-        let ids = chrom_ids
-            .read()
-            .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
-        let span = format_window_span(&window, &ids);
-
-        let do_impute =
-            cfg.impute && window.indices.n_markers() > window.indices.n_targ_markers();
-        let w_stats = if do_impute {
-            impute_window(cfg, &window, &phased_targ, &ids, writer.as_mut())?
-        } else {
-            emit_gv_window(cfg, &window, &phased_targ, &gv, &ids, writer.as_mut())?
-        };
-        summary.stats.merge(&w_stats);
-        log::info!(
-            "GL window {} ({span}): {} target markers, {} reference markers, {} emitted sites",
-            window.window_index,
-            window.indices.n_targ_markers(),
-            window.indices.n_markers(),
-            w_stats.emitted_sites
-        );
-        drop(ids);
-        next_window = sw.next_window()?;
-    }
-
-    writer.finish()?;
     summary.cum_targ_markers = sw.cum_targ_markers();
     summary.cum_ref_markers = sw.cum_markers();
     log::info!(
@@ -647,42 +648,31 @@ fn run_gl_only_pipeline<G: GlRecordIter + 'static>(
     };
 
     let ped_owned = sw.ped().clone();
-    let mut writer = create_writer(cfg, &ped_owned, &gen_map, true)?;
-    let mut next_window = sw.next_window()?;
-    {
-        let ids = chrom_ids
-            .read()
-            .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
-        writer.write_header(sw.targ_samples(), &ids)?;
-    }
-
-    let mut summary = RunSummary::default();
+    let targ_samples = Arc::clone(sw.targ_samples_arc());
+    let writer = create_writer(cfg, &ped_owned, &gen_map, true)?;
     let mut overlap_haps: Option<HaplotypeMatrix> = None;
 
-    while let Some(window) = next_window {
-        summary.windows += 1;
-        let (phased_targ, gv, next_overlap) =
-            gl_phase_window(cfg, &ped_owned, &window, overlap_haps.as_ref())?;
-        overlap_haps = next_overlap;
+    let mut summary = run_window_loop(
+        &chrom_ids,
+        &targ_samples,
+        writer,
+        || sw.next_window(),
+        |window, ids, w| {
+            let (phased_targ, gv, next_overlap) =
+                gl_phase_window(cfg, &ped_owned, window, overlap_haps.as_ref())?;
+            overlap_haps = next_overlap;
+            let span = format_window_span(window, ids);
+            let w_stats = emit_gv_window(cfg, window, &phased_targ, &gv, ids, w)?;
+            log::info!(
+                "Ref-free GL window {} ({span}): {} markers, {} emitted sites",
+                window.window_index,
+                window.indices.n_markers(),
+                w_stats.emitted_sites
+            );
+            Ok(w_stats)
+        },
+    )?;
 
-        let ids = chrom_ids
-            .read()
-            .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
-        let span = format_window_span(&window, &ids);
-        let w_stats =
-            emit_gv_window(cfg, &window, &phased_targ, &gv, &ids, writer.as_mut())?;
-        summary.stats.merge(&w_stats);
-        log::info!(
-            "Ref-free GL window {} ({span}): {} markers, {} emitted sites",
-            window.window_index,
-            window.indices.n_markers(),
-            w_stats.emitted_sites
-        );
-        drop(ids);
-        next_window = sw.next_window()?;
-    }
-
-    writer.finish()?;
     summary.cum_targ_markers = sw.cum_markers();
     summary.cum_ref_markers = sw.cum_markers();
     log::info!(

@@ -1441,42 +1441,12 @@ fn encode_bed_row_multiallelic_alt(
     alt_idx: usize,
     out_row: &mut [u8],
 ) {
-    #[inline(always)]
-    fn code_for(a1: u8, a2: u8, alt_idx: usize) -> u8 {
-        if a1 == u8::MAX || a2 == u8::MAX {
-            return 0b01;
-        }
-        const CODES: [u8; 3] = [0b11, 0b10, 0b00];
-        let idx = usize::from(a1 as usize == alt_idx) + usize::from(a2 as usize == alt_idx);
-        CODES[idx]
-    }
-    let n_bytes = n_samples.div_ceil(4);
-    if out_row.len() > n_bytes {
-        out_row[n_bytes..].fill(0);
-    }
-    let full_end = n_samples & !3;
-    let mut s = 0usize;
-    let mut out_idx = 0usize;
-    while s < full_end {
-        let h = s * 2;
-        let c0 = code_for(hap_alleles[h], hap_alleles[h + 1], alt_idx);
-        let c1 = code_for(hap_alleles[h + 2], hap_alleles[h + 3], alt_idx);
-        let c2 = code_for(hap_alleles[h + 4], hap_alleles[h + 5], alt_idx);
-        let c3 = code_for(hap_alleles[h + 6], hap_alleles[h + 7], alt_idx);
-        out_row[out_idx] = c0 | (c1 << 2) | (c2 << 4) | (c3 << 6);
-        s += 4;
-        out_idx += 1;
-    }
-    let rem_samples = n_samples - full_end;
-    if rem_samples > 0 {
-        let mut last_byte = 0u8;
-        for i in 0..rem_samples {
-            let h = (full_end + i) * 2;
-            let code = code_for(hap_alleles[h], hap_alleles[h + 1], alt_idx);
-            last_byte |= code << (i << 1);
-        }
-        out_row[out_idx] = last_byte;
-    }
+    crate::io::plink_common::encode_2bit_multiallelic_alt::<true>(
+        hap_alleles,
+        n_samples,
+        alt_idx,
+        out_row,
+    );
 }
 
 #[inline]
@@ -1590,17 +1560,7 @@ pub fn bit_interleave_2bit_rows(
 
 #[inline]
 fn probs_to_bed_code(p00: f32, p01: f32, p11: f32, hardcall_thresh: f32) -> u8 {
-    let max_p = p00.max(p01).max(p11);
-    if !max_p.is_finite() || max_p < hardcall_thresh {
-        return 0b01; // missing
-    }
-    if p11 >= p00 && p11 >= p01 {
-        0b00 // A1/A1 (ALT/ALT)
-    } else if p01 >= p00 {
-        0b10 // A1/A2 (het)
-    } else {
-        0b11 // A2/A2 (REF/REF)
-    }
+    crate::io::plink_common::probs_to_2bit_code::<true>(p00, p01, p11, hardcall_thresh)
 }
 
 impl ImputedWriter for PlinkBedWriter {

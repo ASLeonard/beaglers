@@ -2,25 +2,24 @@
 //! target genotype likelihoods (`GlRecordIter`).
 
 use anyhow::{Result, bail};
-use crate::core::{GeneticMap, MarkerIndices, Pedigree, SampleTable, Window, profiler};
+use crate::core::{GeneticMap, MarkerIndices, Pedigree, SampleTable, Window};
 use crate::io::bref3::find_overlap_start_pos;
+use crate::io::sliding_window::{WindowChannel, validate_cm_window_params};
 use crate::io::{
     GlMarkerRecord, GlRecordIter, RefMarkerRecord, RefRecordIter, build_gl_matrix, build_ref_panel,
 };
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Sender, bounded};
 use std::sync::Arc;
-use std::thread::{self, JoinHandle};
+use std::thread;
 
 /// Sliding window synchronizing a phased `RefRecordIter` with a target `GlRecordIter`.
 pub struct RefGlSlidingWindow {
     samples: Arc<SampleTable>,
     ref_samples: Arc<SampleTable>,
     pedigree: Pedigree,
-    rx: Option<Receiver<Result<Window>>>,
+    channel: WindowChannel,
     cum_targ_markers: usize,
     cum_ref_markers: usize,
-    no_more_windows: bool,
-    handle: Option<JoinHandle<()>>,
 }
 
 impl RefGlSlidingWindow {
@@ -36,15 +35,7 @@ impl RefGlSlidingWindow {
         overlap_cm: f32,
         impute: bool,
     ) -> Result<Self> {
-        if window_cm <= 0.0 || !window_cm.is_finite() {
-            bail!("invalid window_cm: {window_cm}");
-        }
-        if overlap_cm < 0.0 || !overlap_cm.is_finite() {
-            bail!("invalid overlap_cm: {overlap_cm}");
-        }
-        if window_markers == 0 {
-            bail!("window_markers must be > 0");
-        }
+        validate_cm_window_params(window_cm, overlap_cm, window_markers)?;
         let samples = Arc::clone(gl_it.samples());
         let ref_samples = Arc::clone(ref_it.samples());
         let pedigree = ped
@@ -79,11 +70,9 @@ impl RefGlSlidingWindow {
             samples,
             ref_samples,
             pedigree,
-            rx: Some(rx),
+            channel: WindowChannel::new(rx, handle),
             cum_targ_markers: 0,
             cum_ref_markers: 0,
-            no_more_windows: false,
-            handle: Some(handle),
         })
     }
 
@@ -112,40 +101,12 @@ impl RefGlSlidingWindow {
     }
 
     pub fn next_window(&mut self) -> Result<Option<Window>> {
-        let _prof = profiler::guard_window_read();
-        if self.no_more_windows {
-            return Ok(None);
-        }
-        let Some(rx) = self.rx.as_ref() else {
-            self.no_more_windows = true;
-            return Ok(None);
-        };
-        match rx.recv() {
-            Ok(Ok(w)) => {
-                if w.last_window {
-                    self.no_more_windows = true;
-                }
-                self.cum_targ_markers += w.indices.n_targ_markers() - w.indices.targ_overlap_end;
-                self.cum_ref_markers += w.indices.n_markers() - w.indices.overlap_end;
-                Ok(Some(w))
-            }
-            Ok(Err(e)) => {
-                self.no_more_windows = true;
-                Err(e)
-            }
-            Err(_) => {
-                self.no_more_windows = true;
-                Ok(None)
-            }
-        }
-    }
-}
-
-impl Drop for RefGlSlidingWindow {
-    fn drop(&mut self) {
-        self.rx.take();
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        if let Some(w) = self.channel.recv_next()? {
+            self.cum_targ_markers += w.indices.n_targ_markers() - w.indices.targ_overlap_end;
+            self.cum_ref_markers += w.indices.n_markers() - w.indices.overlap_end;
+            Ok(Some(w))
+        } else {
+            Ok(None)
         }
     }
 }

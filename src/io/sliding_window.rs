@@ -15,15 +15,90 @@ use crossbeam_channel::{Receiver, bounded};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
+pub(crate) fn validate_cm_window_params(
+    window_cm: f32,
+    overlap_cm: f32,
+    window_markers: usize,
+) -> Result<()> {
+    if window_cm <= 0.0 || !window_cm.is_finite() {
+        bail!("invalid window_cm: {window_cm}");
+    }
+    if overlap_cm < 0.0 || !overlap_cm.is_finite() {
+        bail!("invalid overlap_cm: {overlap_cm}");
+    }
+    if window_markers == 0 {
+        bail!("window_markers must be > 0");
+    }
+    Ok(())
+}
+
+pub(crate) struct WindowChannel<R = ()> {
+    rx: Option<Receiver<Result<Window>>>,
+    handle: Option<JoinHandle<R>>,
+    finished: bool,
+}
+
+impl<R> WindowChannel<R> {
+    pub(crate) fn new(rx: Receiver<Result<Window>>, handle: JoinHandle<R>) -> Self {
+        Self {
+            rx: Some(rx),
+            handle: Some(handle),
+            finished: false,
+        }
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    pub(crate) fn recv_next(&mut self) -> Result<Option<Window>> {
+        let _prof = profiler::guard_window_read();
+        if self.finished {
+            return Ok(None);
+        }
+        let Some(rx) = self.rx.as_ref() else {
+            self.finished = true;
+            return Ok(None);
+        };
+        match rx.recv() {
+            Ok(Ok(w)) => {
+                if w.last_window {
+                    self.finished = true;
+                }
+                Ok(Some(w))
+            }
+            Ok(Err(e)) => {
+                self.finished = true;
+                Err(e)
+            }
+            Err(_) => {
+                self.finished = true;
+                Ok(None)
+            }
+        }
+    }
+
+    pub(crate) fn join_result(&mut self) -> Option<R> {
+        self.handle.take().and_then(|h| h.join().ok())
+    }
+}
+
+impl<R> Drop for WindowChannel<R> {
+    fn drop(&mut self) {
+        self.rx.take();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 /// Sliding window over target hard-called genotypes (`TargSlidingWindow.java`).
 pub struct TargSlidingWindow {
     samples: Arc<SampleTable>,
     pedigree: Pedigree,
     gen_map: Arc<GeneticMap>,
-    rx: Option<Receiver<Result<Window>>>,
+    channel: WindowChannel,
     cum_targ_markers: usize,
-    no_more_windows: bool,
-    handle: Option<JoinHandle<()>>,
 }
 
 impl TargSlidingWindow {
@@ -36,15 +111,7 @@ impl TargSlidingWindow {
         window_markers: usize,
         overlap_cm: f32,
     ) -> Result<Self> {
-        if window_cm <= 0.0 || !window_cm.is_finite() {
-            bail!("invalid window_cm: {window_cm}");
-        }
-        if overlap_cm < 0.0 || !overlap_cm.is_finite() {
-            bail!("invalid overlap_cm: {overlap_cm}");
-        }
-        if window_markers == 0 {
-            bail!("window_markers must be > 0");
-        }
+        validate_cm_window_params(window_cm, overlap_cm, window_markers)?;
         let samples = Arc::clone(targ_it.samples());
         let pedigree = ped
             .or_else(|| targ_it.pedigree().cloned())
@@ -74,10 +141,8 @@ impl TargSlidingWindow {
             samples,
             pedigree,
             gen_map,
-            rx: Some(rx),
+            channel: WindowChannel::new(rx, handle),
             cum_targ_markers: 0,
-            no_more_windows: false,
-            handle: Some(handle),
         })
     }
 
@@ -106,39 +171,11 @@ impl TargSlidingWindow {
     }
 
     pub fn next_window(&mut self) -> Result<Option<Window>> {
-        let _prof = profiler::guard_window_read();
-        if self.no_more_windows {
-            return Ok(None);
-        }
-        let Some(rx) = self.rx.as_ref() else {
-            self.no_more_windows = true;
-            return Ok(None);
-        };
-        match rx.recv() {
-            Ok(Ok(w)) => {
-                if w.last_window {
-                    self.no_more_windows = true;
-                }
-                self.cum_targ_markers += w.indices.n_targ_markers() - w.indices.targ_overlap_end;
-                Ok(Some(w))
-            }
-            Ok(Err(e)) => {
-                self.no_more_windows = true;
-                Err(e)
-            }
-            Err(_) => {
-                self.no_more_windows = true;
-                Ok(None)
-            }
-        }
-    }
-}
-
-impl Drop for TargSlidingWindow {
-    fn drop(&mut self) {
-        self.rx.take();
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        if let Some(w) = self.channel.recv_next()? {
+            self.cum_targ_markers += w.indices.n_targ_markers() - w.indices.targ_overlap_end;
+            Ok(Some(w))
+        } else {
+            Ok(None)
         }
     }
 }
@@ -233,12 +270,10 @@ pub struct RefTargSlidingWindow {
     ref_samples: Arc<SampleTable>,
     pedigree: Pedigree,
     gen_map: Arc<GeneticMap>,
-    rx: Option<Receiver<Result<Window>>>,
+    channel: WindowChannel<Option<ReconcileStats>>,
     cum_targ_markers: usize,
     cum_ref_markers: usize,
-    no_more_windows: bool,
     reconcile_stats: Option<ReconcileStats>,
-    handle: Option<JoinHandle<Option<ReconcileStats>>>,
 }
 
 impl RefTargSlidingWindow {
@@ -255,15 +290,7 @@ impl RefTargSlidingWindow {
         impute: bool,
         allow_strand_flip: bool,
     ) -> Result<Self> {
-        if window_cm <= 0.0 || !window_cm.is_finite() {
-            bail!("invalid window_cm: {window_cm}");
-        }
-        if overlap_cm < 0.0 || !overlap_cm.is_finite() {
-            bail!("invalid overlap_cm: {overlap_cm}");
-        }
-        if window_markers == 0 {
-            bail!("window_markers must be > 0");
-        }
+        validate_cm_window_params(window_cm, overlap_cm, window_markers)?;
         let samples = Arc::clone(targ_it.samples());
         let ref_samples = Arc::clone(ref_it.samples());
         let pedigree = ped
@@ -303,12 +330,10 @@ impl RefTargSlidingWindow {
             ref_samples,
             pedigree,
             gen_map,
-            rx: Some(rx),
+            channel: WindowChannel::new(rx, handle),
             cum_targ_markers: 0,
             cum_ref_markers: 0,
-            no_more_windows: false,
             reconcile_stats: None,
-            handle: Some(handle),
         })
     }
 
@@ -345,52 +370,24 @@ impl RefTargSlidingWindow {
     }
 
     fn finish_reconcile_logging(&mut self) {
-        if let Some(h) = self.handle.take()
-            && let Ok(Some(stats)) = h.join()
-        {
+        if let Some(stats) = self.channel.join_result().flatten() {
             self.reconcile_stats = Some(stats);
             stats.log_summary();
         }
     }
 
     pub fn next_window(&mut self) -> Result<Option<Window>> {
-        let _prof = profiler::guard_window_read();
-        if self.no_more_windows {
+        if self.channel.is_finished() {
             self.finish_reconcile_logging();
             return Ok(None);
         }
-        let Some(rx) = self.rx.as_ref() else {
-            self.no_more_windows = true;
+        if let Some(w) = self.channel.recv_next()? {
+            self.cum_targ_markers += w.indices.n_targ_markers() - w.indices.targ_overlap_end;
+            self.cum_ref_markers += w.indices.n_markers() - w.indices.overlap_end;
+            Ok(Some(w))
+        } else {
             self.finish_reconcile_logging();
-            return Ok(None);
-        };
-        match rx.recv() {
-            Ok(Ok(w)) => {
-                if w.last_window {
-                    self.no_more_windows = true;
-                }
-                self.cum_targ_markers += w.indices.n_targ_markers() - w.indices.targ_overlap_end;
-                self.cum_ref_markers += w.indices.n_markers() - w.indices.overlap_end;
-                Ok(Some(w))
-            }
-            Ok(Err(e)) => {
-                self.no_more_windows = true;
-                Err(e)
-            }
-            Err(_) => {
-                self.no_more_windows = true;
-                self.finish_reconcile_logging();
-                Ok(None)
-            }
-        }
-    }
-}
-
-impl Drop for RefTargSlidingWindow {
-    fn drop(&mut self) {
-        self.rx.take();
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            Ok(None)
         }
     }
 }
@@ -659,10 +656,8 @@ pub struct GlSlidingWindow {
     samples: Arc<SampleTable>,
     pedigree: Pedigree,
     gen_map: Arc<GeneticMap>,
-    rx: Option<Receiver<Result<Window>>>,
+    channel: WindowChannel,
     cum_markers: usize,
-    no_more_windows: bool,
-    handle: Option<JoinHandle<()>>,
 }
 
 impl GlSlidingWindow {
@@ -706,10 +701,8 @@ impl GlSlidingWindow {
             samples,
             pedigree,
             gen_map,
-            rx: Some(rx),
+            channel: WindowChannel::new(rx, handle),
             cum_markers: 0,
-            no_more_windows: false,
-            handle: Some(handle),
         })
     }
 
@@ -734,39 +727,11 @@ impl GlSlidingWindow {
     }
 
     pub fn next_window(&mut self) -> Result<Option<Window>> {
-        let _prof = profiler::guard_window_read();
-        if self.no_more_windows {
-            return Ok(None);
-        }
-        let Some(rx) = self.rx.as_ref() else {
-            self.no_more_windows = true;
-            return Ok(None);
-        };
-        match rx.recv() {
-            Ok(Ok(w)) => {
-                if w.last_window {
-                    self.no_more_windows = true;
-                }
-                self.cum_markers += w.indices.n_targ_markers() - w.indices.targ_overlap_end;
-                Ok(Some(w))
-            }
-            Ok(Err(e)) => {
-                self.no_more_windows = true;
-                Err(e)
-            }
-            Err(_) => {
-                self.no_more_windows = true;
-                Ok(None)
-            }
-        }
-    }
-}
-
-impl Drop for GlSlidingWindow {
-    fn drop(&mut self) {
-        self.rx.take();
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        if let Some(w) = self.channel.recv_next()? {
+            self.cum_markers += w.indices.n_targ_markers() - w.indices.targ_overlap_end;
+            Ok(Some(w))
+        } else {
+            Ok(None)
         }
     }
 }

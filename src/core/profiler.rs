@@ -7,56 +7,98 @@ use std::time::Instant;
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static THREADS_HINT: AtomicUsize = AtomicUsize::new(1);
 
-pub static WINDOW_READ_NS: AtomicU64 = AtomicU64::new(0);
-pub static PHASE_INIT_NS: AtomicU64 = AtomicU64::new(0);
-pub static PHASE_PBWT_IBS_NS: AtomicU64 = AtomicU64::new(0);
-pub static PHASE_EM_NS: AtomicU64 = AtomicU64::new(0);
-pub static PHASE_STATES_NS: AtomicU64 = AtomicU64::new(0);
-pub static PHASE_BAUM_NS: AtomicU64 = AtomicU64::new(0);
-pub static PHASE_STAGE2_NS: AtomicU64 = AtomicU64::new(0);
-pub static IMP_SETUP_NS: AtomicU64 = AtomicU64::new(0);
-pub static IMP_BAUM_NS: AtomicU64 = AtomicU64::new(0);
-pub static IMP_EMIT_NS: AtomicU64 = AtomicU64::new(0);
-pub static OUTPUT_WRITE_NS: AtomicU64 = AtomicU64::new(0);
-pub static GL_DAG_NS: AtomicU64 = AtomicU64::new(0);
-pub static GL_BAUM_NS: AtomicU64 = AtomicU64::new(0);
+macro_rules! define_atomic_counters {
+    ($($name:ident),* $(,)?) => {
+        $(pub static $name: AtomicU64 = AtomicU64::new(0);)*
 
-pub static EMIT_WRITE_WALL_NS: AtomicU64 = AtomicU64::new(0);
-pub static PIPE_OUTPUT_WRITE_NS: AtomicU64 = AtomicU64::new(0);
-pub static EMIT_QUEUE_WAIT_NS: AtomicU64 = AtomicU64::new(0);
-pub static WRITER_IDLE_WAIT_NS: AtomicU64 = AtomicU64::new(0);
-pub static VCF_FMT_BGZF_NS: AtomicU64 = AtomicU64::new(0);
-pub static IO_WAIT_NS: AtomicU64 = AtomicU64::new(0);
-pub static IO_THREAD_WRITE_NS: AtomicU64 = AtomicU64::new(0);
-pub static UNCOMPRESSED_BYTES_OUT: AtomicU64 = AtomicU64::new(0);
-pub static DISK_BYTES_OUT: AtomicU64 = AtomicU64::new(0);
-pub static EMIT_BATCHES: AtomicU64 = AtomicU64::new(0);
-pub static EMIT_CLUSTERS: AtomicU64 = AtomicU64::new(0);
-pub static EMIT_SPARSE_VISITED: AtomicU64 = AtomicU64::new(0);
-pub static EMIT_SPARSE_TOTAL: AtomicU64 = AtomicU64::new(0);
-pub static FUSED_EMIT_CPU_NS: AtomicU64 = AtomicU64::new(0);
-pub static FUSED_VCF_CPU_NS: AtomicU64 = AtomicU64::new(0);
+        /// Resets all subsystem accumulators to zero.
+        pub fn reset() {
+            $($name.store(0, Ordering::Relaxed);)*
+        }
+    };
+}
 
-// Nested sub-stage phasing telemetry (sub-breakdowns of PHASE_INIT_NS and PHASE_PBWT_IBS_NS)
-pub static IBS2_BUILD_NS: AtomicU64 = AtomicU64::new(0);
-pub static IBS2_SEGS_TOTAL: AtomicU64 = AtomicU64::new(0);
-pub static IBS2_SAMPLES_TOTAL: AtomicU64 = AtomicU64::new(0);
-pub static PBWT_INIT_NS: AtomicU64 = AtomicU64::new(0);
-pub static PBWT_HAPS_NS: AtomicU64 = AtomicU64::new(0);
-pub static PBWT_CODE_NS: AtomicU64 = AtomicU64::new(0);
-pub static PBWT_WARMUP_NS: AtomicU64 = AtomicU64::new(0);
-pub static PBWT_UPDATE_NS: AtomicU64 = AtomicU64::new(0);
-pub static PBWT_SELECT_NS: AtomicU64 = AtomicU64::new(0);
-pub static PBWT_STEPS: AtomicU64 = AtomicU64::new(0);
-pub static PBWT_STEPS_LUT: AtomicU64 = AtomicU64::new(0);
-pub static PBWT_STEPS_LARGE_AL: AtomicU64 = AtomicU64::new(0);
-pub static PBWT_SEQS_SUM: AtomicU64 = AtomicU64::new(0);
-pub static PBWT_SELECT_TARGETS: AtomicU64 = AtomicU64::new(0);
-pub static PBWT_SELECT_PROBES: AtomicU64 = AtomicU64::new(0);
-pub static PBWT_IBS2_QUERIES: AtomicU64 = AtomicU64::new(0);
-pub static PBWT_IBS2_REJECTS: AtomicU64 = AtomicU64::new(0);
-pub static PBWT_IBS2_REF_SKIPS: AtomicU64 = AtomicU64::new(0);
-pub static PBWT_IBS2_EMPTY_SKIPS: AtomicU64 = AtomicU64::new(0);
+macro_rules! define_add_counters {
+    (always: $($fn_a:ident => $ctr_a:ident),* $(,)?; nonzero: $($fn_nz:ident => $ctr_nz:ident),* $(,)?) => {
+        $(
+            #[inline(always)]
+            pub fn $fn_a(val: u64) {
+                if is_enabled() {
+                    $ctr_a.fetch_add(val, Ordering::Relaxed);
+                }
+            }
+        )*
+        $(
+            #[inline(always)]
+            pub fn $fn_nz(val: u64) {
+                if is_enabled() && val > 0 {
+                    $ctr_nz.fetch_add(val, Ordering::Relaxed);
+                }
+            }
+        )*
+    };
+}
+
+macro_rules! define_profile_guards {
+    ($($fn_name:ident => $counter:ident),* $(,)?) => {
+        $(
+            #[inline(always)]
+            pub fn $fn_name() -> ProfileGuard {
+                ProfileGuard::new(&$counter)
+            }
+        )*
+    };
+}
+
+define_atomic_counters!(
+    WINDOW_READ_NS,
+    PHASE_INIT_NS,
+    PHASE_PBWT_IBS_NS,
+    PHASE_EM_NS,
+    PHASE_STATES_NS,
+    PHASE_BAUM_NS,
+    PHASE_STAGE2_NS,
+    IMP_SETUP_NS,
+    IMP_BAUM_NS,
+    IMP_EMIT_NS,
+    OUTPUT_WRITE_NS,
+    GL_DAG_NS,
+    GL_BAUM_NS,
+    EMIT_WRITE_WALL_NS,
+    PIPE_OUTPUT_WRITE_NS,
+    EMIT_QUEUE_WAIT_NS,
+    WRITER_IDLE_WAIT_NS,
+    VCF_FMT_BGZF_NS,
+    IO_WAIT_NS,
+    IO_THREAD_WRITE_NS,
+    UNCOMPRESSED_BYTES_OUT,
+    DISK_BYTES_OUT,
+    EMIT_BATCHES,
+    EMIT_CLUSTERS,
+    EMIT_SPARSE_VISITED,
+    EMIT_SPARSE_TOTAL,
+    FUSED_EMIT_CPU_NS,
+    FUSED_VCF_CPU_NS,
+    IBS2_BUILD_NS,
+    IBS2_SEGS_TOTAL,
+    IBS2_SAMPLES_TOTAL,
+    PBWT_INIT_NS,
+    PBWT_HAPS_NS,
+    PBWT_CODE_NS,
+    PBWT_WARMUP_NS,
+    PBWT_UPDATE_NS,
+    PBWT_SELECT_NS,
+    PBWT_STEPS,
+    PBWT_STEPS_LUT,
+    PBWT_STEPS_LARGE_AL,
+    PBWT_SEQS_SUM,
+    PBWT_SELECT_TARGETS,
+    PBWT_SELECT_PROBES,
+    PBWT_IBS2_QUERIES,
+    PBWT_IBS2_REJECTS,
+    PBWT_IBS2_REF_SKIPS,
+    PBWT_IBS2_EMPTY_SKIPS,
+);
 
 thread_local! {
     static WINDOW_READ_DEPTH: Cell<u32> = const { Cell::new(0) };
@@ -70,105 +112,22 @@ pub fn is_enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
-/// Resets all subsystem accumulators to zero.
-pub fn reset() {
-    WINDOW_READ_NS.store(0, Ordering::Relaxed);
-    PHASE_INIT_NS.store(0, Ordering::Relaxed);
-    PHASE_PBWT_IBS_NS.store(0, Ordering::Relaxed);
-    PHASE_EM_NS.store(0, Ordering::Relaxed);
-    PHASE_STATES_NS.store(0, Ordering::Relaxed);
-    PHASE_BAUM_NS.store(0, Ordering::Relaxed);
-    PHASE_STAGE2_NS.store(0, Ordering::Relaxed);
-    IMP_SETUP_NS.store(0, Ordering::Relaxed);
-    IMP_BAUM_NS.store(0, Ordering::Relaxed);
-    IMP_EMIT_NS.store(0, Ordering::Relaxed);
-    OUTPUT_WRITE_NS.store(0, Ordering::Relaxed);
-    GL_DAG_NS.store(0, Ordering::Relaxed);
-    GL_BAUM_NS.store(0, Ordering::Relaxed);
-
-    EMIT_WRITE_WALL_NS.store(0, Ordering::Relaxed);
-    PIPE_OUTPUT_WRITE_NS.store(0, Ordering::Relaxed);
-    EMIT_QUEUE_WAIT_NS.store(0, Ordering::Relaxed);
-    WRITER_IDLE_WAIT_NS.store(0, Ordering::Relaxed);
-    VCF_FMT_BGZF_NS.store(0, Ordering::Relaxed);
-    IO_WAIT_NS.store(0, Ordering::Relaxed);
-    IO_THREAD_WRITE_NS.store(0, Ordering::Relaxed);
-    UNCOMPRESSED_BYTES_OUT.store(0, Ordering::Relaxed);
-    DISK_BYTES_OUT.store(0, Ordering::Relaxed);
-    EMIT_BATCHES.store(0, Ordering::Relaxed);
-    EMIT_CLUSTERS.store(0, Ordering::Relaxed);
-    EMIT_SPARSE_VISITED.store(0, Ordering::Relaxed);
-    EMIT_SPARSE_TOTAL.store(0, Ordering::Relaxed);
-    FUSED_EMIT_CPU_NS.store(0, Ordering::Relaxed);
-    FUSED_VCF_CPU_NS.store(0, Ordering::Relaxed);
-
-    IBS2_BUILD_NS.store(0, Ordering::Relaxed);
-    IBS2_SEGS_TOTAL.store(0, Ordering::Relaxed);
-    IBS2_SAMPLES_TOTAL.store(0, Ordering::Relaxed);
-    PBWT_INIT_NS.store(0, Ordering::Relaxed);
-    PBWT_HAPS_NS.store(0, Ordering::Relaxed);
-    PBWT_CODE_NS.store(0, Ordering::Relaxed);
-    PBWT_WARMUP_NS.store(0, Ordering::Relaxed);
-    PBWT_UPDATE_NS.store(0, Ordering::Relaxed);
-    PBWT_SELECT_NS.store(0, Ordering::Relaxed);
-    PBWT_STEPS.store(0, Ordering::Relaxed);
-    PBWT_STEPS_LUT.store(0, Ordering::Relaxed);
-    PBWT_STEPS_LARGE_AL.store(0, Ordering::Relaxed);
-    PBWT_SEQS_SUM.store(0, Ordering::Relaxed);
-    PBWT_SELECT_TARGETS.store(0, Ordering::Relaxed);
-    PBWT_SELECT_PROBES.store(0, Ordering::Relaxed);
-    PBWT_IBS2_QUERIES.store(0, Ordering::Relaxed);
-    PBWT_IBS2_REJECTS.store(0, Ordering::Relaxed);
-    PBWT_IBS2_REF_SKIPS.store(0, Ordering::Relaxed);
-    PBWT_IBS2_EMPTY_SKIPS.store(0, Ordering::Relaxed);
-}
-
 /// Enables or disables profiling globally for the current run.
 pub fn set_enabled(enabled: bool) {
     ENABLED.store(enabled, Ordering::Release);
 }
 
-#[inline(always)]
-pub fn add_phase_states_ns(ns: u64) {
-    if is_enabled() {
-        PHASE_STATES_NS.fetch_add(ns, Ordering::Relaxed);
-    }
-}
-
-#[inline(always)]
-pub fn add_phase_baum_ns(ns: u64) {
-    if is_enabled() {
-        PHASE_BAUM_NS.fetch_add(ns, Ordering::Relaxed);
-    }
-}
-
-#[inline(always)]
-pub fn add_pipe_output_write_ns(ns: u64) {
-    if is_enabled() {
-        PIPE_OUTPUT_WRITE_NS.fetch_add(ns, Ordering::Relaxed);
-    }
-}
-
-#[inline(always)]
-pub fn add_io_thread_write_ns(ns: u64) {
-    if is_enabled() {
-        IO_THREAD_WRITE_NS.fetch_add(ns, Ordering::Relaxed);
-    }
-}
-
-#[inline(always)]
-pub fn add_uncompressed_bytes_out(bytes: u64) {
-    if is_enabled() && bytes > 0 {
-        UNCOMPRESSED_BYTES_OUT.fetch_add(bytes, Ordering::Relaxed);
-    }
-}
-
-#[inline(always)]
-pub fn add_disk_bytes_out(bytes: u64) {
-    if is_enabled() && bytes > 0 {
-        DISK_BYTES_OUT.fetch_add(bytes, Ordering::Relaxed);
-    }
-}
+define_add_counters!(
+    always:
+        add_phase_states_ns => PHASE_STATES_NS,
+        add_phase_baum_ns => PHASE_BAUM_NS,
+        add_pipe_output_write_ns => PIPE_OUTPUT_WRITE_NS,
+        add_io_thread_write_ns => IO_THREAD_WRITE_NS;
+    nonzero:
+        add_uncompressed_bytes_out => UNCOMPRESSED_BYTES_OUT,
+        add_disk_bytes_out => DISK_BYTES_OUT,
+        add_emit_queue_wait_ns => EMIT_QUEUE_WAIT_NS,
+);
 
 #[inline(always)]
 pub fn add_emit_batch(clusters: usize) {
@@ -183,13 +142,6 @@ pub fn add_emit_tasks(tasks: usize, clusters: usize) {
     if is_enabled() {
         EMIT_BATCHES.fetch_add(tasks as u64, Ordering::Relaxed);
         EMIT_CLUSTERS.fetch_add(clusters as u64, Ordering::Relaxed);
-    }
-}
-
-#[inline(always)]
-pub fn add_emit_queue_wait_ns(ns: u64) {
-    if is_enabled() && ns > 0 {
-        EMIT_QUEUE_WAIT_NS.fetch_add(ns, Ordering::Relaxed);
     }
 }
 
@@ -222,25 +174,12 @@ pub fn record_fused_window_timings(wall_ns: u64, emit_cpu_ns: u64, vcf_cpu_ns: u
     PIPE_OUTPUT_WRITE_NS.fetch_add(vcf_share, Ordering::Relaxed);
 }
 
-#[inline(always)]
-pub fn guard_ibs2_build() -> ProfileGuard {
-    ProfileGuard::new(&IBS2_BUILD_NS)
-}
-
-#[inline(always)]
-pub fn guard_pbwt_init() -> ProfileGuard {
-    ProfileGuard::new(&PBWT_INIT_NS)
-}
-
-#[inline(always)]
-pub fn guard_pbwt_haps() -> ProfileGuard {
-    ProfileGuard::new(&PBWT_HAPS_NS)
-}
-
-#[inline(always)]
-pub fn guard_pbwt_code() -> ProfileGuard {
-    ProfileGuard::new(&PBWT_CODE_NS)
-}
+define_profile_guards!(
+    guard_ibs2_build => IBS2_BUILD_NS,
+    guard_pbwt_init => PBWT_INIT_NS,
+    guard_pbwt_haps => PBWT_HAPS_NS,
+    guard_pbwt_code => PBWT_CODE_NS,
+);
 
 #[inline(always)]
 pub fn record_ibs2_stats(n_samples: usize, n_segs: usize) {
@@ -403,40 +342,22 @@ pub fn guard_window_read() -> ReentrantProfileGuard {
     ReentrantProfileGuard::new(&WINDOW_READ_NS, &WINDOW_READ_DEPTH)
 }
 
-#[inline(always)]
-pub fn guard_phase_init() -> ProfileGuard {
-    ProfileGuard::new(&PHASE_INIT_NS)
-}
-
-#[inline(always)]
-pub fn guard_phase_pbwt_ibs() -> ProfileGuard {
-    ProfileGuard::new(&PHASE_PBWT_IBS_NS)
-}
-
-#[inline(always)]
-pub fn guard_phase_em() -> ProfileGuard {
-    ProfileGuard::new(&PHASE_EM_NS)
-}
-
-#[inline(always)]
-pub fn guard_phase_stage2() -> ProfileGuard {
-    ProfileGuard::new(&PHASE_STAGE2_NS)
-}
-
-#[inline(always)]
-pub fn guard_imp_setup() -> ProfileGuard {
-    ProfileGuard::new(&IMP_SETUP_NS)
-}
-
-#[inline(always)]
-pub fn guard_imp_baum() -> ProfileGuard {
-    ProfileGuard::new(&IMP_BAUM_NS)
-}
-
-#[inline(always)]
-pub fn guard_imp_emit() -> ProfileGuard {
-    ProfileGuard::new(&IMP_EMIT_NS)
-}
+define_profile_guards!(
+    guard_phase_init => PHASE_INIT_NS,
+    guard_phase_pbwt_ibs => PHASE_PBWT_IBS_NS,
+    guard_phase_em => PHASE_EM_NS,
+    guard_phase_stage2 => PHASE_STAGE2_NS,
+    guard_imp_setup => IMP_SETUP_NS,
+    guard_imp_baum => IMP_BAUM_NS,
+    guard_imp_emit => IMP_EMIT_NS,
+    guard_emit_write_wall => EMIT_WRITE_WALL_NS,
+    guard_emit_queue_wait => EMIT_QUEUE_WAIT_NS,
+    guard_writer_idle_wait => WRITER_IDLE_WAIT_NS,
+    guard_vcf_fmt_bgzf => VCF_FMT_BGZF_NS,
+    guard_io_wait => IO_WAIT_NS,
+    guard_gl_dag => GL_DAG_NS,
+    guard_gl_baum => GL_BAUM_NS,
+);
 
 #[inline(always)]
 pub fn guard_output_write() -> ReentrantProfileGuard {
@@ -470,41 +391,6 @@ pub fn guard_pipelined_write_scope() -> PipelinedWriteGuard {
         p
     });
     PipelinedWriteGuard { prev }
-}
-
-#[inline(always)]
-pub fn guard_emit_write_wall() -> ProfileGuard {
-    ProfileGuard::new(&EMIT_WRITE_WALL_NS)
-}
-
-#[inline(always)]
-pub fn guard_emit_queue_wait() -> ProfileGuard {
-    ProfileGuard::new(&EMIT_QUEUE_WAIT_NS)
-}
-
-#[inline(always)]
-pub fn guard_writer_idle_wait() -> ProfileGuard {
-    ProfileGuard::new(&WRITER_IDLE_WAIT_NS)
-}
-
-#[inline(always)]
-pub fn guard_vcf_fmt_bgzf() -> ProfileGuard {
-    ProfileGuard::new(&VCF_FMT_BGZF_NS)
-}
-
-#[inline(always)]
-pub fn guard_io_wait() -> ProfileGuard {
-    ProfileGuard::new(&IO_WAIT_NS)
-}
-
-#[inline(always)]
-pub fn guard_gl_dag() -> ProfileGuard {
-    ProfileGuard::new(&GL_DAG_NS)
-}
-
-#[inline(always)]
-pub fn guard_gl_baum() -> ProfileGuard {
-    ProfileGuard::new(&GL_BAUM_NS)
 }
 
 #[cfg(unix)]

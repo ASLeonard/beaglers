@@ -50,6 +50,82 @@ pub(crate) fn encode_2bit_biallelic_scalar_from<const IS_BED: bool>(
     }
 }
 
+/// Scalar 2-bit encoder for multiallelic split ALT allele `alt_idx`, packing 4 samples/byte (LSB-first).
+///
+/// - `IS_BED = true`: `(ref/ref) -> 0b11`, `het -> 0b10`, `(alt/alt) -> 0b00`, `missing -> 0b01`.
+/// - `IS_BED = false` (PGEN): dosage of `alt_idx` (`0`, `1`, `2`), `missing -> 0b11`.
+pub(crate) fn encode_2bit_multiallelic_alt<const IS_BED: bool>(
+    hap_alleles: &[u8],
+    n_samples: usize,
+    alt_idx: usize,
+    out_row: &mut [u8],
+) {
+    #[inline(always)]
+    fn code_for<const IS_BED: bool>(a1: u8, a2: u8, alt_idx: usize) -> u8 {
+        if a1 == u8::MAX || a2 == u8::MAX {
+            if IS_BED { 0b01 } else { 0b11 }
+        } else {
+            let idx = usize::from(a1 as usize == alt_idx) + usize::from(a2 as usize == alt_idx);
+            if IS_BED {
+                const BED_CODES: [u8; 3] = [0b11, 0b10, 0b00];
+                BED_CODES[idx]
+            } else {
+                idx as u8
+            }
+        }
+    }
+    let n_bytes = n_samples.div_ceil(4);
+    if out_row.len() > n_bytes {
+        out_row[n_bytes..].fill(0);
+    }
+    let full_end = n_samples & !3;
+    let mut s = 0usize;
+    let mut out_idx = 0usize;
+    while s < full_end {
+        let h = s * 2;
+        let c0 = code_for::<IS_BED>(hap_alleles[h], hap_alleles[h + 1], alt_idx);
+        let c1 = code_for::<IS_BED>(hap_alleles[h + 2], hap_alleles[h + 3], alt_idx);
+        let c2 = code_for::<IS_BED>(hap_alleles[h + 4], hap_alleles[h + 5], alt_idx);
+        let c3 = code_for::<IS_BED>(hap_alleles[h + 6], hap_alleles[h + 7], alt_idx);
+        out_row[out_idx] = c0 | (c1 << 2) | (c2 << 4) | (c3 << 6);
+        s += 4;
+        out_idx += 1;
+    }
+    let rem_samples = n_samples - full_end;
+    if rem_samples > 0 {
+        let mut last_byte = 0u8;
+        for i in 0..rem_samples {
+            let h = (full_end + i) * 2;
+            let code = code_for::<IS_BED>(hap_alleles[h], hap_alleles[h + 1], alt_idx);
+            last_byte |= code << (i << 1);
+        }
+        out_row[out_idx] = last_byte;
+    }
+}
+
+/// Encodes hard-call genotype probabilities `(p00, p01, p11)` to PLINK 2-bit code.
+#[inline]
+pub(crate) fn probs_to_2bit_code<const IS_BED: bool>(
+    p00: f32,
+    p01: f32,
+    p11: f32,
+    hardcall_thresh: f32,
+) -> u8 {
+    let max_p = p00.max(p01).max(p11);
+    if !max_p.is_finite() || max_p < hardcall_thresh {
+        return if IS_BED { 0b01 } else { 0b11 };
+    }
+    if p11 >= p00 && p11 >= p01 {
+        if IS_BED { 0b00 } else { 0b10 }
+    } else if p01 >= p00 {
+        if IS_BED { 0b10 } else { 0b01 }
+    } else if IS_BED {
+        0b11
+    } else {
+        0b00
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn encode_2bit_biallelic_neon<const IS_BED: bool>(
