@@ -324,7 +324,7 @@ impl PhaseLS {
             let states_cpu_ns = AtomicU64::new(0);
             let baum_cpu_ns = AtomicU64::new(0);
             let par_t0 = std::time::Instant::now();
-            samples.par_iter_mut().for_each_init(
+            samples.par_iter_mut().with_min_len(64).for_each_init(
                 || {
                     PhaseBaum2::new_with_sinks(
                         &phase_ibs,
@@ -350,7 +350,7 @@ impl PhaseLS {
                 profiler::add_phase_baum_ns(wall_ns);
             }
         } else {
-            samples.par_iter_mut().for_each_init(
+            samples.par_iter_mut().with_min_len(64).for_each_init(
                 || PhaseBaum2::new(&phase_ibs, p_recomb, p_mismatch, lr_threshold),
                 |baum, sp| baum.phase(sp, swap_rate),
             );

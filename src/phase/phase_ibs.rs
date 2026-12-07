@@ -543,7 +543,7 @@ pub struct PbwtPhaseIbs {
     it: usize,
     all_haps: Arc<HaplotypeMatrix>,
     steps_per_batch: usize,
-    n_targ_haps: usize,
+    n_steps: usize,
     batches: Vec<Vec<i32>>,
 }
 
@@ -632,7 +632,7 @@ impl PbwtPhaseIbs {
             it,
             all_haps,
             steps_per_batch: data.steps_per_batch.max(1),
-            n_targ_haps: data.n_targ_haps,
+            n_steps: data.n_steps,
             batches,
         }
     }
@@ -704,7 +704,43 @@ impl PbwtPhaseIbs {
                 bp.select_ns += t.elapsed().as_nanos() as u64;
             }
         }
-        (ibs_haps, bp)
+        let tiled = Self::transpose_batch_sample_major(&ibs_haps, n_local, n_targ_haps);
+        (tiled, bp)
+    }
+
+    fn transpose_batch_sample_major(
+        step_major: &[i32],
+        n_local: usize,
+        n_targ_haps: usize,
+    ) -> Vec<i32> {
+        let n_pairs = n_targ_haps.div_ceil(2);
+        let mut tiled = vec![-1i32; n_pairs * n_local * 2];
+        const STEP_TILE: usize = 16;
+        const PAIR_TILE: usize = 64;
+        for s0 in (0..n_pairs).step_by(PAIR_TILE) {
+            let s1 = (s0 + PAIR_TILE).min(n_pairs);
+            for t0 in (0..n_local).step_by(STEP_TILE) {
+                let t1 = (t0 + STEP_TILE).min(n_local);
+                for s in s0..s1 {
+                    let h1 = s << 1;
+                    let h2 = h1 | 1;
+                    let dst_base = (s * n_local + t0) * 2;
+                    if h2 < n_targ_haps {
+                        for dt in 0..(t1 - t0) {
+                            let src_off = (t0 + dt) * n_targ_haps;
+                            tiled[dst_base + dt * 2] = step_major[src_off + h1];
+                            tiled[dst_base + dt * 2 + 1] = step_major[src_off + h2];
+                        }
+                    } else {
+                        for dt in 0..(t1 - t0) {
+                            let src_off = (t0 + dt) * n_targ_haps;
+                            tiled[dst_base + dt * 2] = step_major[src_off + h1];
+                        }
+                    }
+                }
+            }
+        }
+        tiled
     }
 
     fn fwd_ibs_haps<const PROF: bool>(
@@ -774,7 +810,8 @@ impl PbwtPhaseIbs {
                 bp.select_ns += t.elapsed().as_nanos() as u64;
             }
         }
-        (ibs_haps, bp)
+        let tiled = Self::transpose_batch_sample_major(&ibs_haps, n_local, n_targ_haps);
+        (tiled, bp)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1084,10 +1121,33 @@ impl PbwtPhaseIbs {
     }
 
     #[inline]
+    pub fn n_batches(&self) -> usize {
+        self.batches.len()
+    }
+
+    #[inline]
+    pub fn batch_start_step(&self, batch: usize) -> usize {
+        batch * self.steps_per_batch
+    }
+
+    #[inline]
+    pub fn sample_batch_pairs(&self, batch: usize, sample: usize) -> &[i32] {
+        let start = batch * self.steps_per_batch;
+        let end = (start + self.steps_per_batch).min(self.n_steps);
+        let n_local = end - start;
+        let off = sample * n_local * 2;
+        &self.batches[batch][off..off + n_local * 2]
+    }
+
+    #[inline]
     pub fn ibs_hap(&self, hap: usize, step: usize) -> i32 {
         let b = step / self.steps_per_batch;
-        let local_step = step - b * self.steps_per_batch;
-        self.batches[b][local_step * self.n_targ_haps + hap]
+        let start = b * self.steps_per_batch;
+        let end = (start + self.steps_per_batch).min(self.n_steps);
+        let n_local = end - start;
+        let local_step = step - start;
+        let s = hap >> 1;
+        self.batches[b][(s * n_local + local_step) * 2 + (hap & 1)]
     }
 }
 

@@ -399,30 +399,46 @@ pub struct MarkerCluster {
 }
 
 impl MarkerCluster {
-    pub fn new(sample_phase: &SamplePhase, map_p_recomb: &[f32]) -> Self {
-        let cluster_to_end = sample_phase.clust_ends();
-        let n_clusters = cluster_to_end.len();
-        let mut unph_het_clusters = Vec::with_capacity(sample_phase.n_unphased());
-        for c in 0..n_clusters {
-            if sample_phase.clust_type(c) == ClustType::UnphasedHet {
-                unph_het_clusters.push(c);
-            }
-        }
-        let mut p_recomb = vec![0.0f32; n_clusters];
-        let mut start = cluster_to_end[0];
-        for j in 1..n_clusters {
-            let end = cluster_to_end[j];
-            let mut p_no_recomb = 1.0f32;
-            for &pr in &map_p_recomb[start..end] {
-                p_no_recomb *= 1.0f32 - pr;
-            }
-            p_recomb[j] = 1.0f32 - p_no_recomb;
-            start = end;
-        }
+    pub fn empty() -> Self {
         Self {
-            cluster_to_end,
-            unph_het_clusters,
-            p_recomb,
+            cluster_to_end: Vec::new(),
+            unph_het_clusters: Vec::new(),
+            p_recomb: Vec::new(),
+        }
+    }
+
+    pub fn new(sample_phase: &SamplePhase, map_p_recomb: &[f32]) -> Self {
+        let mut mc = Self::empty();
+        mc.reset_from(sample_phase, map_p_recomb);
+        mc
+    }
+
+    pub fn reset_from(&mut self, sample_phase: &SamplePhase, map_p_recomb: &[f32]) {
+        let n_clusters = sample_phase.n_clusters();
+        self.cluster_to_end.clear();
+        self.cluster_to_end.reserve(n_clusters);
+        self.unph_het_clusters.clear();
+        let mut cum = 0usize;
+        for c in 0..n_clusters {
+            cum += sample_phase.clust_size(c);
+            self.cluster_to_end.push(cum);
+            if sample_phase.clust_type(c) == ClustType::UnphasedHet {
+                self.unph_het_clusters.push(c);
+            }
+        }
+        self.p_recomb.resize(n_clusters, 0.0f32);
+        if n_clusters > 0 {
+            self.p_recomb[0] = 0.0f32;
+            let mut start = self.cluster_to_end[0];
+            for j in 1..n_clusters {
+                let end = self.cluster_to_end[j];
+                let mut p_no_recomb = 1.0f32;
+                for &pr in &map_p_recomb[start..end] {
+                    p_no_recomb *= 1.0f32 - pr;
+                }
+                self.p_recomb[j] = 1.0f32 - p_no_recomb;
+                start = end;
+            }
         }
     }
 
