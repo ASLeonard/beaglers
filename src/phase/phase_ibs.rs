@@ -15,6 +15,18 @@ const MAX_PHASE_CANDIDATES: usize = 90;
 const MIN_PHASE_CANDIDATES: usize = 5;
 const STAGE2_CANDIDATES: usize = 10;
 const MAX_BACKOFF_CM: f32 = 0.3;
+const PREFETCH_DEPTH: usize = 16;
+const PREFETCH_MASK: usize = PREFETCH_DEPTH - 1;
+
+#[derive(Clone, Copy, Default)]
+struct PendingSelect {
+    i: u32,
+    hap: u32,
+    u: u32,
+    v: u32,
+    idx: u32,
+    s1_has_ibs2: bool,
+}
 
 /// Compact sequence index buffer for a coded step (`u16` when `n_seqs <= 65_536`).
 #[derive(Debug, Clone)]
@@ -669,6 +681,69 @@ impl PbwtPhaseIbs {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn resolve_pending_select<const PROF: bool>(
+        p: PendingSelect,
+        a: &[u32],
+        ibs2: &crate::phase::ibs2::Ibs2,
+        n_targ_haps: usize,
+        m_start: usize,
+        m_incl_end: usize,
+        selected: &mut [i32],
+        probes: &mut u64,
+        ibs2_queries: &mut u64,
+        ibs2_rejects: &mut u64,
+        ref_skips: &mut u64,
+        empty_skips: &mut u64,
+    ) {
+        let i = p.i as usize;
+        let hap = p.hap as usize;
+        let s1 = hap >> 1;
+        let u = p.u as usize;
+        let v = p.v as usize;
+        let mut idx = p.idx as usize;
+        for _ in 0..(v - u) {
+            if idx == v {
+                idx = u;
+            }
+            if idx != i {
+                if PROF {
+                    *probes += 1;
+                }
+                let cand = a[idx] as usize;
+                let cand_s = cand >> 1;
+                let is_ibs2 = if cand_s == s1 {
+                    true
+                } else if cand >= n_targ_haps {
+                    if PROF {
+                        *ref_skips += 1;
+                    }
+                    false
+                } else if !p.s1_has_ibs2 {
+                    if PROF {
+                        *empty_skips += 1;
+                    }
+                    false
+                } else {
+                    let rej = ibs2.are_ibs2_range(s1, cand_s, m_start, m_incl_end);
+                    if PROF {
+                        *ibs2_queries += 1;
+                        if rej {
+                            *ibs2_rejects += 1;
+                        }
+                    }
+                    rej
+                };
+                if !is_ibs2 {
+                    selected[hap] = cand as i32;
+                    break;
+                }
+            }
+            idx += 1;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn select_bwd<const PROF: bool>(
         fpd: &FixedPhaseData,
         seed: i64,
@@ -695,6 +770,9 @@ impl PbwtPhaseIbs {
         let mut ibs2_rejects = 0u64;
         let mut ref_skips = 0u64;
         let mut empty_skips = 0u64;
+        let mut ring = [PendingSelect::default(); PREFETCH_DEPTH];
+        let mut head = 0usize;
+        let mut tail = 0usize;
 
         for i in 0..a.len() {
             let hap = a[i] as usize;
@@ -721,48 +799,65 @@ impl PbwtPhaseIbs {
                     if PROF {
                         targets += 1;
                     }
-                    let mut idx = u + (rng.next_int(n as i32) as usize);
-                    for _ in 0..n {
-                        if idx == v {
-                            idx = u;
+                    let first_idx = u + (rng.next_int(n as i32) as usize);
+                    let p_idx = if first_idx == i {
+                        if i + 1 == v { u } else { i + 1 }
+                    } else {
+                        first_idx
+                    };
+                    if s1_has_ibs2 {
+                        let p_cand = a[p_idx] as usize;
+                        if p_cand < n_targ_haps && (p_cand >> 1) != s1 {
+                            ibs2.prefetch_pair(s1, p_cand >> 1);
                         }
-                        if idx != i {
-                            if PROF {
-                                probes += 1;
-                            }
-                            let cand = a[idx] as usize;
-                            let cand_s = cand >> 1;
-                            let is_ibs2 = if cand_s == s1 {
-                                true
-                            } else if cand >= n_targ_haps {
-                                if PROF {
-                                    ref_skips += 1;
-                                }
-                                false
-                            } else if !s1_has_ibs2 {
-                                if PROF {
-                                    empty_skips += 1;
-                                }
-                                false
-                            } else {
-                                let rej = ibs2.are_ibs2_range(s1, cand_s, m_start, m_incl_end);
-                                if PROF {
-                                    ibs2_queries += 1;
-                                    if rej {
-                                        ibs2_rejects += 1;
-                                    }
-                                }
-                                rej
-                            };
-                            if !is_ibs2 {
-                                selected[hap] = cand as i32;
-                                break;
-                            }
-                        }
-                        idx += 1;
                     }
+                    if head - tail == PREFETCH_DEPTH {
+                        let p = ring[tail & PREFETCH_MASK];
+                        tail += 1;
+                        Self::resolve_pending_select::<PROF>(
+                            p,
+                            a,
+                            ibs2,
+                            n_targ_haps,
+                            m_start,
+                            m_incl_end,
+                            selected,
+                            &mut probes,
+                            &mut ibs2_queries,
+                            &mut ibs2_rejects,
+                            &mut ref_skips,
+                            &mut empty_skips,
+                        );
+                    }
+                    ring[head & PREFETCH_MASK] = PendingSelect {
+                        i: i as u32,
+                        hap: hap as u32,
+                        u: u as u32,
+                        v: v as u32,
+                        idx: first_idx as u32,
+                        s1_has_ibs2,
+                    };
+                    head += 1;
                 }
             }
+        }
+        while tail < head {
+            let p = ring[tail & PREFETCH_MASK];
+            tail += 1;
+            Self::resolve_pending_select::<PROF>(
+                p,
+                a,
+                ibs2,
+                n_targ_haps,
+                m_start,
+                m_incl_end,
+                selected,
+                &mut probes,
+                &mut ibs2_queries,
+                &mut ibs2_rejects,
+                &mut ref_skips,
+                &mut empty_skips,
+            );
         }
         if PROF {
             bp.targets += targets;
@@ -801,6 +896,9 @@ impl PbwtPhaseIbs {
         let mut ibs2_rejects = 0u64;
         let mut ref_skips = 0u64;
         let mut empty_skips = 0u64;
+        let mut ring = [PendingSelect::default(); PREFETCH_DEPTH];
+        let mut head = 0usize;
+        let mut tail = 0usize;
 
         for i in 0..a.len() {
             let hap = a[i] as usize;
@@ -827,48 +925,65 @@ impl PbwtPhaseIbs {
                     if PROF {
                         targets += 1;
                     }
-                    let mut idx = u + (rng.next_int(n as i32) as usize);
-                    for _ in 0..n {
-                        if idx == v {
-                            idx = u;
+                    let first_idx = u + (rng.next_int(n as i32) as usize);
+                    let p_idx = if first_idx == i {
+                        if i + 1 == v { u } else { i + 1 }
+                    } else {
+                        first_idx
+                    };
+                    if s1_has_ibs2 {
+                        let p_cand = a[p_idx] as usize;
+                        if p_cand < n_targ_haps && (p_cand >> 1) != s1 {
+                            ibs2.prefetch_pair(s1, p_cand >> 1);
                         }
-                        if idx != i {
-                            if PROF {
-                                probes += 1;
-                            }
-                            let cand = a[idx] as usize;
-                            let cand_s = cand >> 1;
-                            let is_ibs2 = if cand_s == s1 {
-                                true
-                            } else if cand >= n_targ_haps {
-                                if PROF {
-                                    ref_skips += 1;
-                                }
-                                false
-                            } else if !s1_has_ibs2 {
-                                if PROF {
-                                    empty_skips += 1;
-                                }
-                                false
-                            } else {
-                                let rej = ibs2.are_ibs2_range(s1, cand_s, m_start, m_incl_end);
-                                if PROF {
-                                    ibs2_queries += 1;
-                                    if rej {
-                                        ibs2_rejects += 1;
-                                    }
-                                }
-                                rej
-                            };
-                            if !is_ibs2 {
-                                selected[hap] = cand as i32;
-                                break;
-                            }
-                        }
-                        idx += 1;
                     }
+                    if head - tail == PREFETCH_DEPTH {
+                        let p = ring[tail & PREFETCH_MASK];
+                        tail += 1;
+                        Self::resolve_pending_select::<PROF>(
+                            p,
+                            a,
+                            ibs2,
+                            n_targ_haps,
+                            m_start,
+                            m_incl_end,
+                            selected,
+                            &mut probes,
+                            &mut ibs2_queries,
+                            &mut ibs2_rejects,
+                            &mut ref_skips,
+                            &mut empty_skips,
+                        );
+                    }
+                    ring[head & PREFETCH_MASK] = PendingSelect {
+                        i: i as u32,
+                        hap: hap as u32,
+                        u: u as u32,
+                        v: v as u32,
+                        idx: first_idx as u32,
+                        s1_has_ibs2,
+                    };
+                    head += 1;
                 }
             }
+        }
+        while tail < head {
+            let p = ring[tail & PREFETCH_MASK];
+            tail += 1;
+            Self::resolve_pending_select::<PROF>(
+                p,
+                a,
+                ibs2,
+                n_targ_haps,
+                m_start,
+                m_incl_end,
+                selected,
+                &mut probes,
+                &mut ibs2_queries,
+                &mut ibs2_rejects,
+                &mut ref_skips,
+                &mut empty_skips,
+            );
         }
         if PROF {
             bp.targets += targets;

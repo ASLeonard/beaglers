@@ -236,7 +236,8 @@ pub struct RefTargSlidingWindow {
     cum_targ_markers: usize,
     cum_ref_markers: usize,
     no_more_windows: bool,
-    handle: Option<JoinHandle<()>>,
+    reconcile_stats: Option<ReconcileStats>,
+    handle: Option<JoinHandle<Option<ReconcileStats>>>,
 }
 
 impl RefTargSlidingWindow {
@@ -275,7 +276,7 @@ impl RefTargSlidingWindow {
         let handle = thread::Builder::new()
             .name("ref-targ-sliding-window".into())
             .spawn(move || {
-                let res = run_ref_targ_loop(
+                match run_ref_targ_loop(
                     &mut ref_it,
                     &mut targ_it,
                     &ref_s,
@@ -287,9 +288,12 @@ impl RefTargSlidingWindow {
                     impute,
                     allow_strand_flip,
                     &tx,
-                );
-                if let Err(e) = res {
-                    let _ = tx.send(Err(e));
+                ) {
+                    Ok(stats) => stats,
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        None
+                    }
                 }
             })?;
 
@@ -302,6 +306,7 @@ impl RefTargSlidingWindow {
             cum_targ_markers: 0,
             cum_ref_markers: 0,
             no_more_windows: false,
+            reconcile_stats: None,
             handle: Some(handle),
         })
     }
@@ -334,9 +339,23 @@ impl RefTargSlidingWindow {
         self.cum_ref_markers
     }
 
+    pub fn reconcile_stats(&self) -> Option<ReconcileStats> {
+        self.reconcile_stats
+    }
+
+    fn finish_reconcile_logging(&mut self) {
+        if let Some(h) = self.handle.take()
+            && let Ok(Some(stats)) = h.join()
+        {
+            self.reconcile_stats = Some(stats);
+            stats.log_summary();
+        }
+    }
+
     pub fn next_window(&mut self) -> Result<Option<Window>> {
         let _prof = profiler::guard_window_read();
         if self.no_more_windows {
+            self.finish_reconcile_logging();
             return Ok(None);
         }
         match self.rx.recv() {
@@ -354,6 +373,7 @@ impl RefTargSlidingWindow {
             }
             Err(_) => {
                 self.no_more_windows = true;
+                self.finish_reconcile_logging();
                 Ok(None)
             }
         }
@@ -384,7 +404,7 @@ fn run_ref_targ_loop<R: RefRecordIter, T: TargetRecordIter>(
     impute: bool,
     allow_strand_flip: bool,
     tx: &crossbeam_channel::Sender<Result<Window>>,
-) -> Result<()> {
+) -> Result<Option<ReconcileStats>> {
     let overlap_markers = (window_markers >> 2).max(1);
     let is_plink = targ_it.is_plink_bed();
     let mut next_targ = targ_it.next_record()?;
@@ -621,14 +641,11 @@ fn run_ref_targ_loop<R: RefRecordIter, T: TargetRecordIter>(
         in_targ_overlap.extend(in_targ.drain(ref_ov_start..));
         in_targ.clear();
         if tx.send(Ok(window)).is_err() {
-            return Ok(());
+            return Ok(None);
         }
     }
 
-    if is_plink {
-        stats.log_summary();
-    }
-    Ok(())
+    Ok(if is_plink { Some(stats) } else { None })
 }
 
 /// Sliding window over genotype likelihoods (`beagle4/vcf/VcfWindow.java` marker-count mode

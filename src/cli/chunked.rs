@@ -265,6 +265,7 @@ pub fn run_ref_targ_chunked(
                 .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
             crate::cli::format_window_span(&window, &ids)
         };
+        log::info!("Processing window {} ({span})", window.window_index);
         let do_impute =
             cfg.impute && window.indices.n_markers() > window.indices.n_targ_markers();
 
@@ -283,8 +284,7 @@ pub fn run_ref_targ_chunked(
             let end = (start + chunk_size).min(n_samples);
             let n_c = end - start;
             log::info!(
-                "Window {} ({span}): processing chunk {}/{} (samples {}..{}, n={n_c})",
-                window.window_index,
+                "processing chunk {}/{} (samples {}..{}, n={n_c})",
                 c_idx + 1,
                 n_chunks,
                 start,
@@ -381,10 +381,8 @@ pub fn run_ref_targ_chunked(
         )?;
         summary.stats.merge(&w_stats);
         log::info!(
-            "Chunked window {} ({span}): {} chunks ({} samples), {} target markers, {} reference markers, {} emitted / {} total sites",
+            "Processed window {}: {} target markers, {} reference markers, {} emitted / {} total sites",
             window.window_index,
-            n_chunks,
-            n_samples,
             window.indices.n_targ_markers(),
             window.indices.n_markers(),
             w_stats.emitted_sites,
@@ -442,6 +440,7 @@ pub fn run_ref_gl_chunked(
                 .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
             crate::cli::format_window_span(&window, &ids)
         };
+        log::info!("Processing GL window {} ({span})", window.window_index);
         let (phased_targ, gv, next_overlap) =
             gl_phase_window(cfg, &ped_owned, &window, overlap_haps.as_ref())?;
         overlap_haps = next_overlap;
@@ -467,6 +466,14 @@ pub fn run_ref_gl_chunked(
                 }
             };
             summary.stats.merge(&w_stats);
+            log::info!(
+                "Processed GL window {}: {} target markers, {} reference markers, {} emitted / {} total sites",
+                window.window_index,
+                window.indices.n_targ_markers(),
+                window.indices.n_markers(),
+                w_stats.emitted_sites,
+                w_stats.total_sites
+            );
             drop(ids);
             next_window = sw.next_window()?;
             continue;
@@ -481,8 +488,7 @@ pub fn run_ref_gl_chunked(
             let end = (start + chunk_size).min(n_samples);
             let n_c = end - start;
             log::info!(
-                "GL window {} ({span}): processing chunk {}/{} (samples {}..{}, n={n_c})",
-                window.window_index,
+                "processing chunk {}/{} (samples {}..{}, n={n_c})",
                 c_idx + 1,
                 n_chunks,
                 start,
@@ -546,10 +552,8 @@ pub fn run_ref_gl_chunked(
         )?;
         summary.stats.merge(&w_stats);
         log::info!(
-            "Chunked GL window {} ({span}): {} chunks ({} samples), {} target markers, {} reference markers, {} emitted / {} total sites",
+            "Processed GL window {}: {} target markers, {} reference markers, {} emitted / {} total sites",
             window.window_index,
-            n_chunks,
-            n_samples,
             window.indices.n_targ_markers(),
             window.indices.n_markers(),
             w_stats.emitted_sites,
@@ -606,6 +610,10 @@ pub fn run_targ_only_chunked(
                 .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
             crate::cli::format_window_span(&window, &ids)
         };
+        log::info!(
+            "Processing target-only window {} ({span})",
+            window.window_index
+        );
 
         let full_targ_gt = window
             .targ_gt
@@ -622,8 +630,7 @@ pub fn run_targ_only_chunked(
             let end = (start + chunk_size).min(n_samples);
             let n_c = end - start;
             log::info!(
-                "Target-only window {} ({span}): processing chunk {}/{} (samples {}..{}, n={n_c})",
-                window.window_index,
+                "processing chunk {}/{} (samples {}..{}, n={n_c})",
                 c_idx + 1,
                 n_chunks,
                 start,
@@ -703,10 +710,8 @@ pub fn run_targ_only_chunked(
         )?;
         summary.stats.merge(&w_stats);
         log::info!(
-            "Chunked target-only window {} ({span}): {} chunks ({} samples), {} target markers, {} emitted / {} total sites",
+            "Processed target-only window {}: {} target markers, {} emitted / {} total sites",
             window.window_index,
-            n_chunks,
-            n_samples,
             window.indices.n_targ_markers(),
             w_stats.emitted_sites,
             w_stats.total_sites
