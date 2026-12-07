@@ -180,9 +180,6 @@ impl LowFreqPhaseIbs {
         data: &PbwtIbsData,
     ) -> Vec<i32> {
         let mut rng = JavaRng::new(seed.wrapping_add(step as i64));
-        let steps = &fpd.stage1_steps;
-        let m_start = steps.start(step);
-        let m_incl_end = steps.end(step) - 1;
         let mut selected = vec![-1i32; data.n_targ_haps];
         let step_i32 = step as i32;
         d[a.len()] = step_i32 - 1;
@@ -193,8 +190,6 @@ impl LowFreqPhaseIbs {
                 let best_i = Self::best_bwd_stage2_index(
                     fpd,
                     step,
-                    m_start,
-                    m_incl_end,
                     i,
                     a,
                     d,
@@ -220,7 +215,7 @@ impl LowFreqPhaseIbs {
                             u_next_end = d[u].min(u_next_end);
                         }
                     }
-                    selected[hap] = Self::get_match(fpd, m_start, m_incl_end, i, u, v, a, &mut rng);
+                    selected[hap] = Self::get_match(fpd, step, i, u, v, a, &mut rng);
                 }
             }
         }
@@ -239,9 +234,6 @@ impl LowFreqPhaseIbs {
         data: &PbwtIbsData,
     ) -> Vec<i32> {
         let mut rng = JavaRng::new(seed.wrapping_add(step as i64));
-        let steps = &fpd.stage1_steps;
-        let m_start = steps.start(step);
-        let m_incl_end = steps.end(step) - 1;
         let mut selected = vec![-1i32; data.n_targ_haps];
         let step_i32 = step as i32;
         d[a.len()] = step_i32 + 1;
@@ -252,8 +244,6 @@ impl LowFreqPhaseIbs {
                 let best_i = Self::best_fwd_stage2_index(
                     fpd,
                     step,
-                    m_start,
-                    m_incl_end,
                     i,
                     a,
                     d,
@@ -279,7 +269,7 @@ impl LowFreqPhaseIbs {
                             u_next_start = d[u].max(u_next_start);
                         }
                     }
-                    selected[hap] = Self::get_match(fpd, m_start, m_incl_end, i, u, v, a, &mut rng);
+                    selected[hap] = Self::get_match(fpd, step, i, u, v, a, &mut rng);
                 }
             }
         }
@@ -290,8 +280,6 @@ impl LowFreqPhaseIbs {
     fn best_fwd_stage2_index(
         fpd: &FixedPhaseData,
         step: usize,
-        m_start: usize,
-        m_incl_end: usize,
         i: usize,
         a: &[u32],
         d: &[i32],
@@ -315,7 +303,7 @@ impl LowFreqPhaseIbs {
         let s1 = (a[i] as usize) >> 1;
         let mut prev_i = i_to_prev_i[i];
         while prev_i > i32::MIN
-            && ibs2.are_ibs2_range(s1, (a[prev_i as usize] as usize) >> 1, m_start, m_incl_end)
+            && ibs2.are_ibs2_step(s1, (a[prev_i as usize] as usize) >> 1, step)
         {
             prev_i = i_to_prev_i[prev_i as usize];
         }
@@ -335,7 +323,7 @@ impl LowFreqPhaseIbs {
 
         let mut next_i = i_to_next_i[i];
         while next_i < i32::MAX
-            && ibs2.are_ibs2_range(s1, (a[next_i as usize] as usize) >> 1, m_start, m_incl_end)
+            && ibs2.are_ibs2_step(s1, (a[next_i as usize] as usize) >> 1, step)
         {
             next_i = i_to_next_i[next_i as usize];
         }
@@ -365,8 +353,6 @@ impl LowFreqPhaseIbs {
     fn best_bwd_stage2_index(
         fpd: &FixedPhaseData,
         step: usize,
-        m_start: usize,
-        m_incl_end: usize,
         i: usize,
         a: &[u32],
         d: &[i32],
@@ -391,7 +377,7 @@ impl LowFreqPhaseIbs {
         let s1 = (a[i] as usize) >> 1;
         let mut prev_i = i_to_prev_i[i];
         while prev_i > i32::MIN
-            && ibs2.are_ibs2_range(s1, (a[prev_i as usize] as usize) >> 1, m_start, m_incl_end)
+            && ibs2.are_ibs2_step(s1, (a[prev_i as usize] as usize) >> 1, step)
         {
             prev_i = i_to_prev_i[prev_i as usize];
         }
@@ -411,7 +397,7 @@ impl LowFreqPhaseIbs {
 
         let mut next_i = i_to_next_i[i];
         while next_i < i32::MAX
-            && ibs2.are_ibs2_range(s1, (a[next_i as usize] as usize) >> 1, m_start, m_incl_end)
+            && ibs2.are_ibs2_step(s1, (a[next_i as usize] as usize) >> 1, step)
         {
             next_i = i_to_next_i[next_i as usize];
         }
@@ -440,8 +426,7 @@ impl LowFreqPhaseIbs {
     #[allow(clippy::too_many_arguments)]
     fn get_match(
         fpd: &FixedPhaseData,
-        m_start: usize,
-        m_incl_end: usize,
+        step: usize,
         i: usize,
         i_start: usize,
         i_end: usize,
@@ -457,7 +442,7 @@ impl LowFreqPhaseIbs {
         let mut index = i_start + (rng.next_int(i_len as i32) as usize);
         for _ in 0..i_len {
             let cand = a[index] as usize;
-            if !ibs2.are_ibs2_range(s1, cand >> 1, m_start, m_incl_end) {
+            if !ibs2.are_ibs2_step(s1, cand >> 1, step) {
                 return cand as i32;
             }
             index += 1;

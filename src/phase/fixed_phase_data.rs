@@ -165,7 +165,8 @@ impl FixedPhaseData {
             Some(ref_haps) => Arc::new(stage1_targ_gt.samples().combine(ref_haps.samples())?),
             None => stage1_targ_gt.samples_arc().clone(),
         };
-        let stage1_ibs2 = Ibs2::new(&stage1_targ_gt, &stage1_map, &stage1_maf);
+        let stage1_ibs2 =
+            Ibs2::new_for_steps(&stage1_targ_gt, &stage1_map, &stage1_maf, &stage1_steps);
 
         Ok(Self {
             config: config.clone(),

@@ -687,8 +687,7 @@ impl PbwtPhaseIbs {
         a: &[u32],
         ibs2: &crate::phase::ibs2::Ibs2,
         n_targ_haps: usize,
-        m_start: usize,
-        m_incl_end: usize,
+        step: usize,
         selected: &mut [i32],
         probes: &mut u64,
         ibs2_queries: &mut u64,
@@ -725,7 +724,7 @@ impl PbwtPhaseIbs {
                     }
                     false
                 } else {
-                    let rej = ibs2.are_ibs2_range(s1, cand_s, m_start, m_incl_end);
+                    let rej = ibs2.are_ibs2_step(s1, cand_s, step);
                     if PROF {
                         *ibs2_queries += 1;
                         if rej {
@@ -755,9 +754,6 @@ impl PbwtPhaseIbs {
         bp: &mut BatchProf,
     ) {
         let mut rng = JavaRng::new(seed.wrapping_add(step as i64));
-        let steps = &fpd.stage1_steps;
-        let m_start = steps.start(step);
-        let m_incl_end = steps.end(step) - 1;
         let n_targ_haps = data.n_targ_haps;
         let ibs2 = &fpd.stage1_ibs2;
         let step_i32 = step as i32;
@@ -819,8 +815,7 @@ impl PbwtPhaseIbs {
                             a,
                             ibs2,
                             n_targ_haps,
-                            m_start,
-                            m_incl_end,
+                            step,
                             selected,
                             &mut probes,
                             &mut ibs2_queries,
@@ -849,8 +844,7 @@ impl PbwtPhaseIbs {
                 a,
                 ibs2,
                 n_targ_haps,
-                m_start,
-                m_incl_end,
+                step,
                 selected,
                 &mut probes,
                 &mut ibs2_queries,
@@ -881,9 +875,6 @@ impl PbwtPhaseIbs {
         bp: &mut BatchProf,
     ) {
         let mut rng = JavaRng::new(seed.wrapping_add(step as i64));
-        let steps = &fpd.stage1_steps;
-        let m_start = steps.start(step);
-        let m_incl_end = steps.end(step) - 1;
         let n_targ_haps = data.n_targ_haps;
         let ibs2 = &fpd.stage1_ibs2;
         let step_i32 = step as i32;
@@ -945,8 +936,7 @@ impl PbwtPhaseIbs {
                             a,
                             ibs2,
                             n_targ_haps,
-                            m_start,
-                            m_incl_end,
+                            step,
                             selected,
                             &mut probes,
                             &mut ibs2_queries,
@@ -975,8 +965,7 @@ impl PbwtPhaseIbs {
                 a,
                 ibs2,
                 n_targ_haps,
-                m_start,
-                m_incl_end,
+                step,
                 selected,
                 &mut probes,
                 &mut ibs2_queries,

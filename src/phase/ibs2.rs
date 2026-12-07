@@ -1,7 +1,7 @@
 //! IBS2 segment discovery and homozygosity-mismatch constraints,
 //! matching `beagle5/phase/{Ibs2,Ibs2Markers,Ibs2Sets,SampleSeg}.java`.
 
-use crate::core::{MarkerMap, TargetGT, TargetRow};
+use crate::core::{MarkerMap, Steps, TargetGT, TargetRow};
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -649,11 +649,12 @@ const COMPACT_MARKER_BITS: u32 = 14;
 const COMPACT_MAX_MARKERS: usize = 1 << COMPACT_MARKER_BITS;
 const COMPACT_KEY_MASK: u64 = (1u64 << (COMPACT_SAMPLE_BITS * 2)) - 1;
 const COMPACT_MARKER_MASK: u64 = (1u64 << COMPACT_MARKER_BITS) - 1;
-const COMPACT_OV_OFF_BITS: u32 = 23;
+const COMPACT_OV_OFF_BITS: u32 = 25;
 const COMPACT_MAX_OV_LEN: usize = 1 << COMPACT_OV_OFF_BITS;
 const COMPACT_OV_OFF_MASK: u64 = (1u64 << COMPACT_OV_OFF_BITS) - 1;
-const COMPACT_MAX_MULTI_LEN: usize = 1 << 6;
-const COMPACT_OV_LEN_MASK: u64 = (COMPACT_MAX_MULTI_LEN as u64) - 1;
+const COMPACT_OV_LEN_BITS: u32 = 4;
+const COMPACT_MAX_MULTI_LEN: usize = (1 << COMPACT_OV_LEN_BITS) + 1; // stores (run_len - 2) in 4 bits
+const COMPACT_OV_LEN_MASK: u64 = (1u64 << COMPACT_OV_LEN_BITS) - 1;
 const COMPACT_OV_FLAG: u64 = 1u64 << 63;
 
 const WIDE_VAL_MASK: u64 = 0x7FFF_FFFF;
@@ -790,7 +791,86 @@ impl Ibs2 {
             .map(|s| Self::ibs2_upper_segments(targ_gt, gen_pos, &ibs2_sets, planes.as_ref(), s))
             .collect();
 
-        let (ibs2, total_directed_segs) = Self::from_upper_segs_impl(n_markers, n_samples, &upper_segs, false);
+        drop(ibs2_sets);
+        drop(planes);
+
+        let (ibs2, total_directed_segs) =
+            Self::from_upper_segs_impl(n_markers, n_samples, &upper_segs, false);
+        crate::core::profiler::record_ibs2_stats(ibs2.n_targ_samples(), total_directed_segs);
+        ibs2
+    }
+
+    /// Builds an IBS2 lookup table indexed directly by PBWT `Steps` coordinates
+    /// instead of raw marker indices, shrinking coordinate ranges ~3x for `Compact8`.
+    pub fn new_for_steps(targ_gt: &TargetGT, map: &MarkerMap, maf: &[f32], steps: &Steps) -> Self {
+        let _prof = crate::core::profiler::guard_ibs2_build();
+        let ibs2_markers = Ibs2Markers::new(targ_gt, map, maf);
+        let ibs2_sets = Ibs2Sets::new(targ_gt, &ibs2_markers);
+        let gen_pos = map.gen_pos();
+        let n_markers = targ_gt.n_markers();
+        let n_samples = targ_gt.n_samples();
+        let planes = BiallelicGenotypePlanes::try_build(targ_gt);
+
+        let mut upper_segs: Vec<Vec<SampleSeg>> = (0..n_samples)
+            .into_par_iter()
+            .map(|s| Self::ibs2_upper_segments(targ_gt, gen_pos, &ibs2_sets, planes.as_ref(), s))
+            .collect();
+
+        drop(ibs2_sets);
+        drop(planes);
+
+        let total_directed_segs = upper_segs.iter().map(|v| v.len()).sum::<usize>() * 2;
+        if steps.is_empty() {
+            let ibs2 = Self {
+                n_markers: 0,
+                seg_counts: vec![0u32; n_samples],
+                table: Ibs2Table::Empty,
+                overflow: Vec::new(),
+            };
+            crate::core::profiler::record_ibs2_stats(ibs2.n_targ_samples(), total_directed_segs);
+            return ibs2;
+        }
+
+        let mut marker_to_step = vec![0u32; n_markers];
+        for step in 0..steps.len() {
+            let step_u32 = step as u32;
+            for m in steps.start(step)..steps.end(step) {
+                marker_to_step[m] = step_u32;
+            }
+        }
+
+        upper_segs.par_iter_mut().for_each(|segs| {
+            if segs.is_empty() {
+                return;
+            }
+            let mut write = 0usize;
+            for read in 0..segs.len() {
+                let ss = segs[read];
+                let mapped_start = marker_to_step[ss.start as usize];
+                let mapped_end = marker_to_step[ss.incl_end as usize];
+                if write > 0 {
+                    let prev = &mut segs[write - 1];
+                    if prev.sample == ss.sample && mapped_start <= prev.incl_end + 1 {
+                        if mapped_end > prev.incl_end {
+                            prev.incl_end = mapped_end;
+                        }
+                        continue;
+                    }
+                }
+                segs[write] = SampleSeg {
+                    sample: ss.sample,
+                    start: mapped_start,
+                    incl_end: mapped_end,
+                };
+                write += 1;
+            }
+            segs.truncate(write);
+            if segs.capacity() > segs.len() + 32 {
+                segs.shrink_to_fit();
+            }
+        });
+
+        let (ibs2, _) = Self::from_upper_segs_impl(steps.len(), n_samples, &upper_segs, false);
         crate::core::profiler::record_ibs2_stats(ibs2.n_targ_samples(), total_directed_segs);
         ibs2
     }
@@ -829,12 +909,12 @@ impl Ibs2 {
             );
         }
 
-        let per_lo: Vec<(usize, usize, Vec<u64>)> = upper_segs
+        let per_lo: Vec<(usize, usize, usize)> = upper_segs
             .par_iter()
             .map(|segs| {
                 let mut n_pairs = 0usize;
                 let mut max_multi_len = 0usize;
-                let mut lo_ov = Vec::new();
+                let mut ov_len = 0usize;
                 let mut idx = 0usize;
                 while idx < segs.len() {
                     let hi = segs[idx].sample;
@@ -847,12 +927,10 @@ impl Ibs2 {
                     n_pairs += 1;
                     if run_len >= 2 {
                         max_multi_len = max_multi_len.max(run_len);
-                        for ss in &segs[start..idx] {
-                            lo_ov.push(pack_span(ss.start, ss.incl_end));
-                        }
+                        ov_len += run_len;
                     }
                 }
-                (n_pairs, max_multi_len, lo_ov)
+                (n_pairs, max_multi_len, ov_len)
             })
             .collect();
 
@@ -860,23 +938,36 @@ impl Ibs2 {
         let mut max_multi_len = 0usize;
         let mut total_ov = 0usize;
         let mut ov_base = Vec::with_capacity(n_samples);
-        for (n_pairs, local_max, lo_ov) in &per_lo {
+        for &(n_pairs, local_max, ov_len) in &per_lo {
             ov_base.push(total_ov);
             n_unique_pairs += n_pairs;
-            max_multi_len = max_multi_len.max(*local_max);
-            total_ov += lo_ov.len();
+            max_multi_len = max_multi_len.max(local_max);
+            total_ov += ov_len;
         }
 
         let mut overflow = Vec::with_capacity(total_ov);
-        for (_, _, lo_ov) in per_lo {
-            overflow.extend(lo_ov);
+        for segs in upper_segs {
+            let mut idx = 0usize;
+            while idx < segs.len() {
+                let hi = segs[idx].sample;
+                let start = idx;
+                idx += 1;
+                while idx < segs.len() && segs[idx].sample == hi {
+                    idx += 1;
+                }
+                if idx - start >= 2 {
+                    for ss in &segs[start..idx] {
+                        overflow.push(pack_span(ss.start, ss.incl_end));
+                    }
+                }
+            }
         }
 
         let use_compact = !force_wide
             && n_samples <= COMPACT_MAX_SAMPLES
             && n_markers <= COMPACT_MAX_MARKERS
             && overflow.len() < COMPACT_MAX_OV_LEN
-            && max_multi_len < COMPACT_MAX_MULTI_LEN;
+            && max_multi_len <= COMPACT_MAX_MULTI_LEN;
 
         let table = if use_compact {
             let n_buckets = (n_unique_pairs / 4) + 1;
@@ -920,7 +1011,7 @@ impl Ibs2 {
                                 COMPACT_OV_FLAG
                                     | pair_key
                                     | ((ov_off as u64) << (COMPACT_SAMPLE_BITS * 2))
-                                    | ((run_len as u64)
+                                    | (((run_len - 2) as u64)
                                         << (COMPACT_SAMPLE_BITS * 2 + COMPACT_OV_OFF_BITS))
                             };
                             let mut b = fast_range(hash_pair(lo_u32, hi), n_buckets);
@@ -1054,6 +1145,9 @@ impl Ibs2 {
         seg_list = Self::merge_segments(seg_list, gen_pos);
         seg_list
             .retain(|ss| (gen_pos[ss.incl_end as usize] - gen_pos[ss.start as usize]) >= MIN_IBS2_CM);
+        if seg_list.capacity() > seg_list.len() + 32 {
+            seg_list.shrink_to_fit();
+        }
         seg_list
     }
 
@@ -1171,6 +1265,17 @@ impl Ibs2 {
     }
 
     #[inline]
+    pub fn are_ibs2_step(&self, targ_sample: usize, other_sample: usize, step: usize) -> bool {
+        if targ_sample == other_sample {
+            return true;
+        }
+        if other_sample >= self.n_targ_samples() {
+            return false;
+        }
+        self.are_ibs2_range_unchecked(targ_sample, other_sample, step, step)
+    }
+
+    #[inline]
     pub fn are_ibs2_range(
         &self,
         targ_sample: usize,
@@ -1232,10 +1337,11 @@ impl Ibs2 {
                             let ov_off = ((slot >> (COMPACT_SAMPLE_BITS * 2))
                                 & COMPACT_OV_OFF_MASK)
                                 as usize;
-                            let ov_len = ((slot
+                            let ov_len = (((slot
                                 >> (COMPACT_SAMPLE_BITS * 2 + COMPACT_OV_OFF_BITS))
                                 & COMPACT_OV_LEN_MASK)
-                                as usize;
+                                as usize)
+                                + 2;
                             return check_overflow(
                                 &self.overflow[ov_off..ov_off + ov_len],
                                 start_u32,
@@ -1638,6 +1744,80 @@ mod tests {
                     let c_res = compact.are_ibs2_range(s1, s2, a, b);
                     let w_res = wide.are_ibs2_range(s1, s2, a, b);
                     assert_eq!(c_res, w_res, "Compact8 vs Wide16 s1={s1} s2={s2} [{a},{b}]");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ibs2_step_indexed_matches_marker_range_queries() {
+        let mut chrom_ids = ChromIds::new();
+        let c0 = chrom_ids.get_or_insert("1").unwrap();
+        let n_markers = 600usize;
+        let n_samples = 18usize;
+
+        let mut mt = MarkerTable::new();
+        for m in 0..n_markers {
+            mt.push(
+                c0,
+                (m as u32 + 1) * 50_000,
+                -1,
+                &format!("m{m}"),
+                "A",
+                &["G"],
+                None,
+            )
+            .unwrap();
+        }
+        let mt = Arc::new(mt);
+        let map = MarkerMap::create(&GeneticMap::default(), &mt).unwrap();
+        let steps = Steps::new(map.clone(), 0.14).unwrap();
+        let sample_ids: Vec<String> = (0..n_samples).map(|i| format!("S{i}")).collect();
+        let samples = Arc::new(SampleTable::all_diploid(sample_ids).unwrap());
+
+        // Construct multi-segment IBS2 pairs across the 30 cM window (0.05 cM/marker).
+        let mut alleles = vec![0i16; n_markers * n_samples * 2];
+        for m in 0..n_markers {
+            let base = m * n_samples * 2;
+            // S0 and S1 match on [0, 120] and [280, 420] and [500, 599] (broken at 121..279 and 421..499)
+            alleles[base] = 0;
+            alleles[base + 1] = 1;
+            let s1_alt = if (121..=279).contains(&m) || (421..=499).contains(&m) {
+                0
+            } else {
+                1
+            };
+            alleles[base + 2] = 0;
+            alleles[base + 3] = s1_alt;
+            // S2 matches S0 only on [200, 350]
+            let s2_alt = if (200..=350).contains(&m) { 1 } else { 0 };
+            alleles[base + 4] = 0;
+            alleles[base + 5] = s2_alt;
+            for s in 3..n_samples {
+                let a = if (s + m) % 2 == 0 { 0 } else { 1 };
+                alleles[base + 2 * s] = a;
+                alleles[base + 2 * s + 1] = a;
+            }
+        }
+
+        let targ_gt =
+            TargetGT::new(mt, samples, alleles, BitArray::new(n_markers * n_samples)).unwrap();
+        let maf = vec![0.4f32; n_markers];
+        let ibs2_mkr = Ibs2::new(&targ_gt, &map, &maf);
+        let ibs2_step = Ibs2::new_for_steps(&targ_gt, &map, &maf, &steps);
+
+        for s1 in 0..n_samples {
+            for s2 in 0..n_samples {
+                for step in 0..steps.len() {
+                    let expected =
+                        ibs2_mkr.are_ibs2_range(s1, s2, steps.start(step), steps.end(step) - 1);
+                    let actual = ibs2_step.are_ibs2_step(s1, s2, step);
+                    assert_eq!(
+                        actual, expected,
+                        "mismatch at s1={s1} s2={s2} step={step} (m={}..{})",
+                        steps.start(step),
+                        steps.end(step)
+                    );
                 }
             }
         }
