@@ -49,6 +49,11 @@ pub struct PbwtDivUpdater {
     stack: Vec<(i32, i32)>,
 }
 
+#[inline(always)]
+fn div_ext<const FWD: bool>(a: i32, b: i32) -> i32 {
+    if FWD { a.max(b) } else { a.min(b) }
+}
+
 impl PbwtDivUpdater {
     pub fn new(n_haps: usize) -> Self {
         let init_alleles = 4usize;
@@ -107,7 +112,7 @@ impl PbwtDivUpdater {
         prefix: &mut [u32],
         div: &mut [i32],
     ) {
-        self.fwd_update_codes(rec, n_alleles, marker, prefix, div);
+        self.update_codes::<true, _>(rec, n_alleles, marker, prefix, div);
     }
 
     #[inline]
@@ -119,146 +124,7 @@ impl PbwtDivUpdater {
         prefix: &mut [u32],
         div: &mut [i32],
     ) {
-        self.fwd_update_codes(rec, n_alleles, marker, prefix, div);
-    }
-
-    fn fwd_update_codes<T: AlleleCode>(
-        &mut self,
-        rec: &[T],
-        n_alleles: usize,
-        marker: i32,
-        prefix: &mut [u32],
-        div: &mut [i32],
-    ) {
-        debug_assert_eq!(rec.len(), self.n_haps);
-        debug_assert_eq!(prefix.len(), self.n_haps);
-        debug_assert!(div.len() >= self.n_haps);
-        assert!(n_alleles >= 1, "n_alleles must be >= 1");
-
-        if self.n_haps == 0 {
-            return;
-        }
-        if n_alleles == 1 {
-            div[0] = div[0].max(marker + 1);
-            return;
-        }
-        if n_alleles == 2 {
-            let mut p0 = marker + 1;
-            let mut p1 = marker + 1;
-            let (a0_s, a1_s) = self.a[..2].split_at_mut(1);
-            let (d0_s, d1_s) = self.d[..2].split_at_mut(1);
-            let a0 = &mut a0_s[0];
-            let a1 = &mut a1_s[0];
-            let d0 = &mut d0_s[0];
-            let d1 = &mut d1_s[0];
-            for i in 0..self.n_haps {
-                let hap = prefix[i];
-                let allele = rec[hap as usize].as_usize();
-                debug_assert!(allele < 2);
-                let di = div[i];
-                p0 = p0.max(di);
-                p1 = p1.max(di);
-                if allele == 0 {
-                    a0.push(hap);
-                    d0.push(p0);
-                    p0 = i32::MIN;
-                } else {
-                    a1.push(hap);
-                    d1.push(p1);
-                    p1 = i32::MIN;
-                }
-            }
-            self.copy_back_and_clear(2, prefix, div);
-            return;
-        }
-        if n_alleles <= SMALL_ALPHABET_LIMIT {
-            self.ensure_small_capacity(n_alleles);
-            let mut p = [marker + 1; SMALL_ALPHABET_LIMIT];
-
-            for i in 0..self.n_haps {
-                let hap = prefix[i];
-                let allele = rec[hap as usize].as_usize();
-                debug_assert!(allele < n_alleles);
-                let di = div[i];
-                for pj in &mut p[..n_alleles] {
-                    if di > *pj {
-                        *pj = di;
-                    }
-                }
-                self.a[allele].push(hap);
-                self.d[allele].push(p[allele]);
-                p[allele] = i32::MIN;
-            }
-            self.copy_back_and_clear(n_alleles, prefix, div);
-        } else {
-            self.fwd_update_large(rec, n_alleles, marker, prefix, div);
-        }
-    }
-
-    fn fwd_update_large<T: AlleleCode>(
-        &mut self,
-        rec: &[T],
-        n_alleles: usize,
-        marker: i32,
-        prefix: &mut [u32],
-        div: &mut [i32],
-    ) {
-        self.ensure_large_capacity(n_alleles);
-        self.last_seen[..n_alleles].fill(-1);
-        self.counts[..n_alleles].fill(0);
-        self.stack.clear();
-
-        let mut global_max = marker + 1;
-        for i in 0..self.n_haps {
-            let hap = prefix[i];
-            let allele = rec[hap as usize].as_usize();
-            debug_assert!(allele < n_alleles);
-            self.tmp_al[i] = allele as u32;
-            let di = div[i];
-            if di > global_max {
-                global_max = di;
-            }
-            while let Some(&(_, sd)) = self.stack.last() {
-                if sd <= di {
-                    self.stack.pop();
-                } else {
-                    break;
-                }
-            }
-            self.stack.push((i as i32, di));
-
-            let last = self.last_seen[allele];
-            let val = if last < 0 {
-                global_max
-            } else if self.stack.len() >= 2 && self.stack[self.stack.len() - 2].0 <= last {
-                di
-            } else {
-                let pos = self.stack.partition_point(|&(k, _)| k <= last);
-                self.stack[pos].1
-            };
-            self.last_seen[allele] = i as i32;
-            self.tmp_d[i] = val;
-            self.counts[allele] += 1;
-        }
-
-        let mut acc = 0u32;
-        for c in &mut self.counts[..n_alleles] {
-            let n = *c;
-            *c = acc;
-            acc += n;
-        }
-        debug_assert_eq!(acc as usize, self.n_haps);
-
-        for i in 0..self.n_haps {
-            let hap = prefix[i];
-            let allele = self.tmp_al[i] as usize;
-            let pos = self.counts[allele] as usize;
-            self.counts[allele] = (pos + 1) as u32;
-            self.out_a[pos] = hap;
-            self.out_d[pos] = self.tmp_d[i];
-        }
-        prefix.copy_from_slice(&self.out_a[..self.n_haps]);
-        div[..self.n_haps].copy_from_slice(&self.out_d[..self.n_haps]);
+        self.update_codes::<true, _>(rec, n_alleles, marker, prefix, div);
     }
 
     /// Backward PBWT update using pre-allocated internal scratch buffers (zero heap allocations).
@@ -270,7 +136,7 @@ impl PbwtDivUpdater {
         prefix: &mut [u32],
         div: &mut [i32],
     ) {
-        self.bwd_update_codes(rec, n_alleles, marker, prefix, div);
+        self.update_codes::<false, _>(rec, n_alleles, marker, prefix, div);
     }
 
     #[inline]
@@ -282,10 +148,10 @@ impl PbwtDivUpdater {
         prefix: &mut [u32],
         div: &mut [i32],
     ) {
-        self.bwd_update_codes(rec, n_alleles, marker, prefix, div);
+        self.update_codes::<false, _>(rec, n_alleles, marker, prefix, div);
     }
 
-    fn bwd_update_codes<T: AlleleCode>(
+    fn update_codes<const FWD: bool, T: AlleleCode>(
         &mut self,
         rec: &[T],
         n_alleles: usize,
@@ -301,13 +167,15 @@ impl PbwtDivUpdater {
         if self.n_haps == 0 {
             return;
         }
+        let init = if FWD { marker + 1 } else { marker - 1 };
         if n_alleles == 1 {
-            div[0] = div[0].min(marker - 1);
+            div[0] = div_ext::<FWD>(div[0], init);
             return;
         }
+        let reset = if FWD { i32::MIN } else { i32::MAX };
         if n_alleles == 2 {
-            let mut p0 = marker - 1;
-            let mut p1 = marker - 1;
+            let mut p0 = init;
+            let mut p1 = init;
             let (a0_s, a1_s) = self.a[..2].split_at_mut(1);
             let (d0_s, d1_s) = self.d[..2].split_at_mut(1);
             let a0 = &mut a0_s[0];
@@ -319,16 +187,16 @@ impl PbwtDivUpdater {
                 let allele = rec[hap as usize].as_usize();
                 debug_assert!(allele < 2);
                 let di = div[i];
-                p0 = p0.min(di);
-                p1 = p1.min(di);
+                p0 = div_ext::<FWD>(p0, di);
+                p1 = div_ext::<FWD>(p1, di);
                 if allele == 0 {
                     a0.push(hap);
                     d0.push(p0);
-                    p0 = i32::MAX;
+                    p0 = reset;
                 } else {
                     a1.push(hap);
                     d1.push(p1);
-                    p1 = i32::MAX;
+                    p1 = reset;
                 }
             }
             self.copy_back_and_clear(2, prefix, div);
@@ -336,7 +204,7 @@ impl PbwtDivUpdater {
         }
         if n_alleles <= SMALL_ALPHABET_LIMIT {
             self.ensure_small_capacity(n_alleles);
-            let mut p = [marker - 1; SMALL_ALPHABET_LIMIT];
+            let mut p = [init; SMALL_ALPHABET_LIMIT];
 
             for i in 0..self.n_haps {
                 let hap = prefix[i];
@@ -344,21 +212,19 @@ impl PbwtDivUpdater {
                 debug_assert!(allele < n_alleles);
                 let di = div[i];
                 for pj in &mut p[..n_alleles] {
-                    if di < *pj {
-                        *pj = di;
-                    }
+                    *pj = div_ext::<FWD>(*pj, di);
                 }
                 self.a[allele].push(hap);
                 self.d[allele].push(p[allele]);
-                p[allele] = i32::MAX;
+                p[allele] = reset;
             }
             self.copy_back_and_clear(n_alleles, prefix, div);
         } else {
-            self.bwd_update_large(rec, n_alleles, marker, prefix, div);
+            self.update_large::<FWD, T>(rec, n_alleles, marker, prefix, div);
         }
     }
 
-    fn bwd_update_large<T: AlleleCode>(
+    fn update_large<const FWD: bool, T: AlleleCode>(
         &mut self,
         rec: &[T],
         n_alleles: usize,
@@ -371,18 +237,16 @@ impl PbwtDivUpdater {
         self.counts[..n_alleles].fill(0);
         self.stack.clear();
 
-        let mut global_min = marker - 1;
+        let mut global_ext = if FWD { marker + 1 } else { marker - 1 };
         for i in 0..self.n_haps {
             let hap = prefix[i];
             let allele = rec[hap as usize].as_usize();
             debug_assert!(allele < n_alleles);
             self.tmp_al[i] = allele as u32;
             let di = div[i];
-            if di < global_min {
-                global_min = di;
-            }
+            global_ext = div_ext::<FWD>(global_ext, di);
             while let Some(&(_, sd)) = self.stack.last() {
-                if sd >= di {
+                if if FWD { sd <= di } else { sd >= di } {
                     self.stack.pop();
                 } else {
                     break;
@@ -392,7 +256,7 @@ impl PbwtDivUpdater {
 
             let last = self.last_seen[allele];
             let val = if last < 0 {
-                global_min
+                global_ext
             } else if self.stack.len() >= 2 && self.stack[self.stack.len() - 2].0 <= last {
                 di
             } else {

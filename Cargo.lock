@@ -81,6 +81,7 @@ dependencies = [
  "clap",
  "crossbeam-channel",
  "env_logger",
+ "fastrand",
  "flate2",
  "itoa",
  "lexical-core",

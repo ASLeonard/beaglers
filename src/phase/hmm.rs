@@ -4,163 +4,10 @@
 
 pub use crate::core::simd::has_avx512;
 use crate::core::simd::{dispatch_f32_simd, instantiate_f32_simd};
-use wide::{f32x8, u32x8};
-
-#[inline(always)]
-fn eq_zero_mask(bytes: &[u8; 8]) -> u32x8 {
-    u32x8::new([
-        bytes[0] as u32,
-        bytes[1] as u32,
-        bytes[2] as u32,
-        bytes[3] as u32,
-        bytes[4] as u32,
-        bytes[5] as u32,
-        bytes[6] as u32,
-        bytes[7] as u32,
-    ])
-    .simd_eq(u32x8::ZERO)
-}
 
 #[inline(always)]
 fn bit_at(bits: &[u64], j: usize) -> u64 {
     (bits[j >> 6] >> (j & 63)) & 1
-}
-
-/// Updates forward HMM probabilities in-place using byte mismatches and returns their sum.
-#[inline]
-pub fn fwd_update(
-    fwd: &mut [f32],
-    fwd_sum: f32,
-    p_switch: f32,
-    p_mismatch: &[f32; 2],
-    mismatch: &[u8],
-    n_states: usize,
-) -> f32 {
-    if n_states == 0 {
-        return 0.0;
-    }
-    let shift = p_switch / (n_states as f32);
-    let scale = (1.0f32 - p_switch) / fwd_sum;
-    let pm0 = p_mismatch[0];
-    let pm1 = p_mismatch[1];
-
-    let shift_v = f32x8::splat(shift);
-    let scale_v = f32x8::splat(scale);
-    let pm0_v = f32x8::splat(pm0);
-    let pm1_v = f32x8::splat(pm1);
-
-    let (fwd_chunks, fwd_tail) = fwd[..n_states].as_chunks_mut::<8>();
-    let (mm_chunks, mm_tail) = mismatch[..n_states].as_chunks::<8>();
-
-    let mut acc0 = f32x8::ZERO;
-    let mut acc1 = f32x8::ZERO;
-
-    let mut idx = 0usize;
-    while idx + 1 < fwd_chunks.len() {
-        let f0 = f32x8::new(fwd_chunks[idx]);
-        let f1 = f32x8::new(fwd_chunks[idx + 1]);
-        let m0 = eq_zero_mask(&mm_chunks[idx]);
-        let m1 = eq_zero_mask(&mm_chunks[idx + 1]);
-        let em0 = m0.select(pm0_v, pm1_v);
-        let em1 = m1.select(pm0_v, pm1_v);
-        let v0 = em0 * scale_v.mul_add(f0, shift_v);
-        let v1 = em1 * scale_v.mul_add(f1, shift_v);
-        fwd_chunks[idx] = v0.to_array();
-        fwd_chunks[idx + 1] = v1.to_array();
-        acc0 += v0;
-        acc1 += v1;
-        idx += 2;
-    }
-    if idx < fwd_chunks.len() {
-        let f0 = f32x8::new(fwd_chunks[idx]);
-        let m0 = eq_zero_mask(&mm_chunks[idx]);
-        let em0 = m0.select(pm0_v, pm1_v);
-        let v0 = em0 * scale_v.mul_add(f0, shift_v);
-        fwd_chunks[idx] = v0.to_array();
-        acc0 += v0;
-    }
-
-    let mut tail_sum = 0.0f32;
-    for (f, &mm) in fwd_tail.iter_mut().zip(mm_tail.iter()) {
-        let em = if mm == 0 { pm0 } else { pm1 };
-        let val = em * scale.mul_add(*f, shift);
-        *f = val;
-        tail_sum += val;
-    }
-
-    (acc0 + acc1).reduce_add() + tail_sum
-}
-
-/// Updates backward HMM probabilities in-place using byte mismatches.
-#[inline]
-pub fn bwd_update(
-    bwd: &mut [f32],
-    p_switch: f32,
-    p_mismatch: &[f32; 2],
-    mismatch: &[u8],
-    n_states: usize,
-) {
-    if n_states == 0 {
-        return;
-    }
-    let pm0 = p_mismatch[0];
-    let pm1 = p_mismatch[1];
-    let pm0_v = f32x8::splat(pm0);
-    let pm1_v = f32x8::splat(pm1);
-
-    let mut acc0 = f32x8::ZERO;
-    let mut acc1 = f32x8::ZERO;
-
-    let (bwd_chunks, bwd_tail) = bwd[..n_states].as_chunks_mut::<8>();
-    let (mm_chunks, mm_tail) = mismatch[..n_states].as_chunks::<8>();
-
-    let mut idx = 0usize;
-    while idx + 1 < bwd_chunks.len() {
-        let b0 = f32x8::new(bwd_chunks[idx]);
-        let b1 = f32x8::new(bwd_chunks[idx + 1]);
-        let m0 = eq_zero_mask(&mm_chunks[idx]);
-        let m1 = eq_zero_mask(&mm_chunks[idx + 1]);
-        let em0 = m0.select(pm0_v, pm1_v);
-        let em1 = m1.select(pm0_v, pm1_v);
-        let v0 = b0 * em0;
-        let v1 = b1 * em1;
-        bwd_chunks[idx] = v0.to_array();
-        bwd_chunks[idx + 1] = v1.to_array();
-        acc0 += v0;
-        acc1 += v1;
-        idx += 2;
-    }
-    if idx < bwd_chunks.len() {
-        let b0 = f32x8::new(bwd_chunks[idx]);
-        let m0 = eq_zero_mask(&mm_chunks[idx]);
-        let em0 = m0.select(pm0_v, pm1_v);
-        let v0 = b0 * em0;
-        bwd_chunks[idx] = v0.to_array();
-        acc0 += v0;
-    }
-
-    let mut tail_sum = 0.0f32;
-    for (b, &mm) in bwd_tail.iter_mut().zip(mm_tail.iter()) {
-        let em = if mm == 0 { pm0 } else { pm1 };
-        let val = (*b) * em;
-        *b = val;
-        tail_sum += val;
-    }
-
-    let sum = (acc0 + acc1).reduce_add() + tail_sum;
-    let shift = p_switch / (n_states as f32);
-    let scale = (1.0f32 - p_switch) / sum;
-    let shift_v = f32x8::splat(shift);
-    let scale_v = f32x8::splat(scale);
-
-    let (bwd_chunks2, bwd_tail2) = bwd[..n_states].as_chunks_mut::<8>();
-    for bc in bwd_chunks2 {
-        let b0 = f32x8::new(*bc);
-        *bc = scale_v.mul_add(b0, shift_v).to_array();
-    }
-    for b in bwd_tail2 {
-        *b = scale.mul_add(*b, shift);
-    }
 }
 
 /// Updates forward HMM probabilities in-place using packed `u64` mismatch bitmasks.
@@ -1692,11 +1539,9 @@ mod tests {
             let p_switch = 0.07f32;
             let fwd_sum: f32 = init.iter().sum();
 
-            let mut fwd_simd = init.clone();
             let mut fwd_bits = init.clone();
             let mut fwd_wide = init.clone();
             let mut fwd_scal = init.clone();
-            let sum_simd = fwd_update(&mut fwd_simd, fwd_sum, p_switch, &p_mismatch, &mm, n_states);
             let sum_bits =
                 fwd_update_bits(&mut fwd_bits, fwd_sum, p_switch, &p_mismatch, &mm_bits, n_states);
             let sum_wide = unsafe {
@@ -1710,20 +1555,16 @@ mod tests {
                 )
             };
             let sum_scal = scalar_fwd_update(&mut fwd_scal, fwd_sum, p_switch, &p_mismatch, &mm, n_states);
-            assert!((sum_simd - sum_scal).abs() < 1e-5, "n={n_states}");
             assert!((sum_bits - sum_scal).abs() < 1e-5, "n={n_states}");
             assert!((sum_wide - sum_scal).abs() < 1e-5, "n={n_states}");
             for i in 0..n_states {
-                assert!((fwd_simd[i] - fwd_scal[i]).abs() < 1e-5);
                 assert!((fwd_bits[i] - fwd_scal[i]).abs() < 1e-5);
                 assert!((fwd_wide[i] - fwd_scal[i]).abs() < 1e-5);
             }
 
-            let mut bwd_simd = init.clone();
             let mut bwd_bits = init.clone();
             let mut bwd_wide = init.clone();
             let mut bwd_scal = init.clone();
-            bwd_update(&mut bwd_simd, p_switch, &p_mismatch, &mm, n_states);
             bwd_update_bits(&mut bwd_bits, p_switch, &p_mismatch, &mm_bits, n_states);
             unsafe {
                 portable::bwd_update_bits(
@@ -1736,7 +1577,6 @@ mod tests {
             }
             scalar_bwd_update(&mut bwd_scal, p_switch, &p_mismatch, &mm, n_states);
             for i in 0..n_states {
-                assert!((bwd_simd[i] - bwd_scal[i]).abs() < 1e-5);
                 assert!((bwd_bits[i] - bwd_scal[i]).abs() < 1e-5);
                 assert!((bwd_wide[i] - bwd_scal[i]).abs() < 1e-5);
             }

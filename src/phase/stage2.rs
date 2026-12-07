@@ -49,9 +49,9 @@ impl LowFreqPhaseIbs {
             .into_par_iter()
             .map(|b| {
                 if use_bwd {
-                    Self::bwd_ibs_haps(fpd, seed, coded_steps, &data, b)
+                    Self::ibs_haps::<false>(fpd, seed, coded_steps, &data, b)
                 } else {
-                    Self::fwd_ibs_haps(fpd, seed, coded_steps, &data, b)
+                    Self::ibs_haps::<true>(fpd, seed, coded_steps, &data, b)
                 }
             })
             .collect();
@@ -62,7 +62,7 @@ impl LowFreqPhaseIbs {
         out
     }
 
-    fn bwd_ibs_haps(
+    fn ibs_haps<const FWD: bool>(
         fpd: &FixedPhaseData,
         seed: i64,
         coded_steps: &CodedSteps,
@@ -71,105 +71,90 @@ impl LowFreqPhaseIbs {
     ) -> Vec<Vec<i32>> {
         let start_step = data.start_step(batch);
         let end_step = data.end_step(batch);
-        let buffer_end_step = data.buffer_end_step(end_step);
 
         let mut ibs_haps = vec![Vec::new(); end_step - start_step];
         let n_haps = data.n_haps;
         let mut pbwt = PbwtDivUpdater::new(n_haps);
         let mut a: Vec<u32> = (0..n_haps as u32).collect();
-        let mut d: Vec<i32> = vec![(buffer_end_step as i32) - 1; n_haps + 1];
+        let d_init = if FWD {
+            data.buffer_start_step(start_step) as i32
+        } else {
+            (data.buffer_end_step(end_step) as i32) - 1
+        };
+        let mut d: Vec<i32> = vec![d_init; n_haps + 1];
         let mut a_inv = vec![0usize; n_haps];
         let mut i_to_prev_i = vec![i32::MIN; n_haps];
         let mut i_to_next_i = vec![i32::MAX; n_haps];
         let mut idx_scratch = Vec::new();
 
-        for j in (end_step..buffer_end_step).rev() {
-            coded_steps
-                .get(j)
-                .bwd_update(&mut pbwt, j as i32, &mut a, &mut d);
-        }
-        for j in (start_step..end_step).rev() {
-            coded_steps
-                .get(j)
-                .bwd_update(&mut pbwt, j as i32, &mut a, &mut d);
-            set_inv(&a, &mut a_inv);
-            set_i_to_prev_next_i(
-                fpd,
-                j,
-                &a_inv,
-                &mut i_to_prev_i,
-                &mut i_to_next_i,
-                &mut idx_scratch,
-            );
-            ibs_haps[j - start_step] = Self::select_bwd(
-                fpd,
-                seed,
-                j,
-                &a,
-                &mut d,
-                &i_to_prev_i,
-                &i_to_next_i,
-                data,
-            );
-        }
-        ibs_haps
-    }
-
-    fn fwd_ibs_haps(
-        fpd: &FixedPhaseData,
-        seed: i64,
-        coded_steps: &CodedSteps,
-        data: &PbwtIbsData,
-        batch: usize,
-    ) -> Vec<Vec<i32>> {
-        let start_step = data.start_step(batch);
-        let end_step = data.end_step(batch);
-        let buffer_start_step = data.buffer_start_step(start_step);
-
-        let mut ibs_haps = Vec::with_capacity(end_step - start_step);
-        let n_haps = data.n_haps;
-        let mut pbwt = PbwtDivUpdater::new(n_haps);
-        let mut a: Vec<u32> = (0..n_haps as u32).collect();
-        let mut d: Vec<i32> = vec![buffer_start_step as i32; n_haps + 1];
-        let mut a_inv = vec![0usize; n_haps];
-        let mut i_to_prev_i = vec![i32::MIN; n_haps];
-        let mut i_to_next_i = vec![i32::MAX; n_haps];
-        let mut idx_scratch = Vec::new();
-
-        for j in buffer_start_step..start_step {
-            coded_steps
-                .get(j)
-                .fwd_update(&mut pbwt, j as i32, &mut a, &mut d);
-        }
-        for j in start_step..end_step {
-            coded_steps
-                .get(j)
-                .fwd_update(&mut pbwt, j as i32, &mut a, &mut d);
-            set_inv(&a, &mut a_inv);
-            set_i_to_prev_next_i(
-                fpd,
-                j,
-                &a_inv,
-                &mut i_to_prev_i,
-                &mut i_to_next_i,
-                &mut idx_scratch,
-            );
-            ibs_haps.push(Self::select_fwd(
-                fpd,
-                seed,
-                j,
-                &a,
-                &mut d,
-                &i_to_prev_i,
-                &i_to_next_i,
-                data,
-            ));
+        if FWD {
+            let buf_start = data.buffer_start_step(start_step);
+            for j in buf_start..start_step {
+                coded_steps
+                    .get(j)
+                    .fwd_update(&mut pbwt, j as i32, &mut a, &mut d);
+            }
+            for j in start_step..end_step {
+                coded_steps
+                    .get(j)
+                    .fwd_update(&mut pbwt, j as i32, &mut a, &mut d);
+                set_inv(&a, &mut a_inv);
+                set_i_to_prev_next_i(
+                    fpd,
+                    j,
+                    &a_inv,
+                    &mut i_to_prev_i,
+                    &mut i_to_next_i,
+                    &mut idx_scratch,
+                );
+                ibs_haps[j - start_step] = Self::select::<true>(
+                    fpd,
+                    seed,
+                    j,
+                    &a,
+                    &mut d,
+                    &i_to_prev_i,
+                    &i_to_next_i,
+                    data,
+                );
+            }
+        } else {
+            let buf_end = data.buffer_end_step(end_step);
+            for j in (end_step..buf_end).rev() {
+                coded_steps
+                    .get(j)
+                    .bwd_update(&mut pbwt, j as i32, &mut a, &mut d);
+            }
+            for j in (start_step..end_step).rev() {
+                coded_steps
+                    .get(j)
+                    .bwd_update(&mut pbwt, j as i32, &mut a, &mut d);
+                set_inv(&a, &mut a_inv);
+                set_i_to_prev_next_i(
+                    fpd,
+                    j,
+                    &a_inv,
+                    &mut i_to_prev_i,
+                    &mut i_to_next_i,
+                    &mut idx_scratch,
+                );
+                ibs_haps[j - start_step] = Self::select::<false>(
+                    fpd,
+                    seed,
+                    j,
+                    &a,
+                    &mut d,
+                    &i_to_prev_i,
+                    &i_to_next_i,
+                    data,
+                );
+            }
         }
         ibs_haps
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn select_bwd(
+    fn select<const FWD: bool>(
         fpd: &FixedPhaseData,
         seed: i64,
         step: usize,
@@ -182,12 +167,12 @@ impl LowFreqPhaseIbs {
         let mut rng = BeagleRng::new(seed.wrapping_add(step as i64), fpd.config.use_java_rng());
         let mut selected = vec![-1i32; data.n_targ_haps];
         let step_i32 = step as i32;
-        d[a.len()] = step_i32 - 1;
+        d[a.len()] = if FWD { step_i32 + 1 } else { step_i32 - 1 };
 
         for i in 0..a.len() {
             let hap = a[i] as usize;
             if hap < data.n_targ_haps {
-                let best_i = Self::best_bwd_stage2_index(
+                let best_i = Self::best_stage2_index::<FWD>(
                     fpd,
                     step,
                     i,
@@ -202,17 +187,17 @@ impl LowFreqPhaseIbs {
                 } else {
                     let mut u = i;
                     let mut v = i + 1;
-                    let mut u_next_end = d[u];
-                    let mut v_next_end = d[v];
-                    while (v - u) < data.n_candidates
-                        && (step_i32 <= u_next_end || step_i32 <= v_next_end)
-                    {
-                        if u_next_end <= v_next_end {
+                    let mut u_ext = d[u];
+                    let mut v_ext = d[v];
+                    let in_step = |val: i32| if FWD { val <= step_i32 } else { val >= step_i32 };
+                    while (v - u) < data.n_candidates && (in_step(u_ext) || in_step(v_ext)) {
+                        let go_right = if FWD { v_ext <= u_ext } else { u_ext <= v_ext };
+                        if go_right {
                             v += 1;
-                            v_next_end = d[v].min(v_next_end);
+                            v_ext = if FWD { d[v].max(v_ext) } else { d[v].min(v_ext) };
                         } else {
                             u -= 1;
-                            u_next_end = d[u].min(u_next_end);
+                            u_ext = if FWD { d[u].max(u_ext) } else { d[u].min(u_ext) };
                         }
                     }
                     selected[hap] = Self::get_match(fpd, step, i, u, v, a, &mut rng);
@@ -223,61 +208,7 @@ impl LowFreqPhaseIbs {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn select_fwd(
-        fpd: &FixedPhaseData,
-        seed: i64,
-        step: usize,
-        a: &[u32],
-        d: &mut [i32],
-        i_to_prev_i: &[i32],
-        i_to_next_i: &[i32],
-        data: &PbwtIbsData,
-    ) -> Vec<i32> {
-        let mut rng = BeagleRng::new(seed.wrapping_add(step as i64), fpd.config.use_java_rng());
-        let mut selected = vec![-1i32; data.n_targ_haps];
-        let step_i32 = step as i32;
-        d[a.len()] = step_i32 + 1;
-
-        for i in 0..a.len() {
-            let hap = a[i] as usize;
-            if hap < data.n_targ_haps {
-                let best_i = Self::best_fwd_stage2_index(
-                    fpd,
-                    step,
-                    i,
-                    a,
-                    d,
-                    i_to_prev_i,
-                    i_to_next_i,
-                    data,
-                );
-                if best_i >= 0 {
-                    selected[hap] = a[best_i as usize] as i32;
-                } else {
-                    let mut u = i;
-                    let mut v = i + 1;
-                    let mut u_next_start = d[u];
-                    let mut v_next_start = d[v];
-                    while (v - u) < data.n_candidates
-                        && (u_next_start <= step_i32 || v_next_start <= step_i32)
-                    {
-                        if v_next_start <= u_next_start {
-                            v += 1;
-                            v_next_start = d[v].max(v_next_start);
-                        } else {
-                            u -= 1;
-                            u_next_start = d[u].max(u_next_start);
-                        }
-                    }
-                    selected[hap] = Self::get_match(fpd, step, i, u, v, a, &mut rng);
-                }
-            }
-        }
-        selected
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn best_fwd_stage2_index(
+    fn best_stage2_index<const FWD: bool>(
         fpd: &FixedPhaseData,
         step: usize,
         i: usize,
@@ -288,17 +219,28 @@ impl LowFreqPhaseIbs {
         data: &PbwtIbsData,
     ) -> i32 {
         let ibs2 = &fpd.stage1_ibs2;
+        let init_ext = if FWD { 0i32 } else { (data.n_steps as i32) - 1 };
         let mut best_prev_match = -1i32;
         let mut best_next_match = -1i32;
-        let mut prev_match_start = 0i32;
-        let mut next_match_start = 0i32;
+        let mut prev_ext = init_ext;
+        let mut next_ext = init_ext;
 
-        let min_match_start = if i + 1 < a.len() {
-            d[i].min(d[i + 1])
+        let seed_ext = if i + 1 < a.len() {
+            if FWD {
+                d[i].min(d[i + 1])
+            } else {
+                d[i].max(d[i + 1])
+            }
         } else {
             d[i]
         };
-        let d_max = (min_match_start + (data.max_backoff_steps as i32)).min(step as i32);
+        let d_bound = if FWD {
+            (seed_ext + (data.max_backoff_steps as i32)).min(step as i32)
+        } else {
+            (seed_ext - (data.max_backoff_steps as i32)).max(step as i32)
+        };
+        let in_bound = |dv: i32| if FWD { dv <= d_bound } else { dv >= d_bound };
+        let extend = |cur: i32, dv: i32| if FWD { cur.max(dv) } else { cur.min(dv) };
 
         let s1 = (a[i] as usize) >> 1;
         let mut prev_i = i_to_prev_i[i];
@@ -311,12 +253,12 @@ impl LowFreqPhaseIbs {
             let p_usize = prev_i as usize;
             debug_assert!(p_usize < i);
             let mut u = i;
-            while u - 1 != p_usize && d[u] <= d_max {
-                prev_match_start = prev_match_start.max(d[u]);
+            while u - 1 != p_usize && in_bound(d[u]) {
+                prev_ext = extend(prev_ext, d[u]);
                 u -= 1;
             }
-            if u - 1 == p_usize && d[u] <= d_max {
-                prev_match_start = prev_match_start.max(d[u]);
+            if u - 1 == p_usize && in_bound(d[u]) {
+                prev_ext = extend(prev_ext, d[u]);
                 best_prev_match = prev_i;
             }
         }
@@ -331,92 +273,23 @@ impl LowFreqPhaseIbs {
             let n_usize = next_i as usize;
             debug_assert!(i < n_usize);
             let mut v = i;
-            while v + 1 != n_usize && d[v + 1] <= d_max {
+            while v + 1 != n_usize && in_bound(d[v + 1]) {
                 v += 1;
-                next_match_start = next_match_start.max(d[v]);
+                next_ext = extend(next_ext, d[v]);
             }
-            if v + 1 == n_usize && d[v + 1] <= d_max {
+            if v + 1 == n_usize && in_bound(d[v + 1]) {
                 v += 1;
-                next_match_start = next_match_start.max(d[v]);
+                next_ext = extend(next_ext, d[v]);
                 best_next_match = next_i;
             }
         }
 
-        if prev_match_start < next_match_start && best_prev_match != -1 {
-            best_prev_match
+        let pick_prev = if FWD {
+            prev_ext < next_ext
         } else {
-            best_next_match
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn best_bwd_stage2_index(
-        fpd: &FixedPhaseData,
-        step: usize,
-        i: usize,
-        a: &[u32],
-        d: &[i32],
-        i_to_prev_i: &[i32],
-        i_to_next_i: &[i32],
-        data: &PbwtIbsData,
-    ) -> i32 {
-        let ibs2 = &fpd.stage1_ibs2;
-        let n_steps_m1 = (data.n_steps as i32) - 1;
-        let mut best_prev_match = -1i32;
-        let mut best_next_match = -1i32;
-        let mut prev_match_incl_end = n_steps_m1;
-        let mut next_match_incl_end = n_steps_m1;
-
-        let max_match_start = if i + 1 < a.len() {
-            d[i].max(d[i + 1])
-        } else {
-            d[i]
+            prev_ext > next_ext
         };
-        let d_min = (max_match_start - (data.max_backoff_steps as i32)).max(step as i32);
-
-        let s1 = (a[i] as usize) >> 1;
-        let mut prev_i = i_to_prev_i[i];
-        while prev_i > i32::MIN
-            && ibs2.are_ibs2_step(s1, (a[prev_i as usize] as usize) >> 1, step)
-        {
-            prev_i = i_to_prev_i[prev_i as usize];
-        }
-        if prev_i > i32::MIN {
-            let p_usize = prev_i as usize;
-            debug_assert!(p_usize < i);
-            let mut u = i;
-            while u - 1 != p_usize && d[u] >= d_min {
-                prev_match_incl_end = prev_match_incl_end.min(d[u]);
-                u -= 1;
-            }
-            if u - 1 == p_usize && d[u] >= d_min {
-                prev_match_incl_end = prev_match_incl_end.min(d[u]);
-                best_prev_match = prev_i;
-            }
-        }
-
-        let mut next_i = i_to_next_i[i];
-        while next_i < i32::MAX
-            && ibs2.are_ibs2_step(s1, (a[next_i as usize] as usize) >> 1, step)
-        {
-            next_i = i_to_next_i[next_i as usize];
-        }
-        if next_i < i32::MAX {
-            let n_usize = next_i as usize;
-            debug_assert!(i < n_usize);
-            let mut v = i;
-            while v + 1 != n_usize && d[v + 1] >= d_min {
-                v += 1;
-                next_match_incl_end = next_match_incl_end.min(d[v]);
-            }
-            if v + 1 == n_usize && d[v + 1] >= d_min {
-                v += 1;
-                next_match_incl_end = next_match_incl_end.min(d[v]);
-                best_next_match = next_i;
-            }
-        }
-
-        if prev_match_incl_end > next_match_incl_end && best_prev_match != -1 {
+        if pick_prev && best_prev_match != -1 {
             best_prev_match
         } else {
             best_next_match

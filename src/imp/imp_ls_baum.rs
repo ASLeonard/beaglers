@@ -65,21 +65,26 @@ pub struct ImpLSBaum;
 
 impl ImpLSBaum {
     #[inline]
-    fn run_hap_forward_backward_range(
+    fn run_hap_forward_backward_exact(
         imp_data: &ImpData<'_>,
         ibs_haps: &ImpIbs,
         targ_hap: usize,
         hmm_range: Range<usize>,
         scratch: &mut ImpWorkerScratch,
     ) -> (usize, usize) {
+        assert!(imp_data.config().exact, "full-matrix HMM path is only used in --exact mode");
         let total_clusters = imp_data.n_clusters();
-        let hmm_start = hmm_range.start;
+        assert_eq!(
+            hmm_range,
+            0..total_clusters,
+            "exact mode requires full 0..n_clusters range"
+        );
         let hmm_len = hmm_range.len();
         let n_states = scratch.states.ibs_states_bits_range(
             imp_data,
             ibs_haps,
             targ_hap,
-            hmm_range.clone(),
+            hmm_range,
             &mut scratch.alleles_match_bits,
         );
 
@@ -87,49 +92,23 @@ impl ImpLSBaum {
         scratch.fwd_val.resize(needed, 0.0);
         scratch.bwd_val.resize(n_states, 0.0);
 
-        let exact = imp_data.config().exact;
-        if exact {
-            assert_eq!(
-                hmm_range,
-                0..total_clusters,
-                "exact mode requires full 0..n_clusters range"
-            );
-            set_fwd_values_exact_bits(
+        set_fwd_values_exact_bits(
+            imp_data,
+            total_clusters,
+            n_states,
+            &scratch.alleles_match_bits,
+            &mut scratch.fwd_val,
+        );
+        let inv_n_states = 1.0_f32 / (n_states as f32);
+        scratch.bwd_val[..n_states].fill(inv_n_states);
+        let mut last_sum = 1.0_f32;
+        for m in (0..total_clusters).rev() {
+            last_sum = set_bwd_value_exact_bits(
                 imp_data,
+                m,
                 total_clusters,
                 n_states,
-                &scratch.alleles_match_bits,
-                &mut scratch.fwd_val,
-            );
-            let inv_n_states = 1.0_f32 / (n_states as f32);
-            scratch.bwd_val[..n_states].fill(inv_n_states);
-            let mut last_sum = 1.0_f32;
-            for m in (0..total_clusters).rev() {
-                last_sum = set_bwd_value_exact_bits(
-                    imp_data,
-                    m,
-                    total_clusters,
-                    n_states,
-                    last_sum,
-                    &scratch.alleles_match_bits,
-                    &mut scratch.fwd_val,
-                    &mut scratch.bwd_val,
-                );
-            }
-        } else {
-            set_fwd_values_raw_bits(
-                hmm_len,
-                n_states,
-                |lm| imp_data.err_prob(hmm_start + lm),
-                |lm| imp_data.p_recomb(hmm_start + lm),
-                &scratch.alleles_match_bits,
-                &mut scratch.fwd_val,
-            );
-            set_bwd_values_raw_bits(
-                hmm_len,
-                n_states,
-                |lm| imp_data.err_prob(hmm_start + lm),
-                |lm| imp_data.p_recomb(hmm_start + lm),
+                last_sum,
                 &scratch.alleles_match_bits,
                 &mut scratch.fwd_val,
                 &mut scratch.bwd_val,
@@ -214,7 +193,7 @@ impl ImpLSBaum {
     ) -> CsrStateProbs {
         let total_clusters = imp_data.n_clusters();
         if imp_data.config().exact {
-            let (hmm_len, n_states) = Self::run_hap_forward_backward_range(
+            let (hmm_len, n_states) = Self::run_hap_forward_backward_exact(
                 imp_data,
                 ibs_haps,
                 targ_hap,
@@ -269,7 +248,7 @@ impl ImpLSBaum {
     ) {
         let total_clusters = imp_data.n_clusters();
         if imp_data.config().exact {
-            let (hmm_len, n_states) = Self::run_hap_forward_backward_range(
+            let (hmm_len, n_states) = Self::run_hap_forward_backward_exact(
                 imp_data,
                 ibs_haps,
                 targ_hap,
@@ -378,6 +357,7 @@ fn run_checkpointed_q16_raw_bits(
     );
 }
 
+#[cfg(test)]
 fn set_fwd_values_raw_bits(
     n_clusters: usize,
     n_states: usize,
@@ -407,6 +387,7 @@ fn set_fwd_values_raw_bits(
     );
 }
 
+#[cfg(test)]
 fn set_bwd_values_raw_bits(
     n_clusters: usize,
     n_states: usize,
@@ -927,6 +908,7 @@ macro_rules! impl_imp_baum_isa {
                 }
             }
 
+            #[cfg(test)]
             $(#[$tf])?
             pub unsafe fn set_fwd_values(
                 n_clusters: usize,
@@ -971,6 +953,7 @@ macro_rules! impl_imp_baum_isa {
                 }
             }
 
+            #[cfg(test)]
             #[allow(clippy::too_many_arguments)]
             $(#[$tf])?
             pub unsafe fn set_bwd_values(

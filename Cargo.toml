@@ -25,10 +25,13 @@ noodles-vcf = "0.97.0"
 rayon = "1.12.0"
 rustc-hash = "2.1.3"
 tempfile = "3.27.0"
+
+[target.'cfg(not(target_arch = "aarch64"))'.dependencies]
 wide = "1.7.1"
 
 [dev-dependencies]
 memmap2 = "0.9.12"
+wide = "1.7.1"
 
 [profile.release]
 lto = "thin"
