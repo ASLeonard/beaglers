@@ -3098,6 +3098,52 @@ fn format_raw_sample_cells(
     Ok(())
 }
 
+/// Formats only the `\t<sample_0>...\t<sample_{n-1}>` sample columns (no trailing `\n`)
+/// directly from raw slices, using the SIMD diploid biallelic DS fast path when applicable.
+#[allow(clippy::too_many_arguments)]
+pub fn format_raw_vcf_sample_cells(
+    chrom: &str,
+    pos: u32,
+    n_al: usize,
+    has_alt: bool,
+    samples: &SampleTable,
+    hap_alleles: &[u8],
+    dosages: Option<&[f32]>,
+    write_ds: bool,
+    sample_scratch: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let n_samples = samples.len();
+    if hap_alleles.len() != 2 * n_samples {
+        bail!(
+            "site {chrom}:{pos}: expected {} hap alleles, got {}",
+            2 * n_samples,
+            hap_alleles.len()
+        );
+    }
+    if n_al == 2 && has_alt && samples.is_all_diploid() && write_ds && dosages.is_some() {
+        let len =
+            format_biallelic_diploid_ds_into_scratch(hap_alleles, dosages, n_samples, sample_scratch);
+        out.extend_from_slice(&sample_scratch[..len.saturating_sub(1)]);
+        return Ok(());
+    }
+    format_raw_sample_cells(
+        chrom,
+        pos,
+        n_al,
+        has_alt,
+        samples,
+        hap_alleles,
+        dosages,
+        None,
+        None,
+        write_ds,
+        false,
+        false,
+        out,
+    )
+}
+
 /// Formats only the `\t<sample_0>...\t<sample_{n-1}>` sample columns (no trailing `\n`) for a VCF site.
 pub fn format_vcf_sample_cells(
     site: &ImputedSiteSummary,

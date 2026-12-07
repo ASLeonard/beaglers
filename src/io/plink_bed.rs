@@ -1445,6 +1445,21 @@ impl PlinkBedWriter {
         Ok(())
     }
 
+    /// Encodes a biallelic 2-bit BED row directly from `hap_alleles` (no `AP`/`GP`/threshold).
+    pub fn encode_raw_biallelic_row_from_haps(
+        hap_alleles: &[u8],
+        n_samples: usize,
+        alt_idx: usize,
+        n_alleles: usize,
+        out_row: &mut [u8],
+    ) {
+        if n_alleles == 2 && alt_idx == 1 {
+            encode_bed_row_biallelic_fast(hap_alleles, n_samples, out_row);
+        } else {
+            encode_bed_row_multiallelic_alt(hap_alleles, n_samples, alt_idx, out_row);
+        }
+    }
+
     /// Encodes a biallelic 2-bit BED row for `site` (at allele `alt_idx`) into `out_row`.
     pub fn encode_biallelic_row(
         site: &ImputedSiteSummary,

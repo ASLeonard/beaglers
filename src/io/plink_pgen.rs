@@ -747,6 +747,61 @@ fn encode_pgen_ds_from_hap_alleles(
     }
 }
 
+/// Encodes a biallelic 2-bit GT row and optional u16 dosages directly from raw `hap_alleles`/`dosages`
+/// slices (when `hardcall_thresh <= 0.0` and no `AP`/`GP` payloads are present).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_raw_pgen_biallelic_row(
+    hap_alleles: &[u8],
+    dosages: Option<&[f32]>,
+    n_samples: usize,
+    alt_idx: usize,
+    n_al: usize,
+    has_ds: bool,
+    gt_row_buf: &mut [u8],
+    ds_row_buf: &mut Vec<u8>,
+) {
+    if n_al == 2 && alt_idx == 1 {
+        encode_pgen_gt_row_fast(hap_alleles, n_samples, gt_row_buf);
+        if has_ds {
+            if let Some(ds) = dosages {
+                quantize_pgen_dosage_slice(&ds[..n_samples], ds_row_buf);
+            } else {
+                encode_pgen_ds_from_hap_alleles(hap_alleles, n_samples, ds_row_buf);
+            }
+        }
+        return;
+    }
+
+    encode_pgen_gt_row_multiallelic_alt(hap_alleles, n_samples, alt_idx, gt_row_buf);
+    if has_ds {
+        let n_alt = n_al.saturating_sub(1);
+        ds_row_buf.clear();
+        ds_row_buf.reserve(n_samples * 2);
+        if let Some(ds) = dosages
+            && alt_idx >= 1
+            && alt_idx <= n_alt
+        {
+            for s in 0..n_samples {
+                let q = quantize_pgen_dosage(ds[s * n_alt + (alt_idx - 1)]);
+                ds_row_buf.extend_from_slice(&q.to_le_bytes());
+            }
+        } else {
+            for s in 0..n_samples {
+                let h1 = s << 1;
+                let a1 = hap_alleles[h1];
+                let a2 = hap_alleles[h1 | 1];
+                let q = if a1 == u8::MAX || a2 == u8::MAX {
+                    PGEN_DOSAGE_MISSING
+                } else {
+                    let g = u8::from(a1 as usize == alt_idx) + u8::from(a2 as usize == alt_idx);
+                    quantize_pgen_dosage(g as f32)
+                };
+                ds_row_buf.extend_from_slice(&q.to_le_bytes());
+            }
+        }
+    }
+}
+
 /// Encodes a biallelic PGEN 2-bit GT row (and optional 16-bit LE dosage track) for `site` at `alt_idx`.
 pub fn encode_pgen_biallelic_row(
     site: &ImputedSiteSummary,

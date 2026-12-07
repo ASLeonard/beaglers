@@ -2,19 +2,22 @@
 //! for reference-panel imputation, phasing, and `--gl-ref-dag` pipelines.
 
 use anyhow::{Context, Result};
+use rayon::prelude::*;
 use crate::core::{
-    BedMultiallelic, ChromIds, Config, GeneticMap, HaplotypeMatrix, Pedigree, SampleTable,
-    TargetGT, Window, profiler,
+    BedMultiallelic, ChromIds, Config, GeneticMap, HaplotypeMatrix, MarkerTable, Pedigree,
+    SampleTable, TargetGT, Window, profiler,
 };
 use crate::gl::gl_phase_window;
 use crate::imp::{
-    EmitOptions, EmitStats, ImpData, ImpIbs, ImpLS, beagle_dr2_f64, cluster_ref_bounds,
-    compute_site_dr2_and_maf_f64, plan_imp_subwindows, stream_imputed_window_raw,
+    EmitOptions, EmitStats, ImpData, ImpIbs, ImpLS, ShardSiteRaw, ShardTaskOutput,
+    beagle_dr2_f64, cluster_ref_bounds, compute_site_dr2_and_maf_f64, plan_imp_subwindows,
+    stream_imputed_window_shard,
 };
 use crate::io::{
     BcfImputedWriter, ImputedSiteSummary, ImputedWriter, PlinkBedWriter, PlinkPgenWriter,
     TargSlidingWindow, VcfImputedWriter, bit_interleave_2bit_rows, encode_pgen_biallelic_row,
-    format_vcf_record_prefix, format_vcf_sample_cells,
+    encode_raw_pgen_biallelic_row, format_raw_vcf_sample_cells, format_vcf_record_prefix,
+    format_vcf_sample_cells,
 };
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -187,6 +190,113 @@ impl ChunkAssemblyWriter {
             Self::Bcf { writer, .. } => writer.finish(),
             Self::Bed { writer, .. } => writer.finish(),
             Self::Pgen { writer, .. } => writer.finish(),
+        }
+    }
+
+    fn shard_format(&self) -> ChunkShardFormat {
+        match self {
+            Self::Bed {
+                hardcall_thresh,
+                multiallelic,
+                ..
+            } => ChunkShardFormat::Bed {
+                hardcall_thresh: *hardcall_thresh,
+                multiallelic: *multiallelic,
+            },
+            Self::Pgen {
+                hardcall_only,
+                hardcall_thresh,
+                multiallelic,
+                ..
+            } => ChunkShardFormat::Pgen {
+                hardcall_only: *hardcall_only,
+                hardcall_thresh: *hardcall_thresh,
+                multiallelic: *multiallelic,
+            },
+            Self::Vcf {
+                write_ds,
+                write_ap,
+                write_gp,
+                ..
+            } => ChunkShardFormat::Vcf {
+                write_ds: *write_ds,
+                write_ap: *write_ap,
+                write_gp: *write_gp,
+            },
+            Self::Bcf { .. } => ChunkShardFormat::Bcf,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ChunkShardFormat {
+    Bed {
+        hardcall_thresh: f32,
+        multiallelic: BedMultiallelic,
+    },
+    Pgen {
+        hardcall_only: bool,
+        hardcall_thresh: f32,
+        multiallelic: BedMultiallelic,
+    },
+    Vcf {
+        write_ds: bool,
+        write_ap: bool,
+        write_gp: bool,
+    },
+    Bcf,
+}
+
+impl ChunkShardFormat {
+    #[inline]
+    fn hardcall_thresh(self) -> f32 {
+        match self {
+            Self::Bed {
+                hardcall_thresh, ..
+            }
+            | Self::Pgen {
+                hardcall_thresh, ..
+            } => hardcall_thresh,
+            Self::Vcf { .. } | Self::Bcf => 0.0,
+        }
+    }
+
+    #[inline]
+    fn supports_raw_hardcalls(self) -> bool {
+        !matches!(
+            self,
+            Self::Vcf {
+                write_ap: true, ..
+            } | Self::Vcf {
+                write_gp: true, ..
+            }
+        )
+    }
+}
+
+#[derive(Default)]
+struct ChunkShardWorkerBufs {
+    row_buf: Vec<u8>,
+    cell_buf: Vec<u8>,
+    sample_scratch: Vec<u8>,
+}
+
+#[inline]
+fn push_f32_le_slice(dst: &mut Vec<u8>, vals: &[f32]) {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `f32` has no padding bytes and on little-endian targets its in-memory
+        // representation matches IEEE-754 little-endian wire bytes.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), std::mem::size_of_val(vals))
+        };
+        dst.extend_from_slice(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        dst.reserve(std::mem::size_of_val(vals));
+        for &v in vals {
+            dst.extend_from_slice(&v.to_le_bytes());
         }
     }
 }
@@ -773,9 +883,9 @@ fn impute_chunk_to_shard(
     };
     let subwindows = plan_imp_subwindows(&imp_data, &ibs_haps, active);
     let options = EmitOptions::from_config(cfg);
+    let fmt = out_writer.shard_format();
+    let ref_markers = imp_data.ref_gt().markers();
     let mut site_cursor = 0usize;
-    let mut row_buf = Vec::new();
-    let mut cell_buf = Vec::new();
 
     for (hmm_range, emit_range) in subwindows {
         let sub_ref_start = cluster_ref_bounds(&imp_data, win_start, win_end, emit_range.start).0;
@@ -783,35 +893,54 @@ fn impute_chunk_to_shard(
             cluster_ref_bounds(&imp_data, win_start, win_end, emit_range.end - 1).2;
         let state_probs =
             ImpLS::window_state_probs_with_ibs(&imp_data, &ibs_haps, hmm_range, emit_range);
-        stream_imputed_window_raw(
+        stream_imputed_window_shard(
             &imp_data,
             &state_probs,
             chrom_ids,
             sub_ref_start,
             sub_ref_end,
             options,
-            |cluster| {
-                for (local_i, site) in cluster.sites.iter().enumerate() {
-                    let (off, na) = cluster.al_spans[local_i];
-                    let s_probs = &cluster.sum_al_probs[off..off + na];
-                    let s_probs2 = &cluster.sum_al_probs2[off..off + na];
-                    record_or_accum_site_meta(
+            fmt.hardcall_thresh(),
+            ChunkShardWorkerBufs::default,
+            |raw, bufs, out| {
+                encode_raw_site_to_buf(
+                    fmt,
+                    ref_markers,
+                    chrom_ids,
+                    chunk_samples,
+                    n_c,
+                    raw,
+                    bufs,
+                    out,
+                )
+            },
+            |site, bufs, out| {
+                encode_summary_site_to_buf(fmt, chunk_samples, n_c, site, bufs, out)
+            },
+            |task_out: ShardTaskOutput| {
+                let _prof = profiler::guard_output_write();
+                shard_w.write_all(&task_out.shard_bytes)?;
+                for i in 0..task_out.ref_markers.len() {
+                    let m = task_out.ref_markers[i] as usize;
+                    let (off, na) = task_out.al_spans[i];
+                    let off = off as usize;
+                    let na = na as usize;
+                    let s_probs = &task_out.sum_al_probs[off..off + na];
+                    let s_probs2 = &task_out.sum_al_probs2[off..off + na];
+                    record_or_accum_marker_meta(
                         site_metas,
                         site_cursor,
-                        site,
+                        ref_markers,
+                        chrom_ids,
+                        m,
+                        task_out.imputed_flags[i] != 0,
+                        task_out.has_dosage_flags[i] != 0,
+                        task_out.has_ap,
+                        task_out.has_gp,
+                        true,
                         s_probs,
                         s_probs2,
-                        true,
                     );
-                    write_site_to_shard(
-                        out_writer,
-                        chunk_samples,
-                        site,
-                        n_c,
-                        &mut row_buf,
-                        &mut cell_buf,
-                        shard_w,
-                    )?;
                     site_cursor += 1;
                 }
                 Ok(())
@@ -829,98 +958,171 @@ fn emit_phased_chunk_to_shard(
     site_metas: &mut Vec<WindowSiteMeta>,
     shard_w: &mut BufWriter<File>,
 ) -> Result<()> {
+    const PHASED_SHARD_BATCH: usize = 256;
+
     let _prof = profiler::guard_output_write();
     let start = window.indices.targ_prev_splice;
     let end = window.indices.targ_next_splice;
     let n_samples = phased_targ.n_samples();
     let n_haps = phased_targ.n_haps();
     let mt = phased_targ.markers();
-    let mut row_buf = Vec::new();
-    let mut cell_buf = Vec::new();
+    let targ_samples = phased_targ.samples();
+    let fmt = out_writer.shard_format();
+    let has_ap_flag = matches!(fmt, ChunkShardFormat::Vcf { write_ap: true, .. });
+    let has_gp_flag = matches!(
+        fmt,
+        ChunkShardFormat::Vcf {
+            write_ap: true,
+            ..
+        } | ChunkShardFormat::Vcf {
+            write_gp: true,
+            ..
+        }
+    );
+    let mut site_cursor = 0usize;
 
-    for (site_cursor, m) in (start..end).enumerate() {
-        let chrom_idx = mt.chrom_idx(m);
-        let chrom = chrom_ids.id(chrom_idx).to_owned();
-        let pos = mt.pos(m);
-        let id = mt.id(m).to_owned();
-        let ref_allele = mt.ref_allele(m).to_owned();
-        let alt_raw = mt.alt_raw(m);
+    for batch_start in (start..end).step_by(PHASED_SHARD_BATCH) {
+        let batch_end = (batch_start + PHASED_SHARD_BATCH).min(end);
+        let batch: Vec<(usize, Vec<f64>, Vec<u8>)> = (batch_start..batch_end)
+            .into_par_iter()
+            .map_init(ChunkShardWorkerBufs::default, |bufs, m| {
+                let alt_raw = mt.alt_raw(m);
+                let n_alt = if alt_raw == "." {
+                    0
+                } else {
+                    alt_raw.split(',').count()
+                };
+                let n_al = 1 + n_alt;
+                let mut counts = vec![0.0f64; n_al];
+                let mut hap_alleles = Vec::with_capacity(n_haps);
+                for h in 0..n_haps {
+                    let a = phased_targ.allele(m, h);
+                    if (a as usize) < n_al {
+                        counts[a as usize] += 1.0;
+                    }
+                    hap_alleles.push(a);
+                }
+                let mut encoded = Vec::with_capacity(n_samples / 4 + 32);
+                if fmt.supports_raw_hardcalls() {
+                    let raw = ShardSiteRaw {
+                        ref_marker: m,
+                        n_alleles: n_al,
+                        imputed: false,
+                        hap_alleles: &hap_alleles,
+                        dosages: None,
+                    };
+                    encode_raw_site_to_buf(
+                        fmt,
+                        mt,
+                        chrom_ids,
+                        targ_samples,
+                        n_samples,
+                        &raw,
+                        bufs,
+                        &mut encoded,
+                    )?;
+                } else {
+                    let chrom_idx = mt.chrom_idx(m);
+                    let alt_alleles: Vec<String> = if alt_raw == "." {
+                        Vec::new()
+                    } else {
+                        alt_raw.split(',').map(str::to_owned).collect()
+                    };
+                    let af: Vec<f32> = if n_haps == 0 {
+                        vec![0.0; alt_alleles.len()]
+                    } else {
+                        (1..n_al)
+                            .map(|a| (counts[a] / n_haps as f64) as f32)
+                            .collect()
+                    };
+                    let site = ImputedSiteSummary {
+                        chrom_idx,
+                        chrom: chrom_ids.id(chrom_idx).to_owned(),
+                        pos: mt.pos(m),
+                        end_pos: mt.end_pos(m),
+                        id: mt.id(m).to_owned(),
+                        ref_allele: mt.ref_allele(m).to_owned(),
+                        alt_alleles: alt_alleles.clone(),
+                        af,
+                        dr2: 1.0,
+                        allele_dr2: vec![1.0; alt_alleles.len()],
+                        imputed: false,
+                        hap_alleles,
+                        dosages: None,
+                        hap_allele_probs: None,
+                        genotype_probs: None,
+                    };
+                    encode_summary_site_to_buf(
+                        fmt,
+                        targ_samples,
+                        n_samples,
+                        &site,
+                        bufs,
+                        &mut encoded,
+                    )?;
+                }
+                Ok((m, counts, encoded))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        for (m, counts, encoded) in batch {
+            // Counts also act as exact sum_al_probs / sum_al_probs2 for hard-called alleles (p=1 -> p^2=1).
+            record_or_accum_marker_meta(
+                site_metas,
+                site_cursor,
+                mt,
+                chrom_ids,
+                m,
+                false,
+                false,
+                has_ap_flag,
+                has_gp_flag,
+                false,
+                &counts,
+                &counts,
+            );
+            site_cursor += 1;
+            shard_w.write_all(&encoded)?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_or_accum_marker_meta(
+    site_metas: &mut Vec<WindowSiteMeta>,
+    site_cursor: usize,
+    markers: &MarkerTable,
+    chrom_ids: &ChromIds,
+    m: usize,
+    imputed: bool,
+    has_dosage: bool,
+    has_ap: bool,
+    has_gp: bool,
+    has_dr2_stats: bool,
+    sum_al_probs: &[f64],
+    sum_al_probs2: &[f64],
+) {
+    if site_cursor == site_metas.len() {
+        let chrom_idx = markers.chrom_idx(m);
+        let alt_raw = markers.alt_raw(m);
         let alt_alleles: Vec<String> = if alt_raw == "." {
             Vec::new()
         } else {
             alt_raw.split(',').map(str::to_owned).collect()
         };
-        let n_al = 1 + alt_alleles.len();
-        let mut counts = vec![0.0f64; n_al];
-        let mut hap_alleles = Vec::with_capacity(n_haps);
-        for h in 0..n_haps {
-            let a = phased_targ.allele(m, h);
-            if (a as usize) < n_al {
-                counts[a as usize] += 1.0;
-            }
-            hap_alleles.push(a);
-        }
-        let af: Vec<f32> = if n_haps == 0 {
-            vec![0.0; alt_alleles.len()]
-        } else {
-            (1..n_al).map(|a| (counts[a] / n_haps as f64) as f32).collect()
-        };
-        let site = ImputedSiteSummary {
-            chrom_idx,
-            chrom,
-            pos,
-            end_pos: mt.end_pos(m),
-            id,
-            ref_allele,
-            alt_alleles: alt_alleles.clone(),
-            af,
-            dr2: 1.0,
-            allele_dr2: vec![1.0; alt_alleles.len()],
-            imputed: false,
-            hap_alleles,
-            dosages: None,
-            hap_allele_probs: None,
-            genotype_probs: None,
-        };
-        // Counts also act as exact sum_al_probs / sum_al_probs2 for hard-called alleles (p=1 -> p^2=1).
-        record_or_accum_site_meta(site_metas, site_cursor, &site, &counts, &counts, false);
-        write_site_to_shard(
-            out_writer,
-            phased_targ.samples(),
-            &site,
-            n_samples,
-            &mut row_buf,
-            &mut cell_buf,
-            shard_w,
-        )?;
-    }
-    Ok(())
-}
-
-fn record_or_accum_site_meta(
-    site_metas: &mut Vec<WindowSiteMeta>,
-    site_cursor: usize,
-    site: &ImputedSiteSummary,
-    sum_al_probs: &[f64],
-    sum_al_probs2: &[f64],
-    has_dr2_stats: bool,
-) {
-    if site_cursor == site_metas.len() {
-        let has_dosage = site.dosages.is_some()
-            || site.hap_allele_probs.is_some()
-            || (site.genotype_probs.is_some() && site.alt_alleles.len() == 1);
         site_metas.push(WindowSiteMeta {
-            chrom_idx: site.chrom_idx,
-            chrom: site.chrom.clone(),
-            pos: site.pos,
-            end_pos: site.end_pos,
-            id: site.id.clone(),
-            ref_allele: site.ref_allele.clone(),
-            alt_alleles: site.alt_alleles.clone(),
-            imputed: site.imputed,
+            chrom_idx,
+            chrom: chrom_ids.id(chrom_idx).to_owned(),
+            pos: markers.pos(m),
+            end_pos: markers.end_pos(m),
+            id: markers.id(m).to_owned(),
+            ref_allele: markers.ref_allele(m).to_owned(),
+            alt_alleles,
+            imputed,
             has_dosage,
-            has_ap: site.hap_allele_probs.is_some(),
-            has_gp: site.genotype_probs.is_some() || site.hap_allele_probs.is_some(),
+            has_ap,
+            has_gp,
             has_dr2_stats,
             sum_al_probs: sum_al_probs.to_vec(),
             sum_al_probs2: sum_al_probs2.to_vec(),
@@ -936,122 +1138,233 @@ fn record_or_accum_site_meta(
     }
 }
 
-fn write_site_to_shard(
-    out_writer: &ChunkAssemblyWriter,
+#[allow(clippy::too_many_arguments)]
+fn encode_raw_site_to_buf(
+    fmt: ChunkShardFormat,
+    markers: &MarkerTable,
+    chrom_ids: &ChromIds,
     chunk_samples: &SampleTable,
-    site: &ImputedSiteSummary,
     n_c: usize,
-    row_buf: &mut Vec<u8>,
-    cell_buf: &mut Vec<u8>,
-    shard_w: &mut BufWriter<File>,
+    site: &ShardSiteRaw<'_>,
+    bufs: &mut ChunkShardWorkerBufs,
+    out: &mut Vec<u8>,
 ) -> Result<()> {
-    let _prof = profiler::guard_output_write();
-    match out_writer {
-        ChunkAssemblyWriter::Bed {
-            hardcall_thresh,
+    match fmt {
+        ChunkShardFormat::Bed { multiallelic, .. } => {
+            let row_bytes = n_c.div_ceil(4);
+            bufs.row_buf.resize(row_bytes, 0);
+            let n_alt = site.n_alleles.saturating_sub(1);
+            if n_alt <= 1 {
+                PlinkBedWriter::encode_raw_biallelic_row_from_haps(
+                    site.hap_alleles,
+                    n_c,
+                    1,
+                    site.n_alleles,
+                    &mut bufs.row_buf,
+                );
+                out.extend_from_slice(&bufs.row_buf);
+            } else if multiallelic == BedMultiallelic::Split {
+                for alt_idx in 1..=n_alt {
+                    PlinkBedWriter::encode_raw_biallelic_row_from_haps(
+                        site.hap_alleles,
+                        n_c,
+                        alt_idx,
+                        site.n_alleles,
+                        &mut bufs.row_buf,
+                    );
+                    out.extend_from_slice(&bufs.row_buf);
+                }
+            }
+        }
+        ChunkShardFormat::Pgen {
+            hardcall_only,
             multiallelic,
             ..
         } => {
             let row_bytes = n_c.div_ceil(4);
-            row_buf.resize(row_bytes, 0);
+            let n_al = site.n_alleles;
+            let n_alt = n_al.saturating_sub(1);
+            let has_ds = !hardcall_only && site.dosages.is_some();
+            if n_alt <= 1 {
+                bufs.row_buf.resize(row_bytes, 0);
+                encode_raw_pgen_biallelic_row(
+                    site.hap_alleles,
+                    site.dosages,
+                    n_c,
+                    1,
+                    n_al,
+                    has_ds,
+                    &mut bufs.row_buf,
+                    &mut bufs.cell_buf,
+                );
+                out.extend_from_slice(&bufs.row_buf);
+                if has_ds {
+                    out.extend_from_slice(&bufs.cell_buf);
+                }
+            } else if multiallelic == BedMultiallelic::Split {
+                for alt_idx in 1..=n_alt {
+                    bufs.row_buf.resize(row_bytes, 0);
+                    encode_raw_pgen_biallelic_row(
+                        site.hap_alleles,
+                        site.dosages,
+                        n_c,
+                        alt_idx,
+                        n_al,
+                        has_ds,
+                        &mut bufs.row_buf,
+                        &mut bufs.cell_buf,
+                    );
+                    out.extend_from_slice(&bufs.row_buf);
+                    if has_ds {
+                        out.extend_from_slice(&bufs.cell_buf);
+                    }
+                }
+            }
+        }
+        ChunkShardFormat::Vcf { write_ds, .. } => {
+            bufs.cell_buf.clear();
+            let m = site.ref_marker;
+            let chrom = chrom_ids.id(markers.chrom_idx(m));
+            let pos = markers.pos(m);
+            let has_alt = markers.alt_raw(m) != ".";
+            format_raw_vcf_sample_cells(
+                chrom,
+                pos,
+                site.n_alleles,
+                has_alt,
+                chunk_samples,
+                site.hap_alleles,
+                site.dosages,
+                write_ds,
+                &mut bufs.sample_scratch,
+                &mut bufs.cell_buf,
+            )?;
+            let len = u32::try_from(bufs.cell_buf.len())
+                .context("VCF chunk sample cell row exceeds u32::MAX")?;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&bufs.cell_buf);
+        }
+        ChunkShardFormat::Bcf => {
+            let flags = u8::from(site.dosages.is_some());
+            out.push(flags);
+            out.extend_from_slice(site.hap_alleles);
+            if let Some(ds) = site.dosages {
+                push_f32_le_slice(out, ds);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn encode_summary_site_to_buf(
+    fmt: ChunkShardFormat,
+    chunk_samples: &SampleTable,
+    n_c: usize,
+    site: &ImputedSiteSummary,
+    bufs: &mut ChunkShardWorkerBufs,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    match fmt {
+        ChunkShardFormat::Bed {
+            hardcall_thresh,
+            multiallelic,
+        } => {
+            let row_bytes = n_c.div_ceil(4);
+            bufs.row_buf.resize(row_bytes, 0);
             if site.alt_alleles.len() <= 1 {
-                PlinkBedWriter::encode_biallelic_row(site, n_c, 1, *hardcall_thresh, row_buf);
-                shard_w.write_all(row_buf)?;
-            } else if *multiallelic == BedMultiallelic::Split {
+                PlinkBedWriter::encode_biallelic_row(
+                    site,
+                    n_c,
+                    1,
+                    hardcall_thresh,
+                    &mut bufs.row_buf,
+                );
+                out.extend_from_slice(&bufs.row_buf);
+            } else if multiallelic == BedMultiallelic::Split {
                 for alt_idx in 1..=site.alt_alleles.len() {
                     PlinkBedWriter::encode_biallelic_row(
                         site,
                         n_c,
                         alt_idx,
-                        *hardcall_thresh,
-                        row_buf,
+                        hardcall_thresh,
+                        &mut bufs.row_buf,
                     );
-                    shard_w.write_all(row_buf)?;
+                    out.extend_from_slice(&bufs.row_buf);
                 }
             }
         }
-        ChunkAssemblyWriter::Pgen {
+        ChunkShardFormat::Pgen {
             hardcall_only,
             hardcall_thresh,
             multiallelic,
-            ..
         } => {
             let row_bytes = n_c.div_ceil(4);
             let n_al = 1 + site.alt_alleles.len();
-            let has_ds = !*hardcall_only
+            let has_ds = !hardcall_only
                 && (site.dosages.is_some()
                     || site.hap_allele_probs.is_some()
                     || (site.genotype_probs.is_some() && n_al == 2));
-            let write_pgen_row = |alt_idx: usize,
-                                  row_buf: &mut Vec<u8>,
-                                  cell_buf: &mut Vec<u8>,
-                                  shard_w: &mut BufWriter<File>|
-             -> Result<()> {
+            let encode_row = |alt_idx: usize,
+                              row_buf: &mut Vec<u8>,
+                              cell_buf: &mut Vec<u8>,
+                              out: &mut Vec<u8>| {
                 row_buf.resize(row_bytes, 0);
                 encode_pgen_biallelic_row(
                     site,
                     n_c,
                     alt_idx,
-                    *hardcall_thresh,
+                    hardcall_thresh,
                     has_ds,
                     row_buf,
                     cell_buf,
                 );
-                shard_w.write_all(row_buf)?;
+                out.extend_from_slice(row_buf);
                 if has_ds {
-                    shard_w.write_all(cell_buf)?;
+                    out.extend_from_slice(cell_buf);
                 }
-                Ok(())
             };
 
             if site.alt_alleles.len() <= 1 {
-                write_pgen_row(1, row_buf, cell_buf, shard_w)?;
-            } else if *multiallelic == BedMultiallelic::Split {
+                encode_row(1, &mut bufs.row_buf, &mut bufs.cell_buf, out);
+            } else if multiallelic == BedMultiallelic::Split {
                 for alt_idx in 1..=site.alt_alleles.len() {
-                    write_pgen_row(alt_idx, row_buf, cell_buf, shard_w)?;
+                    encode_row(alt_idx, &mut bufs.row_buf, &mut bufs.cell_buf, out);
                 }
             }
         }
-        ChunkAssemblyWriter::Vcf {
+        ChunkShardFormat::Vcf {
             write_ds,
             write_ap,
             write_gp,
-            ..
         } => {
-            cell_buf.clear();
+            bufs.cell_buf.clear();
             format_vcf_sample_cells(
                 site,
                 chunk_samples,
-                *write_ds,
-                *write_ap,
-                *write_gp,
-                cell_buf,
+                write_ds,
+                write_ap,
+                write_gp,
+                &mut bufs.cell_buf,
             )?;
-            let len = u32::try_from(cell_buf.len())
+            let len = u32::try_from(bufs.cell_buf.len())
                 .context("VCF chunk sample cell row exceeds u32::MAX")?;
-            shard_w.write_all(&len.to_le_bytes())?;
-            shard_w.write_all(cell_buf)?;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&bufs.cell_buf);
         }
-        ChunkAssemblyWriter::Bcf { .. } => {
+        ChunkShardFormat::Bcf => {
             let flags = u8::from(site.dosages.is_some())
                 | (u8::from(site.hap_allele_probs.is_some()) << 1)
                 | (u8::from(site.genotype_probs.is_some()) << 2);
-            shard_w.write_all(&[flags])?;
-            shard_w.write_all(&site.hap_alleles)?;
+            out.push(flags);
+            out.extend_from_slice(&site.hap_alleles);
             if let Some(ref ds) = site.dosages {
-                for &v in ds {
-                    shard_w.write_all(&v.to_le_bytes())?;
-                }
+                push_f32_le_slice(out, ds);
             }
             if let Some(ref ap) = site.hap_allele_probs {
-                for &v in ap {
-                    shard_w.write_all(&v.to_le_bytes())?;
-                }
+                push_f32_le_slice(out, ap);
             }
             if let Some(ref gp) = site.genotype_probs {
-                for &v in gp {
-                    shard_w.write_all(&v.to_le_bytes())?;
-                }
+                push_f32_le_slice(out, gp);
             }
         }
     }
@@ -1345,8 +1658,8 @@ fn assemble_open_shards(
                     }
                     continue;
                 }
-                stats.emitted_sites += 1;
 
+                let mut wrote_any = false;
                 if meta.alt_alleles.is_empty() {
                     for (r, buf) in readers.iter_mut().zip(shard_bufs.iter_mut()) {
                         r.read_exact(buf)?;
@@ -1365,28 +1678,29 @@ fn assemble_open_shards(
                         meta.imputed,
                         &merged_row,
                     )?;
+                    wrote_any = true;
                 } else if meta.alt_alleles.len() == 1 {
                     for (r, buf) in readers.iter_mut().zip(shard_bufs.iter_mut()) {
                         r.read_exact(buf)?;
                     }
                     let af_val = af[0];
-                    if af_val.min(1.0 - af_val) < *min_maf {
-                        continue;
+                    if af_val.min(1.0 - af_val) >= *min_maf {
+                        let refs: Vec<&[u8]> = shard_bufs.iter().map(Vec::as_slice).collect();
+                        bit_interleave_2bit_rows(&refs, chunk_counts, &mut merged_row);
+                        writer.write_prebuilt_biallelic_row(
+                            meta.chrom_idx,
+                            &meta.chrom,
+                            meta.pos,
+                            &meta.id,
+                            &meta.ref_allele,
+                            &meta.alt_alleles[0],
+                            af_val,
+                            allele_dr2[0],
+                            meta.imputed,
+                            &merged_row,
+                        )?;
+                        wrote_any = true;
                     }
-                    let refs: Vec<&[u8]> = shard_bufs.iter().map(Vec::as_slice).collect();
-                    bit_interleave_2bit_rows(&refs, chunk_counts, &mut merged_row);
-                    writer.write_prebuilt_biallelic_row(
-                        meta.chrom_idx,
-                        &meta.chrom,
-                        meta.pos,
-                        &meta.id,
-                        &meta.ref_allele,
-                        &meta.alt_alleles[0],
-                        af_val,
-                        allele_dr2[0],
-                        meta.imputed,
-                        &merged_row,
-                    )?;
                 } else if *multiallelic == BedMultiallelic::Split {
                     for (k, alt) in meta.alt_alleles.iter().enumerate() {
                         for (r, buf) in readers.iter_mut().zip(shard_bufs.iter_mut()) {
@@ -1410,7 +1724,11 @@ fn assemble_open_shards(
                             meta.imputed,
                             &merged_row,
                         )?;
+                        wrote_any = true;
                     }
+                }
+                if wrote_any {
+                    stats.emitted_sites += 1;
                 }
             }
         }
@@ -1470,7 +1788,6 @@ fn assemble_open_shards(
                     }
                     continue;
                 }
-                stats.emitted_sites += 1;
 
                 let read_and_merge_pgen_row = |readers: &mut [BufReader<File>],
                                                gt_bufs: &mut [Vec<u8>],
@@ -1496,6 +1813,7 @@ fn assemble_open_shards(
                     Ok(())
                 };
 
+                let mut wrote_any = false;
                 if meta.alt_alleles.is_empty() {
                     read_and_merge_pgen_row(
                         &mut readers,
@@ -1516,6 +1834,7 @@ fn assemble_open_shards(
                         &merged_gt,
                         if has_ds { Some(&merged_ds) } else { None },
                     )?;
+                    wrote_any = true;
                 } else if meta.alt_alleles.len() == 1 {
                     read_and_merge_pgen_row(
                         &mut readers,
@@ -1525,21 +1844,21 @@ fn assemble_open_shards(
                         &mut merged_ds,
                     )?;
                     let af_val = af[0];
-                    if af_val.min(1.0 - af_val) < *min_maf {
-                        continue;
+                    if af_val.min(1.0 - af_val) >= *min_maf {
+                        writer.write_prebuilt_biallelic_row(
+                            &meta.chrom,
+                            meta.pos,
+                            &meta.id,
+                            &meta.ref_allele,
+                            &meta.alt_alleles[0],
+                            af_val,
+                            allele_dr2[0],
+                            meta.imputed,
+                            &merged_gt,
+                            if has_ds { Some(&merged_ds) } else { None },
+                        )?;
+                        wrote_any = true;
                     }
-                    writer.write_prebuilt_biallelic_row(
-                        &meta.chrom,
-                        meta.pos,
-                        &meta.id,
-                        &meta.ref_allele,
-                        &meta.alt_alleles[0],
-                        af_val,
-                        allele_dr2[0],
-                        meta.imputed,
-                        &merged_gt,
-                        if has_ds { Some(&merged_ds) } else { None },
-                    )?;
                 } else if *multiallelic == BedMultiallelic::Split {
                     for (k, alt) in meta.alt_alleles.iter().enumerate() {
                         read_and_merge_pgen_row(
@@ -1565,7 +1884,11 @@ fn assemble_open_shards(
                             &merged_gt,
                             if has_ds { Some(&merged_ds) } else { None },
                         )?;
+                        wrote_any = true;
                     }
+                }
+                if wrote_any {
+                    stats.emitted_sites += 1;
                 }
             }
         }
