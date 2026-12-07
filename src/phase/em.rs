@@ -8,7 +8,7 @@ use crate::phase::phase_ibs::{CodedSteps, PbwtPhaseIbs};
 use crate::phase::phase_states::BasicPhaseStates;
 use crate::phase::stage2::{LowFreqPhaseIbs, Stage2Baum, Stage2Haps};
 use anyhow::Result;
-use crate::core::{JavaRng, profiler};
+use crate::core::{BeagleRng, profiler};
 use rayon::prelude::*;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -311,7 +311,7 @@ impl PhaseLS {
 
         if em {
             let _prof = profiler::guard_phase_em();
-            let mut rng = JavaRng::new(pd.seed());
+            let mut rng = BeagleRng::new(pd.seed(), pd.fpd().config.use_java_rng());
             if it == 0 {
                 Self::initialize_parameters(pd, &phase_ibs, &mut rng)?;
             } else if it < n_burnin {
@@ -361,7 +361,7 @@ impl PhaseLS {
     fn initialize_parameters(
         pd: &mut PhaseData,
         phase_ibs: &PbwtPhaseIbs,
-        rng: &mut JavaRng,
+        rng: &mut BeagleRng,
     ) -> Result<()> {
         let mut prev_rec_int = pd.recomb_intensity();
         let max_initial_its = 15usize;
@@ -379,7 +379,7 @@ impl PhaseLS {
     fn update_parameters(
         pd: &mut PhaseData,
         phase_ibs: &PbwtPhaseIbs,
-        rng: &mut JavaRng,
+        rng: &mut BeagleRng,
     ) -> Result<()> {
         let param_est = Self::get_param_est(pd, phase_ibs, rng);
         let prev_p_mismatch = pd.p_mismatch();
@@ -401,7 +401,7 @@ impl PhaseLS {
     fn get_param_est(
         pd: &PhaseData,
         phase_ibs: &PbwtPhaseIbs,
-        rng: &mut JavaRng,
+        rng: &mut BeagleRng,
     ) -> ParamEstimates {
         let param_est = ParamEstimates::new();
         let sample_indices = Self::samples_to_analyze(pd, rng);
@@ -436,7 +436,7 @@ impl PhaseLS {
         param_est
     }
 
-    fn samples_to_analyze(pd: &PhaseData, rng: &mut JavaRng) -> Vec<usize> {
+    fn samples_to_analyze(pd: &PhaseData, rng: &mut BeagleRng) -> Vec<usize> {
         let max_samples = 500usize;
         let n_targ_samples = pd.fpd().targ_gt.n_samples();
         let mut ia: Vec<usize> = (0..n_targ_samples).collect();

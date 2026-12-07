@@ -5,7 +5,7 @@
 use crate::gl::consensus::HapPair;
 use crate::gl::dag::Dag;
 use crate::gl::gl_view::GlView;
-use crate::core::{JavaRng, genotype_index};
+use crate::core::{BeagleRng, genotype_index};
 
 const INITIAL_LEVEL_CAPACITY: usize = 400;
 const MIN_VALUE: f32 = 100.0 * f32::MIN_POSITIVE;
@@ -574,7 +574,8 @@ pub struct SingleBaum<'a, D: Dag> {
     n_markers: usize,
     n_samples_per_individual: usize,
     exact: bool,
-    rng: JavaRng,
+    seed: i64,
+    rng: BeagleRng,
     marker_gt_offsets: Vec<usize>,
     node1: Vec<usize>,
     node2: Vec<usize>,
@@ -620,7 +621,8 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
             n_markers,
             n_samples_per_individual,
             exact: false,
-            rng: JavaRng::new(seed),
+            seed,
+            rng: BeagleRng::fast(seed),
             marker_gt_offsets,
             node1: vec![0; n_samples_per_individual],
             node2: vec![0; n_samples_per_individual],
@@ -638,6 +640,15 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
     #[inline]
     pub fn with_exact(mut self, exact: bool) -> Self {
         self.exact = exact;
+        if exact {
+            self.rng = BeagleRng::java(self.seed);
+        }
+        self
+    }
+
+    #[inline]
+    pub fn with_java_rng(mut self, java_rng: bool) -> Self {
+        self.rng = BeagleRng::new(self.seed, java_rng || self.exact);
         self
     }
 

@@ -7,8 +7,7 @@ use crate::imp::imp_data::ImpData;
 use crate::imp::state_probs::{ClusterHandle, CsrStateProbs, StateProbsAccess};
 use anyhow::Result;
 use crate::core::{
-    ChromIds, Config, JavaRng, OutFormat, RefPanel, RefRecord, genotype_index, n_genotypes,
-    profiler,
+    ChromIds, Config, OutFormat, RefPanel, RefRecord, genotype_index, n_genotypes, profiler,
 };
 use crate::io::{
     FusedEncoder, FusedWorkerBufs, ImputedSiteSummary, ImputedWriter, PreencodedChunk, RawSiteMeta,
@@ -223,7 +222,7 @@ impl RefHapHash {
             v.clear();
         }
 
-        let mut rng = JavaRng::new(start as i64);
+        let mut rng = fastrand::Rng::with_seed(start as u64);
         let markers = ref_gt.markers();
         for m in start..end {
             let rec = ref_gt.record(m);
@@ -235,7 +234,7 @@ impl RefHapHash {
             } = rec
             {
                 for (al, copies) in minor_haps.iter().enumerate().skip(1) {
-                    let hash = rng.next_long() as u64;
+                    let hash = rng.u64(..);
                     if n_haps < copies.len() {
                         for (i, &hap) in self.i2hap.iter().enumerate() {
                             if copies.binary_search(&hap).is_ok() {
@@ -256,7 +255,7 @@ impl RefHapHash {
                 self.allele_hashes_scratch.clear();
                 self.allele_hashes_scratch.resize(n_alleles, 0);
                 for slot in self.allele_hashes_scratch.iter_mut().skip(1) {
-                    *slot = rng.next_long() as u64;
+                    *slot = rng.u64(..);
                 }
                 for (i, &hap) in self.i2hap.iter().enumerate() {
                     let al = rec.allele(hap as usize) as usize;

@@ -122,6 +122,115 @@ impl JavaRng {
     }
 }
 
+/// Unified pipeline RNG: idiomatic `fastrand::Rng` by default, or `JavaRng` under `--exact`.
+#[derive(Debug, Clone)]
+pub enum BeagleRng {
+    Fast(fastrand::Rng),
+    Java(JavaRng),
+}
+
+impl BeagleRng {
+    #[inline]
+    pub fn new(seed: i64, use_java_rng: bool) -> Self {
+        if use_java_rng {
+            Self::Java(JavaRng::new(seed))
+        } else {
+            Self::Fast(fastrand::Rng::with_seed(seed as u64))
+        }
+    }
+
+    #[inline]
+    pub fn fast(seed: i64) -> Self {
+        Self::Fast(fastrand::Rng::with_seed(seed as u64))
+    }
+
+    #[inline]
+    pub fn java(seed: i64) -> Self {
+        Self::Java(JavaRng::new(seed))
+    }
+
+    #[inline]
+    pub fn next_int(&mut self, bound: i32) -> i32 {
+        assert!(bound > 0, "bound must be positive, got {bound}");
+        match self {
+            Self::Fast(r) => r.i32(0..bound),
+            Self::Java(r) => r.next_int(bound),
+        }
+    }
+
+    #[inline]
+    pub fn next_usize(&mut self, bound: usize) -> usize {
+        assert!(bound > 0, "bound must be positive, got {bound}");
+        match self {
+            Self::Fast(r) => r.usize(0..bound),
+            Self::Java(r) => r.next_int(bound as i32) as usize,
+        }
+    }
+
+    #[inline]
+    pub fn next_long(&mut self) -> i64 {
+        match self {
+            Self::Fast(r) => r.i64(..),
+            Self::Java(r) => r.next_long(),
+        }
+    }
+
+    #[inline]
+    pub fn next_u64(&mut self) -> u64 {
+        match self {
+            Self::Fast(r) => r.u64(..),
+            Self::Java(r) => r.next_long() as u64,
+        }
+    }
+
+    #[inline]
+    pub fn next_float(&mut self) -> f32 {
+        match self {
+            Self::Fast(r) => r.f32(),
+            Self::Java(r) => r.next_float(),
+        }
+    }
+
+    #[inline]
+    pub fn next_double(&mut self) -> f64 {
+        match self {
+            Self::Fast(r) => r.f64(),
+            Self::Java(r) => r.next_double(),
+        }
+    }
+
+    #[inline]
+    pub fn next_bool(&mut self) -> bool {
+        match self {
+            Self::Fast(r) => r.bool(),
+            Self::Java(r) => r.next_bool(),
+        }
+    }
+
+    #[inline]
+    pub fn shuffle<T>(&mut self, slice: &mut [T]) {
+        self.shuffle_prefix(slice, slice.len());
+    }
+
+    pub fn shuffle_prefix<T>(&mut self, slice: &mut [T], n_elements: usize) {
+        assert!(
+            n_elements <= slice.len(),
+            "n_elements ({n_elements}) > slice.len() ({})",
+            slice.len()
+        );
+        match self {
+            Self::Fast(r) => {
+                let len = slice.len();
+                for j in 0..n_elements {
+                    let k = r.usize(j..len);
+                    slice.swap(j, k);
+                }
+            }
+            Self::Java(r) => r.shuffle_prefix(slice, n_elements),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,5 +285,32 @@ mod tests {
         let mut a = [10, 20, 30];
         rng.shuffle_prefix(&mut a, 0);
         assert_eq!(a, [10, 20, 30]);
+    }
+
+    #[test]
+    fn beagle_rng_fast_is_deterministic_and_bounded() {
+        let mut r1 = BeagleRng::fast(42);
+        let mut r2 = BeagleRng::fast(42);
+        for _ in 0..64 {
+            let bound = 13usize;
+            let a = r1.next_usize(bound);
+            let b = r2.next_usize(bound);
+            assert_eq!(a, b);
+            assert!(a < bound);
+            let x = r1.next_int(7);
+            let y = r2.next_int(7);
+            assert_eq!(x, y);
+            assert!((0..7).contains(&x));
+            let f1 = r1.next_float();
+            let f2 = r2.next_float();
+            assert_eq!(f1, f2);
+            assert!((0.0..1.0).contains(&f1));
+        }
+
+        let mut s1 = [0, 1, 2, 3, 4, 5, 6, 7];
+        let mut s2 = s1;
+        r1.shuffle_prefix(&mut s1, 4);
+        r2.shuffle_prefix(&mut s2, 4);
+        assert_eq!(s1, s2);
     }
 }

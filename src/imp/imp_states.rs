@@ -5,7 +5,7 @@ use crate::imp::coded_steps::CodedSteps;
 use crate::imp::haplotype_coder::{ClusterSeqs, PackedSeqs};
 use crate::imp::imp_data::ImpData;
 use crate::imp::imp_ibs::ImpIbs;
-use crate::core::{JavaMinHeap, JavaRng};
+use crate::core::{BeagleRng, JavaMinHeap};
 use std::cmp::Ordering;
 use std::ops::Range;
 
@@ -331,7 +331,7 @@ impl ImpStates {
         debug_assert!(self.q.is_empty());
         let n_ref_haps = imp_data.n_ref_haps();
         let n_states = n_ref_haps.min(self.max_states);
-        let mut rng = JavaRng::new(targ_hap as i64);
+        let mut rng = BeagleRng::new(targ_hap as i64, imp_data.config().use_java_rng());
         for j in 0..n_states {
             let mut h = rng.next_int(n_ref_haps as i32) as usize;
             if n_ref_haps > 1 {

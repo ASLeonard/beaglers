@@ -7,7 +7,7 @@
 use crate::gl::consensus::HapPair;
 use crate::gl::dag::{Dag, ImmutableDag};
 use crate::gl::gl_view::GlView;
-use crate::core::{JavaRng, RefPanel, genotype_index};
+use crate::core::{BeagleRng, RefPanel, genotype_index};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
@@ -1471,7 +1471,8 @@ pub struct RecombSingleBaum<'a> {
     p_recomb: &'a [f32],
     n_markers: usize,
     n_samples_per_individual: usize,
-    rng: JavaRng,
+    seed: i64,
+    rng: BeagleRng,
     marker_gt_offsets: Vec<usize>,
     node1: Vec<usize>,
     node2: Vec<usize>,
@@ -1523,7 +1524,8 @@ impl<'a> RecombSingleBaum<'a> {
             p_recomb,
             n_markers,
             n_samples_per_individual,
-            rng: JavaRng::new(seed),
+            seed,
+            rng: BeagleRng::fast(seed),
             marker_gt_offsets,
             node1: vec![0; n_samples_per_individual],
             node2: vec![0; n_samples_per_individual],
@@ -1537,6 +1539,12 @@ impl<'a> RecombSingleBaum<'a> {
             window_index: -1,
             array_index: size - 1,
         }
+    }
+
+    #[inline]
+    pub fn with_java_rng(mut self, java_rng: bool) -> Self {
+        self.rng = BeagleRng::new(self.seed, java_rng);
+        self
     }
 
     pub fn random_sample(

@@ -223,7 +223,7 @@ impl Default for Config {
             bgzf_level: 3,
             write_index: true,
             csi_index: false,
-            java_rng: true,
+            java_rng: false,
             exact: false,
             profile: false,
         }
@@ -231,6 +231,12 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Returns `true` when Beagle/Java 48-bit LCG RNG parity is enabled (`--exact` or `java_rng`).
+    #[inline]
+    pub fn use_java_rng(&self) -> bool {
+        self.java_rng || self.exact
+    }
+
     /// Exact Li & Stephens mismatch probability approximation from
     /// `beagle5/main/Par.java:liStephensPMismatch`.
     #[inline]
@@ -287,7 +293,7 @@ mod tests {
         assert_eq!(cfg.gl_ne, 1_000_000.0);
         assert_eq!(cfg.gl_err, 0.0001);
         assert_eq!(cfg.bed_multiallelic, BedMultiallelic::Skip);
-        assert!(cfg.java_rng);
+        assert!(!cfg.java_rng);
         assert!(!cfg.exact);
         assert_eq!(cfg.bgzf_level, 3);
         assert!(cfg.write_index);

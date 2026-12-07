@@ -10,7 +10,7 @@ use crate::phase::phase_ibs::{CodedSteps, PbwtIbsData};
 use crate::phase::phase_states::CompHapSegment;
 use anyhow::Result;
 use crate::core::{
-    BitArray, CarrierList, HaplotypeMatrix, JavaMinHeap, JavaRng, RefPanel, Steps, TargetGT,
+    BeagleRng, BitArray, CarrierList, HaplotypeMatrix, JavaMinHeap, RefPanel, Steps, TargetGT,
 };
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -179,7 +179,7 @@ impl LowFreqPhaseIbs {
         i_to_next_i: &[i32],
         data: &PbwtIbsData,
     ) -> Vec<i32> {
-        let mut rng = JavaRng::new(seed.wrapping_add(step as i64));
+        let mut rng = BeagleRng::new(seed.wrapping_add(step as i64), fpd.config.use_java_rng());
         let mut selected = vec![-1i32; data.n_targ_haps];
         let step_i32 = step as i32;
         d[a.len()] = step_i32 - 1;
@@ -233,7 +233,7 @@ impl LowFreqPhaseIbs {
         i_to_next_i: &[i32],
         data: &PbwtIbsData,
     ) -> Vec<i32> {
-        let mut rng = JavaRng::new(seed.wrapping_add(step as i64));
+        let mut rng = BeagleRng::new(seed.wrapping_add(step as i64), fpd.config.use_java_rng());
         let mut selected = vec![-1i32; data.n_targ_haps];
         let step_i32 = step as i32;
         d[a.len()] = step_i32 + 1;
@@ -431,7 +431,7 @@ impl LowFreqPhaseIbs {
         i_start: usize,
         i_end: usize,
         a: &[u32],
-        rng: &mut JavaRng,
+        rng: &mut BeagleRng,
     ) -> i32 {
         let i_len = i_end - i_start;
         if i_len <= 1 {
@@ -535,6 +535,7 @@ fn set_i_to_prev_next_i(
 pub struct LowFreqPhaseStates<'a> {
     ibs_haps: &'a LowFreqPhaseIbs,
     seed: i64,
+    use_java_rng: bool,
     steps: &'a Steps,
     all_haps: &'a HaplotypeMatrix,
     n_markers: usize,
@@ -564,6 +565,7 @@ impl<'a> LowFreqPhaseStates<'a> {
         Self {
             ibs_haps,
             seed,
+            use_java_rng: fpd.config.use_java_rng(),
             steps,
             all_haps,
             n_markers,
@@ -771,7 +773,7 @@ impl<'a> LowFreqPhaseStates<'a> {
             return;
         }
         let n_states = (n_haps - 2).min(self.max_states);
-        let mut rng = JavaRng::new(self.seed.wrapping_add(hap as i64));
+        let mut rng = BeagleRng::new(self.seed.wrapping_add(hap as i64), self.use_java_rng);
         let sample = hap >> 1;
         for j in 0..n_states {
             let mut h = rng.next_int(n_haps as i32) as usize;
@@ -1145,7 +1147,10 @@ impl<'a> Stage2Baum<'a> {
     }
 
     pub fn phase(&mut self, targ_sample: usize) {
-        let mut rng = JavaRng::new(self.seed.wrapping_add(targ_sample as i64));
+        let mut rng = BeagleRng::new(
+            self.seed.wrapping_add(targ_sample as i64),
+            self.fpd.config.use_java_rng(),
+        );
         let h1 = targ_sample << 1;
         let h2 = h1 | 1;
         self.n_states[0] = self
@@ -1164,7 +1169,7 @@ impl<'a> Stage2Baum<'a> {
         self.impute_interval(targ_sample, start, self.unph_targ_gt.n_markers(), &mut rng);
     }
 
-    fn impute_interval(&mut self, sample: usize, start: usize, end: usize, rng: &mut JavaRng) {
+    fn impute_interval(&mut self, sample: usize, start: usize, end: usize, rng: &mut BeagleRng) {
         let hap1 = sample << 1;
         let hap2 = hap1 | 1;
         for m in start..end {

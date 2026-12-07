@@ -21,6 +21,6 @@ pub use gt::{
 };
 pub use heap::JavaMinHeap;
 pub use marker::{ChromIds, ChromInterval, MarkerTable, bits_per_allele, n_genotypes};
-pub use rng::JavaRng;
+pub use rng::{BeagleRng, JavaRng};
 pub use sample::{NuclearFamilies, Pedigree, SampleTable};
 pub use window::{MarkerIndices, Window};

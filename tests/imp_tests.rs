@@ -994,6 +994,7 @@ fn sparse_alt_emitter_and_o1_rhh_match_exact_within_tolerance() {
     };
     let cfg_fast = Config {
         exact: false,
+        java_rng: true,
         ..cfg_exact.clone()
     };
 
@@ -1097,6 +1098,7 @@ fn uncapped_state_probs_and_prededup_rhh_preserve_rare_variant_dosage() {
     };
     let cfg_fast = Config {
         exact: false,
+        java_rng: true,
         ..cfg_exact.clone()
     };
 

@@ -4,7 +4,7 @@
 
 use crate::phase::fixed_phase_data::FixedPhaseData;
 use crate::phase::phase_data::SamplePhase;
-use crate::core::{BitArray, JavaRng, TargetGT, TargetRow};
+use crate::core::{BeagleRng, BitArray, TargetGT, TargetRow};
 use rayon::prelude::*;
 
 const SMALL_ALPHABET_LIMIT: usize = 16;
@@ -912,7 +912,7 @@ impl RevPbwtPhaser {
     }
 
     fn run_phase(fpd: &FixedPhaseData, start: usize, end: usize, seed: i64) -> Vec<BitArray> {
-        let mut rng = JavaRng::new(seed);
+        let mut rng = BeagleRng::new(seed, fpd.config.use_java_rng());
         let overlap = fpd.stage1_overlap;
         let targ_gt = &fpd.stage1_targ_gt;
         let mut rec_phaser = PbwtRecPhaser::new(fpd);
@@ -938,7 +938,7 @@ impl RevPbwtPhaser {
         alleles: &mut [i32],
         unph_het: &mut [bool],
         allele_cdf: &[i32],
-        rng: &mut JavaRng,
+        rng: &mut BeagleRng,
     ) {
         for (s, unph) in unph_het.iter_mut().enumerate() {
             let h1 = s << 1;
@@ -959,7 +959,7 @@ impl RevPbwtPhaser {
         }
     }
 
-    fn impute_allele(allele_cdf: &[i32], rng: &mut JavaRng) -> i32 {
+    fn impute_allele(allele_cdf: &[i32], rng: &mut BeagleRng) -> i32 {
         let bound = *allele_cdf.last().unwrap_or(&0);
         if bound == 0 {
             return 0;
@@ -1372,6 +1372,7 @@ impl PbwtPhaser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::JavaRng;
 
     fn naive_fwd_update(
         rec: &[u32],

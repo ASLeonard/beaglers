@@ -3,7 +3,7 @@
 
 use crate::phase::phase_data::{ClustType, MarkerCluster, SamplePhase};
 use crate::phase::phase_ibs::PbwtPhaseIbs;
-use crate::core::{BitArray, HaplotypeMatrix, JavaMinHeap, JavaRng, MarkerTable, Steps};
+use crate::core::{BeagleRng, BitArray, HaplotypeMatrix, JavaMinHeap, MarkerTable, Steps};
 use std::cmp::Ordering;
 
 /// Composite haplotype segment entry in the min-heap (`beagle5/beagleutil/CompHapSegment.java`).
@@ -433,7 +433,10 @@ impl<'a> BasicPhaseStates<'a> {
             return;
         }
         let n_states = (n_haps - 2).min(self.max_states);
-        let mut rng = JavaRng::new(self.ibs_haps.seed().wrapping_add(sample as i64));
+        let mut rng = BeagleRng::new(
+            self.ibs_haps.seed().wrapping_add(sample as i64),
+            self.ibs_haps.fpd().config.use_java_rng(),
+        );
         let mut comp_hap_index = 0usize;
         for _ in 0..n_states {
             let mut h = rng.next_int(n_haps as i32) as usize;

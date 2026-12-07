@@ -4,7 +4,7 @@
 use crate::phase::ibs2::Ibs2;
 use anyhow::{Result, bail};
 use crate::core::{
-    BitArray, CarrierList, Config, HaplotypeMatrix, JavaRng, MarkerMap, MarkerTable, Pedigree,
+    BeagleRng, BitArray, CarrierList, Config, HaplotypeMatrix, MarkerMap, MarkerTable, Pedigree,
     RefPanel, RefRecord, SampleTable, Steps, TargetGT, Window,
 };
 use rayon::prelude::*;
@@ -160,6 +160,7 @@ impl FixedPhaseData {
             &stage1_targ_gt,
             max_maf_haps,
             config.seed,
+            config.use_java_rng(),
         );
         let stage1_all_samples = match &stage1_xref_gt {
             Some(ref_haps) => Arc::new(stage1_targ_gt.samples().combine(ref_haps.samples())?),
@@ -365,8 +366,9 @@ fn compute_maf(
     targ_gt: &TargetGT,
     max_haps: usize,
     seed: i64,
+    use_java_rng: bool,
 ) -> Vec<f32> {
-    let mut rng = JavaRng::new(seed);
+    let mut rng = BeagleRng::new(seed, use_java_rng);
     let targ_haps = rand_haps(targ_gt.n_haps(), max_haps, &mut rng);
     let ref_haps = if targ_haps.len() < max_haps {
         if let Some(ref_gt) = opt_ref_gt {
@@ -385,7 +387,7 @@ fn compute_maf(
         .collect()
 }
 
-fn rand_haps(n_haps: usize, max_haps: usize, rng: &mut JavaRng) -> Vec<usize> {
+fn rand_haps(n_haps: usize, max_haps: usize, rng: &mut BeagleRng) -> Vec<usize> {
     let mut ia: Vec<usize> = (0..n_haps).collect();
     if n_haps > max_haps {
         rng.shuffle_prefix(&mut ia, max_haps);

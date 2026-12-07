@@ -5,7 +5,7 @@ use crate::phase::fixed_phase_data::FixedPhaseData;
 use crate::phase::pbwt::PbwtDivUpdater;
 use crate::phase::phase_data::PhaseData;
 use anyhow::Result;
-use crate::core::{HaplotypeMatrix, JavaRng, Steps};
+use crate::core::{BeagleRng, HaplotypeMatrix, Steps};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
@@ -888,7 +888,7 @@ impl PbwtPhaseIbs {
         selected: &mut [i32],
         bp: &mut BatchProf,
     ) {
-        let mut rng = JavaRng::new(seed.wrapping_add(step as i64));
+        let mut rng = BeagleRng::new(seed.wrapping_add(step as i64), fpd.config.use_java_rng());
         let n_targ_haps = data.n_targ_haps;
         let ibs2 = &fpd.stage1_ibs2;
         let step_i32 = step as i32;
@@ -1000,7 +1000,7 @@ impl PbwtPhaseIbs {
         selected: &mut [i32],
         bp: &mut BatchProf,
     ) {
-        let mut rng = JavaRng::new(seed.wrapping_add(step as i64));
+        let mut rng = BeagleRng::new(seed.wrapping_add(step as i64), fpd.config.use_java_rng());
         let n_targ_haps = data.n_targ_haps;
         let ibs2 = &fpd.stage1_ibs2;
         let step_i32 = step as i32;
@@ -1408,6 +1408,7 @@ fn expand_window_bwd(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::JavaRng;
 
     fn ref_expand_fwd(i: usize, n_candidates: usize, step_i32: i32, d: &[i32]) -> (usize, usize) {
         let mut u = i;

@@ -3,7 +3,7 @@
 
 use crate::imp::coded_steps::{CodedSteps, StepSeqs};
 use crate::imp::imp_data::ImpData;
-use crate::core::JavaRng;
+use crate::core::BeagleRng;
 use rayon::prelude::*;
 
 /// CSR-deduplicated IBS reference haplotype lists for a single step.
@@ -35,7 +35,7 @@ impl ImpIbs {
     pub fn new(imp_data: &ImpData<'_>) -> Self {
         let cfg = imp_data.config();
         let seed = cfg.seed;
-        let java_rng = cfg.java_rng;
+        let java_rng = cfg.use_java_rng();
         let n_ref_haps = imp_data.n_ref_haps();
         let n_targ_haps = imp_data.n_targ_haps();
         let n_steps_limit = cfg.imp_nsteps;
@@ -329,25 +329,5 @@ fn shuffle_prefix(slice: &mut [u32], n_elements: usize, seed: i64, java_rng: boo
         return;
     }
     let k = n_elements.min(slice.len());
-    if java_rng {
-        let mut rng = JavaRng::new(seed);
-        rng.shuffle_prefix(slice, k);
-    } else {
-        let mut state = (seed as u64) ^ 0x9E37_79B9_7F4A_7C15;
-        let len = slice.len();
-        for j in 0..k {
-            state = splitmix64_next(state);
-            let bound = (len - j) as u64;
-            let x = ((state as u128 * bound as u128) >> 64) as usize;
-            slice.swap(j, j + x);
-        }
-    }
-}
-
-#[inline]
-fn splitmix64_next(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^ (x >> 31)
+    BeagleRng::new(seed, java_rng).shuffle_prefix(slice, k);
 }

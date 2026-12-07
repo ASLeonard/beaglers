@@ -10,6 +10,7 @@ anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 crossbeam-channel = "0.5.17"
 env_logger = "0.11.12"
+fastrand = "2.5.0"
 flate2 = "1.1.11"
 itoa = "1.0.19"
 lexical-core = "1.0.6"

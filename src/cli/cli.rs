@@ -823,7 +823,7 @@ impl CliArgs {
 
         cfg.exact = self.exact;
         cfg.profile = self.profile;
-        cfg.java_rng = !self.no_java_rng || self.exact;
+        cfg.java_rng = self.exact;
 
         Ok(cfg)
     }
@@ -918,7 +918,6 @@ mod tests {
             "in.vcf.gz",
             "--out",
             "out",
-            "--no-java-rng",
             "--exact",
             "--max-state-probs",
             "0",
@@ -927,6 +926,9 @@ mod tests {
         assert!(exact_cfg.exact);
         assert!(exact_cfg.java_rng);
         assert_eq!(exact_cfg.max_state_probs, None);
+
+        let compat_cfg = parse(&["--gt", "in.vcf.gz", "--out", "out", "--no-java-rng"]).unwrap();
+        assert!(!compat_cfg.java_rng);
     }
 
     #[test]

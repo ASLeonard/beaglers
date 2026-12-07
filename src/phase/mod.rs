@@ -24,7 +24,7 @@ pub use stage2::{
 };
 
 use anyhow::{Result, bail};
-use crate::core::{Config, HaplotypeMatrix, JavaRng, Pedigree, Window, profiler};
+use crate::core::{BeagleRng, Config, HaplotypeMatrix, Pedigree, Window, profiler};
 use std::sync::Arc;
 
 /// High-level Beagle 5.5 phasing entrypoint for a single sliding window.
@@ -64,7 +64,7 @@ fn phase_window_inner(
         bail!("Window {} has 0 target markers", window.window_index);
     }
 
-    let mut window_rng = JavaRng::new(config.seed);
+    let mut window_rng = BeagleRng::new(config.seed, config.use_java_rng());
     let mut window_seed = 0i64;
     for _ in 0..window.window_index.max(1) {
         window_seed = window_rng.next_long();
