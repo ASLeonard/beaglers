@@ -49,7 +49,7 @@ impl TargSlidingWindow {
         let pedigree = ped
             .or_else(|| targ_it.pedigree().cloned())
             .unwrap_or_else(|| Pedigree::unrelated(samples.len()));
-        let (tx, rx) = bounded::<Result<Window>>(1);
+        let (tx, rx) = bounded::<Result<Window>>(0);
         let gm = Arc::clone(&gen_map);
         let s_clone = Arc::clone(&samples);
 
@@ -268,7 +268,7 @@ impl RefTargSlidingWindow {
         let pedigree = ped
             .or_else(|| targ_it.pedigree().cloned())
             .unwrap_or_else(|| Pedigree::unrelated(samples.len()));
-        let (tx, rx) = bounded::<Result<Window>>(1);
+        let (tx, rx) = bounded::<Result<Window>>(0);
         let gm = Arc::clone(&gen_map);
         let targ_s = Arc::clone(&samples);
         let ref_s = Arc::clone(&ref_samples);
@@ -510,46 +510,47 @@ fn run_ref_targ_loop<R: RefRecordIter, T: TargetRecordIter>(
             // Match each ref record at targ_pos against available target records
             let mut targ_used = vec![false; pos_targ_buf.len()];
             for r_rec in pos_ref_buf.drain(..) {
-                let mut matched = false;
+                let mut r_opt = Some(r_rec);
                 for (ti, t_rec) in pos_targ_buf.iter().enumerate() {
                     if targ_used[ti] {
                         continue;
                     }
+                    let r_ref = r_opt.as_ref().unwrap();
                     if is_plink {
-                        if r_rec.marker.n_alleles != 2 || t_rec.marker.n_alleles != 2 {
+                        if r_ref.marker.n_alleles != 2 || t_rec.marker.n_alleles != 2 {
                             continue;
                         }
                         let m_res = reconcile_biallelic_alleles(
                             t_rec.marker.alt_raw(), // .bim A1
                             t_rec.marker.ref_allele(), // .bim A2
-                            r_rec.marker.ref_allele(),
-                            r_rec.marker.alt_raw(),
+                            r_ref.marker.ref_allele(),
+                            r_ref.marker.alt_raw(),
                             allow_strand_flip,
                         );
                         if m_res.is_kept() {
                             stats.record(m_res);
                             targ_used[ti] = true;
                             let mut adj_t = t_rec.clone();
-                            adj_t.marker = r_rec.marker.clone();
+                            adj_t.marker = r_ref.marker.clone();
                             if m_res.needs_dosage_flip() {
                                 adj_t.row = Arc::new(t_rec.row.flip_biallelic(targ_samples.len()));
                             }
                             targ_recs.push(adj_t);
-                            ref_recs.push(r_rec.clone());
+                            ref_recs.push(r_opt.take().unwrap());
                             in_targ.push(true);
-                            matched = true;
                             break;
                         }
-                    } else if r_rec.marker.same_marker(&t_rec.marker) {
+                    } else if r_ref.marker.same_marker(&t_rec.marker) {
                         targ_used[ti] = true;
                         targ_recs.push(t_rec.clone());
-                        ref_recs.push(r_rec.clone());
+                        ref_recs.push(r_opt.take().unwrap());
                         in_targ.push(true);
-                        matched = true;
                         break;
                     }
                 }
-                if !matched && impute {
+                if let Some(r_rec) = r_opt
+                    && impute
+                {
                     ref_recs.push(r_rec);
                     in_targ.push(false);
                 }
@@ -677,7 +678,7 @@ impl GlSlidingWindow {
         let pedigree = ped
             .or_else(|| gl_it.pedigree().cloned())
             .unwrap_or_else(|| Pedigree::unrelated(samples.len()));
-        let (tx, rx) = bounded::<Result<Window>>(1);
+        let (tx, rx) = bounded::<Result<Window>>(0);
         let gm = Arc::clone(&gen_map);
         let s_clone = Arc::clone(&samples);
 
@@ -730,7 +731,7 @@ impl GlSlidingWindow {
         let pedigree = ped
             .or_else(|| gl_it.pedigree().cloned())
             .unwrap_or_else(|| Pedigree::unrelated(samples.len()));
-        let (tx, rx) = bounded::<Result<Window>>(1);
+        let (tx, rx) = bounded::<Result<Window>>(0);
         let gm = Arc::clone(&gen_map);
         let s_clone = Arc::clone(&samples);
 

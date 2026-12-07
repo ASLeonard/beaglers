@@ -269,11 +269,16 @@ pub fn run_ref_targ_chunked(
         let do_impute =
             cfg.impute && window.indices.n_markers() > window.indices.n_targ_markers();
 
-        let full_targ_gt = window
-            .targ_gt
-            .take()
-            .context("sliding window missing targ_gt")?;
-        let all_phased = full_targ_gt.is_all_phased() && !has_missing_alleles(&full_targ_gt);
+        let mut full_targ_gt = Some(
+            window
+                .targ_gt
+                .take()
+                .context("sliding window missing targ_gt")?,
+        );
+        let all_phased = {
+            let gt = full_targ_gt.as_ref().unwrap();
+            gt.is_all_phased() && !has_missing_alleles(gt)
+        };
 
         let mut shard_paths = Vec::with_capacity(n_chunks);
         let mut chunk_counts = Vec::with_capacity(n_chunks);
@@ -294,7 +299,11 @@ pub fn run_ref_targ_chunked(
 
             let (chunk_targ_gt, chunk_ped) = {
                 let _prof = profiler::guard_phase_init();
-                let chunk_targ_gt = slice_target_gt_samples(&full_targ_gt, start, end)?;
+                let chunk_targ_gt =
+                    slice_target_gt_samples(full_targ_gt.as_ref().unwrap(), start, end)?;
+                if c_idx + 1 == n_chunks {
+                    full_targ_gt = None;
+                }
                 let chunk_samples = chunk_targ_gt.samples_arc();
                 let chunk_ped =
                     slice_pedigree_samples(&ped_owned, &full_samples, chunk_samples, start, end)?;
@@ -615,11 +624,16 @@ pub fn run_targ_only_chunked(
             window.window_index
         );
 
-        let full_targ_gt = window
-            .targ_gt
-            .take()
-            .context("sliding window missing targ_gt")?;
-        let all_phased = full_targ_gt.is_all_phased() && !has_missing_alleles(&full_targ_gt);
+        let mut full_targ_gt = Some(
+            window
+                .targ_gt
+                .take()
+                .context("sliding window missing targ_gt")?,
+        );
+        let all_phased = {
+            let gt = full_targ_gt.as_ref().unwrap();
+            gt.is_all_phased() && !has_missing_alleles(gt)
+        };
 
         let mut shard_paths = Vec::with_capacity(n_chunks);
         let mut chunk_counts = Vec::with_capacity(n_chunks);
@@ -640,7 +654,11 @@ pub fn run_targ_only_chunked(
 
             let (chunk_targ_gt, chunk_ped) = {
                 let _prof = profiler::guard_phase_init();
-                let chunk_targ_gt = slice_target_gt_samples(&full_targ_gt, start, end)?;
+                let chunk_targ_gt =
+                    slice_target_gt_samples(full_targ_gt.as_ref().unwrap(), start, end)?;
+                if c_idx + 1 == n_chunks {
+                    full_targ_gt = None;
+                }
                 let chunk_samples = chunk_targ_gt.samples_arc();
                 let chunk_ped =
                     slice_pedigree_samples(&ped_owned, &full_samples, chunk_samples, start, end)?;
@@ -1838,23 +1856,7 @@ fn slice_haplotype_matrix_samples(
     start: usize,
     end: usize,
 ) -> Result<HaplotypeMatrix> {
-    let indices: Vec<usize> = (start..end).collect();
-    let chunk_samples = Arc::new(hm.samples().restrict(&indices)?);
-    let n_markers = hm.n_markers();
-    let chunk_n = end - start;
-    let mut marker_major_alleles = Vec::with_capacity(n_markers * chunk_n * 2);
-
-    for m in 0..n_markers {
-        for h in (start * 2)..(end * 2) {
-            marker_major_alleles.push(hm.allele(m, h));
-        }
-    }
-
-    HaplotypeMatrix::from_phased_alleles(
-        hm.markers_arc().clone(),
-        chunk_samples,
-        &marker_major_alleles,
-    )
+    hm.slice_samples(start, end)
 }
 
 fn slice_pedigree_samples(

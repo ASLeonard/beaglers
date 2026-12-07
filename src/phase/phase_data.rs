@@ -274,6 +274,11 @@ impl SamplePhase {
         BitArray::swap_bits(&mut self.hap1, &mut self.hap2, start_bit, end_bit)
             .expect("valid swap_haps range");
     }
+
+    #[inline]
+    pub fn into_haps(self) -> (BitArray, BitArray) {
+        (self.hap1, self.hap2)
+    }
 }
 
 #[inline]
@@ -567,6 +572,29 @@ impl EstPhase {
         )
     }
 
+    pub fn into_phased_haps(self) -> Result<HaplotypeMatrix> {
+        let markers = self.fpd.stage1_targ_gt.markers_arc().clone();
+        let samples = self.fpd.stage1_targ_gt.samples_arc().clone();
+        let haps: Vec<BitArray> = if self.samples.len() >= 1024 {
+            self.samples
+                .into_par_iter()
+                .flat_map_iter(|sp| {
+                    let (h1, h2) = sp.into_haps();
+                    [h1, h2]
+                })
+                .collect()
+        } else {
+            let mut haps = Vec::with_capacity(self.samples.len() * 2);
+            for sp in self.samples {
+                let (h1, h2) = sp.into_haps();
+                haps.push(h1);
+                haps.push(h2);
+            }
+            haps
+        };
+        HaplotypeMatrix::from_haps(markers, samples, haps)
+    }
+
     pub fn phased_haps_with_ref(&self) -> Result<HaplotypeMatrix> {
         let n_targ = self.samples.len();
         let n_ref_haps = self
@@ -749,5 +777,10 @@ impl PhaseData {
             self.p_mismatch,
             self.lr_threshold,
         )
+    }
+
+    #[inline]
+    pub fn into_phased_haps(self) -> Result<HaplotypeMatrix> {
+        self.est_phase.into_phased_haps()
     }
 }

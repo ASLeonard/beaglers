@@ -88,7 +88,7 @@ fn phase_window_inner(
             };
             PhaseLS::phase_stage1_variants(&mut pd)?;
             if fpd.stage1_targ_gt.n_markers() == fpd.targ_gt.n_markers() {
-                pd.est_phase().phased_haps()?
+                pd.into_phased_haps()?
             } else {
                 let _prof = profiler::guard_phase_stage2();
                 let stage2_haps = PhaseLS::run_stage2(&pd)?;

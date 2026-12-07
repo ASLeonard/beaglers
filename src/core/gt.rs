@@ -602,6 +602,20 @@ impl HaplotypeMatrix {
         self.haps[hap1].words_equal_in_bit_range(&self.haps[hap2], start_bit, end_bit)
     }
 
+    /// Slices a contiguous sample range `start..end` directly from haplotype-major `BitArray`s.
+    pub fn slice_samples(&self, start: usize, end: usize) -> Result<Self> {
+        if start > end || end > self.n_samples() {
+            bail!(
+                "invalid sample slice {start}..{end} for {} samples",
+                self.n_samples()
+            );
+        }
+        let indices: Vec<usize> = (start..end).collect();
+        let sub_samples = Arc::new(self.samples.restrict(&indices)?);
+        let sub_haps = self.haps[(start * 2)..(end * 2)].to_vec();
+        Self::from_haps(self.markers.clone(), sub_samples, sub_haps)
+    }
+
     /// Restricts markers to a contiguous range `start..end` (`XRefGT.restrict(start, end)`).
     pub fn restrict_markers(&self, range: Range<usize>) -> Result<Self> {
         let restrict_markers = Arc::new(self.markers.restrict_range(range.clone())?);
@@ -1395,19 +1409,10 @@ impl TargetGT {
         };
         let mut out = Self::from_rows(self.markers.clone(), sub_samples, sub_rows)?;
         if let Some(ref sp) = self.spliced {
-            let n_ov_m = sp.overlap_markers;
-            let mut ov_alleles = Vec::with_capacity(n_ov_m * chunk_n * 2);
-            for m in 0..n_ov_m {
-                for h in (start * 2)..(end * 2) {
-                    ov_alleles.push(sp.phased_overlap.allele(m, h));
-                }
+            let mut ov_hm = sp.phased_overlap.slice_samples(start, end)?;
+            if sp.overlap_markers < ov_hm.n_markers() {
+                ov_hm = ov_hm.restrict_markers(0..sp.overlap_markers)?;
             }
-            let ov_samples = Arc::new(sp.phased_overlap.samples().restrict(&indices)?);
-            let ov_hm = HaplotypeMatrix::from_phased_alleles(
-                sp.phased_overlap.markers_arc().clone(),
-                ov_samples,
-                &ov_alleles,
-            )?;
             out = out.with_spliced_overlap(Arc::new(ov_hm))?;
         }
         Ok(out)
@@ -2278,5 +2283,53 @@ mod tests {
         assert_eq!(tgt.carriers(3, None), naive(3, None));
         assert_eq!(tgt.carriers(3, Some(&ref_panel)), naive(3, Some(&ref_panel)));
         assert_eq!(tgt.carriers(1, Some(&ref_panel)), naive(1, Some(&ref_panel)));
+    }
+
+    #[test]
+    fn haplotype_matrix_and_target_gt_slice_samples_preserve_overlap_alleles() {
+        let mut markers = MarkerTable::new();
+        for m in 0..4u32 {
+            markers
+                .push(0, (m + 1) * 1000, -1, &format!("rs{m}"), "A", &["G"], None)
+                .unwrap();
+        }
+        let markers = Arc::new(markers);
+        let sample_ids: Vec<String> = (0..5).map(|i| format!("S{i}")).collect();
+        let samples = Arc::new(SampleTable::all_diploid(sample_ids).unwrap());
+
+        let mut alleles = Vec::with_capacity(4 * 10);
+        for m in 0..4 {
+            for h in 0..10 {
+                alleles.push(((m + h) & 1) as u8);
+            }
+        }
+        let hm = HaplotypeMatrix::from_phased_alleles(markers.clone(), samples.clone(), &alleles)
+            .unwrap();
+        let hm_sub = hm.slice_samples(1, 4).unwrap();
+        assert_eq!(hm_sub.n_samples(), 3);
+        for m in 0..4 {
+            for h in 0..6 {
+                assert_eq!(hm_sub.allele(m, h), hm.allele(m, 2 + h));
+            }
+        }
+
+        let ov_hm = hm.restrict_markers(0..2).unwrap();
+        let mut tgt_alleles = Vec::with_capacity(4 * 10);
+        for m in 0..4 {
+            for h in 0..10 {
+                tgt_alleles.push((((m * 3) + h) & 1) as i16);
+            }
+        }
+        let tgt = TargetGT::new(markers, samples, tgt_alleles, BitArray::new(4 * 5))
+            .unwrap()
+            .with_spliced_overlap(Arc::new(ov_hm))
+            .unwrap();
+        let tgt_sub = tgt.slice_samples(1, 4).unwrap();
+        assert_eq!(tgt_sub.n_samples(), 3);
+        for m in 0..4 {
+            for h in 0..6 {
+                assert_eq!(tgt_sub.allele(m, h), tgt.allele(m, 2 + h));
+            }
+        }
     }
 }
