@@ -22,10 +22,11 @@ pub type BgzfLevel = Level;
 /// BGZF raw DEFLATE block compressor backed by `sirocco::deflate::Encoder`.
 pub type BgzfCompressor = Encoder;
 
-/// Maps an integer CLI compression level (historically `1..=12`) to `sirocco`'s `0..=9`.
+/// Constructs a `sirocco` BGZF compression level (`0..=9`).
 #[inline]
-pub fn bgzf_level(level: i32) -> BgzfLevel {
-    Level::new(level.clamp(0, 9) as u8)
+pub fn bgzf_level(level: u8) -> BgzfLevel {
+    assert!(level <= 9, "BGZF compression level must be in 0..=9, got {level}");
+    Level::new(level)
 }
 
 /// Allocates a raw DEFLATE compressor configured for `level`.
@@ -769,9 +770,9 @@ impl<W: Write + Send> BgzipWriter<W> {
         Self::with_options(writer, 6, n_threads)
     }
 
-    /// Creates a new `BgzipWriter` with explicit compression level (`1..=9`, clamped from `1..=12`) and thread count.
-    pub fn with_options(writer: W, level: i32, n_threads: usize) -> Self {
-        let lvl = bgzf_level(level.clamp(1, 12));
+    /// Creates a new `BgzipWriter` with explicit compression level (`1..=9`) and thread count.
+    pub fn with_options(writer: W, level: u8, n_threads: usize) -> Self {
+        let lvl = bgzf_level(level);
         let threads = n_threads.max(1);
         Self {
             writer: Some(writer),

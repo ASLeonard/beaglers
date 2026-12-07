@@ -354,7 +354,7 @@ impl StreamingIndexBuilder {
         mut self,
         out_data_path: &Path,
         eof_block_coffset: u64,
-        bgzf_level: i32,
+        bgzf_level: u8,
     ) -> Result<Option<PathBuf>> {
         if self.disabled_unsorted {
             return Ok(None);
@@ -539,7 +539,7 @@ enum SinkMode {
     Bgzip {
         writer: AsyncStreamWriter,
         level: BgzfLevel,
-        bgzf_level: i32,
+        bgzf_level: u8,
         single_stage: Vec<u8>,
         single_comp: Box<BgzfCompressor>,
         disk_coffset: u64,
@@ -564,18 +564,17 @@ impl IndexedStreamSink {
         out_path: &Path,
         io_opts: IoOptions,
         is_bgzip: bool,
-        bgzf_level: i32,
+        bgzf_level: u8,
         index_cfg: Option<(IndexFormat, usize)>,
         chrom_ids: ChromIds,
     ) -> Result<Self> {
         let bw = DirectBufWriter::create(out_path, io_opts)?;
         let mode = if is_bgzip {
-            let lvl_i32 = bgzf_level.clamp(1, 12);
-            let level = crate::io::bgzip::bgzf_level(lvl_i32);
+            let level = crate::io::bgzip::bgzf_level(bgzf_level);
             SinkMode::Bgzip {
                 writer: AsyncStreamWriter::create(bw, true)?,
                 level,
-                bgzf_level: lvl_i32,
+                bgzf_level,
                 single_stage: Vec::with_capacity(BGZF_MAX_BLOCK_SIZE),
                 single_comp: Box::new(new_bgzf_compressor(level)),
                 disk_coffset: 0,

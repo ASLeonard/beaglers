@@ -1413,7 +1413,7 @@ pub struct VcfImputedWriter {
     min_dr2: f32,
     min_maf: f32,
     n_threads: usize,
-    bgzf_level: i32,
+    bgzf_level: u8,
     write_index: bool,
     csi_index: bool,
     io_opts: IoOptions,
@@ -1473,9 +1473,9 @@ impl VcfImputedWriter {
         }
     }
 
-    /// Configures BGZF compression level (`1..=12`, defaults to `3`).
+    /// Configures BGZF compression level (`1..=9`, defaults to `4`).
     pub fn with_bgzf_level(mut self, level: u8) -> Self {
-        self.bgzf_level = i32::from(level).clamp(1, 12);
+        self.bgzf_level = level;
         self
     }
 

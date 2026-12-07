@@ -151,8 +151,8 @@ fn parse_io_buffer_mb(s: &str) -> std::result::Result<usize, String> {
 
 fn parse_bgzf_level(s: &str) -> std::result::Result<u8, String> {
     let v: u8 = s.parse().map_err(|_| format!("invalid integer '{s}'"))?;
-    if !(1..=12).contains(&v) {
-        return Err(format!("bgzf-level must be in [1, 12], got {v}"));
+    if !(1..=9).contains(&v) {
+        return Err(format!("bgzf-level must be in [1, 9], got {v}"));
     }
     Ok(v)
 }
@@ -660,7 +660,7 @@ pub struct CliArgs {
     )]
     pub io_buffer_mb: usize,
 
-    /// BGZF compression level (1..=12) for .vcf.gz and .bcf output
+    /// BGZF compression level (1..=9) for .vcf.gz and .bcf output
     #[arg(
         long,
         default_value_t = 4,
@@ -977,7 +977,7 @@ mod tests {
         assert!(parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--ne", "0"]).is_err());
         assert!(parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--io-buffer-mb", "512"]).is_err());
         assert!(parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--bgzf-level", "0"]).is_err());
-        assert!(parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--bgzf-level", "13"]).is_err());
+        assert!(parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--bgzf-level", "10"]).is_err());
     }
 
     #[test]
@@ -991,7 +991,7 @@ mod tests {
         assert_eq!(custom.sample_chunk, Some(50_000));
         let low = parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--bgzf-level", "1"]).unwrap();
         assert_eq!(low.bgzf_level, 1);
-        let high = parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--bgzf-level", "12"]).unwrap();
-        assert_eq!(high.bgzf_level, 12);
+        let high = parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--bgzf-level", "9"]).unwrap();
+        assert_eq!(high.bgzf_level, 9);
     }
 }
