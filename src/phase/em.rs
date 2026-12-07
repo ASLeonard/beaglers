@@ -89,7 +89,6 @@ impl ParamEstimates {
 /// Per-thread EM statistics generator for a haploid Li & Stephens HMM
 /// (`beagle5/phase/HmmParamData.java`).
 pub struct HmmParamData<'a> {
-    exact: bool,
     use_avx512: bool,
     n_markers: usize,
     max_states: usize,
@@ -120,7 +119,6 @@ impl<'a> HmmParamData<'a> {
         let states = BasicPhaseStates::new(phase_ibs, max_states);
 
         Self {
-            exact: fpd.config.exact,
             use_avx512: hmm::has_avx512(),
             n_markers,
             max_states,
@@ -181,24 +179,14 @@ impl<'a> HmmParamData<'a> {
         for m in (0..self.n_markers - 1).rev() {
             let m_p1 = m + 1;
             let p1_bit_off = m_p1 * bit_stride;
-            if self.exact {
-                hmm::bwd_update_bits_exact(
-                    &mut self.bwd,
-                    self.p_recomb[m_p1],
-                    &self.em_probs,
-                    &al_match_bits[p1_bit_off..],
-                    n_states,
-                );
-            } else {
-                hmm::bwd_update_bits_with_isa(
-                    &mut self.bwd,
-                    self.p_recomb[m_p1],
-                    &self.em_probs,
-                    &al_match_bits[p1_bit_off..],
-                    n_states,
-                    self.use_avx512,
-                );
-            }
+            hmm::bwd_update_bits_with_isa(
+                &mut self.bwd,
+                self.p_recomb[m_p1],
+                &self.em_probs,
+                &al_match_bits[p1_bit_off..],
+                n_states,
+                self.use_avx512,
+            );
             let cur_off = m * val_stride;
             self.saved_bwd[cur_off..cur_off + n_states].copy_from_slice(&self.bwd[..n_states]);
         }
@@ -225,42 +213,17 @@ impl<'a> HmmParamData<'a> {
         let no_switch_scale = ((1.0f32 - p_switch) + shift) / last_sum;
         let bwd_m = &self.saved_bwd[m * self.max_states..];
 
-        let (fwd_sum, joint_state_sum, state_sum, mismatch_sum) = if self.exact {
-            let mut joint_state_sum = 0.0f32;
-            let mut state_sum = 0.0f32;
-            let mut fwd_sum = 0.0f32;
-            let mut mismatch_sum = 0.0f32;
-            let pm0 = self.em_probs[0];
-            let pm1 = self.em_probs[1];
-            for k in 0..n_states {
-                let mm = (al_discord_bits[k >> 6] >> (k & 63)) & 1;
-                let em = if mm == 0 { pm0 } else { pm1 };
-                let fk = self.fwd[k];
-                let bk = bwd_m[k];
-                joint_state_sum += bk * em * no_switch_scale * fk;
-                let new_fk = em * (scale * fk + shift);
-                self.fwd[k] = new_fk;
-                fwd_sum += new_fk;
-                let state_prob = new_fk * bk;
-                state_sum += state_prob;
-                if mm > 0 {
-                    mismatch_sum += state_prob;
-                }
-            }
-            (fwd_sum, joint_state_sum, state_sum, mismatch_sum)
-        } else {
-            hmm::em_fwd_step_bits_with_isa(
-                &mut self.fwd,
-                bwd_m,
-                al_discord_bits,
-                n_states,
-                shift,
-                scale,
-                no_switch_scale,
-                &self.em_probs,
-                self.use_avx512,
-            )
-        };
+        let (fwd_sum, joint_state_sum, state_sum, mismatch_sum) = hmm::em_fwd_step_bits_with_isa(
+            &mut self.fwd,
+            bwd_m,
+            al_discord_bits,
+            n_states,
+            shift,
+            scale,
+            no_switch_scale,
+            &self.em_probs,
+            self.use_avx512,
+        );
 
         self.mismatch_cnt += 1;
         self.sum_mismatch_prob += (mismatch_sum / state_sum) as f64;

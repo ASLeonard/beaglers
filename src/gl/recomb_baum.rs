@@ -945,7 +945,6 @@ impl RestrictedDag {
         let last = self.n_markers.saturating_sub(1);
         PermittedStates {
             all_edges: false,
-            exact: false,
             tree1: CenteredIntervalIndex::build(&ext1, 0, last),
             tree2: CenteredIntervalIndex::build(&ext2, 0, last),
             haps1: Vec::new(),
@@ -967,7 +966,6 @@ impl RestrictedDag {
         let last = self.n_markers.saturating_sub(1);
         PermittedStates {
             all_edges: false,
-            exact: false,
             tree1: CenteredIntervalIndex::build(&ext1, 0, last),
             tree2: CenteredIntervalIndex::build(&ext2, 0, last),
             haps1: Vec::new(),
@@ -984,7 +982,6 @@ impl RestrictedDag {
 /// Permitted `(edge1, edge2)` state pairs per marker (`SinglePermittedStates`).
 pub struct PermittedStates {
     all_edges: bool,
-    exact: bool,
     tree1: CenteredIntervalIndex,
     tree2: CenteredIntervalIndex,
     haps1: Vec<usize>,
@@ -1001,7 +998,6 @@ impl PermittedStates {
     pub fn all_dag_edges() -> Self {
         Self {
             all_edges: true,
-            exact: false,
             tree1: CenteredIntervalIndex::build(&[], 0, 0),
             tree2: CenteredIntervalIndex::build(&[], 0, 0),
             haps1: Vec::new(),
@@ -1012,13 +1008,6 @@ impl PermittedStates {
             in_edges2: Vec::new(),
             pairs: Vec::new(),
         }
-    }
-
-    /// Configures `--exact` mode (disables empty-IBS top-32 edge cap when `true`).
-    #[inline]
-    pub fn with_exact(mut self, exact: bool) -> Self {
-        self.exact = exact;
-        self
     }
 
     /// Populates `self.pairs` with deduplicated symmetric `(edge1, edge2)` pairs for `marker`.
@@ -1053,24 +1042,12 @@ impl PermittedStates {
         self.edges2.dedup();
 
         // Fallback if external `--gl-ref-dag` target hap has 0 IBS matches at `marker`:
-        // permit top-probability DAG edges (<= 32) in default mode, or all DAG edges in `--exact`.
+        // permit top-probability DAG edges (<= 32).
         if self.edges1.is_empty() {
-            if self.exact {
-                let n_e = rdag.dag.n_edges_at(marker) as u32;
-                self.edges1.extend(0..n_e);
-            } else {
-                self.edges1
-                    .extend_from_slice(rdag.top_fallback_edges(marker));
-            }
+            self.edges1.extend_from_slice(rdag.top_fallback_edges(marker));
         }
         if self.edges2.is_empty() {
-            if self.exact {
-                let n_e = rdag.dag.n_edges_at(marker) as u32;
-                self.edges2.extend(0..n_e);
-            } else {
-                self.edges2
-                    .extend_from_slice(rdag.top_fallback_edges(marker));
-            }
+            self.edges2.extend_from_slice(rdag.top_fallback_edges(marker));
         }
 
         self.in_edges2.clear();

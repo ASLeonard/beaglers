@@ -669,7 +669,6 @@ impl<'a> LowFreqPhaseStates<'a> {
 /// (`beagle5/phase/HmmStateProbs.java`).
 pub struct HmmStateProbs<'a> {
     n_markers: usize,
-    exact: bool,
     bit_stride: usize,
     states: LowFreqPhaseStates<'a>,
     p_recomb: &'a [f32],
@@ -688,7 +687,6 @@ impl<'a> HmmStateProbs<'a> {
         let p_miss = phase_data.p_mismatch();
         Self {
             n_markers,
-            exact: fpd.config.exact,
             bit_stride,
             states,
             p_recomb: phase_data.p_recomb(),
@@ -718,93 +716,29 @@ impl<'a> HmmStateProbs<'a> {
             self.bit_stride,
         );
         if n_states > 0 {
-            if self.exact {
-                self.run_fwd_exact(state_probs, n_states, stride);
-                self.run_bwd_exact(state_probs, n_states, stride);
-            } else {
-                crate::phase::hmm::stage2_run_fwd_bits(
-                    state_probs,
-                    &self.mismatch_bits,
-                    self.p_recomb,
-                    &self.p_mismatch,
-                    self.n_markers,
-                    n_states,
-                    stride,
-                    self.bit_stride,
-                );
-                crate::phase::hmm::stage2_run_bwd_bits(
-                    state_probs,
-                    &mut self.bwd,
-                    &self.mismatch_bits,
-                    self.p_recomb,
-                    &self.p_mismatch,
-                    self.n_markers,
-                    n_states,
-                    stride,
-                    self.bit_stride,
-                );
-            }
+            crate::phase::hmm::stage2_run_fwd_bits(
+                state_probs,
+                &self.mismatch_bits,
+                self.p_recomb,
+                &self.p_mismatch,
+                self.n_markers,
+                n_states,
+                stride,
+                self.bit_stride,
+            );
+            crate::phase::hmm::stage2_run_bwd_bits(
+                state_probs,
+                &mut self.bwd,
+                &self.mismatch_bits,
+                self.p_recomb,
+                &self.p_mismatch,
+                self.n_markers,
+                n_states,
+                stride,
+                self.bit_stride,
+            );
         }
         n_states
-    }
-
-    fn run_fwd_exact(&self, probs: &mut [f32], n_states: usize, stride: usize) {
-        let pm0 = self.p_mismatch[0];
-        let pm1 = self.p_mismatch[1];
-        let mut last_sum = 0.0f32;
-        for j in 0..n_states {
-            let mm = (self.mismatch_bits[j >> 6] >> (j & 63)) & 1;
-            let v = if mm == 0 { pm0 } else { pm1 };
-            probs[j] = v;
-            last_sum += v;
-        }
-        for m in 1..self.n_markers {
-            let prev_off = (m - 1) * stride;
-            let cur_off = m * stride;
-            let bit_off = m * self.bit_stride;
-            let p_rec = self.p_recomb[m];
-            let shift = p_rec / (n_states as f32);
-            let scale = (1.0f32 - p_rec) / last_sum;
-            last_sum = 0.0f32;
-            for j in 0..n_states {
-                let mm = (self.mismatch_bits[bit_off + (j >> 6)] >> (j & 63)) & 1;
-                let em = if mm == 0 { pm0 } else { pm1 };
-                let v = em * (scale * probs[prev_off + j] + shift);
-                probs[cur_off + j] = v;
-                last_sum += v;
-            }
-        }
-    }
-
-    fn run_bwd_exact(&mut self, probs: &mut [f32], n_states: usize, stride: usize) {
-        let pm0 = self.p_mismatch[0];
-        let pm1 = self.p_mismatch[1];
-        let incl_end = self.n_markers - 1;
-        self.bwd[..n_states].fill(1.0f32 / (n_states as f32));
-        for m in (0..incl_end).rev() {
-            let m_p1 = m + 1;
-            let p1_bit_off = m_p1 * self.bit_stride;
-            let cur_off = m * stride;
-            let mut sum = 0.0f32;
-            for j in 0..n_states {
-                let mm = (self.mismatch_bits[p1_bit_off + (j >> 6)] >> (j & 63)) & 1;
-                let em = if mm == 0 { pm0 } else { pm1 };
-                self.bwd[j] *= em;
-                sum += self.bwd[j];
-            }
-            let p_rec = self.p_recomb[m_p1];
-            let scale = (1.0f32 - p_rec) / sum;
-            let shift = p_rec / (n_states as f32);
-            sum = 0.0f32;
-            for j in 0..n_states {
-                self.bwd[j] = scale * self.bwd[j] + shift;
-                probs[cur_off + j] *= self.bwd[j];
-                sum += probs[cur_off + j];
-            }
-            for j in 0..n_states {
-                probs[cur_off + j] /= sum;
-            }
-        }
     }
 }
 
@@ -1183,30 +1117,13 @@ impl<'a> Stage2Baum<'a> {
                     let is_rare1 = self.fpd.is_low_freq(m, ub1);
                     let is_rare2 = self.fpd.is_low_freq(m, ub2);
                     if is_rare1 ^ is_rare2 {
-                        if self.fpd.config.exact {
-                            if is_rare1 {
-                                self.al_probs_1[ub1] =
-                                    ((self.al_probs_1[ub1] as f64) + 0.55_f64 * (prob as f64)) as f32;
-                                self.al_probs_1[ub2] =
-                                    ((self.al_probs_1[ub2] as f64) + 0.45_f64 * (prob as f64)) as f32;
-                            } else {
-                                self.al_probs_1[ub1] =
-                                    ((self.al_probs_1[ub1] as f64) + 0.45_f64 * (prob as f64)) as f32;
-                                self.al_probs_1[ub2] =
-                                    ((self.al_probs_1[ub2] as f64) + 0.55_f64 * (prob as f64)) as f32;
-                            }
-                        } else if is_rare1 {
+                        if is_rare1 {
                             self.al_probs_1[ub1] += 0.55 * prob;
                             self.al_probs_1[ub2] += 0.45 * prob;
                         } else {
                             self.al_probs_1[ub1] += 0.45 * prob;
                             self.al_probs_1[ub2] += 0.55 * prob;
                         }
-                    } else if self.fpd.config.exact {
-                        self.al_probs_1[ub1] =
-                            ((self.al_probs_1[ub1] as f64) + 0.5_f64 * (prob as f64)) as f32;
-                        self.al_probs_1[ub2] =
-                            ((self.al_probs_1[ub2] as f64) + 0.5_f64 * (prob as f64)) as f32;
                     } else {
                         self.al_probs_1[ub1] += 0.5 * prob;
                         self.al_probs_1[ub2] += 0.5 * prob;

@@ -308,18 +308,6 @@ impl SingleBaumLevel {
         marker: usize,
         sample: usize,
     ) {
-        self.set_forward_values_mode(dag, gl, nodes, marker, sample, false);
-    }
-
-    pub fn set_forward_values_mode<D: Dag>(
-        &mut self,
-        dag: &D,
-        gl: &GlView<'_>,
-        nodes: &mut SingleNodes,
-        marker: usize,
-        sample: usize,
-        exact: bool,
-    ) {
         self.marker = marker;
         self.sample = sample;
         self.n_genotypes = gl.n_genotypes(marker);
@@ -346,7 +334,7 @@ impl SingleBaumLevel {
             }
         }
 
-        let cutoff = if !exact && nodes.size() > 1 {
+        let cutoff = if nodes.size() > 1 {
             let mut max_val = 0.0f32;
             for j in 0..nodes.size() {
                 let v = nodes.enum_value(j);
@@ -573,7 +561,6 @@ pub struct SingleBaum<'a, D: Dag> {
     gl: &'a GlView<'a>,
     n_markers: usize,
     n_samples_per_individual: usize,
-    exact: bool,
     rng: BeagleRng,
     marker_gt_offsets: Vec<usize>,
     node1: Vec<usize>,
@@ -619,7 +606,6 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
             gl,
             n_markers,
             n_samples_per_individual,
-            exact: false,
             rng: BeagleRng::new(seed),
             marker_gt_offsets,
             node1: vec![0; n_samples_per_individual],
@@ -633,12 +619,6 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
             window_index: -1,
             array_index: size - 1,
         }
-    }
-
-    #[inline]
-    pub fn with_exact(mut self, exact: bool) -> Self {
-        self.exact = exact;
-        self
     }
 
     /// Samples `n_samples_per_individual` phased `HapPair`s for `sample`, optionally
@@ -805,13 +785,12 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
                 start_level + (self.levels.len() - ((self.window_index + 1) as usize));
             for marker in start_level..end_level {
                 let idx = self.next_level();
-                self.levels[idx].set_forward_values_mode(
+                self.levels[idx].set_forward_values(
                     self.dag,
                     self.gl,
                     &mut self.fwd_nodes,
                     marker,
                     sample,
-                    self.exact,
                 );
             }
             self.array_index
@@ -828,13 +807,12 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
         self.array_index = self.levels.len() - 1;
         for marker in 0..self.n_markers {
             let idx = self.next_level();
-            self.levels[idx].set_forward_values_mode(
+            self.levels[idx].set_forward_values(
                 self.dag,
                 self.gl,
                 &mut self.fwd_nodes,
                 marker,
                 sample,
-                self.exact,
             );
         }
     }

@@ -340,7 +340,7 @@ fn flat_and_hash_node_tables_and_permitted_fallback_cap() {
     rsn.sum_update(580, 590, 3.0);
     assert!((rsn.value(580, 590) - 3.0).abs() < 1e-6);
 
-    // 3. PermittedStates empty-IBS fallback capped at <= 32 edges in default mode, all in --exact
+    // 3. PermittedStates empty-IBS fallback capped at <= 32 edges
     let n_markers = 6;
     let markers = make_markers(n_markers, None);
     let samples = Arc::new(
@@ -362,15 +362,8 @@ fn flat_and_hash_node_tables_and_permitted_fallback_cap() {
     let q1 = vec![0u8; n_markers];
     let q2 = vec![1u8; n_markers];
     let mut perm_def = rdag.external_states(&q1, &q2);
-    let mut perm_ex = rdag.external_states(&q1, &q2).with_exact(true);
     for m in 0..n_markers {
-        let n_e = rdag.dag().n_edges_at(m);
         let pairs_def = perm_def.set_marker(&rdag, m);
-        let pairs_ex = perm_ex.set_marker(&rdag, m);
         assert!(pairs_def.len() <= 32 * 32);
-        if n_e > 32 {
-            assert!(pairs_def.len() < pairs_ex.len());
-            assert_eq!(pairs_ex.len(), n_e * n_e);
-        }
     }
 }

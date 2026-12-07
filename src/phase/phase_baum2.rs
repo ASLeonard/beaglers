@@ -12,7 +12,6 @@ use std::time::Instant;
 
 /// Reusable per-thread Li & Stephens diploid phase-updating HMM (`PhaseBaum2.java`).
 pub struct PhaseBaum2<'a> {
-    exact: bool,
     use_avx512: bool,
     burnin: bool,
     lr_threshold: f32,
@@ -101,7 +100,6 @@ impl<'a> PhaseBaum2<'a> {
         let init_states_ns = t0.map_or(0, |t| t.elapsed().as_nanos() as u64);
 
         Self {
-            exact: fpd.config.exact,
             use_avx512: hmm::has_avx512(),
             burnin,
             lr_threshold,
@@ -220,7 +218,6 @@ impl<'a> PhaseBaum2<'a> {
             miss_idx -= 1;
             let off = miss_idx * n_states;
             store_bwd_pair(
-                self.exact,
                 self.use_avx512,
                 self.bwd12_equal_0,
                 &self.bwd,
@@ -238,7 +235,6 @@ impl<'a> PhaseBaum2<'a> {
                 miss_idx -= 1;
                 let off = miss_idx * n_states;
                 store_bwd_pair(
-                    self.exact,
                     self.use_avx512,
                     self.bwd12_equal_0,
                     &self.bwd,
@@ -253,7 +249,6 @@ impl<'a> PhaseBaum2<'a> {
                 unph_idx -= 1;
                 let off = unph_idx * n_states;
                 store_bwd_pair(
-                    self.exact,
                     self.use_avx512,
                     self.bwd12_equal_0,
                     &self.bwd,
@@ -288,26 +283,16 @@ impl<'a> PhaseBaum2<'a> {
         let off = c_p1 * self.plane_stride;
 
         if self.bwd12_equal_0 && self.chains_equal[c_p1] {
-            if self.exact {
-                hmm::bwd_update_bits_exact(
-                    &mut self.bwd[0],
-                    p_rec,
-                    &self.em_probs,
-                    &self.mismatches_0_bits[off..],
-                    self.n_states,
-                );
-            } else {
-                hmm::bwd_lazy_update_bits_with_isa(
-                    &mut self.bwd[0],
-                    &mut self.bwd_scales[0],
-                    &mut self.bwd_shifts[0],
-                    p_rec,
-                    &self.em_probs,
-                    &self.mismatches_0_bits[off..],
-                    self.n_states,
-                    self.use_avx512,
-                );
-            }
+            hmm::bwd_lazy_update_bits_with_isa(
+                &mut self.bwd[0],
+                &mut self.bwd_scales[0],
+                &mut self.bwd_shifts[0],
+                p_rec,
+                &self.em_probs,
+                &self.mismatches_0_bits[off..],
+                self.n_states,
+                self.use_avx512,
+            );
             return;
         }
 
@@ -333,24 +318,17 @@ impl<'a> PhaseBaum2<'a> {
             ))
         };
 
-        if self.exact {
-            let (mm1, mm2) = mm12.unwrap_or((mm0, mm0));
-            hmm::bwd_update_bits_exact(&mut self.bwd[0], p_rec, &self.em_probs, mm0, self.n_states);
-            hmm::bwd_update_bits_exact(&mut self.bwd[1], p_rec, &self.em_probs, mm1, self.n_states);
-            hmm::bwd_update_bits_exact(&mut self.bwd[2], p_rec, &self.em_probs, mm2, self.n_states);
-        } else {
-            hmm::bwd_lazy_update_3chains_bits_with_isa(
-                &mut self.bwd,
-                &mut self.bwd_scales,
-                &mut self.bwd_shifts,
-                p_rec,
-                &self.em_probs,
-                mm0,
-                mm12,
-                self.n_states,
-                self.use_avx512,
-            );
-        }
+        hmm::bwd_lazy_update_3chains_bits_with_isa(
+            &mut self.bwd,
+            &mut self.bwd_scales,
+            &mut self.bwd_shifts,
+            p_rec,
+            &self.em_probs,
+            mm0,
+            mm12,
+            self.n_states,
+            self.use_avx512,
+        );
     }
 
     fn fwd_alg(&mut self, mc: &MarkerCluster, sample_phase: &mut SamplePhase) {
@@ -399,26 +377,15 @@ impl<'a> PhaseBaum2<'a> {
         let off = cluster * self.plane_stride;
 
         if self.fwd12_equal_0 && self.chains_equal[cluster] {
-            self.fwd_sums[0] = if self.exact {
-                hmm::fwd_update_bits_exact(
-                    &mut self.fwd[0],
-                    self.fwd_sums[0],
-                    p_rec,
-                    &self.em_probs,
-                    &self.mismatches_0_bits[off..],
-                    self.n_states,
-                )
-            } else {
-                hmm::fwd_update_bits_with_isa(
-                    &mut self.fwd[0],
-                    self.fwd_sums[0],
-                    p_rec,
-                    &self.em_probs,
-                    &self.mismatches_0_bits[off..],
-                    self.n_states,
-                    self.use_avx512,
-                )
-            };
+            self.fwd_sums[0] = hmm::fwd_update_bits_with_isa(
+                &mut self.fwd[0],
+                self.fwd_sums[0],
+                p_rec,
+                &self.em_probs,
+                &self.mismatches_0_bits[off..],
+                self.n_states,
+                self.use_avx512,
+            );
             return;
         }
 
@@ -442,44 +409,16 @@ impl<'a> PhaseBaum2<'a> {
             ))
         };
 
-        if self.exact {
-            let (mm1, mm2) = mm12.unwrap_or((mm0, mm0));
-            self.fwd_sums[0] = hmm::fwd_update_bits_exact(
-                &mut self.fwd[0],
-                self.fwd_sums[0],
-                p_rec,
-                &self.em_probs,
-                mm0,
-                self.n_states,
-            );
-            self.fwd_sums[1] = hmm::fwd_update_bits_exact(
-                &mut self.fwd[1],
-                self.fwd_sums[1],
-                p_rec,
-                &self.em_probs,
-                mm1,
-                self.n_states,
-            );
-            self.fwd_sums[2] = hmm::fwd_update_bits_exact(
-                &mut self.fwd[2],
-                self.fwd_sums[2],
-                p_rec,
-                &self.em_probs,
-                mm2,
-                self.n_states,
-            );
-        } else {
-            hmm::fwd_update_3chains_bits_with_isa(
-                &mut self.fwd,
-                &mut self.fwd_sums,
-                p_rec,
-                &self.em_probs,
-                mm0,
-                mm12,
-                self.n_states,
-                self.use_avx512,
-            );
-        }
+        hmm::fwd_update_3chains_bits_with_isa(
+            &mut self.fwd,
+            &mut self.fwd_sums,
+            p_rec,
+            &self.em_probs,
+            mm0,
+            mm12,
+            self.n_states,
+            self.use_avx512,
+        );
     }
 
     fn swap_hap_range(
@@ -587,11 +526,7 @@ impl<'a> PhaseBaum2<'a> {
         } else {
             (&self.fwd[1][..n_states], &self.fwd[2][..n_states])
         };
-        let (p11, p12, p21, p22) = if self.exact {
-            hmm::dot4_exact(f1, f2, b1, b2)
-        } else {
-            hmm::dot4_with_isa(f1, f2, b1, b2, self.use_avx512)
-        };
+        let (p11, p12, p21, p22) = hmm::dot4_with_isa(f1, f2, b1, b2, self.use_avx512);
         let num = p11 * p22;
         let den = p12 * p21;
         let last_swap_haps = self.swap_haps;
@@ -623,7 +558,6 @@ impl Drop for PhaseBaum2<'_> {
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn store_bwd_pair(
-    exact: bool,
     use_avx512: bool,
     bwd12_equal_0: bool,
     bwd: &[Vec<f32>; 3],
@@ -633,15 +567,7 @@ fn store_bwd_pair(
     dst1: &mut [f32],
     dst2: &mut [f32],
 ) {
-    if exact {
-        if bwd12_equal_0 {
-            dst1.copy_from_slice(&bwd[0][..n_states]);
-            dst2.copy_from_slice(&bwd[0][..n_states]);
-        } else {
-            dst1.copy_from_slice(&bwd[1][..n_states]);
-            dst2.copy_from_slice(&bwd[2][..n_states]);
-        }
-    } else if bwd12_equal_0 {
+    if bwd12_equal_0 {
         hmm::materialize_bwd_lazy_with_isa(
             &bwd[0],
             bwd_scales[0],

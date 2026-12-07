@@ -305,14 +305,13 @@ fn run_ref_dag_chunked(
                     (&model_fwd, &gl_fuzzy_fwd)
                 };
                 if let RefDagModel::Restricted { rdag, p_recomb } = model {
-                    let sampled = RecombHapPairSampler::sample_chunk_with_ref_rdag_mode(
+                    let sampled = RecombHapPairSampler::sample_chunk_with_ref_rdag(
                         rdag,
                         gl_view,
                         p_recomb,
                         None,
                         config.nsamples,
                         config.lowmem,
-                        config.exact,
                         iter_rng.next_long(),
                         chunk_start..chunk_end,
                         Some(&mut *gv),
@@ -339,12 +338,11 @@ fn run_ref_dag_chunked(
                 } else {
                     None
                 };
-                let sampled = HapPairSampler::sample_with_dag_mode(
+                let sampled = HapPairSampler::sample_with_dag(
                     dag,
                     gl_view,
                     config.nsamples,
                     config.lowmem,
-                    config.exact,
                     iter_rng.next_long(),
                     chunk_start..chunk_end,
                     gv_opt,
@@ -365,14 +363,13 @@ fn run_ref_dag_chunked(
                         (&model_fwd, &gl_fuzzy_fwd)
                     };
                     if let RefDagModel::Restricted { rdag, p_recomb } = model {
-                        let sampled = RecombHapPairSampler::sample_chunk_with_ref_rdag_mode(
+                        let sampled = RecombHapPairSampler::sample_chunk_with_ref_rdag(
                             rdag,
                             gl_view,
                             p_recomb,
                             Some(&cur_consensus),
                             config.nsamples,
                             config.lowmem,
-                            config.exact,
                             iter_rng.next_long(),
                             chunk_start..chunk_end,
                             Some(&mut *gv),
