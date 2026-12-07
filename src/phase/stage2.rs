@@ -648,19 +648,21 @@ impl<'a> LowFreqPhaseStates<'a> {
         let n_states = (n_haps - 2).min(self.max_states);
         let mut rng = BeagleRng::new(self.seed.wrapping_add(hap as i64));
         let sample = hap >> 1;
-        for j in 0..n_states {
+        for _ in 0..n_states {
             let mut h = rng.next_int(n_haps as i32) as usize;
             while (h >> 1) == sample {
                 h = rng.next_int(n_haps as i32) as usize;
             }
-            let idx = self.q.len();
-            self.comp_hap_hap[idx].push(h);
-            self.q.push(Reverse(CompHapSegment {
-                hap: h,
-                start_marker: 0,
-                last_ibs_step: 0,
-                comp_hap_index: j,
-            }));
+            if self.hap_to_last_ibs_step.insert(h, 0).is_none() {
+                let idx = self.q.len();
+                self.comp_hap_hap[idx].push(h);
+                self.q.push(Reverse(CompHapSegment {
+                    hap: h,
+                    start_marker: 0,
+                    last_ibs_step: 0,
+                    comp_hap_index: idx,
+                }));
+            }
         }
     }
 }

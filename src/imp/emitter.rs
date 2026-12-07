@@ -1810,7 +1810,7 @@ impl<T> ReorderCoordinator<T> {
     }
 
     fn claim_next(&self) -> Option<usize> {
-        let mut g = self.mu.lock().unwrap();
+        let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if g.aborted || g.next_to_claim >= self.n_tasks {
                 return None;
@@ -1821,7 +1821,7 @@ impl<T> ReorderCoordinator<T> {
                 return Some(idx);
             }
             let t0 = profiler::is_enabled().then(Instant::now);
-            g = self.cv.wait(g).unwrap();
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
             if let Some(t) = t0 {
                 profiler::add_emit_queue_wait_ns(
                     (t.elapsed().as_nanos() as u64) / (self.worker_count as u64),
@@ -1845,7 +1845,7 @@ impl<T> ReorderCoordinator<T> {
         mut size_of: impl FnMut(&T) -> usize,
         mut consume: impl FnMut(&mut D, T) -> Result<()>,
     ) -> Result<()> {
-        let mut g = self.mu.lock().unwrap();
+        let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
         if g.aborted {
             return Ok(());
         }
@@ -1861,12 +1861,12 @@ impl<T> ReorderCoordinator<T> {
             coord: self,
             armed: true,
         };
-        let mut drain_state = drain_mu.lock().unwrap();
+        let mut drain_state = drain_mu.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             let mut ready: Vec<T> = Vec::new();
             let mut freed_bytes = 0usize;
             {
-                let mut g = self.mu.lock().unwrap();
+                let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
                 if g.aborted {
                     g.draining = false;
                     self.cv.notify_all();
@@ -1894,7 +1894,7 @@ impl<T> ReorderCoordinator<T> {
 
             for t in ready {
                 if let Err(e) = consume(&mut drain_state, t) {
-                    let mut g = self.mu.lock().unwrap();
+                    let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
                     g.aborted = true;
                     g.draining = false;
                     self.cv.notify_all();
@@ -1952,8 +1952,6 @@ fn run_reordered_worker_pool<
     tasks: &[FusedTask],
     worker_count: usize,
     max_reorder_bytes: usize,
-    thread_prefix: &str,
-    thread_label: &str,
     drain_state: DrainState,
     init_worker: InitWorker,
     process_task: ProcessTask,
@@ -1971,6 +1969,7 @@ where
     DrainTask: Fn(&mut DrainState, TaskOut) -> Result<()> + Sync,
     OnFinish: Fn(WorkerState) + Sync,
 {
+    let worker_count = worker_count.min(rayon::current_num_threads()).max(1);
     let coord = ReorderCoordinator::<TaskOut>::new(tasks.len(), worker_count, max_reorder_bytes);
     let drain_mu = Mutex::new(drain_state);
     let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
@@ -1982,71 +1981,54 @@ where
         coord.abort();
     };
 
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(worker_count);
-        for w in 0..worker_count {
-            let h = std::thread::Builder::new()
-                .name(format!("{thread_prefix}-{w}"))
-                .spawn_scoped(scope, || {
-                    let mut worker_guard = AbortGuard {
-                        coord: &coord,
-                        armed: true,
-                    };
-                    let mut scratch = EmitterScratch::default();
-                    let mut worker_state = init_worker();
+    rayon::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|_| {
+                let mut worker_guard = AbortGuard {
+                    coord: &coord,
+                    armed: true,
+                };
+                let mut scratch = EmitterScratch::default();
+                let mut worker_state = init_worker();
 
-                    while let Some(idx) = coord.claim_next() {
-                        let task = tasks[idx];
-                        let _task_guard = ClusterTaskGuard {
-                            sp: state_probs,
-                            targ_cluster: task.targ_cluster,
-                        };
-                        match process_task(task, &mut scratch, &mut worker_state) {
-                            Ok(completed) => {
-                                let bytes = task_bytes(&completed);
-                                if let Err(err) = coord.submit_and_drain(
-                                    idx,
-                                    completed,
-                                    bytes,
-                                    &drain_mu,
-                                    &task_bytes,
-                                    &drain_task,
-                                ) {
-                                    record_abort(err);
-                                    break;
-                                }
-                            }
-                            Err(err) => {
+                while let Some(idx) = coord.claim_next() {
+                    let task = tasks[idx];
+                    let _task_guard = ClusterTaskGuard {
+                        sp: state_probs,
+                        targ_cluster: task.targ_cluster,
+                    };
+                    match process_task(task, &mut scratch, &mut worker_state) {
+                        Ok(completed) => {
+                            let bytes = task_bytes(&completed);
+                            if let Err(err) = coord.submit_and_drain(
+                                idx,
+                                completed,
+                                bytes,
+                                &drain_mu,
+                                &task_bytes,
+                                &drain_task,
+                            ) {
                                 record_abort(err);
                                 break;
                             }
                         }
+                        Err(err) => {
+                            record_abort(err);
+                            break;
+                        }
                     }
-
-                    worker_guard.armed = false;
-                    on_worker_finish(worker_state);
-                });
-            match h {
-                Ok(handle) => handles.push(handle),
-                Err(e) => {
-                    record_abort(anyhow::anyhow!(
-                        "failed to spawn {thread_label} worker thread {w}: {e}"
-                    ));
-                    break;
                 }
-            }
-        }
-        for handle in handles {
-            if handle.join().is_err() {
-                record_abort(anyhow::anyhow!("{thread_label} worker thread panicked"));
-            }
+
+                worker_guard.armed = false;
+                on_worker_finish(worker_state);
+            });
         }
     });
 
     if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
         return Err(err);
     }
-    Ok(drain_mu.into_inner().unwrap())
+    Ok(drain_mu.into_inner().unwrap_or_else(|e| e.into_inner()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2082,8 +2064,6 @@ fn stream_imputed_window_fused<S: StateProbsAccess + ?Sized>(
         &tasks,
         worker_count,
         max_reorder_bytes,
-        "beaglers-fused",
-        "fused",
         (writer, EmitStats::default()),
         || (encoder.new_worker_bufs(), 0u64, 0u64),
         |task, scratch, (enc_bufs, local_emit_ns, local_vcf_ns)| {
@@ -2258,8 +2238,6 @@ where
         &tasks,
         worker_count,
         max_reorder_bytes,
-        "beaglers-shard-emit",
-        "shard",
         on_task,
         init_bufs,
         |task, scratch, enc_bufs| {

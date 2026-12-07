@@ -832,11 +832,8 @@ impl Ibs2 {
         }
 
         let mut marker_to_step = vec![0u32; n_markers];
-        for step in 0..steps.len() {
-            let step_u32 = step as u32;
-            for m in steps.start(step)..steps.end(step) {
-                marker_to_step[m] = step_u32;
-            }
+        for (step, step_u32) in (0..steps.len()).map(|s| (s, s as u32)) {
+            marker_to_step[steps.start(step)..steps.end(step)].fill(step_u32);
         }
 
         upper_segs.par_iter_mut().for_each(|segs| {

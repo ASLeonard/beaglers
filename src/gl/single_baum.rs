@@ -621,6 +621,12 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
         }
     }
 
+    /// Reseeds the RNG before reusing this scratch buffer on another sample.
+    #[inline]
+    pub fn reseed(&mut self, seed: i64) {
+        self.rng = BeagleRng::new(seed);
+    }
+
     /// Samples `n_samples_per_individual` phased `HapPair`s for `sample`, optionally
     /// writing posterior genotype probabilities into `gt_probs`.
     pub fn random_sample(

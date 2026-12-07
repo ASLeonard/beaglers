@@ -1391,6 +1391,12 @@ impl TargetGT {
 
     /// Slices a contiguous sample range `start..end`, preserving compact per-marker representations.
     pub fn slice_samples(&self, start: usize, end: usize) -> Result<Self> {
+        if start > end || end > self.n_samples() {
+            bail!(
+                "invalid sample slice {start}..{end} for n_samples={}",
+                self.n_samples()
+            );
+        }
         let indices: Vec<usize> = (start..end).collect();
         let sub_samples = Arc::new(self.samples.restrict(&indices)?);
         let n_markers = self.n_markers();

@@ -51,17 +51,11 @@ impl HapPair {
         }
     }
 
-    /// Returns a copy with marker order reversed (`RevHapPair`).
-    pub fn reversed(&self) -> Self {
-        let mut a1 = self.alleles1.clone();
-        let mut a2 = self.alleles2.clone();
-        a1.reverse();
-        a2.reverse();
-        Self {
-            sample_index: self.sample_index,
-            alleles1: a1,
-            alleles2: a2,
-        }
+    /// Reverses marker order in-place.
+    #[inline]
+    pub fn reverse_in_place(&mut self) {
+        self.alleles1.reverse();
+        self.alleles2.reverse();
     }
 }
 

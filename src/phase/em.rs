@@ -10,15 +10,14 @@ use crate::phase::stage2::{LowFreqPhaseIbs, Stage2Baum, Stage2Haps};
 use anyhow::Result;
 use crate::core::{BeagleRng, profiler};
 use rayon::prelude::*;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-/// Thread-safe accumulator for EM estimates of `p_mismatch` and `recomb_intensity`
+/// Accumulator for EM estimates of `p_mismatch` and `recomb_intensity`
 /// (`beagle5/phase/ParamEstimates.java`).
 #[derive(Debug, Default)]
 pub struct ParamEstimates {
-    switch_data: Mutex<Vec<(f64, f64)>>,
-    mismatch_data: Mutex<Vec<(usize, f64)>>,
+    switch_data: Vec<(f64, f64)>,
+    mismatch_data: Vec<(usize, f64)>,
 }
 
 impl ParamEstimates {
@@ -26,30 +25,29 @@ impl ParamEstimates {
         Self::default()
     }
 
-    pub fn add_mismatch_data(&self, marker_cnt: usize, p_mismatch_sum: f64) {
+    pub fn add_mismatch_data(&mut self, marker_cnt: usize, p_mismatch_sum: f64) {
         if marker_cnt > 0 && p_mismatch_sum > 0.0 && p_mismatch_sum.is_finite() {
-            self.mismatch_data
-                .lock()
-                .unwrap()
-                .push((marker_cnt, p_mismatch_sum));
+            self.mismatch_data.push((marker_cnt, p_mismatch_sum));
         }
     }
 
-    pub fn add_switch_data(&self, gen_distances: f64, switch_probs: f64) {
+    pub fn add_switch_data(&mut self, gen_distances: f64, switch_probs: f64) {
         if gen_distances > 0.0
             && switch_probs > 0.0
             && gen_distances.is_finite()
             && switch_probs.is_finite()
         {
-            self.switch_data
-                .lock()
-                .unwrap()
-                .push((gen_distances, switch_probs));
+            self.switch_data.push((gen_distances, switch_probs));
         }
     }
 
+    pub fn merge(&mut self, mut other: Self) {
+        self.switch_data.append(&mut other.switch_data);
+        self.mismatch_data.append(&mut other.mismatch_data);
+    }
+
     pub fn p_mismatch(&self) -> Option<f32> {
-        let mut data = self.mismatch_data.lock().unwrap().clone();
+        let mut data = self.mismatch_data.clone();
         data.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         let mut sum_markers = 0u64;
         let mut sum_p_mismatch = 0.0f64;
@@ -65,7 +63,7 @@ impl ParamEstimates {
     }
 
     pub fn recomb_intensity(&self) -> Option<f32> {
-        let mut data = self.switch_data.lock().unwrap().clone();
+        let mut data = self.switch_data.clone();
         data.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
         let mut sum_switches = 0.0f64;
         let mut sum_distances = 0.0f64;
@@ -78,11 +76,6 @@ impl ParamEstimates {
         } else {
             Some((sum_switches / sum_distances) as f32)
         }
-    }
-
-    pub fn clear(&self) {
-        self.switch_data.lock().unwrap().clear();
-        self.mismatch_data.lock().unwrap().clear();
     }
 }
 
@@ -139,7 +132,7 @@ impl<'a> HmmParamData<'a> {
         }
     }
 
-    pub fn add_estimation_data(&mut self, param_est: &ParamEstimates) {
+    pub fn add_estimation_data(&mut self, param_est: &mut ParamEstimates) {
         param_est.add_mismatch_data(self.mismatch_cnt, self.sum_mismatch_prob);
         param_est.add_switch_data(self.sum_gen_dist, self.sum_switch_prob);
         self.mismatch_cnt = 0;
@@ -225,12 +218,14 @@ impl<'a> HmmParamData<'a> {
             self.use_avx512,
         );
 
-        self.mismatch_cnt += 1;
-        self.sum_mismatch_prob += (mismatch_sum / state_sum) as f64;
-        let switch_prob = (h_factor * (1.0f32 - joint_state_sum / state_sum)) as f64;
-        if switch_prob > 0.0 {
-            self.sum_gen_dist += self.gen_dist[m] as f64;
-            self.sum_switch_prob += switch_prob;
+        if state_sum > 0.0 {
+            self.mismatch_cnt += 1;
+            self.sum_mismatch_prob += (mismatch_sum / state_sum) as f64;
+            let switch_prob = (h_factor * (1.0f32 - joint_state_sum / state_sum)) as f64;
+            if switch_prob > 0.0 {
+                self.sum_gen_dist += self.gen_dist[m] as f64;
+                self.sum_switch_prob += switch_prob;
+            }
         }
         fwd_sum
     }
@@ -366,10 +361,9 @@ impl PhaseLS {
         phase_ibs: &PbwtPhaseIbs,
         rng: &mut BeagleRng,
     ) -> ParamEstimates {
-        let param_est = ParamEstimates::new();
         let sample_indices = Self::samples_to_analyze(pd, rng);
         if sample_indices.is_empty() {
-            return param_est;
+            return ParamEstimates::new();
         }
         let n_threads = rayon::current_num_threads()
             .min(pd.fpd().config.nthreads.max(1))
@@ -381,22 +375,27 @@ impl PhaseLS {
         let p_recomb = pd.p_recomb();
         let p_mismatch = pd.p_mismatch();
 
-        rayon::scope(|s| {
-            for _ in 0..n_threads {
-                s.spawn(|_| {
-                    let mut hpd = HmmParamData::new(phase_ibs, p_recomb, p_mismatch);
-                    let mut index = counter.fetch_add(1, Ordering::Relaxed);
-                    while (hpd.sum_switch_probs() < max_sum || index < min_indices)
-                        && index < sample_indices.len()
-                    {
-                        hpd.update(sample_indices[index]);
-                        index = counter.fetch_add(1, Ordering::Relaxed);
-                        hpd.add_estimation_data(&param_est);
-                    }
-                });
-            }
-        });
-        param_est
+        (0..n_threads)
+            .into_par_iter()
+            .map(|_| {
+                let mut hpd = HmmParamData::new(phase_ibs, p_recomb, p_mismatch);
+                let mut local_est = ParamEstimates::new();
+                let mut worker_switch_sum = 0.0f64;
+                let mut index = counter.fetch_add(1, Ordering::Relaxed);
+                while (worker_switch_sum < max_sum || index < min_indices)
+                    && index < sample_indices.len()
+                {
+                    hpd.update(sample_indices[index]);
+                    worker_switch_sum += hpd.sum_switch_probs();
+                    hpd.add_estimation_data(&mut local_est);
+                    index = counter.fetch_add(1, Ordering::Relaxed);
+                }
+                local_est
+            })
+            .reduce(ParamEstimates::new, |mut a, b| {
+                a.merge(b);
+                a
+            })
     }
 
     fn samples_to_analyze(pd: &PhaseData, rng: &mut BeagleRng) -> Vec<usize> {

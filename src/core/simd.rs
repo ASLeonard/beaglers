@@ -322,6 +322,8 @@ pub mod neon_f32x8 {
     pub type Vec = (float32x4_t, float32x4_t);
     pub type Mask = (uint32x4_t, uint32x4_t);
 
+    /// # Safety
+    /// Caller must ensure CPU supports ARM NEON.
     #[inline]
     #[target_feature(enable = "neon")]
     pub fn splat(v: f32) -> Vec {
@@ -329,6 +331,8 @@ pub mod neon_f32x8 {
         (x, x)
     }
 
+    /// # Safety
+    /// Caller must ensure CPU supports ARM NEON.
     #[inline]
     #[target_feature(enable = "neon")]
     pub fn zero() -> Vec {
@@ -336,24 +340,32 @@ pub mod neon_f32x8 {
         (x, x)
     }
 
+    /// # Safety
+    /// Caller must ensure CPU supports ARM NEON.
     #[inline]
     #[target_feature(enable = "neon")]
     pub fn add(a: Vec, b: Vec) -> Vec {
         (vaddq_f32(a.0, b.0), vaddq_f32(a.1, b.1))
     }
 
+    /// # Safety
+    /// Caller must ensure CPU supports ARM NEON.
     #[inline]
     #[target_feature(enable = "neon")]
     pub fn mul(a: Vec, b: Vec) -> Vec {
         (vmulq_f32(a.0, b.0), vmulq_f32(a.1, b.1))
     }
 
+    /// # Safety
+    /// Caller must ensure CPU supports ARM NEON.
     #[inline]
     #[target_feature(enable = "neon")]
     pub fn max(a: Vec, b: Vec) -> Vec {
         (vmaxq_f32(a.0, b.0), vmaxq_f32(a.1, b.1))
     }
 
+    /// # Safety
+    /// Caller must ensure CPU supports ARM NEON.
     #[inline]
     #[target_feature(enable = "neon")]
     pub fn fmadd(scale: Vec, x: Vec, shift: Vec) -> Vec {
@@ -363,6 +375,8 @@ pub mod neon_f32x8 {
         )
     }
 
+    /// # Safety
+    /// Caller must ensure CPU supports ARM NEON.
     #[inline]
     #[target_feature(enable = "neon")]
     pub fn select(mask: Mask, if_zero: Vec, if_one: Vec) -> Vec {
@@ -372,16 +386,20 @@ pub mod neon_f32x8 {
         )
     }
 
+    /// # Safety
+    /// Caller must ensure CPU supports ARM NEON.
     #[inline]
     #[target_feature(enable = "neon")]
     pub fn gt_bitmask(a: Vec, cut: Vec) -> u32 {
-        // SAFETY: 4 x u32 matches 128-bit `uint32x4_t` bit layout.
-        let bit_v: uint32x4_t = unsafe { std::mem::transmute([1u32, 2, 4, 8]) };
+        // SAFETY: 4-element `u32` array has valid alignment/length for `vld1q_u32`.
+        let bit_v: uint32x4_t = unsafe { vld1q_u32([1u32, 2, 4, 8].as_ptr()) };
         let m0 = vaddvq_u32(vandq_u32(vcgtq_f32(a.0, cut.0), bit_v));
         let m1 = vaddvq_u32(vandq_u32(vcgtq_f32(a.1, cut.1), bit_v));
         m0 | (m1 << 4)
     }
 
+    /// # Safety
+    /// Caller must ensure CPU supports ARM NEON.
     #[inline]
     #[target_feature(enable = "neon")]
     pub fn store_lanes(v: Vec, out: &mut [f32; 16]) {
@@ -391,6 +409,8 @@ pub mod neon_f32x8 {
         }
     }
 
+    /// # Safety
+    /// Caller must ensure CPU supports ARM NEON.
     #[inline]
     #[target_feature(enable = "neon")]
     pub fn reduce_add(v: Vec) -> f32 {
@@ -424,10 +444,9 @@ pub mod neon_f32x8 {
         debug_assert_eq!(j & (LANES - 1), 0);
         let w8 = unsafe { ((*bits.get_unchecked(j >> 6) >> (j & 63)) & 0xFF) as u32 };
         let wv = vdupq_n_u32(w8);
-        // SAFETY: 4 x u32 matches 128-bit `uint32x4_t` bit layout.
-        let m0: uint32x4_t = unsafe { std::mem::transmute([1u32, 2, 4, 8]) };
-        // SAFETY: 4 x u32 matches 128-bit `uint32x4_t` bit layout.
-        let m1: uint32x4_t = unsafe { std::mem::transmute([16u32, 32, 64, 128]) };
+        // SAFETY: 4-element `u32` arrays have valid alignment/length for `vld1q_u32`.
+        let m0: uint32x4_t = unsafe { vld1q_u32([1u32, 2, 4, 8].as_ptr()) };
+        let m1: uint32x4_t = unsafe { vld1q_u32([16u32, 32, 64, 128].as_ptr()) };
         (vtstq_u32(wv, m0), vtstq_u32(wv, m1))
     }
 }

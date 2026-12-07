@@ -1085,8 +1085,7 @@ fn merge_parent_nodes(
         } else if window[1].has_sibling(&window[0], removed)
             && window[1].node_count(min.node_a) < window[1].node_count(min.node_b)
         {
-            removed = min.node_b;
-            retained = min.node_a;
+            std::mem::swap(&mut retained, &mut removed);
         }
 
         window[0].merge_child_nodes(retained, removed);

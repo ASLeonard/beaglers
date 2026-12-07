@@ -235,7 +235,7 @@ fn ibs2_detects_shared_segment_and_respects_hom_mismatch() {
 
 #[test]
 fn param_estimates_and_swap_rate() {
-    let pe = ParamEstimates::new();
+    let mut pe = ParamEstimates::new();
     pe.add_mismatch_data(100, 0.25);
     pe.add_mismatch_data(300, 0.75);
     assert!((pe.p_mismatch().unwrap() - 0.0025).abs() < 1e-6);

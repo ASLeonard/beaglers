@@ -1122,14 +1122,6 @@ impl RecombSingleBaumLevel {
         self.edges1.capacity()
     }
 
-    pub fn reset_capacity(&mut self, new_capacity: usize) {
-        self.size = 0;
-        self.edges1 = Vec::with_capacity(new_capacity);
-        self.edges2 = Vec::with_capacity(new_capacity);
-        self.fwd_values = Vec::with_capacity(new_capacity);
-        self.bwd_values = Vec::with_capacity(new_capacity);
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn set_forward_values(
         &mut self,
@@ -1516,6 +1508,12 @@ impl<'a> RecombSingleBaum<'a> {
         }
     }
 
+    /// Reseeds the RNG before reusing this scratch buffer on another sample.
+    #[inline]
+    pub fn reseed(&mut self, seed: i64) {
+        self.rng = BeagleRng::new(seed);
+    }
+
     pub fn random_sample(
         &mut self,
         sample: usize,
@@ -1551,26 +1549,7 @@ impl<'a> RecombSingleBaum<'a> {
                 self.write_gt_probs(lvl_idx, gp);
             }
         }
-        self.prune_levels();
         self.hap_list(sample)
-    }
-
-    fn prune_levels(&mut self) {
-        const N_SAMPLE: usize = 20;
-        let mut size_sum = 0usize;
-        let n_levels = self.levels.len();
-        for _ in 0..N_SAMPLE {
-            let idx = self.rng.next_int(n_levels as i32) as usize;
-            size_sum += self.levels[idx].size();
-        }
-        let mean_size = size_sum / N_SAMPLE;
-        let cap_thresh = 3 * mean_size;
-        let new_cap = (3 * mean_size) / 2 + 1;
-        for lvl in &mut self.levels {
-            if lvl.capacity() > cap_thresh {
-                lvl.reset_capacity(new_cap);
-            }
-        }
     }
 
     fn write_gt_probs(&self, level_idx: usize, gt_probs: &mut [f64]) {

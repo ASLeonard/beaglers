@@ -20,7 +20,11 @@ impl Ord for CompHapSegment {
     /// Ascending ordering on `last_ibs_step`.
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        self.last_ibs_step.cmp(&other.last_ibs_step)
+        self.last_ibs_step
+            .cmp(&other.last_ibs_step)
+            .then_with(|| self.comp_hap_index.cmp(&other.comp_hap_index))
+            .then_with(|| self.hap.cmp(&other.hap))
+            .then_with(|| self.start_marker.cmp(&other.start_marker))
     }
 }
 
@@ -152,7 +156,7 @@ impl<'a> BasicPhaseStates<'a> {
         for b in 0..self.ibs_haps.n_batches() {
             let base_step = self.ibs_haps.batch_start_step(b);
             let pairs = self.ibs_haps.sample_batch_pairs(b, sample);
-            for (local_step, pair) in pairs.chunks_exact(2).enumerate() {
+            for (local_step, pair) in pairs.as_chunks::<2>().0.iter().enumerate() {
                 let step = base_step + local_step;
                 let ibs_hap1 = pair[0];
                 if ibs_hap1 >= 0 {

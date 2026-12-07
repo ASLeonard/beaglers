@@ -130,12 +130,16 @@ pub fn set_enabled(enabled: bool) {
 
 #[inline(always)]
 pub fn add_phase_states_ns(ns: u64) {
-    PHASE_STATES_NS.fetch_add(ns, Ordering::Relaxed);
+    if is_enabled() {
+        PHASE_STATES_NS.fetch_add(ns, Ordering::Relaxed);
+    }
 }
 
 #[inline(always)]
 pub fn add_phase_baum_ns(ns: u64) {
-    PHASE_BAUM_NS.fetch_add(ns, Ordering::Relaxed);
+    if is_enabled() {
+        PHASE_BAUM_NS.fetch_add(ns, Ordering::Relaxed);
+    }
 }
 
 #[inline(always)]
@@ -339,6 +343,7 @@ pub struct ReentrantProfileGuard {
     slot: &'static AtomicU64,
     depth_key: &'static std::thread::LocalKey<Cell<u32>>,
     start: Option<Instant>,
+    entered: bool,
 }
 
 impl ReentrantProfileGuard {
@@ -352,6 +357,7 @@ impl ReentrantProfileGuard {
                 slot,
                 depth_key,
                 start: None,
+                entered: false,
             };
         }
         let prev = depth_key.with(|d| {
@@ -368,6 +374,7 @@ impl ReentrantProfileGuard {
             slot,
             depth_key,
             start,
+            entered: true,
         }
     }
 }
@@ -375,7 +382,7 @@ impl ReentrantProfileGuard {
 impl Drop for ReentrantProfileGuard {
     #[inline(always)]
     fn drop(&mut self) {
-        if !is_enabled() && self.start.is_none() {
+        if !self.entered {
             return;
         }
         self.depth_key.with(|d| {

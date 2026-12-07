@@ -357,6 +357,7 @@ fn encode_pgen_difflist(
 
     if let Some(vals) = raregeno {
         let n_packed = l.div_ceil(4);
+        let before = out.len();
         let full = l & !3;
         let mut i = 0usize;
         while i < full {
@@ -375,7 +376,7 @@ fn encode_pgen_difflist(
             }
             out.push(b);
         }
-        debug_assert_eq!(out.len(), out.len() - n_packed + n_packed);
+        debug_assert_eq!(out.len(), before + n_packed);
     }
 
     out.extend_from_slice(scratch_deltas);
@@ -1647,7 +1648,14 @@ impl ImputedWriter for PlinkPgenWriter {
 
                     if mode == PgenWriteMode::HardcallOnly {
                         let uncomp = gt_bytes.len() as u64;
-                        (gt_bytes.clone(), PGEN_VRTYPE_2BIT_GT, 0, false, uncomp, pvar_line)
+                        Ok((
+                            gt_bytes.clone(),
+                            PGEN_VRTYPE_2BIT_GT,
+                            0,
+                            false,
+                            uncomp,
+                            pvar_line,
+                        ))
                     } else {
                         let ds_opt = has_ds.then_some(ds_bytes.as_slice());
                         let mut rec = Vec::new();
@@ -1657,14 +1665,13 @@ impl ImputedWriter for PlinkPgenWriter {
                             ds_opt,
                             compress,
                             &mut rec,
-                        )
-                        .expect("PGEN record compression");
+                        )?;
                         let uncomp = (gt_bytes.len() + ds_opt.map_or(0, <[u8]>::len)) as u64;
-                        (rec, vrtype, vrec_len, row_has_ds, uncomp, pvar_line)
+                        Ok((rec, vrtype, vrec_len, row_has_ds, uncomp, pvar_line))
                     }
                 },
             )
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
 
         let pvar = self.pvar_out.as_mut().unwrap();
         let n_encoded = encoded.len();

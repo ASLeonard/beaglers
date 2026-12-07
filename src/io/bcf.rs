@@ -1692,6 +1692,17 @@ impl BcfFusedEncoder {
         bufs: &mut BcfWorkerBufs,
         out: &mut Vec<u8>,
     ) -> Result<Option<(u64, SiteIndexRecord)>> {
+        self.encode_site_summary_with_chrom(site, site.chrom_idx, bufs, out)
+    }
+
+    /// Variant of [`Self::encode_site_summary`] overriding `site.chrom_idx` without cloning `site`.
+    pub fn encode_site_summary_with_chrom(
+        &self,
+        site: &ImputedSiteSummary,
+        chrom_idx: u16,
+        bufs: &mut BcfWorkerBufs,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<(u64, SiteIndexRecord)>> {
         let has_alt = !site.alt_alleles.is_empty();
         if !self.passes_raw_qc(has_alt, site.dr2, &site.af) {
             return Ok(None);
@@ -1714,7 +1725,7 @@ impl BcfFusedEncoder {
         let n_fmt = 1 + usize::from(emit_ds) + 2 * usize::from(emit_ap) + usize::from(emit_gp);
 
         let meta = RawSiteMeta {
-            chrom_idx: site.chrom_idx,
+            chrom_idx,
             chrom: &site.chrom,
             pos: site.pos,
             end_pos: site.end_pos,
@@ -1817,7 +1828,7 @@ impl BcfFusedEncoder {
         }
 
         let idx_rec = SiteIndexRecord {
-            chrom_idx: site.chrom_idx,
+            chrom_idx,
             pos: site.pos,
             rlen: site_rlen(site.pos, site.end_pos, site.ref_allele.len()),
             rel_coffset: out.len() as u64,
@@ -2087,26 +2098,20 @@ impl ImputedWriter for BcfImputedWriter {
         let _prof = profiler::guard_output_write();
         let encoder = self.make_fused_encoder()?;
         let chrom_idx = self.resolve_site_chrom_idx(site)?;
-        let mut patched = site.clone();
-        patched.chrom_idx = chrom_idx;
 
         self.single_out.clear();
-        let Some((uncomp, _)) =
-            encoder.encode_site_summary(&patched, &mut self.single_bufs, &mut self.single_out)?
+        let Some((uncomp, rec)) = encoder.encode_site_summary_with_chrom(
+            site,
+            chrom_idx,
+            &mut self.single_bufs,
+            &mut self.single_out,
+        )?
         else {
             self.skipped_qc += 1;
             return Ok(());
         };
         encoder.finish_chunk(&mut self.single_bufs, &mut self.single_out)?;
         profiler::add_uncompressed_bytes_out(uncomp);
-        let rlen = site_rlen(patched.pos, patched.end_pos, patched.ref_allele.len());
-        let rec = SiteIndexRecord {
-            chrom_idx,
-            pos: patched.pos,
-            rlen,
-            rel_coffset: 0,
-            uoffset: 0,
-        };
         let chunk = std::mem::take(&mut self.single_out);
         self.sink
             .as_mut()
@@ -2160,11 +2165,12 @@ impl ImputedWriter for BcfImputedWriter {
                         let mut out = Vec::with_capacity(slice.len() * 64 + 65_536);
                         let mut recs = Vec::with_capacity(slice.len());
                         for &(site_idx, cidx) in slice {
-                            let mut patched = sites[site_idx].clone();
-                            patched.chrom_idx = cidx;
-                            if let Some((u, idx_rec)) =
-                                encoder.encode_site_summary(&patched, bufs, &mut out)?
-                            {
+                            if let Some((u, idx_rec)) = encoder.encode_site_summary_with_chrom(
+                                &sites[site_idx],
+                                cidx,
+                                bufs,
+                                &mut out,
+                            )? {
                                 uncomp += u;
                                 recs.push(BatchSiteIndex {
                                     chrom_idx: idx_rec.chrom_idx,

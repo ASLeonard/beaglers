@@ -113,15 +113,9 @@ impl<'a> GlView<'a> {
     }
 
     #[inline]
-    pub fn cum_genotypes(&self, marker: usize) -> usize {
-        self.base.markers().cum_genotypes(marker) as usize
-    }
-
-    #[inline]
     pub fn is_ref_data(&self) -> bool {
         if let Some((start, end)) = self.mask_range
             && (start > 0 || end < self.base.n_markers())
-            && start < end
         {
             return false;
         }

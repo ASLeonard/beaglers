@@ -20,7 +20,10 @@ struct CompHapSegment {
 impl Ord for CompHapSegment {
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        self.last_ibs_step.cmp(&other.last_ibs_step)
+        self.last_ibs_step
+            .cmp(&other.last_ibs_step)
+            .then_with(|| self.comp_hap_index.cmp(&other.comp_hap_index))
+            .then_with(|| self.hap.cmp(&other.hap))
     }
 }
 
@@ -207,6 +210,9 @@ impl ImpStates {
 
     #[inline]
     fn update_fields(&mut self, hap: u32, step: usize, coded_steps: &CodedSteps) {
+        if self.max_states == 0 {
+            return;
+        }
         let h_idx = hap as usize;
         if self.hap_gen[h_idx] != self.cur_gen {
             self.update_head_of_q();

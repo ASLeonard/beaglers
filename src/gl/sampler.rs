@@ -180,33 +180,43 @@ impl HapPairSampler {
                 chunks[start..end]
                     .par_iter_mut()
                     .enumerate()
-                    .map(|(offset, dst_slice)| {
-                        let sample = start + offset;
-                        let mut baum = SingleBaum::new(dag, gl, seeds[sample], n_copies, low_mem);
-                        let mut gprobs = vec![0.0f64; total_gt];
-                        let mut hps = baum.random_sample(sample, Some(&mut gprobs));
-                        add_into_sample_slice(markers, dst_slice, &gprobs, reversed);
-                        if reversed {
-                            for hp in &mut hps {
-                                *hp = hp.reversed();
+                    .map_init(
+                        || {
+                            (
+                                SingleBaum::new(dag, gl, iter_seed, n_copies, low_mem),
+                                vec![0.0f64; total_gt],
+                            )
+                        },
+                        |(baum, gprobs), (offset, dst_slice)| {
+                            let sample = start + offset;
+                            baum.reseed(seeds[sample]);
+                            let mut hps = baum.random_sample(sample, Some(gprobs));
+                            add_into_sample_slice(markers, dst_slice, gprobs, reversed);
+                            if reversed {
+                                for hp in &mut hps {
+                                    hp.reverse_in_place();
+                                }
                             }
-                        }
-                        hps
-                    })
+                            hps
+                        },
+                    )
                     .collect()
             }
             None => sample_range
                 .into_par_iter()
-                .map(|sample| {
-                    let mut baum = SingleBaum::new(dag, gl, seeds[sample], n_copies, low_mem);
-                    let mut hps = baum.random_sample(sample, None);
-                    if reversed {
-                        for hp in &mut hps {
-                            *hp = hp.reversed();
+                .map_init(
+                    || SingleBaum::new(dag, gl, iter_seed, n_copies, low_mem),
+                    |baum, sample| {
+                        baum.reseed(seeds[sample]);
+                        let mut hps = baum.random_sample(sample, None);
+                        if reversed {
+                            for hp in &mut hps {
+                                hp.reverse_in_place();
+                            }
                         }
-                    }
-                    hps
-                })
+                        hps
+                    },
+                )
                 .collect(),
         };
 
@@ -272,49 +282,52 @@ impl RecombHapPairSampler {
                 chunks
                     .par_iter_mut()
                     .enumerate()
-                    .map(|(sample, dst_slice)| {
-                        let mut baum = RecombSingleBaum::new(
-                            &rdag,
-                            &gl,
-                            &p_recomb,
-                            seeds[sample],
-                            n_copies,
-                            low_mem,
-                        );
-                        let mut permitted = rdag.single_states(sample);
-                        let mut gprobs = vec![0.0f64; total_gt];
-                        let mut hps =
-                            baum.random_sample(sample, &mut permitted, Some(&mut gprobs));
-                        add_into_sample_slice(markers, dst_slice, &gprobs, use_rev_dag);
-                        if use_rev_dag {
-                            for hp in &mut hps {
-                                *hp = hp.reversed();
+                    .map_init(
+                        || {
+                            (
+                                RecombSingleBaum::new(
+                                    &rdag,
+                                    &gl,
+                                    &p_recomb,
+                                    iter_seed,
+                                    n_copies,
+                                    low_mem,
+                                ),
+                                vec![0.0f64; total_gt],
+                            )
+                        },
+                        |(baum, gprobs), (sample, dst_slice)| {
+                            baum.reseed(seeds[sample]);
+                            let mut permitted = rdag.single_states(sample);
+                            let mut hps =
+                                baum.random_sample(sample, &mut permitted, Some(gprobs));
+                            add_into_sample_slice(markers, dst_slice, gprobs, use_rev_dag);
+                            if use_rev_dag {
+                                for hp in &mut hps {
+                                    hp.reverse_in_place();
+                                }
                             }
-                        }
-                        hps
-                    })
+                            hps
+                        },
+                    )
                     .collect()
             }
             None => (0..n_samples)
                 .into_par_iter()
-                .map(|sample| {
-                    let mut baum = RecombSingleBaum::new(
-                        &rdag,
-                        &gl,
-                        &p_recomb,
-                        seeds[sample],
-                        n_copies,
-                        low_mem,
-                    );
-                    let mut permitted = rdag.single_states(sample);
-                    let mut hps = baum.random_sample(sample, &mut permitted, None);
-                    if use_rev_dag {
-                        for hp in &mut hps {
-                            *hp = hp.reversed();
+                .map_init(
+                    || RecombSingleBaum::new(&rdag, &gl, &p_recomb, iter_seed, n_copies, low_mem),
+                    |baum, sample| {
+                        baum.reseed(seeds[sample]);
+                        let mut permitted = rdag.single_states(sample);
+                        let mut hps = baum.random_sample(sample, &mut permitted, None);
+                        if use_rev_dag {
+                            for hp in &mut hps {
+                                hp.reverse_in_place();
+                            }
                         }
-                    }
-                    hps
-                })
+                        hps
+                    },
+                )
                 .collect(),
         };
 
@@ -369,51 +382,54 @@ impl RecombHapPairSampler {
                 chunks[sample_start..chunk_end]
                     .par_iter_mut()
                     .enumerate()
-                    .map(|(offset, dst_slice)| {
-                        let sample = sample_start + offset;
-                        let mut permitted = make_permitted(offset);
-                        let mut baum = RecombSingleBaum::new(
-                            rdag,
-                            gl,
-                            p_recomb,
-                            seeds[sample],
-                            n_copies,
-                            low_mem,
-                        );
-                        let mut gprobs = vec![0.0f64; total_gt];
-                        let mut hps =
-                            baum.random_sample(sample, &mut permitted, Some(&mut gprobs));
-                        add_into_sample_slice(markers, dst_slice, &gprobs, reversed);
-                        if reversed {
-                            for hp in &mut hps {
-                                *hp = hp.reversed();
+                    .map_init(
+                        || {
+                            (
+                                RecombSingleBaum::new(
+                                    rdag,
+                                    gl,
+                                    p_recomb,
+                                    iter_seed,
+                                    n_copies,
+                                    low_mem,
+                                ),
+                                vec![0.0f64; total_gt],
+                            )
+                        },
+                        |(baum, gprobs), (offset, dst_slice)| {
+                            let sample = sample_start + offset;
+                            baum.reseed(seeds[sample]);
+                            let mut permitted = make_permitted(offset);
+                            let mut hps =
+                                baum.random_sample(sample, &mut permitted, Some(gprobs));
+                            add_into_sample_slice(markers, dst_slice, gprobs, reversed);
+                            if reversed {
+                                for hp in &mut hps {
+                                    hp.reverse_in_place();
+                                }
                             }
-                        }
-                        hps
-                    })
+                            hps
+                        },
+                    )
                     .collect()
             }
             None => (0..(chunk_end - sample_start))
                 .into_par_iter()
-                .map(|offset| {
-                    let sample = sample_start + offset;
-                    let mut permitted = make_permitted(offset);
-                    let mut baum = RecombSingleBaum::new(
-                        rdag,
-                        gl,
-                        p_recomb,
-                        seeds[sample],
-                        n_copies,
-                        low_mem,
-                    );
-                    let mut hps = baum.random_sample(sample, &mut permitted, None);
-                    if reversed {
-                        for hp in &mut hps {
-                            *hp = hp.reversed();
+                .map_init(
+                    || RecombSingleBaum::new(rdag, gl, p_recomb, iter_seed, n_copies, low_mem),
+                    |baum, offset| {
+                        let sample = sample_start + offset;
+                        baum.reseed(seeds[sample]);
+                        let mut permitted = make_permitted(offset);
+                        let mut hps = baum.random_sample(sample, &mut permitted, None);
+                        if reversed {
+                            for hp in &mut hps {
+                                hp.reverse_in_place();
+                            }
                         }
-                    }
-                    hps
-                })
+                        hps
+                    },
+                )
                 .collect(),
         };
 
