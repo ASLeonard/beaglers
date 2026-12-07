@@ -9,6 +9,7 @@ pub mod marker;
 pub mod profiler;
 pub mod rng;
 pub mod sample;
+pub mod simd;
 pub mod window;
 
 pub use config::{BedMultiallelic, Config, DEFAULT_SAMPLE_CHUNK, OutFormat, Par};

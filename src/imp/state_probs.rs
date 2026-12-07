@@ -32,166 +32,52 @@ pub(crate) fn select_top_k_slots(candidates: &mut Vec<(u32, f32)>, cap: usize) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
-unsafe fn collect_simd_above_avx512(
-    row_m: &[f32],
-    row_p1: &[f32],
-    cut: f32,
-    candidates: &mut Vec<(u32, f32)>,
-) {
-    use std::arch::x86_64::*;
-    let n = row_m.len();
-    let cut_v = _mm512_set1_ps(cut);
-    let mut j = 0usize;
-    let m_ptr = row_m.as_ptr();
-    let p1_ptr = row_p1.as_ptr();
-    while j + 16 <= n {
-        let vm = unsafe { _mm512_loadu_ps(m_ptr.add(j)) };
-        let vp1 = unsafe { _mm512_loadu_ps(p1_ptr.add(j)) };
-        let vmax = _mm512_max_ps(vm, vp1);
-        let mut mask = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(vmax, cut_v) as u32;
-        if mask != 0 {
-            let mut arr = [0.0_f32; 16];
-            unsafe { _mm512_storeu_ps(arr.as_mut_ptr(), vmax) };
-            while mask != 0 {
-                let lane = mask.trailing_zeros() as usize;
-                candidates.push(((j + lane) as u32, arr[lane]));
-                mask &= mask - 1;
+macro_rules! impl_collect_simd_above {
+    ($mod_name:ident, $simd_path:path $(, #[$tf:meta])?) => {
+        mod $mod_name {
+            use $simd_path as S;
+
+            $(#[$tf])?
+            pub unsafe fn collect_simd_above(
+                row_m: &[f32],
+                row_p1: &[f32],
+                cut: f32,
+                candidates: &mut Vec<(u32, f32)>,
+            ) {
+                let n = row_m.len();
+                let cut_v = S::splat(cut);
+                let mut j = 0usize;
+                let m_ptr = row_m.as_ptr();
+                let p1_ptr = row_p1.as_ptr();
+                while j + S::LANES <= n {
+                    let vm = unsafe { S::load_ptr(m_ptr, j) };
+                    let vp1 = unsafe { S::load_ptr(p1_ptr, j) };
+                    let vmax = S::max(vm, vp1);
+                    let mut mask = S::gt_bitmask(vmax, cut_v);
+                    if mask != 0 {
+                        let mut arr = [0.0_f32; 16];
+                        S::store_lanes(vmax, &mut arr);
+                        while mask != 0 {
+                            let lane = mask.trailing_zeros() as usize;
+                            candidates.push(((j + lane) as u32, arr[lane]));
+                            mask &= mask - 1;
+                        }
+                    }
+                    j += S::LANES;
+                }
+                while j < n {
+                    let s = row_m[j].max(row_p1[j]);
+                    if s > cut {
+                        candidates.push((j as u32, s));
+                    }
+                    j += 1;
+                }
             }
         }
-        j += 16;
-    }
-    while j < n {
-        let s = row_m[j].max(row_p1[j]);
-        if s > cut {
-            candidates.push((j as u32, s));
-        }
-        j += 1;
-    }
+    };
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn collect_simd_above_avx2(
-    row_m: &[f32],
-    row_p1: &[f32],
-    cut: f32,
-    candidates: &mut Vec<(u32, f32)>,
-) {
-    use std::arch::x86_64::*;
-    let n = row_m.len();
-    let cut_v = _mm256_set1_ps(cut);
-    let mut j = 0usize;
-    let m_ptr = row_m.as_ptr();
-    let p1_ptr = row_p1.as_ptr();
-    while j + 8 <= n {
-        let vm = unsafe { _mm256_loadu_ps(m_ptr.add(j)) };
-        let vp1 = unsafe { _mm256_loadu_ps(p1_ptr.add(j)) };
-        let vmax = _mm256_max_ps(vm, vp1);
-        let mut mask = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(vmax, cut_v)) as u32;
-        if mask != 0 {
-            let mut arr = [0.0_f32; 8];
-            unsafe { _mm256_storeu_ps(arr.as_mut_ptr(), vmax) };
-            while mask != 0 {
-                let lane = mask.trailing_zeros() as usize;
-                candidates.push(((j + lane) as u32, arr[lane]));
-                mask &= mask - 1;
-            }
-        }
-        j += 8;
-    }
-    while j < n {
-        let s = row_m[j].max(row_p1[j]);
-        if s > cut {
-            candidates.push((j as u32, s));
-        }
-        j += 1;
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn collect_simd_above_neon(
-    row_m: &[f32],
-    row_p1: &[f32],
-    cut: f32,
-    candidates: &mut Vec<(u32, f32)>,
-) {
-    use std::arch::aarch64::*;
-    let n = row_m.len();
-    let cut_v = vdupq_n_f32(cut);
-    // SAFETY: 4 x u32 matches 128-bit `uint32x4_t` bit layout.
-    let bit_v: uint32x4_t = unsafe { std::mem::transmute([1u32, 2, 4, 8]) };
-    let mut j = 0usize;
-    let m_ptr = row_m.as_ptr();
-    let p1_ptr = row_p1.as_ptr();
-    while j + 8 <= n {
-        let vm0 = unsafe { vld1q_f32(m_ptr.add(j)) };
-        let vp0 = unsafe { vld1q_f32(p1_ptr.add(j)) };
-        let vm1 = unsafe { vld1q_f32(m_ptr.add(j + 4)) };
-        let vp1 = unsafe { vld1q_f32(p1_ptr.add(j + 4)) };
-        let xmax0 = vmaxq_f32(vm0, vp0);
-        let xmax1 = vmaxq_f32(vm1, vp1);
-        let m0 = vaddvq_u32(vandq_u32(vcgtq_f32(xmax0, cut_v), bit_v));
-        let m1 = vaddvq_u32(vandq_u32(vcgtq_f32(xmax1, cut_v), bit_v));
-        let mut mask = m0 | (m1 << 4);
-        if mask != 0 {
-            let mut arr = [0.0_f32; 8];
-            unsafe {
-                vst1q_f32(arr.as_mut_ptr(), xmax0);
-                vst1q_f32(arr.as_mut_ptr().add(4), xmax1);
-            }
-            while mask != 0 {
-                let lane = mask.trailing_zeros() as usize;
-                candidates.push(((j + lane) as u32, arr[lane]));
-                mask &= mask - 1;
-            }
-        }
-        j += 8;
-    }
-    while j < n {
-        let s = row_m[j].max(row_p1[j]);
-        if s > cut {
-            candidates.push((j as u32, s));
-        }
-        j += 1;
-    }
-}
-
-#[cfg(any(not(target_arch = "aarch64"), test))]
-#[inline]
-fn collect_simd_above_wide(
-    row_m: &[f32],
-    row_p1: &[f32],
-    cut: f32,
-    candidates: &mut Vec<(u32, f32)>,
-) {
-    use wide::f32x8;
-    let cut_v = f32x8::splat(cut);
-    let (m_chunks, m_tail) = row_m.as_chunks::<8>();
-    let (p1_chunks, p1_tail) = row_p1.as_chunks::<8>();
-    for (chunk_idx, (&mc, &p1c)) in m_chunks.iter().zip(p1_chunks.iter()).enumerate() {
-        let vmax = f32x8::new(mc).max(f32x8::new(p1c));
-        let mut mask = vmax.simd_gt(cut_v).to_bitmask();
-        if mask != 0 {
-            let base_j = chunk_idx * 8;
-            let scores = vmax.to_array();
-            while mask != 0 {
-                let lane = mask.trailing_zeros() as usize;
-                candidates.push(((base_j + lane) as u32, scores[lane]));
-                mask &= mask - 1;
-            }
-        }
-    }
-    let tail_base = m_chunks.len() * 8;
-    for (off, (&p, &p1)) in m_tail.iter().zip(p1_tail.iter()).enumerate() {
-        let s = p.max(p1);
-        if s > cut {
-            candidates.push(((tail_base + off) as u32, s));
-        }
-    }
-}
+crate::core::simd::instantiate_f32_simd!(impl_collect_simd_above);
 
 #[inline]
 fn collect_simd_above(
@@ -200,30 +86,11 @@ fn collect_simd_above(
     cut: f32,
     candidates: &mut Vec<(u32, f32)>,
 ) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::is_x86_feature_detected!("avx512f") {
-            // SAFETY: runtime AVX-512F feature check verified and slices equal len.
-            unsafe { collect_simd_above_avx512(row_m, row_p1, cut, candidates) };
-            return;
-        }
-        if std::is_x86_feature_detected!("avx2") {
-            // SAFETY: runtime AVX2 feature check verified and slices equal len.
-            unsafe { collect_simd_above_avx2(row_m, row_p1, cut, candidates) };
-            return;
-        }
-        collect_simd_above_wide(row_m, row_p1, cut, candidates);
-        return;
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on aarch64 and slices equal len.
-        unsafe { collect_simd_above_neon(row_m, row_p1, cut, candidates) };
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        collect_simd_above_wide(row_m, row_p1, cut, candidates);
-    }
+    assert_eq!(row_m.len(), row_p1.len());
+    crate::core::simd::dispatch_f32_simd!(
+        crate::core::simd::has_avx512(),
+        collect_simd_above(row_m, row_p1, cut, candidates)
+    );
 }
 
 /// Vectorized `!exact` candidate selection for one cluster row pair `(row_m, row_p1)`.
@@ -1854,7 +1721,8 @@ mod tests {
             let mut got = Vec::new();
             let mut want = Vec::new();
             collect_simd_above(&row_m, &row_p1, cut, &mut got);
-            collect_simd_above_wide(&row_m, &row_p1, cut, &mut want);
+            // SAFETY: `portable::collect_simd_above` handles arbitrary lengths cleanly when slices match.
+            unsafe { portable::collect_simd_above(&row_m, &row_p1, cut, &mut want) };
             assert_eq!(got, want, "mismatch at len={len}");
         }
     }

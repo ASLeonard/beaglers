@@ -1,4 +1,5 @@
 //! High-throughput Rust genotype phasing, GL calling, and imputation engine.
+#![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod cli;
 pub mod core;
