@@ -90,17 +90,6 @@ pub struct ImputedCluster {
     pub stats: EmitStats,
 }
 
-/// Unfiltered per-chunk cluster emission plus additive per-allele sufficient statistics
-/// (`sum_al_probs`, `sum_al_probs2`) for exact cross-chunk `AF`/`DR2` aggregation.
-#[derive(Debug, Clone)]
-pub struct ClusterRawEmit {
-    pub cluster_idx: usize,
-    pub sites: Vec<ImputedSiteSummary>,
-    pub sum_al_probs: Vec<f64>,
-    pub sum_al_probs2: Vec<f64>,
-    pub al_spans: Vec<(usize, usize)>,
-}
-
 /// Borrowed raw site payload passed to shard encoders inside parallel emission tasks.
 pub struct ShardSiteRaw<'a> {
     pub ref_marker: usize,
@@ -2053,6 +2042,135 @@ impl<S: StateProbsAccess + ?Sized> Drop for ClusterTaskGuard<'_, S> {
     }
 }
 
+fn plan_and_prepare_tasks<S: StateProbsAccess + ?Sized>(
+    imp_data: &ImpData<'_>,
+    state_probs: &S,
+    win_ref_start: usize,
+    win_ref_end: usize,
+    options: EmitOptions,
+) -> (Vec<FusedTask>, Vec<usize>) {
+    let tasks = plan_fused_tasks(imp_data, win_ref_start, win_ref_end, options);
+    let mut task_counts = vec![0usize; imp_data.n_clusters()];
+    for t in &tasks {
+        task_counts[t.targ_cluster] += 1;
+    }
+    state_probs.prepare_task_refcounts(&task_counts);
+    (tasks, task_counts)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_reordered_worker_pool<
+    S,
+    TaskOut,
+    DrainState,
+    WorkerState,
+    InitWorker,
+    ProcessTask,
+    TaskBytes,
+    DrainTask,
+    OnFinish,
+>(
+    state_probs: &S,
+    tasks: &[FusedTask],
+    worker_count: usize,
+    max_reorder_bytes: usize,
+    thread_prefix: &str,
+    thread_label: &str,
+    drain_state: DrainState,
+    init_worker: InitWorker,
+    process_task: ProcessTask,
+    task_bytes: TaskBytes,
+    drain_task: DrainTask,
+    on_worker_finish: OnFinish,
+) -> Result<DrainState>
+where
+    S: StateProbsAccess + ?Sized + Sync,
+    TaskOut: Send,
+    DrainState: Send,
+    InitWorker: Fn() -> WorkerState + Sync,
+    ProcessTask: Fn(FusedTask, &mut EmitterScratch, &mut WorkerState) -> Result<TaskOut> + Sync,
+    TaskBytes: Fn(&TaskOut) -> usize + Sync,
+    DrainTask: Fn(&mut DrainState, TaskOut) -> Result<()> + Sync,
+    OnFinish: Fn(WorkerState) + Sync,
+{
+    let coord = ReorderCoordinator::<TaskOut>::new(tasks.len(), worker_count, max_reorder_bytes);
+    let drain_mu = Mutex::new(drain_state);
+    let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+    let record_abort = |err: anyhow::Error| {
+        let mut eg = first_err.lock().unwrap_or_else(|e| e.into_inner());
+        if eg.is_none() {
+            *eg = Some(err);
+        }
+        coord.abort();
+    };
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for w in 0..worker_count {
+            let h = std::thread::Builder::new()
+                .name(format!("{thread_prefix}-{w}"))
+                .spawn_scoped(scope, || {
+                    let mut worker_guard = AbortGuard {
+                        coord: &coord,
+                        armed: true,
+                    };
+                    let mut scratch = EmitterScratch::default();
+                    let mut worker_state = init_worker();
+
+                    while let Some(idx) = coord.claim_next() {
+                        let task = tasks[idx];
+                        let _task_guard = ClusterTaskGuard {
+                            sp: state_probs,
+                            targ_cluster: task.targ_cluster,
+                        };
+                        match process_task(task, &mut scratch, &mut worker_state) {
+                            Ok(completed) => {
+                                let bytes = task_bytes(&completed);
+                                if let Err(err) = coord.submit_and_drain(
+                                    idx,
+                                    completed,
+                                    bytes,
+                                    &drain_mu,
+                                    &task_bytes,
+                                    &drain_task,
+                                ) {
+                                    record_abort(err);
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                record_abort(err);
+                                break;
+                            }
+                        }
+                    }
+
+                    worker_guard.armed = false;
+                    on_worker_finish(worker_state);
+                });
+            match h {
+                Ok(handle) => handles.push(handle),
+                Err(e) => {
+                    record_abort(anyhow::anyhow!(
+                        "failed to spawn {thread_label} worker thread {w}: {e}"
+                    ));
+                    break;
+                }
+            }
+        }
+        for handle in handles {
+            if handle.join().is_err() {
+                record_abort(anyhow::anyhow!("{thread_label} worker thread panicked"));
+            }
+        }
+    });
+
+    if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(err);
+    }
+    Ok(drain_mu.into_inner().unwrap())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stream_imputed_window_fused<S: StateProbsAccess + ?Sized>(
     imp_data: &ImpData<'_>,
@@ -2067,12 +2185,8 @@ fn stream_imputed_window_fused<S: StateProbsAccess + ?Sized>(
     let t_wall0 = profiler::is_enabled().then(Instant::now);
     let _wall = profiler::guard_emit_write_wall();
 
-    let tasks = plan_fused_tasks(imp_data, win_ref_start, win_ref_end, options);
-    let mut task_counts = vec![0usize; imp_data.n_clusters()];
-    for t in &tasks {
-        task_counts[t.targ_cluster] += 1;
-    }
-    state_probs.prepare_task_refcounts(&task_counts);
+    let (tasks, task_counts) =
+        plan_and_prepare_tasks(imp_data, state_probs, win_ref_start, win_ref_end, options);
     let n_tasks = tasks.len();
     if n_tasks == 0 {
         return Ok(EmitStats::default());
@@ -2083,107 +2197,35 @@ fn stream_imputed_window_fused<S: StateProbsAccess + ?Sized>(
     let max_reorder_bytes =
         (n_threads.saturating_mul(64 * 1024 * 1024)).clamp(1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024);
 
-    let coord = ReorderCoordinator::<CompletedFusedTask>::new(n_tasks, worker_count, max_reorder_bytes);
-    let writer_mu = Mutex::new((writer, EmitStats::default()));
-    let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
     let emit_cpu_ns_acc = AtomicU64::new(0);
     let vcf_cpu_ns_acc = AtomicU64::new(0);
-
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(worker_count);
-        for w in 0..worker_count {
-            let h = std::thread::Builder::new()
-                .name(format!("beaglers-fused-{w}"))
-                .spawn_scoped(scope, || {
-                    let mut worker_guard = AbortGuard {
-                        coord: &coord,
-                        armed: true,
-                    };
-                    let mut scratch = EmitterScratch::default();
-                    let mut enc_bufs = encoder.new_worker_bufs();
-                    let mut local_emit_ns = 0u64;
-                    let mut local_vcf_ns = 0u64;
-
-                    while let Some(idx) = coord.claim_next() {
-                        let _task_guard = ClusterTaskGuard {
-                            sp: state_probs,
-                            targ_cluster: tasks[idx].targ_cluster,
-                        };
-                        match emit_and_encode_task(
-                            imp_data,
-                            state_probs,
-                            chrom_ids,
-                            tasks[idx],
-                            options,
-                            &encoder,
-                            &mut scratch,
-                            &mut enc_bufs,
-                        ) {
-                            Ok((completed, e_ns, v_ns)) => {
-                                local_emit_ns += e_ns;
-                                local_vcf_ns += v_ns;
-                                let bytes = completed.chunk.total_bytes();
-                                if let Err(err) = coord.submit_and_drain(
-                                    idx,
-                                    completed,
-                                    bytes,
-                                    &writer_mu,
-                                    |t| t.chunk.total_bytes(),
-                                    |(w, st), t| {
-                                        st.merge(&t.stats);
-                                        w.write_preencoded_chunk(t.chunk)
-                                    },
-                                ) {
-                                    let mut eg =
-                                        first_err.lock().unwrap_or_else(|e| e.into_inner());
-                                    if eg.is_none() {
-                                        *eg = Some(err);
-                                    }
-                                    coord.abort();
-                                    break;
-                                }
-                            }
-                            Err(err) => {
-                                let mut eg = first_err.lock().unwrap_or_else(|e| e.into_inner());
-                                if eg.is_none() {
-                                    *eg = Some(err);
-                                }
-                                coord.abort();
-                                break;
-                            }
-                        }
-                    }
-
-                    worker_guard.armed = false;
-                    emit_cpu_ns_acc.fetch_add(local_emit_ns, Ordering::Relaxed);
-                    vcf_cpu_ns_acc.fetch_add(local_vcf_ns, Ordering::Relaxed);
-                });
-            match h {
-                Ok(handle) => handles.push(handle),
-                Err(e) => {
-                    let mut eg = first_err.lock().unwrap_or_else(|pe| pe.into_inner());
-                    if eg.is_none() {
-                        *eg = Some(anyhow::anyhow!("failed to spawn fused worker thread {w}: {e}"));
-                    }
-                    coord.abort();
-                    break;
-                }
-            }
-        }
-        for handle in handles {
-            if handle.join().is_err() {
-                let mut eg = first_err.lock().unwrap_or_else(|e| e.into_inner());
-                if eg.is_none() {
-                    *eg = Some(anyhow::anyhow!("fused worker thread panicked"));
-                }
-                coord.abort();
-            }
-        }
-    });
-
-    if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
-        return Err(err);
-    }
+    let (_, stats) = run_reordered_worker_pool(
+        state_probs,
+        &tasks,
+        worker_count,
+        max_reorder_bytes,
+        "beaglers-fused",
+        "fused",
+        (writer, EmitStats::default()),
+        || (encoder.new_worker_bufs(), 0u64, 0u64),
+        |task, scratch, (enc_bufs, local_emit_ns, local_vcf_ns)| {
+            let (completed, e_ns, v_ns) = emit_and_encode_task(
+                imp_data, state_probs, chrom_ids, task, options, &encoder, scratch, enc_bufs,
+            )?;
+            *local_emit_ns += e_ns;
+            *local_vcf_ns += v_ns;
+            Ok(completed)
+        },
+        |t| t.chunk.total_bytes(),
+        |(w, st), t| {
+            st.merge(&t.stats);
+            w.write_preencoded_chunk(t.chunk)
+        },
+        |(_enc_bufs, local_emit_ns, local_vcf_ns)| {
+            emit_cpu_ns_acc.fetch_add(local_emit_ns, Ordering::Relaxed);
+            vcf_cpu_ns_acc.fetch_add(local_vcf_ns, Ordering::Relaxed);
+        },
+    )?;
 
     if let Some(t0) = t_wall0 {
         let wall_ns = t0.elapsed().as_nanos() as u64;
@@ -2196,7 +2238,6 @@ fn stream_imputed_window_fused<S: StateProbsAccess + ?Sized>(
         );
     }
 
-    let (_, stats) = writer_mu.into_inner().unwrap();
     Ok(stats)
 }
 
@@ -2382,12 +2423,8 @@ where
         min_maf: 0.0,
         ..options
     };
-    let tasks = plan_fused_tasks(imp_data, win_ref_start, win_ref_end, raw_opts);
-    let mut task_counts = vec![0usize; imp_data.n_clusters()];
-    for t in &tasks {
-        task_counts[t.targ_cluster] += 1;
-    }
-    state_probs.prepare_task_refcounts(&task_counts);
+    let (tasks, task_counts) =
+        plan_and_prepare_tasks(imp_data, state_probs, win_ref_start, win_ref_end, raw_opts);
     let n_tasks = tasks.len();
     if n_tasks == 0 {
         return Ok(());
@@ -2405,10 +2442,6 @@ where
     let max_reorder_bytes =
         (n_threads.saturating_mul(32 * 1024 * 1024)).clamp(256 * 1024 * 1024, 1024 * 1024 * 1024);
 
-    let coord = ReorderCoordinator::<ShardTaskOutput>::new(n_tasks, worker_count, max_reorder_bytes);
-    let drain_mu = Mutex::new(on_task);
-    let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
-
     let fast_tiled = !raw_opts.exact
         && imp_data.targ_samples().is_all_diploid()
         && !raw_opts.include_ap
@@ -2417,323 +2450,142 @@ where
     let n_samples = imp_data.n_targ_samples();
     let hap_stride = 2 * n_samples;
 
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(worker_count);
-        for w in 0..worker_count {
-            let h = std::thread::Builder::new()
-                .name(format!("beaglers-shard-emit-{w}"))
-                .spawn_scoped(scope, || {
-                    let mut worker_guard = AbortGuard {
-                        coord: &coord,
-                        armed: true,
-                    };
-                    let mut scratch = EmitterScratch::default();
-                    let mut enc_bufs = init_bufs();
-
-                    while let Some(idx) = coord.claim_next() {
-                        let task = tasks[idx];
-                        let _task_guard = ClusterTaskGuard {
-                            sp: state_probs,
-                            targ_cluster: task.targ_cluster,
-                        };
-                        let ref_start = task.sub_start;
-                        let clust_end = task.sub_clust_end;
-                        let ref_end = task.sub_end;
-                        let targ_cluster = task.targ_cluster;
-                        let cluster_sp = &state_probs.acquire_cluster(targ_cluster);
-
-                        let res: Result<ShardTaskOutput> = if fast_tiled {
-                            let (n_kept, _stats, _qc_kept, _empty) = run_tiled_subcluster_slabs(
-                                imp_data,
-                                cluster_sp,
-                                targ_cluster,
-                                ref_start,
-                                clust_end,
-                                ref_end,
-                                raw_opts,
-                                &mut scratch,
-                                prof,
-                            );
-                            let mut out = ShardTaskOutput {
-                                shard_bytes: Vec::with_capacity((n_kept * n_samples.max(1)) / 4 + 256),
-                                ref_markers: Vec::with_capacity(n_kept),
-                                imputed_flags: Vec::with_capacity(n_kept),
-                                has_dosage_flags: Vec::with_capacity(n_kept),
-                                has_ap: false,
-                                has_gp: false,
-                                al_spans: Vec::with_capacity(n_kept),
-                                sum_al_probs: Vec::with_capacity(n_kept * 2),
-                                sum_al_probs2: Vec::with_capacity(n_kept * 2),
-                            };
-                            let mut enc_res = Ok(());
-                            for slot in 0..n_kept {
-                                let m = ref_start + slot;
-                                let off = scratch.al_offsets[slot];
-                                let na = scratch.n_alleles[slot];
-                                let n_alt = na.saturating_sub(1);
-                                let hap_slice =
-                                    &scratch.slab_hap[slot * hap_stride..(slot + 1) * hap_stride];
-                                let ds_slice = if raw_opts.include_ds && n_alt > 0 {
-                                    let d0 = scratch.slab_ds_offsets[slot];
-                                    Some(&scratch.slab_ds[d0..d0 + n_samples * n_alt])
-                                } else {
-                                    None
-                                };
-                                let imputed = scratch.targ_m[slot] < 0;
-                                if let Err(e) = raw_enc(
-                                    &ShardSiteRaw {
-                                        ref_marker: m,
-                                        n_alleles: na,
-                                        imputed,
-                                        hap_alleles: hap_slice,
-                                        dosages: ds_slice,
-                                    },
-                                    &mut enc_bufs,
-                                    &mut out.shard_bytes,
-                                ) {
-                                    enc_res = Err(e);
-                                    break;
-                                }
-                                out.ref_markers.push(m as u32);
-                                out.imputed_flags.push(u8::from(imputed));
-                                out.has_dosage_flags.push(u8::from(ds_slice.is_some()));
-                                let span_off = out.sum_al_probs.len() as u32;
-                                out.al_spans.push((span_off, na as u16));
-                                out.sum_al_probs
-                                    .extend_from_slice(&scratch.sum_al_probs_f64[off..off + na]);
-                                out.sum_al_probs2
-                                    .extend_from_slice(&scratch.sum_al_probs2_f64[off..off + na]);
-                            }
-                            enc_res.map(|()| out)
-                        } else {
-                            let cluster = emit_subcluster(
-                                imp_data,
-                                cluster_sp,
-                                chrom_ids,
-                                targ_cluster,
-                                ref_start,
-                                clust_end,
-                                ref_end,
-                                raw_opts,
-                                &mut scratch,
-                            );
-                            let n_m = cluster.sites.len();
-                            let mut out = ShardTaskOutput {
-                                shard_bytes: Vec::with_capacity((n_m * n_samples.max(1)) / 4 + 256),
-                                ref_markers: Vec::with_capacity(n_m),
-                                imputed_flags: Vec::with_capacity(n_m),
-                                has_dosage_flags: Vec::with_capacity(n_m),
-                                has_ap: raw_opts.include_ap,
-                                has_gp: raw_opts.include_gp || raw_opts.include_ap,
-                                al_spans: Vec::with_capacity(n_m),
-                                sum_al_probs: Vec::with_capacity(n_m * 2),
-                                sum_al_probs2: Vec::with_capacity(n_m * 2),
-                            };
-                            let mut enc_res = Ok(());
-                            for (mm, site) in cluster.sites.iter().enumerate() {
-                                if let Err(e) = summary_enc(site, &mut enc_bufs, &mut out.shard_bytes) {
-                                    enc_res = Err(e);
-                                    break;
-                                }
-                                out.ref_markers.push((ref_start + mm) as u32);
-                                out.imputed_flags.push(u8::from(site.imputed));
-                                let has_ds = site.dosages.is_some()
-                                    || site.hap_allele_probs.is_some()
-                                    || (site.genotype_probs.is_some() && site.alt_alleles.len() == 1);
-                                out.has_dosage_flags.push(u8::from(has_ds));
-                                let off = scratch.al_offsets[mm];
-                                let na = scratch.n_alleles[mm];
-                                let span_off = out.sum_al_probs.len() as u32;
-                                out.al_spans.push((span_off, na as u16));
-                                if raw_opts.exact {
-                                    out.sum_al_probs.extend(
-                                        scratch.sum_al_probs[off..off + na]
-                                            .iter()
-                                            .map(|&v| v as f64),
-                                    );
-                                    out.sum_al_probs2.extend(
-                                        scratch.sum_al_probs2[off..off + na]
-                                            .iter()
-                                            .map(|&v| v as f64),
-                                    );
-                                } else {
-                                    out.sum_al_probs
-                                        .extend_from_slice(&scratch.sum_al_probs_f64[off..off + na]);
-                                    out.sum_al_probs2.extend_from_slice(
-                                        &scratch.sum_al_probs2_f64[off..off + na],
-                                    );
-                                }
-                            }
-                            enc_res.map(|()| out)
-                        };
-
-                        match res {
-                            Ok(completed) => {
-                                let bytes = completed.approx_bytes();
-                                if let Err(err) = coord.submit_and_drain(
-                                    idx,
-                                    completed,
-                                    bytes,
-                                    &drain_mu,
-                                    ShardTaskOutput::approx_bytes,
-                                    |f, t| f(t),
-                                ) {
-                                    let mut eg =
-                                        first_err.lock().unwrap_or_else(|e| e.into_inner());
-                                    if eg.is_none() {
-                                        *eg = Some(err);
-                                    }
-                                    coord.abort();
-                                    break;
-                                }
-                            }
-                            Err(err) => {
-                                let mut eg = first_err.lock().unwrap_or_else(|e| e.into_inner());
-                                if eg.is_none() {
-                                    *eg = Some(err);
-                                }
-                                coord.abort();
-                                break;
-                            }
-                        }
-                    }
-
-                    worker_guard.armed = false;
-                });
-            match h {
-                Ok(handle) => handles.push(handle),
-                Err(e) => {
-                    let mut eg = first_err.lock().unwrap_or_else(|pe| pe.into_inner());
-                    if eg.is_none() {
-                        *eg = Some(anyhow::anyhow!("failed to spawn shard worker thread {w}: {e}"));
-                    }
-                    coord.abort();
-                    break;
-                }
-            }
-        }
-        for handle in handles {
-            if handle.join().is_err() {
-                let mut eg = first_err.lock().unwrap_or_else(|e| e.into_inner());
-                if eg.is_none() {
-                    *eg = Some(anyhow::anyhow!("shard worker thread panicked"));
-                }
-                coord.abort();
-            }
-        }
-    });
-
-    if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
-        return Err(err);
-    }
-    Ok(())
-}
-
-/// Computes all sites in `targ_cluster` within `[win_ref_start, win_ref_end)` without
-/// inline QC filtering, returning per-site payloads and additive allele-probability sums
-/// (`sum_al_probs`, `sum_al_probs2`) for chunked `--sample-chunk` aggregation.
-#[allow(clippy::too_many_arguments)]
-pub fn emit_cluster_raw<S: StateProbsAccess + ?Sized>(
-    imp_data: &ImpData<'_>,
-    state_probs: &S,
-    chrom_ids: &ChromIds,
-    win_ref_start: usize,
-    win_ref_end: usize,
-    targ_cluster: usize,
-    options: EmitOptions,
-    scratch: &mut EmitterScratch,
-) -> ClusterRawEmit {
-    let raw_opts = EmitOptions {
-        min_dr2: 0.0,
-        min_maf: 0.0,
-        ..options
-    };
-    let cluster = emit_cluster(
-        imp_data,
+    let _ = run_reordered_worker_pool(
         state_probs,
-        chrom_ids,
-        win_ref_start,
-        win_ref_end,
-        targ_cluster,
-        raw_opts,
-        scratch,
-    );
-    let n_m = cluster.sites.len();
-    let mut al_spans = Vec::with_capacity(n_m);
-    for mm in 0..n_m {
-        al_spans.push((scratch.al_offsets[mm], scratch.n_alleles[mm]));
-    }
-    let (sum_al_probs, sum_al_probs2) = if raw_opts.exact {
-        (
-            scratch.sum_al_probs.iter().map(|&v| v as f64).collect(),
-            scratch.sum_al_probs2.iter().map(|&v| v as f64).collect(),
-        )
-    } else {
-        (
-            scratch.sum_al_probs_f64.clone(),
-            scratch.sum_al_probs2_f64.clone(),
-        )
-    };
-    ClusterRawEmit {
-        cluster_idx: targ_cluster,
-        sites: cluster.sites,
-        sum_al_probs,
-        sum_al_probs2,
-        al_spans,
-    }
-}
+        &tasks,
+        worker_count,
+        max_reorder_bytes,
+        "beaglers-shard-emit",
+        "shard",
+        on_task,
+        init_bufs,
+        |task, scratch, enc_bufs| {
+            let ref_start = task.sub_start;
+            let clust_end = task.sub_clust_end;
+            let ref_end = task.sub_end;
+            let targ_cluster = task.targ_cluster;
+            let cluster_sp = &state_probs.acquire_cluster(targ_cluster);
 
-/// Streams unfiltered `ClusterRawEmit` batches in cluster order for `--sample-chunk` execution.
-pub fn stream_imputed_window_raw<F, S: StateProbsAccess + ?Sized>(
-    imp_data: &ImpData<'_>,
-    state_probs: &S,
-    chrom_ids: &ChromIds,
-    win_ref_start: usize,
-    win_ref_end: usize,
-    options: EmitOptions,
-    mut on_cluster: F,
-) -> Result<()>
-where
-    F: FnMut(ClusterRawEmit) -> Result<()>,
-{
-    let n_clusters = imp_data.n_clusters();
-    let task_counts = vec![1usize; n_clusters];
-    state_probs.prepare_task_refcounts(&task_counts);
-    let batch_size = compute_emit_batch_size(
-        imp_data.config().nthreads,
-        n_clusters,
-        imp_data.targ_gt().n_samples(),
-        win_ref_end.saturating_sub(win_ref_start),
-        options,
-    );
-    for batch_start in (0..n_clusters).step_by(batch_size) {
-        let batch_end = (batch_start + batch_size).min(n_clusters);
-        let clusters: Vec<ClusterRawEmit> = {
-            let _prof = profiler::guard_imp_emit();
-            (batch_start..batch_end)
-                .into_par_iter()
-                .map_init(EmitterScratch::default, |scratch, c| {
-                    let _task_guard = ClusterTaskGuard {
-                        sp: state_probs,
-                        targ_cluster: c,
+            if fast_tiled {
+                let (n_kept, _stats, _qc_kept, _empty) = run_tiled_subcluster_slabs(
+                    imp_data,
+                    cluster_sp,
+                    targ_cluster,
+                    ref_start,
+                    clust_end,
+                    ref_end,
+                    raw_opts,
+                    scratch,
+                    prof,
+                );
+                let mut out = ShardTaskOutput {
+                    shard_bytes: Vec::with_capacity((n_kept * n_samples.max(1)) / 4 + 256),
+                    ref_markers: Vec::with_capacity(n_kept),
+                    imputed_flags: Vec::with_capacity(n_kept),
+                    has_dosage_flags: Vec::with_capacity(n_kept),
+                    has_ap: false,
+                    has_gp: false,
+                    al_spans: Vec::with_capacity(n_kept),
+                    sum_al_probs: Vec::with_capacity(n_kept * 2),
+                    sum_al_probs2: Vec::with_capacity(n_kept * 2),
+                };
+                for slot in 0..n_kept {
+                    let m = ref_start + slot;
+                    let off = scratch.al_offsets[slot];
+                    let na = scratch.n_alleles[slot];
+                    let n_alt = na.saturating_sub(1);
+                    let hap_slice = &scratch.slab_hap[slot * hap_stride..(slot + 1) * hap_stride];
+                    let ds_slice = if raw_opts.include_ds && n_alt > 0 {
+                        let d0 = scratch.slab_ds_offsets[slot];
+                        Some(&scratch.slab_ds[d0..d0 + n_samples * n_alt])
+                    } else {
+                        None
                     };
-                    emit_cluster_raw(
-                        imp_data,
-                        state_probs,
-                        chrom_ids,
-                        win_ref_start,
-                        win_ref_end,
-                        c,
-                        options,
-                        scratch,
-                    )
-                })
-                .collect()
-        };
-        for cluster in clusters {
-            on_cluster(cluster)?;
-        }
-    }
+                    let imputed = scratch.targ_m[slot] < 0;
+                    raw_enc(
+                        &ShardSiteRaw {
+                            ref_marker: m,
+                            n_alleles: na,
+                            imputed,
+                            hap_alleles: hap_slice,
+                            dosages: ds_slice,
+                        },
+                        enc_bufs,
+                        &mut out.shard_bytes,
+                    )?;
+                    out.ref_markers.push(m as u32);
+                    out.imputed_flags.push(u8::from(imputed));
+                    out.has_dosage_flags.push(u8::from(ds_slice.is_some()));
+                    let span_off = out.sum_al_probs.len() as u32;
+                    out.al_spans.push((span_off, na as u16));
+                    out.sum_al_probs
+                        .extend_from_slice(&scratch.sum_al_probs_f64[off..off + na]);
+                    out.sum_al_probs2
+                        .extend_from_slice(&scratch.sum_al_probs2_f64[off..off + na]);
+                }
+                Ok(out)
+            } else {
+                let cluster = emit_subcluster(
+                    imp_data,
+                    cluster_sp,
+                    chrom_ids,
+                    targ_cluster,
+                    ref_start,
+                    clust_end,
+                    ref_end,
+                    raw_opts,
+                    scratch,
+                );
+                let n_m = cluster.sites.len();
+                let mut out = ShardTaskOutput {
+                    shard_bytes: Vec::with_capacity((n_m * n_samples.max(1)) / 4 + 256),
+                    ref_markers: Vec::with_capacity(n_m),
+                    imputed_flags: Vec::with_capacity(n_m),
+                    has_dosage_flags: Vec::with_capacity(n_m),
+                    has_ap: raw_opts.include_ap,
+                    has_gp: raw_opts.include_gp || raw_opts.include_ap,
+                    al_spans: Vec::with_capacity(n_m),
+                    sum_al_probs: Vec::with_capacity(n_m * 2),
+                    sum_al_probs2: Vec::with_capacity(n_m * 2),
+                };
+                for (mm, site) in cluster.sites.iter().enumerate() {
+                    summary_enc(site, enc_bufs, &mut out.shard_bytes)?;
+                    out.ref_markers.push((ref_start + mm) as u32);
+                    out.imputed_flags.push(u8::from(site.imputed));
+                    let has_ds = site.dosages.is_some()
+                        || site.hap_allele_probs.is_some()
+                        || (site.genotype_probs.is_some() && site.alt_alleles.len() == 1);
+                    out.has_dosage_flags.push(u8::from(has_ds));
+                    let off = scratch.al_offsets[mm];
+                    let na = scratch.n_alleles[mm];
+                    let span_off = out.sum_al_probs.len() as u32;
+                    out.al_spans.push((span_off, na as u16));
+                    if raw_opts.exact {
+                        out.sum_al_probs.extend(
+                            scratch.sum_al_probs[off..off + na]
+                                .iter()
+                                .map(|&v| v as f64),
+                        );
+                        out.sum_al_probs2.extend(
+                            scratch.sum_al_probs2[off..off + na]
+                                .iter()
+                                .map(|&v| v as f64),
+                        );
+                    } else {
+                        out.sum_al_probs
+                            .extend_from_slice(&scratch.sum_al_probs_f64[off..off + na]);
+                        out.sum_al_probs2
+                            .extend_from_slice(&scratch.sum_al_probs2_f64[off..off + na]);
+                    }
+                }
+                Ok(out)
+            }
+        },
+        ShardTaskOutput::approx_bytes,
+        |f, t| f(t),
+        |_| {},
+    )?;
+
     Ok(())
 }
 
@@ -2974,31 +2826,18 @@ fn mark_nonzero_targ_markers(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn set_hap_al_probs_sparse(
-    imp_data: &ImpData<'_>,
+#[inline]
+fn accumulate_active_seqs(
     cluster_sp: &ClusterHandle<'_>,
     targ_hap: usize,
-    ref_start: usize,
-    clust_end: usize,
-    ref_end: usize,
     rhh: &RefHapHash,
-    al_offsets: &[usize],
+    n_unique: usize,
     active_seqs: &mut Vec<usize>,
     seq_probs_dense: &mut Vec<f32>,
     seq_probs_p1_dense: &mut Vec<f32>,
     seq_gen: &mut Vec<u32>,
     cur_seq_gen: &mut u32,
-    marker_gen: &mut [u32],
-    stamp: u32,
-    dirty_markers: &mut Vec<usize>,
-    al_probs: &mut [f32],
-) -> (f32, f32) {
-    let n_unique = rhh.n_unique_seqs();
-    let _n_m = ref_end - ref_start;
-    if n_unique == 0 {
-        return (0.0, 0.0);
-    }
-
+) -> usize {
     if seq_gen.len() < n_unique {
         seq_gen.resize(n_unique, 0);
         seq_probs_dense.resize(n_unique, 0.0);
@@ -3025,7 +2864,46 @@ fn set_hap_al_probs_sparse(
         }
     });
 
-    let n_seq = active_seqs.len();
+    active_seqs.len()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn set_hap_al_probs_sparse(
+    imp_data: &ImpData<'_>,
+    cluster_sp: &ClusterHandle<'_>,
+    targ_hap: usize,
+    ref_start: usize,
+    clust_end: usize,
+    ref_end: usize,
+    rhh: &RefHapHash,
+    al_offsets: &[usize],
+    active_seqs: &mut Vec<usize>,
+    seq_probs_dense: &mut Vec<f32>,
+    seq_probs_p1_dense: &mut Vec<f32>,
+    seq_gen: &mut Vec<u32>,
+    cur_seq_gen: &mut u32,
+    marker_gen: &mut [u32],
+    stamp: u32,
+    dirty_markers: &mut Vec<usize>,
+    al_probs: &mut [f32],
+) -> (f32, f32) {
+    let n_unique = rhh.n_unique_seqs();
+    let _n_m = ref_end - ref_start;
+    if n_unique == 0 {
+        return (0.0, 0.0);
+    }
+
+    let n_seq = accumulate_active_seqs(
+        cluster_sp,
+        targ_hap,
+        rhh,
+        n_unique,
+        active_seqs,
+        seq_probs_dense,
+        seq_probs_p1_dense,
+        seq_gen,
+        cur_seq_gen,
+    );
     if n_seq == 0 {
         return (0.0, 0.0);
     }
@@ -3104,33 +2982,17 @@ fn set_hap_al_probs_fast(
         return;
     }
 
-    if seq_gen.len() < n_unique {
-        seq_gen.resize(n_unique, 0);
-        seq_probs_dense.resize(n_unique, 0.0);
-        seq_probs_p1_dense.resize(n_unique, 0.0);
-    }
-    *cur_seq_gen = cur_seq_gen.wrapping_add(1);
-    if *cur_seq_gen == 0 {
-        seq_gen.fill(0);
-        *cur_seq_gen = 1;
-    }
-    let stamp = *cur_seq_gen;
-    active_seqs.clear();
-
-    cluster_sp.for_each_state(targ_hap, |hap, val, val_p1| {
-        let u = rhh.hap_to_seq(hap).expect("hap must exist in RefHapHash");
-        if seq_gen[u] != stamp {
-            seq_gen[u] = stamp;
-            seq_probs_dense[u] = val;
-            seq_probs_p1_dense[u] = val_p1;
-            active_seqs.push(u);
-        } else {
-            seq_probs_dense[u] += val;
-            seq_probs_p1_dense[u] += val_p1;
-        }
-    });
-
-    let n_seq = active_seqs.len();
+    let n_seq = accumulate_active_seqs(
+        cluster_sp,
+        targ_hap,
+        rhh,
+        n_unique,
+        active_seqs,
+        seq_probs_dense,
+        seq_probs_p1_dense,
+        seq_gen,
+        cur_seq_gen,
+    );
     if n_seq == 0 {
         for &off in &al_offsets[..n_m] {
             al_probs[off] = 1.0_f32;
@@ -3362,6 +3224,107 @@ fn max_index(fa: &[f32]) -> u8 {
     max_idx as u8
 }
 
+trait QcSum: Copy {
+    fn beagle_dr2_with(self, s2: Self, n_haps: Self) -> f32;
+    fn allele_freq_f32(self, n_haps: Self) -> f32;
+    fn clamped_af_f32(self, n_haps: Self) -> f32;
+}
+
+impl QcSum for f32 {
+    #[inline(always)]
+    fn beagle_dr2_with(self, s2: Self, n_haps: Self) -> f32 {
+        beagle_dr2(self, s2, n_haps)
+    }
+
+    #[inline(always)]
+    fn allele_freq_f32(self, n_haps: Self) -> f32 {
+        self / n_haps
+    }
+
+    #[inline(always)]
+    fn clamped_af_f32(self, n_haps: Self) -> f32 {
+        (self / n_haps).max(0.0)
+    }
+}
+
+impl QcSum for f64 {
+    #[inline(always)]
+    fn beagle_dr2_with(self, s2: Self, n_haps: Self) -> f32 {
+        beagle_dr2_f64(self, s2, n_haps)
+    }
+
+    #[inline(always)]
+    fn allele_freq_f32(self, n_haps: Self) -> f32 {
+        (self / n_haps) as f32
+    }
+
+    #[inline(always)]
+    fn clamped_af_f32(self, n_haps: Self) -> f32 {
+        (self / n_haps).max(0.0) as f32
+    }
+}
+
+fn compute_site_dr2_and_maf_impl<T: QcSum>(
+    sum_al_probs: &[T],
+    sum_al_probs2: &[T],
+    n_input_targ_haps: T,
+) -> (f32, f32) {
+    let na = sum_al_probs.len();
+    if na <= 1 {
+        return (0.0, 0.0);
+    }
+    let mut max_dr2 = 0.0_f32;
+    let mut af_sum = 0.0_f32;
+    let mut first = 0.0_f32;
+    let mut second = 0.0_f32;
+    for a in 1..na {
+        let dr2 = sum_al_probs[a].beagle_dr2_with(sum_al_probs2[a], n_input_targ_haps);
+        if dr2 > max_dr2 {
+            max_dr2 = dr2;
+        }
+        let af = sum_al_probs[a].clamped_af_f32(n_input_targ_haps);
+        af_sum += af;
+        if af >= first {
+            second = first;
+            first = af;
+        } else if af > second {
+            second = af;
+        }
+    }
+    let p0 = (1.0 - af_sum).max(0.0);
+    let maf = if p0 >= first {
+        first
+    } else if p0 > second {
+        p0
+    } else {
+        second
+    };
+    (max_dr2, maf)
+}
+
+fn finalize_site_qc_impl<T: QcSum>(
+    site: &mut ImputedSiteSummary,
+    sum_al_probs: &[T],
+    sum_al_probs2: &[T],
+    n_input_targ_haps: T,
+) {
+    let na = sum_al_probs.len();
+    if na <= 1 {
+        site.dr2 = 0.0;
+        return;
+    }
+    let mut max_dr2 = 0.0_f32;
+    for a in 1..na {
+        site.af[a - 1] = sum_al_probs[a].allele_freq_f32(n_input_targ_haps);
+        let dr2 = sum_al_probs[a].beagle_dr2_with(sum_al_probs2[a], n_input_targ_haps);
+        site.allele_dr2[a - 1] = dr2;
+        if dr2 > max_dr2 {
+            max_dr2 = dr2;
+        }
+    }
+    site.dr2 = max_dr2;
+}
+
 /// Computes Beagle dosage R^2 (`DR2`) for a single ALT allele (`ImputedRecBuilder.java:317-329`).
 #[inline]
 pub fn beagle_dr2(sum_al_prob: f32, sum_al_prob2: f32, n_input_targ_haps: f32) -> f32 {
@@ -3383,37 +3346,7 @@ pub fn compute_site_dr2_and_maf(
     sum_al_probs2: &[f32],
     n_input_targ_haps: f32,
 ) -> (f32, f32) {
-    let na = sum_al_probs.len();
-    if na <= 1 {
-        return (0.0, 0.0);
-    }
-    let mut max_dr2 = 0.0_f32;
-    let mut af_sum = 0.0_f32;
-    let mut first = 0.0_f32;
-    let mut second = 0.0_f32;
-    for a in 1..na {
-        let dr2 = beagle_dr2(sum_al_probs[a], sum_al_probs2[a], n_input_targ_haps);
-        if dr2 > max_dr2 {
-            max_dr2 = dr2;
-        }
-        let af = (sum_al_probs[a] / n_input_targ_haps).max(0.0);
-        af_sum += af;
-        if af >= first {
-            second = first;
-            first = af;
-        } else if af > second {
-            second = af;
-        }
-    }
-    let p0 = (1.0 - af_sum).max(0.0);
-    let maf = if p0 >= first {
-        first
-    } else if p0 > second {
-        p0
-    } else {
-        second
-    };
-    (max_dr2, maf)
+    compute_site_dr2_and_maf_impl(sum_al_probs, sum_al_probs2, n_input_targ_haps)
 }
 
 fn finalize_site_qc(
@@ -3422,21 +3355,7 @@ fn finalize_site_qc(
     sum_al_probs2: &[f32],
     n_input_targ_haps: f32,
 ) {
-    let na = sum_al_probs.len();
-    if na <= 1 {
-        site.dr2 = 0.0;
-        return;
-    }
-    let mut max_dr2 = 0.0_f32;
-    for a in 1..na {
-        site.af[a - 1] = sum_al_probs[a] / n_input_targ_haps;
-        let dr2 = beagle_dr2(sum_al_probs[a], sum_al_probs2[a], n_input_targ_haps);
-        site.allele_dr2[a - 1] = dr2;
-        if dr2 > max_dr2 {
-            max_dr2 = dr2;
-        }
-    }
-    site.dr2 = max_dr2;
+    finalize_site_qc_impl(site, sum_al_probs, sum_al_probs2, n_input_targ_haps)
 }
 
 /// Computes Beagle dosage R^2 (`DR2`) using `f64` accumulators (safe at N=800k+ samples).
@@ -3460,37 +3379,7 @@ pub fn compute_site_dr2_and_maf_f64(
     sum_al_probs2: &[f64],
     n_input_targ_haps: f64,
 ) -> (f32, f32) {
-    let na = sum_al_probs.len();
-    if na <= 1 {
-        return (0.0, 0.0);
-    }
-    let mut max_dr2 = 0.0_f32;
-    let mut af_sum = 0.0_f32;
-    let mut first = 0.0_f32;
-    let mut second = 0.0_f32;
-    for a in 1..na {
-        let dr2 = beagle_dr2_f64(sum_al_probs[a], sum_al_probs2[a], n_input_targ_haps);
-        if dr2 > max_dr2 {
-            max_dr2 = dr2;
-        }
-        let af = (sum_al_probs[a] / n_input_targ_haps).max(0.0) as f32;
-        af_sum += af;
-        if af >= first {
-            second = first;
-            first = af;
-        } else if af > second {
-            second = af;
-        }
-    }
-    let p0 = (1.0 - af_sum).max(0.0);
-    let maf = if p0 >= first {
-        first
-    } else if p0 > second {
-        p0
-    } else {
-        second
-    };
-    (max_dr2, maf)
+    compute_site_dr2_and_maf_impl(sum_al_probs, sum_al_probs2, n_input_targ_haps)
 }
 
 fn finalize_site_qc_f64(
@@ -3499,21 +3388,7 @@ fn finalize_site_qc_f64(
     sum_al_probs2: &[f64],
     n_input_targ_haps: f64,
 ) {
-    let na = sum_al_probs.len();
-    if na <= 1 {
-        site.dr2 = 0.0;
-        return;
-    }
-    let mut max_dr2 = 0.0_f32;
-    for a in 1..na {
-        site.af[a - 1] = (sum_al_probs[a] / n_input_targ_haps) as f32;
-        let dr2 = beagle_dr2_f64(sum_al_probs[a], sum_al_probs2[a], n_input_targ_haps);
-        site.allele_dr2[a - 1] = dr2;
-        if dr2 > max_dr2 {
-            max_dr2 = dr2;
-        }
-    }
-    site.dr2 = max_dr2;
+    finalize_site_qc_impl(site, sum_al_probs, sum_al_probs2, n_input_targ_haps)
 }
 
 #[cfg(test)]

@@ -12,11 +12,10 @@ pub mod state_probs;
 
 pub use coded_steps::{CodedSteps, StepSeqs};
 pub use emitter::{
-    ClusterRawEmit, EmitOptions, EmitStats, EmitterScratch, ImputedCluster, RefHapHash,
-    ShardSiteRaw, ShardTaskOutput, active_cluster_range, beagle_dr2, beagle_dr2_f64,
-    cluster_ref_bounds, compute_site_dr2_and_maf, compute_site_dr2_and_maf_f64, emit_cluster,
-    emit_cluster_raw, emit_window_clusters, stream_imputed_window, stream_imputed_window_raw,
-    stream_imputed_window_shard,
+    EmitOptions, EmitStats, EmitterScratch, ImputedCluster, RefHapHash, ShardSiteRaw,
+    ShardTaskOutput, active_cluster_range, beagle_dr2, beagle_dr2_f64, cluster_ref_bounds,
+    compute_site_dr2_and_maf, compute_site_dr2_and_maf_f64, emit_cluster, emit_window_clusters,
+    stream_imputed_window, stream_imputed_window_shard,
 };
 pub use haplotype_coder::{ClusterSeqs, HaplotypeCoder, HaplotypeCoderScratch, PackedSeqs};
 pub use imp_data::ImpData;
