@@ -7,6 +7,7 @@ pub mod bref3;
 pub mod direct_io;
 pub mod index;
 pub mod plink_bed;
+pub mod plink_common;
 pub mod plink_pgen;
 pub mod sliding_window;
 pub mod vcf;
