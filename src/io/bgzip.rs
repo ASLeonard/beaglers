@@ -1,16 +1,65 @@
-//! BGZF / multi-member gzip reader and parallel `libdeflater`-accelerated BGZF writer.
+//! BGZF / multi-member gzip reader and parallel `sirocco`-accelerated BGZF writer.
 
 use anyhow::{Result, bail};
 use crate::core::profiler;
 use crossbeam_channel::{Sender, bounded};
 use flate2::read::MultiGzDecoder;
-use libdeflater::{CompressionLvl, Compressor, Decompressor, crc32};
 use rayon::prelude::*;
+use sirocco::{
+    Format,
+    deflate::{Encoder, Flush, Level},
+    inflate::Decoder,
+};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Chain, Cursor, Read, Write};
 use std::path::Path;
 use std::thread::JoinHandle;
 use std::time::Instant;
+
+/// BGZF compression level backed by `sirocco::deflate::Level`.
+pub type BgzfLevel = Level;
+
+/// BGZF raw DEFLATE block compressor backed by `sirocco::deflate::Encoder`.
+pub type BgzfCompressor = Encoder;
+
+/// Maps an integer CLI compression level (historically `1..=12`) to `sirocco`'s `0..=9`.
+#[inline]
+pub fn bgzf_level(level: i32) -> BgzfLevel {
+    Level::new(level.clamp(0, 9) as u8)
+}
+
+/// Allocates a raw DEFLATE compressor configured for `level`.
+#[inline]
+pub fn new_bgzf_compressor(level: BgzfLevel) -> BgzfCompressor {
+    Encoder::new(Format::Deflate, level)
+}
+
+#[inline]
+fn new_gzip_decoder() -> Box<Decoder> {
+    Box::new(Decoder::new(Format::Gzip))
+}
+
+#[inline]
+fn decompress_bgzf_block(dec: &mut Decoder, block: &[u8], dst: &mut [u8]) -> io::Result<usize> {
+    let p = dec
+        .decompress(block, dst, true)
+        .map_err(|e| io::Error::other(format!("BGZF decompress failed: {e}")))?;
+    if !p.done {
+        dec.reset();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "BGZF block did not finish in expected buffer",
+        ));
+    }
+    let n = p.output.len();
+    if n != dst.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("BGZF block size mismatch: expected {}, got {n}", dst.len()),
+        ));
+    }
+    Ok(n)
+}
 
 use crate::io::direct_io::{DirectBufReader, DirectBufWriter, IoOptions};
 
@@ -158,7 +207,7 @@ pub struct ParallelBgzfReader<R: Read + Send> {
     uncomp_buf: Vec<u8>,
     uncomp_pos: usize,
     uncomp_len: usize,
-    decomp: Decompressor,
+    decomp: Box<Decoder>,
     n_threads: usize,
     spans_scratch: Vec<BgzfBlockSpan>,
     fallback: Option<PlainGzFallback<R>>,
@@ -180,7 +229,7 @@ impl<R: Read + Send> ParallelBgzfReader<R> {
             uncomp_buf: Vec::new(),
             uncomp_pos: 0,
             uncomp_len: 0,
-            decomp: Decompressor::new(),
+            decomp: new_gzip_decoder(),
             n_threads: threads,
             spans_scratch: Vec::with_capacity(128),
             fallback: None,
@@ -247,19 +296,11 @@ impl<R: Read + Send> ParallelBgzfReader<R> {
                 if self.spans_scratch.len() == 1 || self.n_threads <= 1 {
                     let mut off = 0usize;
                     for span in &self.spans_scratch {
-                        let n = self
-                            .decomp
-                            .gzip_decompress(
-                                &raw_slice[span.start..span.end],
-                                &mut dst[off..off + span.isize],
-                            )
-                            .map_err(|e| io::Error::other(format!("BGZF decompress failed: {e:?}")))?;
-                        if n != span.isize {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("BGZF block size mismatch: expected {}, got {n}", span.isize),
-                            ));
-                        }
+                        let n = decompress_bgzf_block(
+                            &mut self.decomp,
+                            &raw_slice[span.start..span.end],
+                            &mut dst[off..off + span.isize],
+                        )?;
                         off += n;
                     }
                 } else {
@@ -276,26 +317,14 @@ impl<R: Read + Send> ParallelBgzfReader<R> {
                     }
                     slices
                         .into_par_iter()
-                        .try_for_each_init(Decompressor::new, |dec, (span_base, count, out)| {
+                        .try_for_each_init(new_gzip_decoder, |dec, (span_base, count, out)| {
                             let mut off = 0usize;
                             for span in &spans[span_base..span_base + count] {
-                                let n = dec
-                                    .gzip_decompress(
-                                        &raw_slice[span.start..span.end],
-                                        &mut out[off..off + span.isize],
-                                    )
-                                    .map_err(|e| {
-                                        io::Error::other(format!("BGZF decompress failed: {e:?}"))
-                                    })?;
-                                if n != span.isize {
-                                    return Err(io::Error::new(
-                                        io::ErrorKind::InvalidData,
-                                        format!(
-                                            "BGZF block size mismatch: expected {}, got {n}",
-                                            span.isize
-                                        ),
-                                    ));
-                                }
+                                let n = decompress_bgzf_block(
+                                    dec,
+                                    &raw_slice[span.start..span.end],
+                                    &mut out[off..off + span.isize],
+                                )?;
                                 off += n;
                             }
                             Ok::<_, io::Error>(())
@@ -464,7 +493,7 @@ pub fn index_bgzf_blocks(data: &[u8]) -> Option<Vec<BgzfBlockSpan>> {
     Some(spans)
 }
 
-/// Decompresses a slice of BGZF blocks in parallel using `libdeflater` and `rayon`,
+/// Decompresses a slice of BGZF blocks in parallel using `sirocco` and `rayon`,
 /// returning a single concatenated byte buffer.
 pub fn decompress_bgzf_batch(
     data: &[u8],
@@ -487,16 +516,15 @@ pub fn decompress_bgzf_batch(
 
     slices
         .into_par_iter()
-        .try_for_each_init(Decompressor::new, |dec, (span_base, dst)| -> Result<()> {
+        .try_for_each_init(new_gzip_decoder, |dec, (span_base, dst)| -> Result<()> {
             let count = (spans.len() - span_base).min(chunk_size);
             let mut off = 0usize;
             for span in &spans[span_base..span_base + count] {
-                let n = dec
-                    .gzip_decompress(&data[span.start..span.end], &mut dst[off..off + span.isize])
-                    .map_err(|e| anyhow::anyhow!("BGZF decompress failed: {e:?}"))?;
-                if n != span.isize {
-                    bail!("BGZF block size mismatch: expected {}, got {n}", span.isize);
-                }
+                let n = decompress_bgzf_block(
+                    dec,
+                    &data[span.start..span.end],
+                    &mut dst[off..off + span.isize],
+                )?;
                 off += n;
             }
             Ok(())
@@ -508,7 +536,7 @@ pub fn decompress_bgzf_batch(
 /// Compresses a single `<= BGZF_MAX_BLOCK_SIZE` slice and appends a complete BGZF block onto `out`.
 pub fn compress_bgzf_block_append(
     input: &[u8],
-    compressor: &mut Compressor,
+    compressor: &mut BgzfCompressor,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     if input.len() > BGZF_MAX_BLOCK_SIZE {
@@ -522,24 +550,26 @@ pub fn compress_bgzf_block_append(
     let max_deflate_len = input.len() + 5;
     out.resize(start + 18 + max_deflate_len + 8, 0);
 
-    let crc = crc32(input);
+    let crc = crc32fast::hash(input);
     let isize_val = input.len() as u32;
 
-    let payload_len = match compressor.deflate_compress(
+    let p = compressor.compress(
         input,
         &mut out[start + 18..start + 18 + max_deflate_len],
-    ) {
-        Ok(n) if n <= max_deflate_len => n,
-        _ => {
-            // Fall back to RFC 1951 stored block (uncompressed)
-            let len = input.len() as u16;
-            let nlen = !len;
-            out[start + 18] = 0x01; // BFINAL=1, BTYPE=00 (uncompressed)
-            out[start + 19..start + 21].copy_from_slice(&len.to_le_bytes());
-            out[start + 21..start + 23].copy_from_slice(&nlen.to_le_bytes());
-            out[start + 23..start + 23 + input.len()].copy_from_slice(input);
-            5 + input.len()
-        }
+        Flush::Finish,
+    );
+    let payload_len = if p.done {
+        p.output.len()
+    } else {
+        compressor.reset();
+        // Fall back to RFC 1951 stored block (uncompressed)
+        let len = input.len() as u16;
+        let nlen = !len;
+        out[start + 18] = 0x01; // BFINAL=1, BTYPE=00 (uncompressed)
+        out[start + 19..start + 21].copy_from_slice(&len.to_le_bytes());
+        out[start + 21..start + 23].copy_from_slice(&nlen.to_le_bytes());
+        out[start + 23..start + 23 + input.len()].copy_from_slice(input);
+        5 + input.len()
     };
 
     let bsize_usize = payload_len + 25;
@@ -569,7 +599,7 @@ pub fn compress_bgzf_block_append(
 /// Compresses a single `<= BGZF_MAX_BLOCK_SIZE` slice into a complete BGZF block in `out_block`.
 pub fn compress_bgzf_block(
     input: &[u8],
-    compressor: &mut Compressor,
+    compressor: &mut BgzfCompressor,
     out_block: &mut Vec<u8>,
 ) -> Result<()> {
     out_block.clear();
@@ -581,7 +611,7 @@ pub fn compress_bgzf_block(
 pub fn append_slice_as_bgzf(
     mut input: &[u8],
     stage: &mut Vec<u8>,
-    compressor: &mut Compressor,
+    compressor: &mut BgzfCompressor,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     if !stage.is_empty() {
@@ -611,7 +641,7 @@ pub fn append_slice_as_bgzf(
 /// Compresses any remaining partial `stage` bytes onto `out` and clears `stage`.
 pub fn flush_stage_as_bgzf(
     stage: &mut Vec<u8>,
-    compressor: &mut Compressor,
+    compressor: &mut BgzfCompressor,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     if !stage.is_empty() {
@@ -721,11 +751,11 @@ impl Drop for AsyncStreamWriter {
     }
 }
 
-/// Parallel `libdeflater` BGZF writer.
+/// Parallel `sirocco` BGZF writer.
 pub struct BgzipWriter<W: Write + Send> {
     writer: Option<W>,
     buf: Vec<u8>,
-    level: CompressionLvl,
+    level: BgzfLevel,
     n_threads: usize,
     finished: bool,
 }
@@ -739,9 +769,9 @@ impl<W: Write + Send> BgzipWriter<W> {
         Self::with_options(writer, 6, n_threads)
     }
 
-    /// Creates a new `BgzipWriter` with explicit compression level (`1..=12`) and thread count.
+    /// Creates a new `BgzipWriter` with explicit compression level (`1..=9`, clamped from `1..=12`) and thread count.
     pub fn with_options(writer: W, level: i32, n_threads: usize) -> Self {
-        let lvl = CompressionLvl::new(level.clamp(1, 12)).unwrap_or_default();
+        let lvl = bgzf_level(level.clamp(1, 12));
         let threads = n_threads.max(1);
         Self {
             writer: Some(writer),
@@ -766,7 +796,7 @@ impl<W: Write + Send> BgzipWriter<W> {
         let slice = &self.buf[..to_flush];
         let n_blocks = to_flush.div_ceil(BGZF_MAX_BLOCK_SIZE);
         if n_blocks == 1 || self.n_threads == 1 {
-            let mut comp = Compressor::new(self.level);
+            let mut comp = new_bgzf_compressor(self.level);
             let mut block = Vec::with_capacity(BGZF_MAX_BLOCK_SIZE + 64);
             for chunk in slice.chunks(BGZF_MAX_BLOCK_SIZE) {
                 compress_bgzf_block(chunk, &mut comp, &mut block)?;
@@ -777,7 +807,7 @@ impl<W: Write + Send> BgzipWriter<W> {
             let blocks: Result<Vec<Vec<u8>>> = slice
                 .par_chunks(BGZF_MAX_BLOCK_SIZE)
                 .map_init(
-                    || Compressor::new(level),
+                    || new_bgzf_compressor(level),
                     |comp, chunk| {
                         let mut out_block = Vec::with_capacity(chunk.len() + 32);
                         compress_bgzf_block_append(chunk, comp, &mut out_block)?;
@@ -809,7 +839,7 @@ impl<W: Write + Send> BgzipWriter<W> {
             bail!("BgzipWriter already finished");
         };
         if chunks.len() == 1 || self.n_threads == 1 {
-            let mut comp = Compressor::new(self.level);
+            let mut comp = new_bgzf_compressor(self.level);
             let mut block = Vec::with_capacity(BGZF_MAX_BLOCK_SIZE + 64);
             for &chunk in chunks {
                 for sub in chunk.chunks(BGZF_MAX_BLOCK_SIZE) {
@@ -826,7 +856,7 @@ impl<W: Write + Send> BgzipWriter<W> {
             let blocks: Result<Vec<Vec<u8>>> = sub_chunks
                 .par_iter()
                 .map_init(
-                    || Compressor::new(level),
+                    || new_bgzf_compressor(level),
                     |comp, &chunk| {
                         let mut out_block = Vec::with_capacity(chunk.len() + 32);
                         compress_bgzf_block_append(chunk, comp, &mut out_block)?;

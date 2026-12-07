@@ -214,7 +214,7 @@ impl Default for Config {
             pgen_dosages: false,
             direct_io: false,
             io_buffer_mb: 4,
-            bgzf_level: 3,
+            bgzf_level: 4,
             write_index: true,
             csi_index: false,
             profile: false,
@@ -279,7 +279,7 @@ mod tests {
         assert_eq!(cfg.gl_ne, 1_000_000.0);
         assert_eq!(cfg.gl_err, 0.0001);
         assert_eq!(cfg.bed_multiallelic, BedMultiallelic::Skip);
-        assert_eq!(cfg.bgzf_level, 3);
+        assert_eq!(cfg.bgzf_level, 4);
         assert!(cfg.write_index);
         assert!(!cfg.csi_index);
         assert_eq!(cfg.sample_chunk, Some(DEFAULT_SAMPLE_CHUNK));

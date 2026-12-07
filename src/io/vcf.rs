@@ -1,8 +1,9 @@
 //! Zero-copy `&[u8]` VCF / `.vcf.gz` readers (`GT`, `GL`/`PL`, `gtgl=`, `RefPanel`)
-//! and parallel `libdeflater` BGZIP imputed VCF writer.
+//! and parallel `sirocco` BGZIP imputed VCF writer.
 
 use crate::io::bgzip::{
-    BGZF_MAX_BLOCK_SIZE, append_slice_as_bgzf, flush_stage_as_bgzf, open_maybe_gzip_with_io,
+    BGZF_MAX_BLOCK_SIZE, BgzfCompressor, BgzfLevel, append_slice_as_bgzf, flush_stage_as_bgzf,
+    new_bgzf_compressor, open_maybe_gzip_with_io,
 };
 use crate::io::index::{BatchSiteIndex, IndexFormat, IndexedStreamSink, SiteIndexRecord};
 use crate::io::{
@@ -15,7 +16,6 @@ use crate::core::gl::quantize_likelihoods;
 use crate::core::{
     ChromIds, GlMatrix, Pedigree, RefPanel, RefRecord, SampleTable, TargetGT, profiler,
 };
-use libdeflater::{CompressionLvl, Compressor};
 use memchr::memchr;
 use rayon::prelude::*;
 use std::fs::File;
@@ -1193,18 +1193,18 @@ pub struct VcfWorkerBufs {
     line_buf: Vec<u8>,
     sample_scratch: Vec<u8>,
     stage: Vec<u8>,
-    comp: Compressor,
+    comp: BgzfCompressor,
 }
 
 impl VcfWorkerBufs {
-    fn new(is_bgzip: bool, level: CompressionLvl, n_samples: usize) -> Self {
+    fn new(is_bgzip: bool, level: BgzfLevel, n_samples: usize) -> Self {
         let stage_cap = if is_bgzip { BGZF_MAX_BLOCK_SIZE } else { 0 };
         let scratch_len = n_samples.saturating_mul(10).saturating_add(64);
         Self {
             line_buf: Vec::with_capacity(128 + n_samples.min(4096) * 10),
             sample_scratch: vec![0u8; scratch_len],
             stage: Vec::with_capacity(stage_cap),
-            comp: Compressor::new(level),
+            comp: new_bgzf_compressor(level),
         }
     }
 }
@@ -1220,7 +1220,7 @@ pub struct VcfFusedEncoder {
     min_dr2: f32,
     min_maf: f32,
     is_bgzip: bool,
-    level: CompressionLvl,
+    level: BgzfLevel,
 }
 
 impl VcfFusedEncoder {
@@ -1461,7 +1461,7 @@ impl VcfImputedWriter {
             min_dr2,
             min_maf,
             n_threads: n_threads.max(1),
-            bgzf_level: 3,
+            bgzf_level: 4,
             write_index: true,
             csi_index: false,
             io_opts: IoOptions::default(),
@@ -2055,7 +2055,7 @@ fn encode_parallel_vcf_chunks<T: Sync, F, M>(
     items: &[T],
     n_threads: usize,
     is_bgzip: bool,
-    level: CompressionLvl,
+    level: BgzfLevel,
     est_row: usize,
     est_total_cap: usize,
     append_item: F,
@@ -2078,7 +2078,7 @@ where
         let out = if is_bgzip {
             let mut line_buf = Vec::with_capacity(est_row);
             let mut stage = Vec::with_capacity(BGZF_MAX_BLOCK_SIZE);
-            let mut comp = Compressor::new(level);
+            let mut comp = new_bgzf_compressor(level);
             let mut out = Vec::with_capacity((est_total_cap / 3).max(65_536));
             for item in items {
                 let (chrom_idx, chrom_name, pos, rlen) = meta_item(item);
@@ -2120,7 +2120,7 @@ where
             if is_bgzip {
                 let mut line_buf = Vec::with_capacity(est_row);
                 let mut stage = Vec::with_capacity(BGZF_MAX_BLOCK_SIZE);
-                let mut comp = Compressor::new(level);
+                let mut comp = new_bgzf_compressor(level);
                 let mut out = Vec::with_capacity((slice_est / 3).max(65_536));
                 for item in slice {
                     let (chrom_idx, chrom_name, pos, rlen) = meta_item(item);

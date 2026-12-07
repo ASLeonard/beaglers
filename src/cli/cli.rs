@@ -663,7 +663,7 @@ pub struct CliArgs {
     /// BGZF compression level (1..=12) for .vcf.gz and .bcf output
     #[arg(
         long,
-        default_value_t = 3,
+        default_value_t = 4,
         value_parser = parse_bgzf_level,
         value_name = "INT",
         help_heading = "Performance & HPC I/O"
@@ -983,7 +983,7 @@ mod tests {
     #[test]
     fn bgzf_level_defaults_and_bounds() {
         let def = parse(&["--gt", "in.vcf.gz", "--out", "imputed"]).unwrap();
-        assert_eq!(def.bgzf_level, 3);
+        assert_eq!(def.bgzf_level, 4);
         assert_eq!(def.sample_chunk, Some(crate::core::DEFAULT_SAMPLE_CHUNK));
         let off = parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--sample-chunk", "0"]).unwrap();
         assert_eq!(off.sample_chunk, None);

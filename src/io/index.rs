@@ -4,10 +4,10 @@
 use anyhow::{Context, Result};
 use crate::core::ChromIds;
 use crate::io::bgzip::{
-    AsyncStreamWriter, BGZF_MAX_BLOCK_SIZE, BgzipWriter, append_slice_as_bgzf, flush_stage_as_bgzf,
+    AsyncStreamWriter, BGZF_MAX_BLOCK_SIZE, BgzfCompressor, BgzfLevel, BgzipWriter,
+    append_slice_as_bgzf, flush_stage_as_bgzf, new_bgzf_compressor,
 };
 use crate::io::direct_io::{DirectBufWriter, IoOptions};
-use libdeflater::{CompressionLvl, Compressor};
 use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -538,10 +538,10 @@ pub struct BatchSiteIndex {
 enum SinkMode {
     Bgzip {
         writer: AsyncStreamWriter,
-        level: CompressionLvl,
+        level: BgzfLevel,
         bgzf_level: i32,
         single_stage: Vec<u8>,
-        single_comp: Compressor,
+        single_comp: Box<BgzfCompressor>,
         disk_coffset: u64,
     },
     Plain {
@@ -571,13 +571,13 @@ impl IndexedStreamSink {
         let bw = DirectBufWriter::create(out_path, io_opts)?;
         let mode = if is_bgzip {
             let lvl_i32 = bgzf_level.clamp(1, 12);
-            let level = CompressionLvl::new(lvl_i32).unwrap_or_default();
+            let level = crate::io::bgzip::bgzf_level(lvl_i32);
             SinkMode::Bgzip {
                 writer: AsyncStreamWriter::create(bw, true)?,
                 level,
                 bgzf_level: lvl_i32,
                 single_stage: Vec::with_capacity(BGZF_MAX_BLOCK_SIZE),
-                single_comp: Compressor::new(level),
+                single_comp: Box::new(new_bgzf_compressor(level)),
                 disk_coffset: 0,
             }
         } else {
@@ -605,10 +605,10 @@ impl IndexedStreamSink {
     }
 
     #[inline]
-    pub fn compression_level(&self) -> CompressionLvl {
+    pub fn compression_level(&self) -> BgzfLevel {
         match &self.mode {
             SinkMode::Bgzip { level, .. } => *level,
-            SinkMode::Plain { .. } => CompressionLvl::default(),
+            SinkMode::Plain { .. } => BgzfLevel::default(),
         }
     }
 

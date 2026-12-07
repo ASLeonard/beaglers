@@ -2,7 +2,8 @@
 //! powered by `noodles-bcf`.
 
 use crate::io::bgzip::{
-    BGZF_MAX_BLOCK_SIZE, append_slice_as_bgzf, flush_stage_as_bgzf,
+    BGZF_MAX_BLOCK_SIZE, BgzfCompressor, BgzfLevel, append_slice_as_bgzf, bgzf_level,
+    flush_stage_as_bgzf, new_bgzf_compressor,
 };
 use crate::io::index::{BatchSiteIndex, IndexFormat, IndexedStreamSink, SiteIndexRecord};
 use crate::io::vcf::{RawSiteMeta, site_rlen};
@@ -18,7 +19,6 @@ use crate::core::{
     ChromIds, GlMatrix, Pedigree, RefPanel, RefRecord, SampleTable, TargetGT, n_genotypes,
     profiler,
 };
-use libdeflater::{CompressionLvl, Compressor};
 use noodles_bcf as bcf;
 use noodles_bgzf as bgzf;
 use noodles_vcf as vcf;
@@ -1149,17 +1149,17 @@ pub struct BcfWorkerBufs {
     indiv_buf: Vec<u8>,
     ds_hdr_buf: Vec<u8>,
     stage: Vec<u8>,
-    comp: Compressor,
+    comp: BgzfCompressor,
 }
 
 impl BcfWorkerBufs {
-    fn new(level: CompressionLvl, n_samples: usize) -> Self {
+    fn new(level: BgzfLevel, n_samples: usize) -> Self {
         Self {
             shared_buf: Vec::with_capacity(256),
             indiv_buf: Vec::with_capacity(n_samples.saturating_mul(2).saturating_add(32)),
             ds_hdr_buf: Vec::with_capacity(16),
             stage: Vec::with_capacity(BGZF_MAX_BLOCK_SIZE),
-            comp: Compressor::new(level),
+            comp: new_bgzf_compressor(level),
         }
     }
 }
@@ -1175,7 +1175,7 @@ pub struct BcfFusedEncoder {
     write_gp: bool,
     min_dr2: f32,
     min_maf: f32,
-    level: CompressionLvl,
+    level: BgzfLevel,
 }
 
 impl BcfFusedEncoder {
@@ -1688,7 +1688,7 @@ impl BcfImputedWriter {
         n_threads: usize,
     ) -> Self {
         let dict = BcfHeaderDict::new(write_ds, write_ap, write_gp);
-        let level = CompressionLvl::new(3).unwrap_or_default();
+        let level = bgzf_level(4);
         Self {
             sink: None,
             out_path: out_path.to_path_buf(),
@@ -1701,7 +1701,7 @@ impl BcfImputedWriter {
             min_dr2,
             min_maf,
             n_threads: n_threads.max(1),
-            bgzf_level: 3,
+            bgzf_level: 4,
             write_index: true,
             io_opts: IoOptions::default(),
             source: "beaglers".to_owned(),

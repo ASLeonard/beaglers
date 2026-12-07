@@ -1,7 +1,7 @@
 //! Fast parallel Rust parity checker for VCF/VCF.GZ and PLINK1 `.bed`/`.bim`/`.fam` outputs.
 //!
 //! Computes identical metrics to `scripts/compare_parity.py` using parallel BGZF decompression
-//! (`libdeflater` + `rayon`), zero-copy `&[u8]` VCF parsing, and `memmap2` PLINK `.bed` access.
+//! (`sirocco` + `rayon`), zero-copy `&[u8]` VCF parsing, and `memmap2` PLINK `.bed` access.
 
 use anyhow::{Context, Result, bail};
 use beaglers::io::bgzip::{decompress_bgzf_batch, index_bgzf_blocks, open_maybe_gzip};

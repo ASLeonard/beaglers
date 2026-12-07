@@ -8,6 +8,7 @@ description = "High-throughput Rust genotype phasing, calling, and imputation en
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
+crc32fast = "1.5.6"
 crossbeam-channel = "0.5.17"
 env_logger = "0.11.12"
 fastrand = "2.5.0"
@@ -15,7 +16,6 @@ flate2 = "1.1.11"
 itoa = "1.0.19"
 lexical-core = "1.0.6"
 libc = "0.2.191"
-libdeflater = "1.26.1"
 log = "0.4.35"
 memchr = "2.8.3"
 mimalloc = "0.1.52"
@@ -24,6 +24,7 @@ noodles-bgzf = "0.53.0"
 noodles-vcf = "0.97.0"
 rayon = "1.12.0"
 rustc-hash = "2.1.3"
+sirocco = "0.4.2"
 tempfile = "3.27.0"
 
 [target.'cfg(not(target_arch = "aarch64"))'.dependencies]
