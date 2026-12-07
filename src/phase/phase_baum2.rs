@@ -36,6 +36,8 @@ pub struct PhaseBaum2<'a> {
     fwd: [Vec<f32>; 3],
     bwd: [Vec<f32>; 3],
     fwd_sums: [f32; 3],
+    bwd_scales: [f32; 3],
+    bwd_shifts: [f32; 3],
     bwd12_equal_0: bool,
     fwd12_equal_0: bool,
     bwd_miss1: Vec<f32>,
@@ -128,6 +130,8 @@ impl<'a> PhaseBaum2<'a> {
                 vec![0.0f32; max_states],
             ],
             fwd_sums: [0.0f32; 3],
+            bwd_scales: [1.0f32; 3],
+            bwd_shifts: [0.0f32; 3],
             bwd12_equal_0: true,
             fwd12_equal_0: true,
             bwd_miss1: Vec::new(),
@@ -215,8 +219,17 @@ impl<'a> PhaseBaum2<'a> {
         if last_ctype == ClustType::MissingGt || last_ctype == ClustType::MaskedHet {
             miss_idx -= 1;
             let off = miss_idx * n_states;
-            self.bwd_miss1[off..off + n_states].copy_from_slice(&self.bwd[0][..n_states]);
-            self.bwd_miss2[off..off + n_states].copy_from_slice(&self.bwd[0][..n_states]);
+            store_bwd_pair(
+                self.exact,
+                self.use_avx512,
+                self.bwd12_equal_0,
+                &self.bwd,
+                self.bwd_scales,
+                self.bwd_shifts,
+                n_states,
+                &mut self.bwd_miss1[off..off + n_states],
+                &mut self.bwd_miss2[off..off + n_states],
+            );
         }
         for c in (0..last_cluster).rev() {
             self.bwd_step(mc, c);
@@ -224,24 +237,32 @@ impl<'a> PhaseBaum2<'a> {
             if ctype == ClustType::MissingGt || ctype == ClustType::MaskedHet {
                 miss_idx -= 1;
                 let off = miss_idx * n_states;
-                if self.bwd12_equal_0 {
-                    self.bwd_miss1[off..off + n_states].copy_from_slice(&self.bwd[0][..n_states]);
-                    self.bwd_miss2[off..off + n_states].copy_from_slice(&self.bwd[0][..n_states]);
-                } else {
-                    self.bwd_miss1[off..off + n_states].copy_from_slice(&self.bwd[1][..n_states]);
-                    self.bwd_miss2[off..off + n_states].copy_from_slice(&self.bwd[2][..n_states]);
-                }
+                store_bwd_pair(
+                    self.exact,
+                    self.use_avx512,
+                    self.bwd12_equal_0,
+                    &self.bwd,
+                    self.bwd_scales,
+                    self.bwd_shifts,
+                    n_states,
+                    &mut self.bwd_miss1[off..off + n_states],
+                    &mut self.bwd_miss2[off..off + n_states],
+                );
             }
             if sample_phase.clust_type(c + 1) == ClustType::UnphasedHet {
                 unph_idx -= 1;
                 let off = unph_idx * n_states;
-                if self.bwd12_equal_0 {
-                    self.bwd_het1[off..off + n_states].copy_from_slice(&self.bwd[0][..n_states]);
-                    self.bwd_het2[off..off + n_states].copy_from_slice(&self.bwd[0][..n_states]);
-                } else {
-                    self.bwd_het1[off..off + n_states].copy_from_slice(&self.bwd[1][..n_states]);
-                    self.bwd_het2[off..off + n_states].copy_from_slice(&self.bwd[2][..n_states]);
-                }
+                store_bwd_pair(
+                    self.exact,
+                    self.use_avx512,
+                    self.bwd12_equal_0,
+                    &self.bwd,
+                    self.bwd_scales,
+                    self.bwd_shifts,
+                    n_states,
+                    &mut self.bwd_het1[off..off + n_states],
+                    &mut self.bwd_het2[off..off + n_states],
+                );
                 self.bwd12_equal_0 = true;
             }
         }
@@ -252,6 +273,8 @@ impl<'a> PhaseBaum2<'a> {
     fn initialize_bwd_fields(&mut self) {
         let init = 1.0f32 / (self.n_states as f32);
         self.bwd[0][..self.n_states].fill(init);
+        self.bwd_scales = [1.0f32; 3];
+        self.bwd_shifts = [0.0f32; 3];
         self.bwd12_equal_0 = true;
     }
 
@@ -274,8 +297,10 @@ impl<'a> PhaseBaum2<'a> {
                     self.n_states,
                 );
             } else {
-                hmm::bwd_update_bits_with_isa(
+                hmm::bwd_lazy_update_bits_with_isa(
                     &mut self.bwd[0],
+                    &mut self.bwd_scales[0],
+                    &mut self.bwd_shifts[0],
                     p_rec,
                     &self.em_probs,
                     &self.mismatches_0_bits[off..],
@@ -290,48 +315,38 @@ impl<'a> PhaseBaum2<'a> {
             let (b0, rest) = self.bwd.split_at_mut(1);
             rest[0][..self.n_states].copy_from_slice(&b0[0][..self.n_states]);
             rest[1][..self.n_states].copy_from_slice(&b0[0][..self.n_states]);
+            self.bwd_scales[1] = self.bwd_scales[0];
+            self.bwd_scales[2] = self.bwd_scales[0];
+            self.bwd_shifts[1] = self.bwd_shifts[0];
+            self.bwd_shifts[2] = self.bwd_shifts[0];
             self.bwd12_equal_0 = false;
         }
 
         let chains_eq = self.chains_equal[c_p1];
         let mm0 = &self.mismatches_0_bits[off..];
-        let mm1 = if chains_eq {
-            mm0
+        let mm12 = if chains_eq {
+            None
         } else {
-            &self.mismatches_1_bits[off..]
-        };
-        let mm2 = if chains_eq {
-            mm0
-        } else {
-            &self.mismatches_2_bits[off..]
+            Some((
+                &self.mismatches_1_bits[off..],
+                &self.mismatches_2_bits[off..],
+            ))
         };
 
         if self.exact {
+            let (mm1, mm2) = mm12.unwrap_or((mm0, mm0));
             hmm::bwd_update_bits_exact(&mut self.bwd[0], p_rec, &self.em_probs, mm0, self.n_states);
             hmm::bwd_update_bits_exact(&mut self.bwd[1], p_rec, &self.em_probs, mm1, self.n_states);
             hmm::bwd_update_bits_exact(&mut self.bwd[2], p_rec, &self.em_probs, mm2, self.n_states);
         } else {
-            hmm::bwd_update_bits_with_isa(
-                &mut self.bwd[0],
+            hmm::bwd_lazy_update_3chains_bits_with_isa(
+                &mut self.bwd,
+                &mut self.bwd_scales,
+                &mut self.bwd_shifts,
                 p_rec,
                 &self.em_probs,
                 mm0,
-                self.n_states,
-                self.use_avx512,
-            );
-            hmm::bwd_update_bits_with_isa(
-                &mut self.bwd[1],
-                p_rec,
-                &self.em_probs,
-                mm1,
-                self.n_states,
-                self.use_avx512,
-            );
-            hmm::bwd_update_bits_with_isa(
-                &mut self.bwd[2],
-                p_rec,
-                &self.em_probs,
-                mm2,
+                mm12,
                 self.n_states,
                 self.use_avx512,
             );
@@ -418,18 +433,17 @@ impl<'a> PhaseBaum2<'a> {
 
         let chains_eq = self.chains_equal[cluster];
         let mm0 = &self.mismatches_0_bits[off..];
-        let mm1 = if chains_eq {
-            mm0
+        let mm12 = if chains_eq {
+            None
         } else {
-            &self.mismatches_1_bits[off..]
-        };
-        let mm2 = if chains_eq {
-            mm0
-        } else {
-            &self.mismatches_2_bits[off..]
+            Some((
+                &self.mismatches_1_bits[off..],
+                &self.mismatches_2_bits[off..],
+            ))
         };
 
         if self.exact {
+            let (mm1, mm2) = mm12.unwrap_or((mm0, mm0));
             self.fwd_sums[0] = hmm::fwd_update_bits_exact(
                 &mut self.fwd[0],
                 self.fwd_sums[0],
@@ -455,30 +469,13 @@ impl<'a> PhaseBaum2<'a> {
                 self.n_states,
             );
         } else {
-            self.fwd_sums[0] = hmm::fwd_update_bits_with_isa(
-                &mut self.fwd[0],
-                self.fwd_sums[0],
+            hmm::fwd_update_3chains_bits_with_isa(
+                &mut self.fwd,
+                &mut self.fwd_sums,
                 p_rec,
                 &self.em_probs,
                 mm0,
-                self.n_states,
-                self.use_avx512,
-            );
-            self.fwd_sums[1] = hmm::fwd_update_bits_with_isa(
-                &mut self.fwd[1],
-                self.fwd_sums[1],
-                p_rec,
-                &self.em_probs,
-                mm1,
-                self.n_states,
-                self.use_avx512,
-            );
-            self.fwd_sums[2] = hmm::fwd_update_bits_with_isa(
-                &mut self.fwd[2],
-                self.fwd_sums[2],
-                p_rec,
-                &self.em_probs,
-                mm2,
+                mm12,
                 self.n_states,
                 self.use_avx512,
             );
@@ -620,5 +617,56 @@ impl Drop for PhaseBaum2<'_> {
                 baum_sink.fetch_add(self.prof_baum_ns, Ordering::Relaxed);
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn store_bwd_pair(
+    exact: bool,
+    use_avx512: bool,
+    bwd12_equal_0: bool,
+    bwd: &[Vec<f32>; 3],
+    bwd_scales: [f32; 3],
+    bwd_shifts: [f32; 3],
+    n_states: usize,
+    dst1: &mut [f32],
+    dst2: &mut [f32],
+) {
+    if exact {
+        if bwd12_equal_0 {
+            dst1.copy_from_slice(&bwd[0][..n_states]);
+            dst2.copy_from_slice(&bwd[0][..n_states]);
+        } else {
+            dst1.copy_from_slice(&bwd[1][..n_states]);
+            dst2.copy_from_slice(&bwd[2][..n_states]);
+        }
+    } else if bwd12_equal_0 {
+        hmm::materialize_bwd_lazy_with_isa(
+            &bwd[0],
+            bwd_scales[0],
+            bwd_shifts[0],
+            dst1,
+            n_states,
+            use_avx512,
+        );
+        dst2.copy_from_slice(dst1);
+    } else {
+        hmm::materialize_bwd_lazy_with_isa(
+            &bwd[1],
+            bwd_scales[1],
+            bwd_shifts[1],
+            dst1,
+            n_states,
+            use_avx512,
+        );
+        hmm::materialize_bwd_lazy_with_isa(
+            &bwd[2],
+            bwd_scales[2],
+            bwd_shifts[2],
+            dst2,
+            n_states,
+            use_avx512,
+        );
     }
 }

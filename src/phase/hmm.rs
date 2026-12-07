@@ -322,6 +322,391 @@ pub fn bwd_update_bits_with_isa(
     }
 }
 
+/// Materializes lazily scaled backward values (`dst[j] = scale * raw[j] + shift`).
+#[inline]
+pub fn materialize_bwd_lazy_with_isa(
+    raw: &[f32],
+    scale: f32,
+    shift: f32,
+    dst: &mut [f32],
+    n_states: usize,
+    use_avx512: bool,
+) {
+    if n_states == 0 {
+        return;
+    }
+    assert!(raw.len() >= n_states);
+    assert!(dst.len() >= n_states);
+    if scale == 1.0 && shift == 0.0 {
+        dst[..n_states].copy_from_slice(&raw[..n_states]);
+        return;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if use_avx512 {
+            // SAFETY: CPU feature avx512f+bw+vl checked and slice bounds verified above.
+            unsafe {
+                x86::materialize_bwd_lazy_avx512(raw, scale, shift, dst, n_states);
+            }
+            return;
+        }
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: CPU feature avx2+fma checked and slice bounds verified above.
+            unsafe {
+                x86::materialize_bwd_lazy_avx2(raw, scale, shift, dst, n_states);
+            }
+            return;
+        }
+        portable::materialize_bwd_lazy_wide(raw, scale, shift, dst, n_states);
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = use_avx512;
+        // SAFETY: NEON is mandatory on aarch64 and slice bounds verified above.
+        unsafe {
+            neon::materialize_bwd_lazy_neon(raw, scale, shift, dst, n_states);
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = use_avx512;
+        portable::materialize_bwd_lazy_wide(raw, scale, shift, dst, n_states);
+    }
+}
+
+/// Single-pass lazily scaled backward HMM update for one chain.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn bwd_lazy_update_bits_with_isa(
+    raw: &mut [f32],
+    scale: &mut f32,
+    shift: &mut f32,
+    p_switch: f32,
+    p_mismatch: &[f32; 2],
+    mismatch_bits: &[u64],
+    n_states: usize,
+    use_avx512: bool,
+) {
+    if n_states == 0 {
+        return;
+    }
+    assert!(raw.len() >= n_states);
+    assert!(mismatch_bits.len() >= n_states.div_ceil(64));
+    let cur_scale = *scale;
+    let cur_shift = *shift;
+
+    let sum = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if use_avx512 {
+                // SAFETY: CPU feature avx512f+bw+vl checked and slice bounds verified above.
+                unsafe {
+                    x86::bwd_lazy_update_bits_avx512(
+                        raw,
+                        cur_scale,
+                        cur_shift,
+                        p_mismatch,
+                        mismatch_bits,
+                        n_states,
+                    )
+                }
+            } else if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+                // SAFETY: CPU feature avx2+fma checked and slice bounds verified above.
+                unsafe {
+                    x86::bwd_lazy_update_bits_avx2(
+                        raw,
+                        cur_scale,
+                        cur_shift,
+                        p_mismatch,
+                        mismatch_bits,
+                        n_states,
+                    )
+                }
+            } else {
+                portable::bwd_lazy_update_bits_wide(
+                    raw,
+                    cur_scale,
+                    cur_shift,
+                    p_mismatch,
+                    mismatch_bits,
+                    n_states,
+                )
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let _ = use_avx512;
+            // SAFETY: NEON is mandatory on aarch64 and slice bounds verified above.
+            unsafe {
+                neon::bwd_lazy_update_bits_neon(
+                    raw,
+                    cur_scale,
+                    cur_shift,
+                    p_mismatch,
+                    mismatch_bits,
+                    n_states,
+                )
+            }
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            let _ = use_avx512;
+            portable::bwd_lazy_update_bits_wide(
+                raw,
+                cur_scale,
+                cur_shift,
+                p_mismatch,
+                mismatch_bits,
+                n_states,
+            )
+        }
+    };
+
+    if sum > 0.0 {
+        *shift = p_switch / (n_states as f32);
+        *scale = (1.0f32 - p_switch) / sum;
+    } else {
+        *shift = 1.0f32 / (n_states as f32);
+        *scale = 0.0;
+    }
+}
+
+/// Fused single-pass lazily scaled backward HMM update for all 3 diploid chains.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn bwd_lazy_update_3chains_bits_with_isa(
+    bwd: &mut [Vec<f32>; 3],
+    scales: &mut [f32; 3],
+    shifts: &mut [f32; 3],
+    p_switch: f32,
+    p_mismatch: &[f32; 2],
+    mm0: &[u64],
+    mm12: Option<(&[u64], &[u64])>,
+    n_states: usize,
+    use_avx512: bool,
+) {
+    if n_states == 0 {
+        return;
+    }
+    let n_words = n_states.div_ceil(64);
+    assert!(mm0.len() >= n_words);
+    if let Some((mm1, mm2)) = mm12 {
+        assert!(mm1.len() >= n_words && mm2.len() >= n_words);
+    }
+    let [b0, b1, b2] = bwd;
+    assert!(b0.len() >= n_states && b1.len() >= n_states && b2.len() >= n_states);
+    let cur_scales = *scales;
+    let cur_shifts = *shifts;
+
+    let sums = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if use_avx512 {
+                // SAFETY: CPU feature avx512f+bw+vl checked and slice bounds verified above.
+                unsafe {
+                    x86::bwd_lazy_update_3chains_avx512(
+                        &mut b0[..n_states],
+                        &mut b1[..n_states],
+                        &mut b2[..n_states],
+                        cur_scales,
+                        cur_shifts,
+                        p_mismatch,
+                        mm0,
+                        mm12,
+                        n_states,
+                    )
+                }
+            } else if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+                // SAFETY: CPU feature avx2+fma checked and slice bounds verified above.
+                unsafe {
+                    x86::bwd_lazy_update_3chains_avx2(
+                        &mut b0[..n_states],
+                        &mut b1[..n_states],
+                        &mut b2[..n_states],
+                        cur_scales,
+                        cur_shifts,
+                        p_mismatch,
+                        mm0,
+                        mm12,
+                        n_states,
+                    )
+                }
+            } else {
+                portable::bwd_lazy_update_3chains_wide(
+                    &mut b0[..n_states],
+                    &mut b1[..n_states],
+                    &mut b2[..n_states],
+                    cur_scales,
+                    cur_shifts,
+                    p_mismatch,
+                    mm0,
+                    mm12,
+                    n_states,
+                )
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let _ = use_avx512;
+            // SAFETY: NEON is mandatory on aarch64 and slice bounds verified above.
+            unsafe {
+                neon::bwd_lazy_update_3chains_neon(
+                    &mut b0[..n_states],
+                    &mut b1[..n_states],
+                    &mut b2[..n_states],
+                    cur_scales,
+                    cur_shifts,
+                    p_mismatch,
+                    mm0,
+                    mm12,
+                    n_states,
+                )
+            }
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            let _ = use_avx512;
+            portable::bwd_lazy_update_3chains_wide(
+                &mut b0[..n_states],
+                &mut b1[..n_states],
+                &mut b2[..n_states],
+                cur_scales,
+                cur_shifts,
+                p_mismatch,
+                mm0,
+                mm12,
+                n_states,
+            )
+        }
+    };
+
+    for k in 0..3 {
+        if sums[k] > 0.0 {
+            shifts[k] = p_switch / (n_states as f32);
+            scales[k] = (1.0f32 - p_switch) / sums[k];
+        } else {
+            shifts[k] = 1.0f32 / (n_states as f32);
+            scales[k] = 0.0;
+        }
+    }
+}
+
+/// Fused single-pass forward HMM update for all 3 diploid chains.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn fwd_update_3chains_bits_with_isa(
+    fwd: &mut [Vec<f32>; 3],
+    fwd_sums: &mut [f32; 3],
+    p_switch: f32,
+    p_mismatch: &[f32; 2],
+    mm0: &[u64],
+    mm12: Option<(&[u64], &[u64])>,
+    n_states: usize,
+    use_avx512: bool,
+) {
+    if n_states == 0 {
+        return;
+    }
+    let n_words = n_states.div_ceil(64);
+    assert!(mm0.len() >= n_words);
+    if let Some((mm1, mm2)) = mm12 {
+        assert!(mm1.len() >= n_words && mm2.len() >= n_words);
+    }
+    let [f0, f1, f2] = fwd;
+    assert!(f0.len() >= n_states && f1.len() >= n_states && f2.len() >= n_states);
+
+    let shift = p_switch / (n_states as f32);
+    let one_m_sw = 1.0f32 - p_switch;
+    let scales = [
+        one_m_sw / fwd_sums[0],
+        one_m_sw / fwd_sums[1],
+        one_m_sw / fwd_sums[2],
+    ];
+
+    *fwd_sums = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if use_avx512 {
+                // SAFETY: CPU feature avx512f+bw+vl checked and slice bounds verified above.
+                unsafe {
+                    x86::fwd_update_3chains_avx512(
+                        &mut f0[..n_states],
+                        &mut f1[..n_states],
+                        &mut f2[..n_states],
+                        scales,
+                        shift,
+                        p_mismatch,
+                        mm0,
+                        mm12,
+                        n_states,
+                    )
+                }
+            } else if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+                // SAFETY: CPU feature avx2+fma checked and slice bounds verified above.
+                unsafe {
+                    x86::fwd_update_3chains_avx2(
+                        &mut f0[..n_states],
+                        &mut f1[..n_states],
+                        &mut f2[..n_states],
+                        scales,
+                        shift,
+                        p_mismatch,
+                        mm0,
+                        mm12,
+                        n_states,
+                    )
+                }
+            } else {
+                portable::fwd_update_3chains_wide(
+                    &mut f0[..n_states],
+                    &mut f1[..n_states],
+                    &mut f2[..n_states],
+                    scales,
+                    shift,
+                    p_mismatch,
+                    mm0,
+                    mm12,
+                    n_states,
+                )
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let _ = use_avx512;
+            // SAFETY: NEON is mandatory on aarch64 and slice bounds verified above.
+            unsafe {
+                neon::fwd_update_3chains_neon(
+                    &mut f0[..n_states],
+                    &mut f1[..n_states],
+                    &mut f2[..n_states],
+                    scales,
+                    shift,
+                    p_mismatch,
+                    mm0,
+                    mm12,
+                    n_states,
+                )
+            }
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            let _ = use_avx512;
+            portable::fwd_update_3chains_wide(
+                &mut f0[..n_states],
+                &mut f1[..n_states],
+                &mut f2[..n_states],
+                scales,
+                shift,
+                p_mismatch,
+                mm0,
+                mm12,
+                n_states,
+            )
+        }
+    };
+}
+
 /// Computes the 4-way dot product `(f1·b1, f1·b2, f2·b1, f2·b2)` used in `PhaseBaum2::phase_het`.
 #[inline]
 pub fn dot4(f1: &[f32], f2: &[f32], b1: &[f32], b2: &[f32]) -> (f32, f32, f32, f32) {
@@ -1223,6 +1608,282 @@ mod portable {
                 *p *= inv_sum;
             }
         }
+    }
+
+    pub fn materialize_bwd_lazy_wide(
+        raw: &[f32],
+        scale: f32,
+        shift: f32,
+        dst: &mut [f32],
+        n_states: usize,
+    ) {
+        let scale_v = f32x8::splat(scale);
+        let shift_v = f32x8::splat(shift);
+        let (raw_chunks, raw_tail) = raw[..n_states].as_chunks::<8>();
+        let (dst_chunks, dst_tail) = dst[..n_states].as_chunks_mut::<8>();
+        for (dc, &rc) in dst_chunks.iter_mut().zip(raw_chunks.iter()) {
+            *dc = scale_v.mul_add(f32x8::new(rc), shift_v).to_array();
+        }
+        for (d, &r) in dst_tail.iter_mut().zip(raw_tail.iter()) {
+            *d = scale.mul_add(r, shift);
+        }
+    }
+
+    pub fn bwd_lazy_update_bits_wide(
+        raw: &mut [f32],
+        scale: f32,
+        shift: f32,
+        p_mismatch: &[f32; 2],
+        mismatch_bits: &[u64],
+        n_states: usize,
+    ) -> f32 {
+        let pm0 = p_mismatch[0];
+        let pm1 = p_mismatch[1];
+        let pm0_v = f32x8::splat(pm0);
+        let pm1_v = f32x8::splat(pm1);
+        let scale_v = f32x8::splat(scale);
+        let shift_v = f32x8::splat(shift);
+        let mut acc0 = f32x8::ZERO;
+        let mut acc1 = f32x8::ZERO;
+
+        let (chunks, tail) = raw[..n_states].as_chunks_mut::<8>();
+        let mut idx = 0usize;
+        while idx + 1 < chunks.len() {
+            let j0 = idx * 8;
+            let j1 = j0 + 8;
+            let b0 = ((mismatch_bits[j0 >> 6] >> (j0 & 63)) & 0xFF) as u32;
+            let b1 = ((mismatch_bits[j1 >> 6] >> (j1 & 63)) & 0xFF) as u32;
+            let em0 = mask_from_byte(b0).select(pm0_v, pm1_v);
+            let em1 = mask_from_byte(b1).select(pm0_v, pm1_v);
+            let v0 = scale_v.mul_add(f32x8::new(chunks[idx]), shift_v) * em0;
+            let v1 = scale_v.mul_add(f32x8::new(chunks[idx + 1]), shift_v) * em1;
+            chunks[idx] = v0.to_array();
+            chunks[idx + 1] = v1.to_array();
+            acc0 += v0;
+            acc1 += v1;
+            idx += 2;
+        }
+        if idx < chunks.len() {
+            let j0 = idx * 8;
+            let b0 = ((mismatch_bits[j0 >> 6] >> (j0 & 63)) & 0xFF) as u32;
+            let em0 = mask_from_byte(b0).select(pm0_v, pm1_v);
+            let v0 = scale_v.mul_add(f32x8::new(chunks[idx]), shift_v) * em0;
+            chunks[idx] = v0.to_array();
+            acc0 += v0;
+        }
+        let tail_base = chunks.len() * 8;
+        let mut tail_sum = 0.0f32;
+        for (off, r) in tail.iter_mut().enumerate() {
+            let em = if bit_at(mismatch_bits, tail_base + off) == 0 {
+                pm0
+            } else {
+                pm1
+            };
+            let v = scale.mul_add(*r, shift) * em;
+            *r = v;
+            tail_sum += v;
+        }
+        (acc0 + acc1).reduce_add() + tail_sum
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bwd_lazy_update_3chains_wide(
+        b0: &mut [f32],
+        b1: &mut [f32],
+        b2: &mut [f32],
+        scales: [f32; 3],
+        shifts: [f32; 3],
+        p_mismatch: &[f32; 2],
+        mm0: &[u64],
+        mm12: Option<(&[u64], &[u64])>,
+        n_states: usize,
+    ) -> [f32; 3] {
+        let pm0 = p_mismatch[0];
+        let pm1 = p_mismatch[1];
+        let pm0_v = f32x8::splat(pm0);
+        let pm1_v = f32x8::splat(pm1);
+        let sc0 = f32x8::splat(scales[0]);
+        let sc1 = f32x8::splat(scales[1]);
+        let sc2 = f32x8::splat(scales[2]);
+        let sh0 = f32x8::splat(shifts[0]);
+        let sh1 = f32x8::splat(shifts[1]);
+        let sh2 = f32x8::splat(shifts[2]);
+        let mut acc0 = f32x8::ZERO;
+        let mut acc1 = f32x8::ZERO;
+        let mut acc2 = f32x8::ZERO;
+
+        let (c0, t0) = b0[..n_states].as_chunks_mut::<8>();
+        let (c1, t1) = b1[..n_states].as_chunks_mut::<8>();
+        let (c2, t2) = b2[..n_states].as_chunks_mut::<8>();
+
+        if let Some((mm1, mm2)) = mm12 {
+            for (idx, ((x0, x1), x2)) in c0.iter_mut().zip(c1.iter_mut()).zip(c2.iter_mut()).enumerate() {
+                let j = idx * 8;
+                let em0 = mask_from_byte(((mm0[j >> 6] >> (j & 63)) & 0xFF) as u32).select(pm0_v, pm1_v);
+                let em1 = mask_from_byte(((mm1[j >> 6] >> (j & 63)) & 0xFF) as u32).select(pm0_v, pm1_v);
+                let em2 = mask_from_byte(((mm2[j >> 6] >> (j & 63)) & 0xFF) as u32).select(pm0_v, pm1_v);
+                let v0 = sc0.mul_add(f32x8::new(*x0), sh0) * em0;
+                let v1 = sc1.mul_add(f32x8::new(*x1), sh1) * em1;
+                let v2 = sc2.mul_add(f32x8::new(*x2), sh2) * em2;
+                *x0 = v0.to_array();
+                *x1 = v1.to_array();
+                *x2 = v2.to_array();
+                acc0 += v0;
+                acc1 += v1;
+                acc2 += v2;
+            }
+            let tail_base = c0.len() * 8;
+            let (mut ts0, mut ts1, mut ts2) = (0.0f32, 0.0f32, 0.0f32);
+            for (off, ((r0, r1), r2)) in t0.iter_mut().zip(t1.iter_mut()).zip(t2.iter_mut()).enumerate() {
+                let j = tail_base + off;
+                let v0 = scales[0].mul_add(*r0, shifts[0]) * if bit_at(mm0, j) == 0 { pm0 } else { pm1 };
+                let v1 = scales[1].mul_add(*r1, shifts[1]) * if bit_at(mm1, j) == 0 { pm0 } else { pm1 };
+                let v2 = scales[2].mul_add(*r2, shifts[2]) * if bit_at(mm2, j) == 0 { pm0 } else { pm1 };
+                *r0 = v0;
+                *r1 = v1;
+                *r2 = v2;
+                ts0 += v0;
+                ts1 += v1;
+                ts2 += v2;
+            }
+            return [
+                acc0.reduce_add() + ts0,
+                acc1.reduce_add() + ts1,
+                acc2.reduce_add() + ts2,
+            ];
+        }
+
+        for (idx, ((x0, x1), x2)) in c0.iter_mut().zip(c1.iter_mut()).zip(c2.iter_mut()).enumerate() {
+            let j = idx * 8;
+            let em = mask_from_byte(((mm0[j >> 6] >> (j & 63)) & 0xFF) as u32).select(pm0_v, pm1_v);
+            let v0 = sc0.mul_add(f32x8::new(*x0), sh0) * em;
+            let v1 = sc1.mul_add(f32x8::new(*x1), sh1) * em;
+            let v2 = sc2.mul_add(f32x8::new(*x2), sh2) * em;
+            *x0 = v0.to_array();
+            *x1 = v1.to_array();
+            *x2 = v2.to_array();
+            acc0 += v0;
+            acc1 += v1;
+            acc2 += v2;
+        }
+        let tail_base = c0.len() * 8;
+        let (mut ts0, mut ts1, mut ts2) = (0.0f32, 0.0f32, 0.0f32);
+        for (off, ((r0, r1), r2)) in t0.iter_mut().zip(t1.iter_mut()).zip(t2.iter_mut()).enumerate() {
+            let em = if bit_at(mm0, tail_base + off) == 0 { pm0 } else { pm1 };
+            let v0 = scales[0].mul_add(*r0, shifts[0]) * em;
+            let v1 = scales[1].mul_add(*r1, shifts[1]) * em;
+            let v2 = scales[2].mul_add(*r2, shifts[2]) * em;
+            *r0 = v0;
+            *r1 = v1;
+            *r2 = v2;
+            ts0 += v0;
+            ts1 += v1;
+            ts2 += v2;
+        }
+        [
+            acc0.reduce_add() + ts0,
+            acc1.reduce_add() + ts1,
+            acc2.reduce_add() + ts2,
+        ]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn fwd_update_3chains_wide(
+        f0: &mut [f32],
+        f1: &mut [f32],
+        f2: &mut [f32],
+        scales: [f32; 3],
+        shift: f32,
+        p_mismatch: &[f32; 2],
+        mm0: &[u64],
+        mm12: Option<(&[u64], &[u64])>,
+        n_states: usize,
+    ) -> [f32; 3] {
+        let pm0 = p_mismatch[0];
+        let pm1 = p_mismatch[1];
+        let pm0_v = f32x8::splat(pm0);
+        let pm1_v = f32x8::splat(pm1);
+        let sh_v = f32x8::splat(shift);
+        let sc0 = f32x8::splat(scales[0]);
+        let sc1 = f32x8::splat(scales[1]);
+        let sc2 = f32x8::splat(scales[2]);
+        let mut acc0 = f32x8::ZERO;
+        let mut acc1 = f32x8::ZERO;
+        let mut acc2 = f32x8::ZERO;
+
+        let (c0, t0) = f0[..n_states].as_chunks_mut::<8>();
+        let (c1, t1) = f1[..n_states].as_chunks_mut::<8>();
+        let (c2, t2) = f2[..n_states].as_chunks_mut::<8>();
+
+        if let Some((mm1, mm2)) = mm12 {
+            for (idx, ((x0, x1), x2)) in c0.iter_mut().zip(c1.iter_mut()).zip(c2.iter_mut()).enumerate() {
+                let j = idx * 8;
+                let em0 = mask_from_byte(((mm0[j >> 6] >> (j & 63)) & 0xFF) as u32).select(pm0_v, pm1_v);
+                let em1 = mask_from_byte(((mm1[j >> 6] >> (j & 63)) & 0xFF) as u32).select(pm0_v, pm1_v);
+                let em2 = mask_from_byte(((mm2[j >> 6] >> (j & 63)) & 0xFF) as u32).select(pm0_v, pm1_v);
+                let v0 = em0 * sc0.mul_add(f32x8::new(*x0), sh_v);
+                let v1 = em1 * sc1.mul_add(f32x8::new(*x1), sh_v);
+                let v2 = em2 * sc2.mul_add(f32x8::new(*x2), sh_v);
+                *x0 = v0.to_array();
+                *x1 = v1.to_array();
+                *x2 = v2.to_array();
+                acc0 += v0;
+                acc1 += v1;
+                acc2 += v2;
+            }
+            let tail_base = c0.len() * 8;
+            let (mut ts0, mut ts1, mut ts2) = (0.0f32, 0.0f32, 0.0f32);
+            for (off, ((r0, r1), r2)) in t0.iter_mut().zip(t1.iter_mut()).zip(t2.iter_mut()).enumerate() {
+                let j = tail_base + off;
+                let v0 = if bit_at(mm0, j) == 0 { pm0 } else { pm1 } * scales[0].mul_add(*r0, shift);
+                let v1 = if bit_at(mm1, j) == 0 { pm0 } else { pm1 } * scales[1].mul_add(*r1, shift);
+                let v2 = if bit_at(mm2, j) == 0 { pm0 } else { pm1 } * scales[2].mul_add(*r2, shift);
+                *r0 = v0;
+                *r1 = v1;
+                *r2 = v2;
+                ts0 += v0;
+                ts1 += v1;
+                ts2 += v2;
+            }
+            return [
+                acc0.reduce_add() + ts0,
+                acc1.reduce_add() + ts1,
+                acc2.reduce_add() + ts2,
+            ];
+        }
+
+        for (idx, ((x0, x1), x2)) in c0.iter_mut().zip(c1.iter_mut()).zip(c2.iter_mut()).enumerate() {
+            let j = idx * 8;
+            let em = mask_from_byte(((mm0[j >> 6] >> (j & 63)) & 0xFF) as u32).select(pm0_v, pm1_v);
+            let v0 = em * sc0.mul_add(f32x8::new(*x0), sh_v);
+            let v1 = em * sc1.mul_add(f32x8::new(*x1), sh_v);
+            let v2 = em * sc2.mul_add(f32x8::new(*x2), sh_v);
+            *x0 = v0.to_array();
+            *x1 = v1.to_array();
+            *x2 = v2.to_array();
+            acc0 += v0;
+            acc1 += v1;
+            acc2 += v2;
+        }
+        let tail_base = c0.len() * 8;
+        let (mut ts0, mut ts1, mut ts2) = (0.0f32, 0.0f32, 0.0f32);
+        for (off, ((r0, r1), r2)) in t0.iter_mut().zip(t1.iter_mut()).zip(t2.iter_mut()).enumerate() {
+            let em = if bit_at(mm0, tail_base + off) == 0 { pm0 } else { pm1 };
+            let v0 = em * scales[0].mul_add(*r0, shift);
+            let v1 = em * scales[1].mul_add(*r1, shift);
+            let v2 = em * scales[2].mul_add(*r2, shift);
+            *r0 = v0;
+            *r1 = v1;
+            *r2 = v2;
+            ts0 += v0;
+            ts1 += v1;
+            ts2 += v2;
+        }
+        [
+            acc0.reduce_add() + ts0,
+            acc1.reduce_add() + ts1,
+            acc2.reduce_add() + ts2,
+        ]
     }
 }
 
@@ -2484,6 +3145,761 @@ mod x86 {
             }
         }
     }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+    pub unsafe fn materialize_bwd_lazy_avx512(
+        raw: &[f32],
+        scale: f32,
+        shift: f32,
+        dst: &mut [f32],
+        n_states: usize,
+    ) {
+        let rptr = raw.as_ptr();
+        let dptr = dst.as_mut_ptr();
+        let sc_v = _mm512_set1_ps(scale);
+        let sh_v = _mm512_set1_ps(shift);
+        let mut j = 0usize;
+        while j + 32 <= n_states {
+            unsafe {
+                let v0 = _mm512_fmadd_ps(sc_v, _mm512_loadu_ps(rptr.add(j)), sh_v);
+                let v1 = _mm512_fmadd_ps(sc_v, _mm512_loadu_ps(rptr.add(j + 16)), sh_v);
+                _mm512_storeu_ps(dptr.add(j), v0);
+                _mm512_storeu_ps(dptr.add(j + 16), v1);
+            }
+            j += 32;
+        }
+        if j + 16 <= n_states {
+            unsafe {
+                _mm512_storeu_ps(
+                    dptr.add(j),
+                    _mm512_fmadd_ps(sc_v, _mm512_loadu_ps(rptr.add(j)), sh_v),
+                );
+            }
+            j += 16;
+        }
+        if j < n_states {
+            let rem_mask = ((1u32 << (n_states - j)) - 1) as __mmask16;
+            unsafe {
+                let v0 = _mm512_fmadd_ps(
+                    sc_v,
+                    _mm512_maskz_loadu_ps(rem_mask, rptr.add(j)),
+                    sh_v,
+                );
+                _mm512_mask_storeu_ps(dptr.add(j), rem_mask, v0);
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn materialize_bwd_lazy_avx2(
+        raw: &[f32],
+        scale: f32,
+        shift: f32,
+        dst: &mut [f32],
+        n_states: usize,
+    ) {
+        let rptr = raw.as_ptr();
+        let dptr = dst.as_mut_ptr();
+        let sc_v = _mm256_set1_ps(scale);
+        let sh_v = _mm256_set1_ps(shift);
+        let mut j = 0usize;
+        while j + 16 <= n_states {
+            unsafe {
+                _mm256_storeu_ps(
+                    dptr.add(j),
+                    _mm256_fmadd_ps(sc_v, _mm256_loadu_ps(rptr.add(j)), sh_v),
+                );
+                _mm256_storeu_ps(
+                    dptr.add(j + 8),
+                    _mm256_fmadd_ps(sc_v, _mm256_loadu_ps(rptr.add(j + 8)), sh_v),
+                );
+            }
+            j += 16;
+        }
+        if j + 8 <= n_states {
+            unsafe {
+                _mm256_storeu_ps(
+                    dptr.add(j),
+                    _mm256_fmadd_ps(sc_v, _mm256_loadu_ps(rptr.add(j)), sh_v),
+                );
+            }
+            j += 8;
+        }
+        while j < n_states {
+            dst[j] = scale.mul_add(raw[j], shift);
+            j += 1;
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+    pub unsafe fn bwd_lazy_update_bits_avx512(
+        raw: &mut [f32],
+        scale: f32,
+        shift: f32,
+        p_mismatch: &[f32; 2],
+        mismatch_bits: &[u64],
+        n_states: usize,
+    ) -> f32 {
+        let pm0 = p_mismatch[0];
+        let pm1 = p_mismatch[1];
+        let pm0_v = _mm512_set1_ps(pm0);
+        let pm1_v = _mm512_set1_ps(pm1);
+        let sc_v = _mm512_set1_ps(scale);
+        let sh_v = _mm512_set1_ps(shift);
+        let mut acc0 = _mm512_setzero_ps();
+        let mut acc1 = _mm512_setzero_ps();
+        let ptr = raw.as_mut_ptr();
+        let mut j = 0usize;
+        while j + 32 <= n_states {
+            let w = unsafe { *mismatch_bits.get_unchecked(j >> 6) };
+            let bit_off = j & 63;
+            let k0 = ((w >> bit_off) as u16) as __mmask16;
+            let k1 = ((w >> (bit_off + 16)) as u16) as __mmask16;
+            unsafe {
+                let b0 = _mm512_fmadd_ps(sc_v, _mm512_loadu_ps(ptr.add(j)), sh_v);
+                let b1 = _mm512_fmadd_ps(sc_v, _mm512_loadu_ps(ptr.add(j + 16)), sh_v);
+                let em0 = _mm512_mask_blend_ps(k0, pm0_v, pm1_v);
+                let em1 = _mm512_mask_blend_ps(k1, pm0_v, pm1_v);
+                let v0 = _mm512_mul_ps(b0, em0);
+                let v1 = _mm512_mul_ps(b1, em1);
+                _mm512_storeu_ps(ptr.add(j), v0);
+                _mm512_storeu_ps(ptr.add(j + 16), v1);
+                acc0 = _mm512_add_ps(acc0, v0);
+                acc1 = _mm512_add_ps(acc1, v1);
+            }
+            j += 32;
+        }
+        if j + 16 <= n_states {
+            let w = unsafe { *mismatch_bits.get_unchecked(j >> 6) };
+            let k0 = ((w >> (j & 63)) as u16) as __mmask16;
+            unsafe {
+                let b0 = _mm512_fmadd_ps(sc_v, _mm512_loadu_ps(ptr.add(j)), sh_v);
+                let em0 = _mm512_mask_blend_ps(k0, pm0_v, pm1_v);
+                let v0 = _mm512_mul_ps(b0, em0);
+                _mm512_storeu_ps(ptr.add(j), v0);
+                acc0 = _mm512_add_ps(acc0, v0);
+            }
+            j += 16;
+        }
+        if j < n_states {
+            let rem_mask = ((1u32 << (n_states - j)) - 1) as __mmask16;
+            let w = unsafe { *mismatch_bits.get_unchecked(j >> 6) };
+            let k0 = (((w >> (j & 63)) as u16) as __mmask16) & rem_mask;
+            unsafe {
+                let b0 = _mm512_fmadd_ps(
+                    sc_v,
+                    _mm512_maskz_loadu_ps(rem_mask, ptr.add(j)),
+                    sh_v,
+                );
+                let em0 = _mm512_mask_blend_ps(k0, pm0_v, pm1_v);
+                let v0 = _mm512_mul_ps(b0, em0);
+                _mm512_mask_storeu_ps(ptr.add(j), rem_mask, v0);
+                acc0 = _mm512_mask_add_ps(acc0, rem_mask, acc0, v0);
+            }
+        }
+        _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1))
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn bwd_lazy_update_bits_avx2(
+        raw: &mut [f32],
+        scale: f32,
+        shift: f32,
+        p_mismatch: &[f32; 2],
+        mismatch_bits: &[u64],
+        n_states: usize,
+    ) -> f32 {
+        let pm0 = p_mismatch[0];
+        let pm1 = p_mismatch[1];
+        let shifts = _mm256_setr_epi32(31, 30, 29, 28, 27, 26, 25, 24);
+        let pm0_v = _mm256_set1_ps(pm0);
+        let pm1_v = _mm256_set1_ps(pm1);
+        let sc_v = _mm256_set1_ps(scale);
+        let sh_v = _mm256_set1_ps(shift);
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let ptr = raw.as_mut_ptr();
+        let mut j = 0usize;
+        while j + 16 <= n_states {
+            let w = unsafe { *mismatch_bits.get_unchecked(j >> 6) };
+            let bit_off = j & 63;
+            let b0_mask = ((w >> bit_off) & 0xFF) as i32;
+            let b1_mask = ((w >> (bit_off + 8)) & 0xFF) as i32;
+            unsafe {
+                let em0 =
+                    _mm256_blendv_ps(pm0_v, pm1_v, expand_byte_mask_avx2(b0_mask, shifts));
+                let em1 =
+                    _mm256_blendv_ps(pm0_v, pm1_v, expand_byte_mask_avx2(b1_mask, shifts));
+                let v0 = _mm256_mul_ps(
+                    _mm256_fmadd_ps(sc_v, _mm256_loadu_ps(ptr.add(j)), sh_v),
+                    em0,
+                );
+                let v1 = _mm256_mul_ps(
+                    _mm256_fmadd_ps(sc_v, _mm256_loadu_ps(ptr.add(j + 8)), sh_v),
+                    em1,
+                );
+                _mm256_storeu_ps(ptr.add(j), v0);
+                _mm256_storeu_ps(ptr.add(j + 8), v1);
+                acc0 = _mm256_add_ps(acc0, v0);
+                acc1 = _mm256_add_ps(acc1, v1);
+            }
+            j += 16;
+        }
+        if j + 8 <= n_states {
+            let w = unsafe { *mismatch_bits.get_unchecked(j >> 6) };
+            let b0_mask = ((w >> (j & 63)) & 0xFF) as i32;
+            unsafe {
+                let em0 =
+                    _mm256_blendv_ps(pm0_v, pm1_v, expand_byte_mask_avx2(b0_mask, shifts));
+                let v0 = _mm256_mul_ps(
+                    _mm256_fmadd_ps(sc_v, _mm256_loadu_ps(ptr.add(j)), sh_v),
+                    em0,
+                );
+                _mm256_storeu_ps(ptr.add(j), v0);
+                acc0 = _mm256_add_ps(acc0, v0);
+            }
+            j += 8;
+        }
+        let mut tail_sum = 0.0f32;
+        while j < n_states {
+            let em = if bit_at(mismatch_bits, j) == 0 {
+                pm0
+            } else {
+                pm1
+            };
+            let v = scale.mul_add(raw[j], shift) * em;
+            raw[j] = v;
+            tail_sum += v;
+            j += 1;
+        }
+        unsafe { hsum_avx2(_mm256_add_ps(acc0, acc1)) + tail_sum }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+    pub unsafe fn bwd_lazy_update_3chains_avx512(
+        b0: &mut [f32],
+        b1: &mut [f32],
+        b2: &mut [f32],
+        scales: [f32; 3],
+        shifts: [f32; 3],
+        p_mismatch: &[f32; 2],
+        mm0: &[u64],
+        mm12: Option<(&[u64], &[u64])>,
+        n_states: usize,
+    ) -> [f32; 3] {
+        let pm0 = p_mismatch[0];
+        let pm1 = p_mismatch[1];
+        let pm0_v = _mm512_set1_ps(pm0);
+        let pm1_v = _mm512_set1_ps(pm1);
+        let sc0 = _mm512_set1_ps(scales[0]);
+        let sc1 = _mm512_set1_ps(scales[1]);
+        let sc2 = _mm512_set1_ps(scales[2]);
+        let sh0 = _mm512_set1_ps(shifts[0]);
+        let sh1 = _mm512_set1_ps(shifts[1]);
+        let sh2 = _mm512_set1_ps(shifts[2]);
+        let mut a0 = _mm512_setzero_ps();
+        let mut a1 = _mm512_setzero_ps();
+        let mut a2 = _mm512_setzero_ps();
+        let p0 = b0.as_mut_ptr();
+        let p1 = b1.as_mut_ptr();
+        let p2 = b2.as_mut_ptr();
+        let mut j = 0usize;
+
+        if let Some((mm1, mm2)) = mm12 {
+            while j + 16 <= n_states {
+                let idx = j >> 6;
+                let off = j & 63;
+                let k0 = ((*mm0.get_unchecked(idx) >> off) as u16) as __mmask16;
+                let k1 = ((*mm1.get_unchecked(idx) >> off) as u16) as __mmask16;
+                let k2 = ((*mm2.get_unchecked(idx) >> off) as u16) as __mmask16;
+                unsafe {
+                    let v0 = _mm512_mul_ps(
+                        _mm512_fmadd_ps(sc0, _mm512_loadu_ps(p0.add(j)), sh0),
+                        _mm512_mask_blend_ps(k0, pm0_v, pm1_v),
+                    );
+                    let v1 = _mm512_mul_ps(
+                        _mm512_fmadd_ps(sc1, _mm512_loadu_ps(p1.add(j)), sh1),
+                        _mm512_mask_blend_ps(k1, pm0_v, pm1_v),
+                    );
+                    let v2 = _mm512_mul_ps(
+                        _mm512_fmadd_ps(sc2, _mm512_loadu_ps(p2.add(j)), sh2),
+                        _mm512_mask_blend_ps(k2, pm0_v, pm1_v),
+                    );
+                    _mm512_storeu_ps(p0.add(j), v0);
+                    _mm512_storeu_ps(p1.add(j), v1);
+                    _mm512_storeu_ps(p2.add(j), v2);
+                    a0 = _mm512_add_ps(a0, v0);
+                    a1 = _mm512_add_ps(a1, v1);
+                    a2 = _mm512_add_ps(a2, v2);
+                }
+                j += 16;
+            }
+            if j < n_states {
+                let rem_mask = ((1u32 << (n_states - j)) - 1) as __mmask16;
+                let idx = j >> 6;
+                let off = j & 63;
+                let k0 = (((*mm0.get_unchecked(idx) >> off) as u16) as __mmask16) & rem_mask;
+                let k1 = (((*mm1.get_unchecked(idx) >> off) as u16) as __mmask16) & rem_mask;
+                let k2 = (((*mm2.get_unchecked(idx) >> off) as u16) as __mmask16) & rem_mask;
+                unsafe {
+                    let v0 = _mm512_mul_ps(
+                        _mm512_fmadd_ps(sc0, _mm512_maskz_loadu_ps(rem_mask, p0.add(j)), sh0),
+                        _mm512_mask_blend_ps(k0, pm0_v, pm1_v),
+                    );
+                    let v1 = _mm512_mul_ps(
+                        _mm512_fmadd_ps(sc1, _mm512_maskz_loadu_ps(rem_mask, p1.add(j)), sh1),
+                        _mm512_mask_blend_ps(k1, pm0_v, pm1_v),
+                    );
+                    let v2 = _mm512_mul_ps(
+                        _mm512_fmadd_ps(sc2, _mm512_maskz_loadu_ps(rem_mask, p2.add(j)), sh2),
+                        _mm512_mask_blend_ps(k2, pm0_v, pm1_v),
+                    );
+                    _mm512_mask_storeu_ps(p0.add(j), rem_mask, v0);
+                    _mm512_mask_storeu_ps(p1.add(j), rem_mask, v1);
+                    _mm512_mask_storeu_ps(p2.add(j), rem_mask, v2);
+                    a0 = _mm512_mask_add_ps(a0, rem_mask, a0, v0);
+                    a1 = _mm512_mask_add_ps(a1, rem_mask, a1, v1);
+                    a2 = _mm512_mask_add_ps(a2, rem_mask, a2, v2);
+                }
+            }
+            return [
+                _mm512_reduce_add_ps(a0),
+                _mm512_reduce_add_ps(a1),
+                _mm512_reduce_add_ps(a2),
+            ];
+        }
+
+        while j + 16 <= n_states {
+            let k = ((*mm0.get_unchecked(j >> 6) >> (j & 63)) as u16) as __mmask16;
+            unsafe {
+                let em = _mm512_mask_blend_ps(k, pm0_v, pm1_v);
+                let v0 = _mm512_mul_ps(_mm512_fmadd_ps(sc0, _mm512_loadu_ps(p0.add(j)), sh0), em);
+                let v1 = _mm512_mul_ps(_mm512_fmadd_ps(sc1, _mm512_loadu_ps(p1.add(j)), sh1), em);
+                let v2 = _mm512_mul_ps(_mm512_fmadd_ps(sc2, _mm512_loadu_ps(p2.add(j)), sh2), em);
+                _mm512_storeu_ps(p0.add(j), v0);
+                _mm512_storeu_ps(p1.add(j), v1);
+                _mm512_storeu_ps(p2.add(j), v2);
+                a0 = _mm512_add_ps(a0, v0);
+                a1 = _mm512_add_ps(a1, v1);
+                a2 = _mm512_add_ps(a2, v2);
+            }
+            j += 16;
+        }
+        if j < n_states {
+            let rem_mask = ((1u32 << (n_states - j)) - 1) as __mmask16;
+            let k = (((*mm0.get_unchecked(j >> 6) >> (j & 63)) as u16) as __mmask16) & rem_mask;
+            unsafe {
+                let em = _mm512_mask_blend_ps(k, pm0_v, pm1_v);
+                let v0 = _mm512_mul_ps(
+                    _mm512_fmadd_ps(sc0, _mm512_maskz_loadu_ps(rem_mask, p0.add(j)), sh0),
+                    em,
+                );
+                let v1 = _mm512_mul_ps(
+                    _mm512_fmadd_ps(sc1, _mm512_maskz_loadu_ps(rem_mask, p1.add(j)), sh1),
+                    em,
+                );
+                let v2 = _mm512_mul_ps(
+                    _mm512_fmadd_ps(sc2, _mm512_maskz_loadu_ps(rem_mask, p2.add(j)), sh2),
+                    em,
+                );
+                _mm512_mask_storeu_ps(p0.add(j), rem_mask, v0);
+                _mm512_mask_storeu_ps(p1.add(j), rem_mask, v1);
+                _mm512_mask_storeu_ps(p2.add(j), rem_mask, v2);
+                a0 = _mm512_mask_add_ps(a0, rem_mask, a0, v0);
+                a1 = _mm512_mask_add_ps(a1, rem_mask, a1, v1);
+                a2 = _mm512_mask_add_ps(a2, rem_mask, a2, v2);
+            }
+        }
+        [
+            _mm512_reduce_add_ps(a0),
+            _mm512_reduce_add_ps(a1),
+            _mm512_reduce_add_ps(a2),
+        ]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn bwd_lazy_update_3chains_avx2(
+        b0: &mut [f32],
+        b1: &mut [f32],
+        b2: &mut [f32],
+        scales: [f32; 3],
+        shifts: [f32; 3],
+        p_mismatch: &[f32; 2],
+        mm0: &[u64],
+        mm12: Option<(&[u64], &[u64])>,
+        n_states: usize,
+    ) -> [f32; 3] {
+        let pm0 = p_mismatch[0];
+        let pm1 = p_mismatch[1];
+        let shifts_v = _mm256_setr_epi32(31, 30, 29, 28, 27, 26, 25, 24);
+        let pm0_v = _mm256_set1_ps(pm0);
+        let pm1_v = _mm256_set1_ps(pm1);
+        let sc0 = _mm256_set1_ps(scales[0]);
+        let sc1 = _mm256_set1_ps(scales[1]);
+        let sc2 = _mm256_set1_ps(scales[2]);
+        let sh0 = _mm256_set1_ps(shifts[0]);
+        let sh1 = _mm256_set1_ps(shifts[1]);
+        let sh2 = _mm256_set1_ps(shifts[2]);
+        let mut a0 = _mm256_setzero_ps();
+        let mut a1 = _mm256_setzero_ps();
+        let mut a2 = _mm256_setzero_ps();
+        let p0 = b0.as_mut_ptr();
+        let p1 = b1.as_mut_ptr();
+        let p2 = b2.as_mut_ptr();
+        let mut j = 0usize;
+
+        if let Some((mm1, mm2)) = mm12 {
+            while j + 8 <= n_states {
+                let idx = j >> 6;
+                let off = j & 63;
+                let k0 = ((*mm0.get_unchecked(idx) >> off) & 0xFF) as i32;
+                let k1 = ((*mm1.get_unchecked(idx) >> off) & 0xFF) as i32;
+                let k2 = ((*mm2.get_unchecked(idx) >> off) & 0xFF) as i32;
+                unsafe {
+                    let v0 = _mm256_mul_ps(
+                        _mm256_fmadd_ps(sc0, _mm256_loadu_ps(p0.add(j)), sh0),
+                        _mm256_blendv_ps(pm0_v, pm1_v, expand_byte_mask_avx2(k0, shifts_v)),
+                    );
+                    let v1 = _mm256_mul_ps(
+                        _mm256_fmadd_ps(sc1, _mm256_loadu_ps(p1.add(j)), sh1),
+                        _mm256_blendv_ps(pm0_v, pm1_v, expand_byte_mask_avx2(k1, shifts_v)),
+                    );
+                    let v2 = _mm256_mul_ps(
+                        _mm256_fmadd_ps(sc2, _mm256_loadu_ps(p2.add(j)), sh2),
+                        _mm256_blendv_ps(pm0_v, pm1_v, expand_byte_mask_avx2(k2, shifts_v)),
+                    );
+                    _mm256_storeu_ps(p0.add(j), v0);
+                    _mm256_storeu_ps(p1.add(j), v1);
+                    _mm256_storeu_ps(p2.add(j), v2);
+                    a0 = _mm256_add_ps(a0, v0);
+                    a1 = _mm256_add_ps(a1, v1);
+                    a2 = _mm256_add_ps(a2, v2);
+                }
+                j += 8;
+            }
+            let (mut ts0, mut ts1, mut ts2) = (0.0f32, 0.0f32, 0.0f32);
+            while j < n_states {
+                let v0 = scales[0].mul_add(b0[j], shifts[0]) * if bit_at(mm0, j) == 0 { pm0 } else { pm1 };
+                let v1 = scales[1].mul_add(b1[j], shifts[1]) * if bit_at(mm1, j) == 0 { pm0 } else { pm1 };
+                let v2 = scales[2].mul_add(b2[j], shifts[2]) * if bit_at(mm2, j) == 0 { pm0 } else { pm1 };
+                b0[j] = v0;
+                b1[j] = v1;
+                b2[j] = v2;
+                ts0 += v0;
+                ts1 += v1;
+                ts2 += v2;
+                j += 1;
+            }
+            return unsafe {
+                [
+                    hsum_avx2(a0) + ts0,
+                    hsum_avx2(a1) + ts1,
+                    hsum_avx2(a2) + ts2,
+                ]
+            };
+        }
+
+        while j + 8 <= n_states {
+            let k0 = ((*mm0.get_unchecked(j >> 6) >> (j & 63)) & 0xFF) as i32;
+            unsafe {
+                let em = _mm256_blendv_ps(pm0_v, pm1_v, expand_byte_mask_avx2(k0, shifts_v));
+                let v0 = _mm256_mul_ps(_mm256_fmadd_ps(sc0, _mm256_loadu_ps(p0.add(j)), sh0), em);
+                let v1 = _mm256_mul_ps(_mm256_fmadd_ps(sc1, _mm256_loadu_ps(p1.add(j)), sh1), em);
+                let v2 = _mm256_mul_ps(_mm256_fmadd_ps(sc2, _mm256_loadu_ps(p2.add(j)), sh2), em);
+                _mm256_storeu_ps(p0.add(j), v0);
+                _mm256_storeu_ps(p1.add(j), v1);
+                _mm256_storeu_ps(p2.add(j), v2);
+                a0 = _mm256_add_ps(a0, v0);
+                a1 = _mm256_add_ps(a1, v1);
+                a2 = _mm256_add_ps(a2, v2);
+            }
+            j += 8;
+        }
+        let (mut ts0, mut ts1, mut ts2) = (0.0f32, 0.0f32, 0.0f32);
+        while j < n_states {
+            let em = if bit_at(mm0, j) == 0 { pm0 } else { pm1 };
+            let v0 = scales[0].mul_add(b0[j], shifts[0]) * em;
+            let v1 = scales[1].mul_add(b1[j], shifts[1]) * em;
+            let v2 = scales[2].mul_add(b2[j], shifts[2]) * em;
+            b0[j] = v0;
+            b1[j] = v1;
+            b2[j] = v2;
+            ts0 += v0;
+            ts1 += v1;
+            ts2 += v2;
+            j += 1;
+        }
+        unsafe {
+            [
+                hsum_avx2(a0) + ts0,
+                hsum_avx2(a1) + ts1,
+                hsum_avx2(a2) + ts2,
+            ]
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+    pub unsafe fn fwd_update_3chains_avx512(
+        f0: &mut [f32],
+        f1: &mut [f32],
+        f2: &mut [f32],
+        scales: [f32; 3],
+        shift: f32,
+        p_mismatch: &[f32; 2],
+        mm0: &[u64],
+        mm12: Option<(&[u64], &[u64])>,
+        n_states: usize,
+    ) -> [f32; 3] {
+        let pm0 = p_mismatch[0];
+        let pm1 = p_mismatch[1];
+        let pm0_v = _mm512_set1_ps(pm0);
+        let pm1_v = _mm512_set1_ps(pm1);
+        let sc0 = _mm512_set1_ps(scales[0]);
+        let sc1 = _mm512_set1_ps(scales[1]);
+        let sc2 = _mm512_set1_ps(scales[2]);
+        let sh_v = _mm512_set1_ps(shift);
+        let mut a0 = _mm512_setzero_ps();
+        let mut a1 = _mm512_setzero_ps();
+        let mut a2 = _mm512_setzero_ps();
+        let p0 = f0.as_mut_ptr();
+        let p1 = f1.as_mut_ptr();
+        let p2 = f2.as_mut_ptr();
+        let mut j = 0usize;
+
+        if let Some((mm1, mm2)) = mm12 {
+            while j + 16 <= n_states {
+                let idx = j >> 6;
+                let off = j & 63;
+                let k0 = ((*mm0.get_unchecked(idx) >> off) as u16) as __mmask16;
+                let k1 = ((*mm1.get_unchecked(idx) >> off) as u16) as __mmask16;
+                let k2 = ((*mm2.get_unchecked(idx) >> off) as u16) as __mmask16;
+                unsafe {
+                    let v0 = _mm512_mul_ps(
+                        _mm512_mask_blend_ps(k0, pm0_v, pm1_v),
+                        _mm512_fmadd_ps(sc0, _mm512_loadu_ps(p0.add(j)), sh_v),
+                    );
+                    let v1 = _mm512_mul_ps(
+                        _mm512_mask_blend_ps(k1, pm0_v, pm1_v),
+                        _mm512_fmadd_ps(sc1, _mm512_loadu_ps(p1.add(j)), sh_v),
+                    );
+                    let v2 = _mm512_mul_ps(
+                        _mm512_mask_blend_ps(k2, pm0_v, pm1_v),
+                        _mm512_fmadd_ps(sc2, _mm512_loadu_ps(p2.add(j)), sh_v),
+                    );
+                    _mm512_storeu_ps(p0.add(j), v0);
+                    _mm512_storeu_ps(p1.add(j), v1);
+                    _mm512_storeu_ps(p2.add(j), v2);
+                    a0 = _mm512_add_ps(a0, v0);
+                    a1 = _mm512_add_ps(a1, v1);
+                    a2 = _mm512_add_ps(a2, v2);
+                }
+                j += 16;
+            }
+            if j < n_states {
+                let rem_mask = ((1u32 << (n_states - j)) - 1) as __mmask16;
+                let idx = j >> 6;
+                let off = j & 63;
+                let k0 = (((*mm0.get_unchecked(idx) >> off) as u16) as __mmask16) & rem_mask;
+                let k1 = (((*mm1.get_unchecked(idx) >> off) as u16) as __mmask16) & rem_mask;
+                let k2 = (((*mm2.get_unchecked(idx) >> off) as u16) as __mmask16) & rem_mask;
+                unsafe {
+                    let v0 = _mm512_mul_ps(
+                        _mm512_mask_blend_ps(k0, pm0_v, pm1_v),
+                        _mm512_fmadd_ps(sc0, _mm512_maskz_loadu_ps(rem_mask, p0.add(j)), sh_v),
+                    );
+                    let v1 = _mm512_mul_ps(
+                        _mm512_mask_blend_ps(k1, pm0_v, pm1_v),
+                        _mm512_fmadd_ps(sc1, _mm512_maskz_loadu_ps(rem_mask, p1.add(j)), sh_v),
+                    );
+                    let v2 = _mm512_mul_ps(
+                        _mm512_mask_blend_ps(k2, pm0_v, pm1_v),
+                        _mm512_fmadd_ps(sc2, _mm512_maskz_loadu_ps(rem_mask, p2.add(j)), sh_v),
+                    );
+                    _mm512_mask_storeu_ps(p0.add(j), rem_mask, v0);
+                    _mm512_mask_storeu_ps(p1.add(j), rem_mask, v1);
+                    _mm512_mask_storeu_ps(p2.add(j), rem_mask, v2);
+                    a0 = _mm512_mask_add_ps(a0, rem_mask, a0, v0);
+                    a1 = _mm512_mask_add_ps(a1, rem_mask, a1, v1);
+                    a2 = _mm512_mask_add_ps(a2, rem_mask, a2, v2);
+                }
+            }
+            return [
+                _mm512_reduce_add_ps(a0),
+                _mm512_reduce_add_ps(a1),
+                _mm512_reduce_add_ps(a2),
+            ];
+        }
+
+        while j + 16 <= n_states {
+            let k = ((*mm0.get_unchecked(j >> 6) >> (j & 63)) as u16) as __mmask16;
+            unsafe {
+                let em = _mm512_mask_blend_ps(k, pm0_v, pm1_v);
+                let v0 = _mm512_mul_ps(em, _mm512_fmadd_ps(sc0, _mm512_loadu_ps(p0.add(j)), sh_v));
+                let v1 = _mm512_mul_ps(em, _mm512_fmadd_ps(sc1, _mm512_loadu_ps(p1.add(j)), sh_v));
+                let v2 = _mm512_mul_ps(em, _mm512_fmadd_ps(sc2, _mm512_loadu_ps(p2.add(j)), sh_v));
+                _mm512_storeu_ps(p0.add(j), v0);
+                _mm512_storeu_ps(p1.add(j), v1);
+                _mm512_storeu_ps(p2.add(j), v2);
+                a0 = _mm512_add_ps(a0, v0);
+                a1 = _mm512_add_ps(a1, v1);
+                a2 = _mm512_add_ps(a2, v2);
+            }
+            j += 16;
+        }
+        if j < n_states {
+            let rem_mask = ((1u32 << (n_states - j)) - 1) as __mmask16;
+            let k = (((*mm0.get_unchecked(j >> 6) >> (j & 63)) as u16) as __mmask16) & rem_mask;
+            unsafe {
+                let em = _mm512_mask_blend_ps(k, pm0_v, pm1_v);
+                let v0 = _mm512_mul_ps(
+                    em,
+                    _mm512_fmadd_ps(sc0, _mm512_maskz_loadu_ps(rem_mask, p0.add(j)), sh_v),
+                );
+                let v1 = _mm512_mul_ps(
+                    em,
+                    _mm512_fmadd_ps(sc1, _mm512_maskz_loadu_ps(rem_mask, p1.add(j)), sh_v),
+                );
+                let v2 = _mm512_mul_ps(
+                    em,
+                    _mm512_fmadd_ps(sc2, _mm512_maskz_loadu_ps(rem_mask, p2.add(j)), sh_v),
+                );
+                _mm512_mask_storeu_ps(p0.add(j), rem_mask, v0);
+                _mm512_mask_storeu_ps(p1.add(j), rem_mask, v1);
+                _mm512_mask_storeu_ps(p2.add(j), rem_mask, v2);
+                a0 = _mm512_mask_add_ps(a0, rem_mask, a0, v0);
+                a1 = _mm512_mask_add_ps(a1, rem_mask, a1, v1);
+                a2 = _mm512_mask_add_ps(a2, rem_mask, a2, v2);
+            }
+        }
+        [
+            _mm512_reduce_add_ps(a0),
+            _mm512_reduce_add_ps(a1),
+            _mm512_reduce_add_ps(a2),
+        ]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn fwd_update_3chains_avx2(
+        f0: &mut [f32],
+        f1: &mut [f32],
+        f2: &mut [f32],
+        scales: [f32; 3],
+        shift: f32,
+        p_mismatch: &[f32; 2],
+        mm0: &[u64],
+        mm12: Option<(&[u64], &[u64])>,
+        n_states: usize,
+    ) -> [f32; 3] {
+        let pm0 = p_mismatch[0];
+        let pm1 = p_mismatch[1];
+        let shifts_v = _mm256_setr_epi32(31, 30, 29, 28, 27, 26, 25, 24);
+        let pm0_v = _mm256_set1_ps(pm0);
+        let pm1_v = _mm256_set1_ps(pm1);
+        let sc0 = _mm256_set1_ps(scales[0]);
+        let sc1 = _mm256_set1_ps(scales[1]);
+        let sc2 = _mm256_set1_ps(scales[2]);
+        let sh_v = _mm256_set1_ps(shift);
+        let mut a0 = _mm256_setzero_ps();
+        let mut a1 = _mm256_setzero_ps();
+        let mut a2 = _mm256_setzero_ps();
+        let p0 = f0.as_mut_ptr();
+        let p1 = f1.as_mut_ptr();
+        let p2 = f2.as_mut_ptr();
+        let mut j = 0usize;
+
+        if let Some((mm1, mm2)) = mm12 {
+            while j + 8 <= n_states {
+                let idx = j >> 6;
+                let off = j & 63;
+                let k0 = ((*mm0.get_unchecked(idx) >> off) & 0xFF) as i32;
+                let k1 = ((*mm1.get_unchecked(idx) >> off) & 0xFF) as i32;
+                let k2 = ((*mm2.get_unchecked(idx) >> off) & 0xFF) as i32;
+                unsafe {
+                    let v0 = _mm256_mul_ps(
+                        _mm256_blendv_ps(pm0_v, pm1_v, expand_byte_mask_avx2(k0, shifts_v)),
+                        _mm256_fmadd_ps(sc0, _mm256_loadu_ps(p0.add(j)), sh_v),
+                    );
+                    let v1 = _mm256_mul_ps(
+                        _mm256_blendv_ps(pm0_v, pm1_v, expand_byte_mask_avx2(k1, shifts_v)),
+                        _mm256_fmadd_ps(sc1, _mm256_loadu_ps(p1.add(j)), sh_v),
+                    );
+                    let v2 = _mm256_mul_ps(
+                        _mm256_blendv_ps(pm0_v, pm1_v, expand_byte_mask_avx2(k2, shifts_v)),
+                        _mm256_fmadd_ps(sc2, _mm256_loadu_ps(p2.add(j)), sh_v),
+                    );
+                    _mm256_storeu_ps(p0.add(j), v0);
+                    _mm256_storeu_ps(p1.add(j), v1);
+                    _mm256_storeu_ps(p2.add(j), v2);
+                    a0 = _mm256_add_ps(a0, v0);
+                    a1 = _mm256_add_ps(a1, v1);
+                    a2 = _mm256_add_ps(a2, v2);
+                }
+                j += 8;
+            }
+            let (mut ts0, mut ts1, mut ts2) = (0.0f32, 0.0f32, 0.0f32);
+            while j < n_states {
+                let v0 = if bit_at(mm0, j) == 0 { pm0 } else { pm1 } * scales[0].mul_add(f0[j], shift);
+                let v1 = if bit_at(mm1, j) == 0 { pm0 } else { pm1 } * scales[1].mul_add(f1[j], shift);
+                let v2 = if bit_at(mm2, j) == 0 { pm0 } else { pm1 } * scales[2].mul_add(f2[j], shift);
+                f0[j] = v0;
+                f1[j] = v1;
+                f2[j] = v2;
+                ts0 += v0;
+                ts1 += v1;
+                ts2 += v2;
+                j += 1;
+            }
+            return unsafe {
+                [
+                    hsum_avx2(a0) + ts0,
+                    hsum_avx2(a1) + ts1,
+                    hsum_avx2(a2) + ts2,
+                ]
+            };
+        }
+
+        while j + 8 <= n_states {
+            let k0 = ((*mm0.get_unchecked(j >> 6) >> (j & 63)) & 0xFF) as i32;
+            unsafe {
+                let em = _mm256_blendv_ps(pm0_v, pm1_v, expand_byte_mask_avx2(k0, shifts_v));
+                let v0 = _mm256_mul_ps(em, _mm256_fmadd_ps(sc0, _mm256_loadu_ps(p0.add(j)), sh_v));
+                let v1 = _mm256_mul_ps(em, _mm256_fmadd_ps(sc1, _mm256_loadu_ps(p1.add(j)), sh_v));
+                let v2 = _mm256_mul_ps(em, _mm256_fmadd_ps(sc2, _mm256_loadu_ps(p2.add(j)), sh_v));
+                _mm256_storeu_ps(p0.add(j), v0);
+                _mm256_storeu_ps(p1.add(j), v1);
+                _mm256_storeu_ps(p2.add(j), v2);
+                a0 = _mm256_add_ps(a0, v0);
+                a1 = _mm256_add_ps(a1, v1);
+                a2 = _mm256_add_ps(a2, v2);
+            }
+            j += 8;
+        }
+        let (mut ts0, mut ts1, mut ts2) = (0.0f32, 0.0f32, 0.0f32);
+        while j < n_states {
+            let em = if bit_at(mm0, j) == 0 { pm0 } else { pm1 };
+            let v0 = em * scales[0].mul_add(f0[j], shift);
+            let v1 = em * scales[1].mul_add(f1[j], shift);
+            let v2 = em * scales[2].mul_add(f2[j], shift);
+            f0[j] = v0;
+            f1[j] = v1;
+            f2[j] = v2;
+            ts0 += v0;
+            ts1 += v1;
+            ts2 += v2;
+            j += 1;
+        }
+        unsafe {
+            [
+                hsum_avx2(a0) + ts0,
+                hsum_avx2(a1) + ts1,
+                hsum_avx2(a2) + ts2,
+            ]
+        }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -3237,6 +4653,344 @@ mod neon {
             }
         }
     }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn materialize_bwd_lazy_neon(
+        raw: &[f32],
+        scale: f32,
+        shift: f32,
+        dst: &mut [f32],
+        n_states: usize,
+    ) {
+        let rptr = raw.as_ptr();
+        let dptr = dst.as_mut_ptr();
+        let sc_v = vdupq_n_f32(scale);
+        let sh_v = vdupq_n_f32(shift);
+        let mut j = 0usize;
+        while j + 16 <= n_states {
+            unsafe {
+                vst1q_f32(dptr.add(j), vfmaq_f32(sh_v, sc_v, vld1q_f32(rptr.add(j))));
+                vst1q_f32(
+                    dptr.add(j + 4),
+                    vfmaq_f32(sh_v, sc_v, vld1q_f32(rptr.add(j + 4))),
+                );
+                vst1q_f32(
+                    dptr.add(j + 8),
+                    vfmaq_f32(sh_v, sc_v, vld1q_f32(rptr.add(j + 8))),
+                );
+                vst1q_f32(
+                    dptr.add(j + 12),
+                    vfmaq_f32(sh_v, sc_v, vld1q_f32(rptr.add(j + 12))),
+                );
+            }
+            j += 16;
+        }
+        while j + 4 <= n_states {
+            unsafe {
+                vst1q_f32(dptr.add(j), vfmaq_f32(sh_v, sc_v, vld1q_f32(rptr.add(j))));
+            }
+            j += 4;
+        }
+        while j < n_states {
+            dst[j] = scale.mul_add(raw[j], shift);
+            j += 1;
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn bwd_lazy_update_bits_neon(
+        raw: &mut [f32],
+        scale: f32,
+        shift: f32,
+        p_mismatch: &[f32; 2],
+        mismatch_bits: &[u64],
+        n_states: usize,
+    ) -> f32 {
+        let pm0 = p_mismatch[0];
+        let pm1 = p_mismatch[1];
+        let m0_bits = unsafe { vld1q_u32(M0.as_ptr()) };
+        let m1_bits = unsafe { vld1q_u32(M1.as_ptr()) };
+        let m2_bits = unsafe { vld1q_u32(M2.as_ptr()) };
+        let m3_bits = unsafe { vld1q_u32(M3.as_ptr()) };
+        let pm0_v = vdupq_n_f32(pm0);
+        let pm1_v = vdupq_n_f32(pm1);
+        let sc_v = vdupq_n_f32(scale);
+        let sh_v = vdupq_n_f32(shift);
+        let mut acc0 = vdupq_n_f32(0.0);
+        let mut acc1 = acc0;
+        let mut acc2 = acc0;
+        let mut acc3 = acc0;
+        let ptr = raw.as_mut_ptr();
+        let mut j = 0usize;
+        while j + 16 <= n_states {
+            let w16 = unsafe { ((*mismatch_bits.get_unchecked(j >> 6) >> (j & 63)) & 0xFFFF) as u32 };
+            let wv = vdupq_n_u32(w16);
+            let em0 = vbslq_f32(vtstq_u32(wv, m0_bits), pm1_v, pm0_v);
+            let em1 = vbslq_f32(vtstq_u32(wv, m1_bits), pm1_v, pm0_v);
+            let em2 = vbslq_f32(vtstq_u32(wv, m2_bits), pm1_v, pm0_v);
+            let em3 = vbslq_f32(vtstq_u32(wv, m3_bits), pm1_v, pm0_v);
+            unsafe {
+                let v0 = vmulq_f32(vfmaq_f32(sh_v, sc_v, vld1q_f32(ptr.add(j))), em0);
+                let v1 = vmulq_f32(vfmaq_f32(sh_v, sc_v, vld1q_f32(ptr.add(j + 4))), em1);
+                let v2 = vmulq_f32(vfmaq_f32(sh_v, sc_v, vld1q_f32(ptr.add(j + 8))), em2);
+                let v3 = vmulq_f32(vfmaq_f32(sh_v, sc_v, vld1q_f32(ptr.add(j + 12))), em3);
+                vst1q_f32(ptr.add(j), v0);
+                vst1q_f32(ptr.add(j + 4), v1);
+                vst1q_f32(ptr.add(j + 8), v2);
+                vst1q_f32(ptr.add(j + 12), v3);
+                acc0 = vaddq_f32(acc0, v0);
+                acc1 = vaddq_f32(acc1, v1);
+                acc2 = vaddq_f32(acc2, v2);
+                acc3 = vaddq_f32(acc3, v3);
+            }
+            j += 16;
+        }
+        while j + 4 <= n_states {
+            let w4 = unsafe { ((*mismatch_bits.get_unchecked(j >> 6) >> (j & 63)) & 0xF) as u32 };
+            let em0 = vbslq_f32(vtstq_u32(vdupq_n_u32(w4), m0_bits), pm1_v, pm0_v);
+            unsafe {
+                let v0 = vmulq_f32(vfmaq_f32(sh_v, sc_v, vld1q_f32(ptr.add(j))), em0);
+                vst1q_f32(ptr.add(j), v0);
+                acc0 = vaddq_f32(acc0, v0);
+            }
+            j += 4;
+        }
+        let mut ts = 0.0f32;
+        while j < n_states {
+            let em = if bit_at(mismatch_bits, j) == 0 {
+                pm0
+            } else {
+                pm1
+            };
+            let v = scale.mul_add(raw[j], shift) * em;
+            raw[j] = v;
+            ts += v;
+            j += 1;
+        }
+        vaddvq_f32(vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3))) + ts
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    pub unsafe fn bwd_lazy_update_3chains_neon(
+        b0: &mut [f32],
+        b1: &mut [f32],
+        b2: &mut [f32],
+        scales: [f32; 3],
+        shifts: [f32; 3],
+        p_mismatch: &[f32; 2],
+        mm0: &[u64],
+        mm12: Option<(&[u64], &[u64])>,
+        n_states: usize,
+    ) -> [f32; 3] {
+        let pm0 = p_mismatch[0];
+        let pm1 = p_mismatch[1];
+        let m0_bits = unsafe { vld1q_u32(M0.as_ptr()) };
+        let pm0_v = vdupq_n_f32(pm0);
+        let pm1_v = vdupq_n_f32(pm1);
+        let sc0 = vdupq_n_f32(scales[0]);
+        let sc1 = vdupq_n_f32(scales[1]);
+        let sc2 = vdupq_n_f32(scales[2]);
+        let sh0 = vdupq_n_f32(shifts[0]);
+        let sh1 = vdupq_n_f32(shifts[1]);
+        let sh2 = vdupq_n_f32(shifts[2]);
+        let mut a0 = vdupq_n_f32(0.0);
+        let mut a1 = a0;
+        let mut a2 = a0;
+        let p0 = b0.as_mut_ptr();
+        let p1 = b1.as_mut_ptr();
+        let p2 = b2.as_mut_ptr();
+        let mut j = 0usize;
+
+        if let Some((mm1, mm2)) = mm12 {
+            while j + 4 <= n_states {
+                let idx = j >> 6;
+                let off = j & 63;
+                let w0 = unsafe { ((*mm0.get_unchecked(idx) >> off) & 0xF) as u32 };
+                let w1 = unsafe { ((*mm1.get_unchecked(idx) >> off) & 0xF) as u32 };
+                let w2 = unsafe { ((*mm2.get_unchecked(idx) >> off) & 0xF) as u32 };
+                let em0 = vbslq_f32(vtstq_u32(vdupq_n_u32(w0), m0_bits), pm1_v, pm0_v);
+                let em1 = vbslq_f32(vtstq_u32(vdupq_n_u32(w1), m0_bits), pm1_v, pm0_v);
+                let em2 = vbslq_f32(vtstq_u32(vdupq_n_u32(w2), m0_bits), pm1_v, pm0_v);
+                unsafe {
+                    let v0 = vmulq_f32(vfmaq_f32(sh0, sc0, vld1q_f32(p0.add(j))), em0);
+                    let v1 = vmulq_f32(vfmaq_f32(sh1, sc1, vld1q_f32(p1.add(j))), em1);
+                    let v2 = vmulq_f32(vfmaq_f32(sh2, sc2, vld1q_f32(p2.add(j))), em2);
+                    vst1q_f32(p0.add(j), v0);
+                    vst1q_f32(p1.add(j), v1);
+                    vst1q_f32(p2.add(j), v2);
+                    a0 = vaddq_f32(a0, v0);
+                    a1 = vaddq_f32(a1, v1);
+                    a2 = vaddq_f32(a2, v2);
+                }
+                j += 4;
+            }
+            let (mut ts0, mut ts1, mut ts2) = (0.0f32, 0.0f32, 0.0f32);
+            while j < n_states {
+                let v0 = scales[0].mul_add(b0[j], shifts[0]) * if bit_at(mm0, j) == 0 { pm0 } else { pm1 };
+                let v1 = scales[1].mul_add(b1[j], shifts[1]) * if bit_at(mm1, j) == 0 { pm0 } else { pm1 };
+                let v2 = scales[2].mul_add(b2[j], shifts[2]) * if bit_at(mm2, j) == 0 { pm0 } else { pm1 };
+                b0[j] = v0;
+                b1[j] = v1;
+                b2[j] = v2;
+                ts0 += v0;
+                ts1 += v1;
+                ts2 += v2;
+                j += 1;
+            }
+            return [
+                vaddvq_f32(a0) + ts0,
+                vaddvq_f32(a1) + ts1,
+                vaddvq_f32(a2) + ts2,
+            ];
+        }
+
+        while j + 4 <= n_states {
+            let w0 = unsafe { ((*mm0.get_unchecked(j >> 6) >> (j & 63)) & 0xF) as u32 };
+            let em = vbslq_f32(vtstq_u32(vdupq_n_u32(w0), m0_bits), pm1_v, pm0_v);
+            unsafe {
+                let v0 = vmulq_f32(vfmaq_f32(sh0, sc0, vld1q_f32(p0.add(j))), em);
+                let v1 = vmulq_f32(vfmaq_f32(sh1, sc1, vld1q_f32(p1.add(j))), em);
+                let v2 = vmulq_f32(vfmaq_f32(sh2, sc2, vld1q_f32(p2.add(j))), em);
+                vst1q_f32(p0.add(j), v0);
+                vst1q_f32(p1.add(j), v1);
+                vst1q_f32(p2.add(j), v2);
+                a0 = vaddq_f32(a0, v0);
+                a1 = vaddq_f32(a1, v1);
+                a2 = vaddq_f32(a2, v2);
+            }
+            j += 4;
+        }
+        let (mut ts0, mut ts1, mut ts2) = (0.0f32, 0.0f32, 0.0f32);
+        while j < n_states {
+            let em = if bit_at(mm0, j) == 0 { pm0 } else { pm1 };
+            let v0 = scales[0].mul_add(b0[j], shifts[0]) * em;
+            let v1 = scales[1].mul_add(b1[j], shifts[1]) * em;
+            let v2 = scales[2].mul_add(b2[j], shifts[2]) * em;
+            b0[j] = v0;
+            b1[j] = v1;
+            b2[j] = v2;
+            ts0 += v0;
+            ts1 += v1;
+            ts2 += v2;
+            j += 1;
+        }
+        [
+            vaddvq_f32(a0) + ts0,
+            vaddvq_f32(a1) + ts1,
+            vaddvq_f32(a2) + ts2,
+        ]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    pub unsafe fn fwd_update_3chains_neon(
+        f0: &mut [f32],
+        f1: &mut [f32],
+        f2: &mut [f32],
+        scales: [f32; 3],
+        shift: f32,
+        p_mismatch: &[f32; 2],
+        mm0: &[u64],
+        mm12: Option<(&[u64], &[u64])>,
+        n_states: usize,
+    ) -> [f32; 3] {
+        let pm0 = p_mismatch[0];
+        let pm1 = p_mismatch[1];
+        let m0_bits = unsafe { vld1q_u32(M0.as_ptr()) };
+        let pm0_v = vdupq_n_f32(pm0);
+        let pm1_v = vdupq_n_f32(pm1);
+        let sc0 = vdupq_n_f32(scales[0]);
+        let sc1 = vdupq_n_f32(scales[1]);
+        let sc2 = vdupq_n_f32(scales[2]);
+        let sh_v = vdupq_n_f32(shift);
+        let mut a0 = vdupq_n_f32(0.0);
+        let mut a1 = a0;
+        let mut a2 = a0;
+        let p0 = f0.as_mut_ptr();
+        let p1 = f1.as_mut_ptr();
+        let p2 = f2.as_mut_ptr();
+        let mut j = 0usize;
+
+        if let Some((mm1, mm2)) = mm12 {
+            while j + 4 <= n_states {
+                let idx = j >> 6;
+                let off = j & 63;
+                let w0 = unsafe { ((*mm0.get_unchecked(idx) >> off) & 0xF) as u32 };
+                let w1 = unsafe { ((*mm1.get_unchecked(idx) >> off) & 0xF) as u32 };
+                let w2 = unsafe { ((*mm2.get_unchecked(idx) >> off) & 0xF) as u32 };
+                let em0 = vbslq_f32(vtstq_u32(vdupq_n_u32(w0), m0_bits), pm1_v, pm0_v);
+                let em1 = vbslq_f32(vtstq_u32(vdupq_n_u32(w1), m0_bits), pm1_v, pm0_v);
+                let em2 = vbslq_f32(vtstq_u32(vdupq_n_u32(w2), m0_bits), pm1_v, pm0_v);
+                unsafe {
+                    let v0 = vmulq_f32(em0, vfmaq_f32(sh_v, sc0, vld1q_f32(p0.add(j))));
+                    let v1 = vmulq_f32(em1, vfmaq_f32(sh_v, sc1, vld1q_f32(p1.add(j))));
+                    let v2 = vmulq_f32(em2, vfmaq_f32(sh_v, sc2, vld1q_f32(p2.add(j))));
+                    vst1q_f32(p0.add(j), v0);
+                    vst1q_f32(p1.add(j), v1);
+                    vst1q_f32(p2.add(j), v2);
+                    a0 = vaddq_f32(a0, v0);
+                    a1 = vaddq_f32(a1, v1);
+                    a2 = vaddq_f32(a2, v2);
+                }
+                j += 4;
+            }
+            let (mut ts0, mut ts1, mut ts2) = (0.0f32, 0.0f32, 0.0f32);
+            while j < n_states {
+                let v0 = if bit_at(mm0, j) == 0 { pm0 } else { pm1 } * scales[0].mul_add(f0[j], shift);
+                let v1 = if bit_at(mm1, j) == 0 { pm0 } else { pm1 } * scales[1].mul_add(f1[j], shift);
+                let v2 = if bit_at(mm2, j) == 0 { pm0 } else { pm1 } * scales[2].mul_add(f2[j], shift);
+                f0[j] = v0;
+                f1[j] = v1;
+                f2[j] = v2;
+                ts0 += v0;
+                ts1 += v1;
+                ts2 += v2;
+                j += 1;
+            }
+            return [
+                vaddvq_f32(a0) + ts0,
+                vaddvq_f32(a1) + ts1,
+                vaddvq_f32(a2) + ts2,
+            ];
+        }
+
+        while j + 4 <= n_states {
+            let w0 = unsafe { ((*mm0.get_unchecked(j >> 6) >> (j & 63)) & 0xF) as u32 };
+            let em = vbslq_f32(vtstq_u32(vdupq_n_u32(w0), m0_bits), pm1_v, pm0_v);
+            unsafe {
+                let v0 = vmulq_f32(em, vfmaq_f32(sh_v, sc0, vld1q_f32(p0.add(j))));
+                let v1 = vmulq_f32(em, vfmaq_f32(sh_v, sc1, vld1q_f32(p1.add(j))));
+                let v2 = vmulq_f32(em, vfmaq_f32(sh_v, sc2, vld1q_f32(p2.add(j))));
+                vst1q_f32(p0.add(j), v0);
+                vst1q_f32(p1.add(j), v1);
+                vst1q_f32(p2.add(j), v2);
+                a0 = vaddq_f32(a0, v0);
+                a1 = vaddq_f32(a1, v1);
+                a2 = vaddq_f32(a2, v2);
+            }
+            j += 4;
+        }
+        let (mut ts0, mut ts1, mut ts2) = (0.0f32, 0.0f32, 0.0f32);
+        while j < n_states {
+            let em = if bit_at(mm0, j) == 0 { pm0 } else { pm1 };
+            let v0 = em * scales[0].mul_add(f0[j], shift);
+            let v1 = em * scales[1].mul_add(f1[j], shift);
+            let v2 = em * scales[2].mul_add(f2[j], shift);
+            f0[j] = v0;
+            f1[j] = v1;
+            f2[j] = v2;
+            ts0 += v0;
+            ts1 += v1;
+            ts2 += v2;
+            j += 1;
+        }
+        [
+            vaddvq_f32(a0) + ts0,
+            vaddvq_f32(a1) + ts1,
+            vaddvq_f32(a2) + ts2,
+        ]
+    }
 }
 
 #[cfg(test)]
@@ -3591,6 +5345,217 @@ mod tests {
             for j in 0..n_states {
                 assert!((bwd_simd[j] - bwd_scal[j]).abs() < 1e-5);
                 assert!((bwd_wide[j] - bwd_scal[j]).abs() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_bwd_and_fused_3chain_match_reference_within_1e5() {
+        let use_avx512 = has_avx512();
+        let p_mismatch = [0.996f32, 0.004f32];
+        for &n_states in &[1usize, 7, 16, 31, 64, 93, 280] {
+            let n_words = n_states.div_ceil(64);
+            let mut mm0 = vec![0u64; n_words];
+            let mut mm1 = vec![0u64; n_words];
+            let mut mm2 = vec![0u64; n_words];
+
+            let init = 1.0f32 / (n_states as f32);
+            let mut bwd_ref = vec![init; n_states];
+            let mut bwd_lazy = vec![init; n_states];
+            let (mut scale_1, mut shift_1) = (1.0f32, 0.0f32);
+
+            let mut bwd_3ref = [vec![init; n_states], vec![init; n_states], vec![init; n_states]];
+            let mut bwd_3fused = [vec![init; n_states], vec![init; n_states], vec![init; n_states]];
+            let mut scales_3 = [1.0f32; 3];
+            let mut shifts_3 = [0.0f32; 3];
+
+            let mut fwd_3ref = [vec![init; n_states], vec![init; n_states], vec![init; n_states]];
+            let mut fwd_3fused = [vec![init; n_states], vec![init; n_states], vec![init; n_states]];
+            let mut fsums_ref = [1.0f32; 3];
+            let mut fsums_fused = [1.0f32; 3];
+
+            let mut bwd_wide_ref = vec![init; n_states];
+            let mut bwd_wide_lazy = vec![init; n_states];
+            let (mut w_sc, mut w_sh) = (1.0f32, 0.0f32);
+            let mut bwd_w3 = [vec![init; n_states], vec![init; n_states], vec![init; n_states]];
+            let mut w_sc3 = [1.0f32; 3];
+            let mut w_sh3 = [0.0f32; 3];
+            let mut fwd_w3 = [vec![init; n_states], vec![init; n_states], vec![init; n_states]];
+            let mut w_fs3 = [1.0f32; 3];
+
+            for step in 0..20usize {
+                for j in 0..n_states {
+                    let w = j >> 6;
+                    let b = j & 63;
+                    if (j * 7 + step * 13) % 5 == 0 {
+                        mm0[w] |= 1u64 << b;
+                    } else {
+                        mm0[w] &= !(1u64 << b);
+                    }
+                    if (j * 11 + step * 17 + 1) % 6 == 0 {
+                        mm1[w] |= 1u64 << b;
+                    } else {
+                        mm1[w] &= !(1u64 << b);
+                    }
+                    if (j * 19 + step * 3 + 2) % 7 == 0 {
+                        mm2[w] |= 1u64 << b;
+                    } else {
+                        mm2[w] &= !(1u64 << b);
+                    }
+                }
+                let p_switch = 0.02f32 + ((step % 5) as f32) * 0.015f32;
+                let chains_eq = step % 3 == 0;
+                let (r_m1, r_m2) = if chains_eq { (&mm0[..], &mm0[..]) } else { (&mm1[..], &mm2[..]) };
+                let mm12 = if chains_eq { None } else { Some((&mm1[..], &mm2[..])) };
+
+                bwd_update_bits_with_isa(&mut bwd_ref, p_switch, &p_mismatch, &mm0, n_states, use_avx512);
+                bwd_lazy_update_bits_with_isa(
+                    &mut bwd_lazy,
+                    &mut scale_1,
+                    &mut shift_1,
+                    p_switch,
+                    &p_mismatch,
+                    &mm0,
+                    n_states,
+                    use_avx512,
+                );
+
+                bwd_update_bits_with_isa(&mut bwd_3ref[0], p_switch, &p_mismatch, &mm0, n_states, use_avx512);
+                bwd_update_bits_with_isa(&mut bwd_3ref[1], p_switch, &p_mismatch, r_m1, n_states, use_avx512);
+                bwd_update_bits_with_isa(&mut bwd_3ref[2], p_switch, &p_mismatch, r_m2, n_states, use_avx512);
+                bwd_lazy_update_3chains_bits_with_isa(
+                    &mut bwd_3fused,
+                    &mut scales_3,
+                    &mut shifts_3,
+                    p_switch,
+                    &p_mismatch,
+                    &mm0,
+                    mm12,
+                    n_states,
+                    use_avx512,
+                );
+
+                fsums_ref[0] = fwd_update_bits_with_isa(
+                    &mut fwd_3ref[0],
+                    fsums_ref[0],
+                    p_switch,
+                    &p_mismatch,
+                    &mm0,
+                    n_states,
+                    use_avx512,
+                );
+                fsums_ref[1] = fwd_update_bits_with_isa(
+                    &mut fwd_3ref[1],
+                    fsums_ref[1],
+                    p_switch,
+                    &p_mismatch,
+                    r_m1,
+                    n_states,
+                    use_avx512,
+                );
+                fsums_ref[2] = fwd_update_bits_with_isa(
+                    &mut fwd_3ref[2],
+                    fsums_ref[2],
+                    p_switch,
+                    &p_mismatch,
+                    r_m2,
+                    n_states,
+                    use_avx512,
+                );
+                fwd_update_3chains_bits_with_isa(
+                    &mut fwd_3fused,
+                    &mut fsums_fused,
+                    p_switch,
+                    &p_mismatch,
+                    &mm0,
+                    mm12,
+                    n_states,
+                    use_avx512,
+                );
+
+                // Also test portable wide kernels directly across all platforms.
+                portable::bwd_update_bits_wide(&mut bwd_wide_ref, p_switch, &p_mismatch, &mm0, n_states);
+                let ws1 = portable::bwd_lazy_update_bits_wide(
+                    &mut bwd_wide_lazy,
+                    w_sc,
+                    w_sh,
+                    &p_mismatch,
+                    &mm0,
+                    n_states,
+                );
+                w_sh = p_switch / (n_states as f32);
+                w_sc = (1.0f32 - p_switch) / ws1;
+                let [bw0, bw1, bw2] = &mut bwd_w3;
+                let ws3 = portable::bwd_lazy_update_3chains_wide(
+                    bw0,
+                    bw1,
+                    bw2,
+                    w_sc3,
+                    w_sh3,
+                    &p_mismatch,
+                    &mm0,
+                    mm12,
+                    n_states,
+                );
+                for k in 0..3 {
+                    w_sh3[k] = p_switch / (n_states as f32);
+                    w_sc3[k] = (1.0f32 - p_switch) / ws3[k];
+                }
+                let sh_f = p_switch / (n_states as f32);
+                let sc_f = [
+                    (1.0f32 - p_switch) / w_fs3[0],
+                    (1.0f32 - p_switch) / w_fs3[1],
+                    (1.0f32 - p_switch) / w_fs3[2],
+                ];
+                let [fw0, fw1, fw2] = &mut fwd_w3;
+                w_fs3 = portable::fwd_update_3chains_wide(
+                    fw0,
+                    fw1,
+                    fw2,
+                    sc_f,
+                    sh_f,
+                    &p_mismatch,
+                    &mm0,
+                    mm12,
+                    n_states,
+                );
+            }
+
+            let mut mat_1 = vec![0.0f32; n_states];
+            materialize_bwd_lazy_with_isa(&bwd_lazy, scale_1, shift_1, &mut mat_1, n_states, use_avx512);
+            let mut mat_w = vec![0.0f32; n_states];
+            portable::materialize_bwd_lazy_wide(&bwd_wide_lazy, w_sc, w_sh, &mut mat_w, n_states);
+
+            let mut mat_3 = [vec![0.0f32; n_states], vec![0.0f32; n_states], vec![0.0f32; n_states]];
+            for k in 0..3 {
+                materialize_bwd_lazy_with_isa(
+                    &bwd_3fused[k],
+                    scales_3[k],
+                    shifts_3[k],
+                    &mut mat_3[k],
+                    n_states,
+                    use_avx512,
+                );
+            }
+            let mut mat_w3 = vec![0.0f32; n_states];
+            portable::materialize_bwd_lazy_wide(&bwd_w3[0], w_sc3[0], w_sh3[0], &mut mat_w3, n_states);
+
+            for j in 0..n_states {
+                assert!((mat_1[j] - bwd_ref[j]).abs() < 1e-5, "n={n_states} mat_1[{j}]");
+                assert!((mat_w[j] - bwd_wide_ref[j]).abs() < 1e-5, "n={n_states} mat_w[{j}]");
+                assert!((mat_w3[j] - bwd_wide_ref[j]).abs() < 1e-5, "n={n_states} mat_w3[{j}]");
+                for k in 0..3 {
+                    assert!(
+                        (mat_3[k][j] - bwd_3ref[k][j]).abs() < 1e-5,
+                        "n={n_states} chain={k} bwd[{j}]"
+                    );
+                    assert!(
+                        (fwd_3fused[k][j] - fwd_3ref[k][j]).abs() < 1e-5,
+                        "n={n_states} chain={k} fwd[{j}]"
+                    );
+                    let fdiff = (fwd_w3[k][j] - fwd_3ref[k][j]).abs();
+                    assert!(fdiff < 1e-4, "n={n_states} chain={k} wide fwd[{j}] diff={fdiff}");
+                }
             }
         }
     }
