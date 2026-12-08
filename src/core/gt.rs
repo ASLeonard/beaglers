@@ -464,14 +464,42 @@ impl HaplotypeMatrix {
             );
         }
         let total_bits = markers.total_hap_bits() as usize;
-        let mut haps = vec![BitArray::new(total_bits); n_haps];
-        for m in 0..n_markers {
-            let start_bit = markers.cum_hap_bits(m) as usize;
-            let bpa = markers.bits_per_allele(m) as usize;
-            let row = &marker_major_alleles[m * n_haps..(m + 1) * n_haps];
-            for (h, &al) in row.iter().enumerate() {
-                set_allele_bits(&mut haps[h], start_bit, bpa, u32::from(al));
+        let mut haps = if n_haps >= 1024 {
+            (0..n_haps)
+                .into_par_iter()
+                .map(|_| BitArray::new(total_bits))
+                .collect()
+        } else {
+            vec![BitArray::new(total_bits); n_haps]
+        };
+        let fill_hap_chunk = |h0: usize, hap_chunk: &mut [BitArray]| {
+            for m in 0..n_markers {
+                let start_bit = markers.cum_hap_bits(m) as usize;
+                let bpa = markers.bits_per_allele(m) as usize;
+                if bpa == 0 {
+                    continue;
+                }
+                let row = &marker_major_alleles[m * n_haps..(m + 1) * n_haps];
+                if bpa == 1 {
+                    for (local_h, ba) in hap_chunk.iter_mut().enumerate() {
+                        if (row[h0 + local_h] & 1) == 1 {
+                            ba.set(start_bit);
+                        }
+                    }
+                } else {
+                    for (local_h, ba) in hap_chunk.iter_mut().enumerate() {
+                        set_allele_bits(ba, start_bit, bpa, u32::from(row[h0 + local_h]));
+                    }
+                }
             }
+        };
+        const H_BLOCK: usize = 64;
+        if n_markers.saturating_mul(n_haps) >= 65_536 && n_haps > H_BLOCK {
+            haps.par_chunks_mut(H_BLOCK)
+                .enumerate()
+                .for_each(|(chunk_idx, hap_chunk)| fill_hap_chunk(chunk_idx * H_BLOCK, hap_chunk));
+        } else if !haps.is_empty() {
+            fill_hap_chunk(0, &mut haps);
         }
         Ok(Self {
             markers,
@@ -1597,6 +1625,58 @@ impl RefRecord {
             }
         }
     }
+
+    /// Unpacks all haplotype alleles for this marker into `out` (`len == n_haps`).
+    pub fn fill_alleles(&self, out: &mut [u8]) {
+        match self {
+            RefRecord::SeqCoded {
+                hap_to_seq,
+                seq_to_allele,
+                ..
+            } => {
+                assert_eq!(out.len(), hap_to_seq.len());
+                for (dst, &seq) in out.iter_mut().zip(hap_to_seq.iter()) {
+                    *dst = seq_to_allele[seq as usize];
+                }
+            }
+            RefRecord::AlleleCoded {
+                major_allele,
+                minor_haps,
+            } => {
+                let maj = *major_allele;
+                out.fill(maj);
+                for (al, haps) in minor_haps.iter().enumerate() {
+                    if al != (maj as usize) {
+                        let a_u8 = al as u8;
+                        for &h in haps {
+                            out[h as usize] = a_u8;
+                        }
+                    }
+                }
+            }
+            RefRecord::DenseBits {
+                bits_per_allele,
+                words,
+            } => {
+                let bpa = *bits_per_allele as usize;
+                if bpa == 0 {
+                    out.fill(0);
+                } else if bpa == 1 {
+                    for (chunk_idx, dst_chunk) in out.chunks_mut(64).enumerate() {
+                        let mut w = words[chunk_idx];
+                        for dst in dst_chunk {
+                            *dst = (w & 1) as u8;
+                            w >>= 1;
+                        }
+                    }
+                } else {
+                    for (h, dst) in out.iter_mut().enumerate() {
+                        *dst = self.allele(h);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Phased, non-missing reference panel (`beagle5/vcf/RefGT.java`).
@@ -1670,6 +1750,12 @@ impl RefPanel {
     #[inline]
     pub fn allele(&self, marker: usize, hap: usize) -> u8 {
         self.records[marker].allele(hap)
+    }
+
+    /// Unpacks all haplotype alleles at `marker` into `out` (`len == n_haps`).
+    #[inline]
+    pub fn fill_marker_alleles(&self, marker: usize, out: &mut [u8]) {
+        self.records[marker].fill_alleles(out);
     }
 
     /// Returns a restricted `RefPanel` using caller-supplied restricted `MarkerTable`
@@ -2237,6 +2323,51 @@ mod tests {
         for m in 0..4 {
             for h in 0..6 {
                 assert_eq!(tgt_sub.allele(m, h), tgt.allele(m, 2 + h));
+            }
+        }
+    }
+
+    #[test]
+    fn ref_record_fill_alleles_matches_per_hap_lookup() {
+        let n_haps = 135;
+        let alleles_bi: Vec<u8> = (0..n_haps).map(|h| ((h * 7 + 3) % 11 == 0) as u8).collect();
+        let alleles_tri: Vec<u8> = (0..n_haps).map(|h| ((h * 5 + 1) % 3) as u8).collect();
+
+        let rec_dense1 = RefRecord::dense_from_alleles(2, &alleles_bi);
+        let rec_dense2 = RefRecord::dense_from_alleles(3, &alleles_tri);
+        let mut minor_bi = vec![Vec::new(), Vec::new()];
+        for (h, &a) in alleles_bi.iter().enumerate() {
+            if a == 1 {
+                minor_bi[1].push(h as u32);
+            }
+        }
+        let rec_allele = RefRecord::AlleleCoded {
+            major_allele: 0,
+            minor_haps: minor_bi.into_iter().map(Vec::into_boxed_slice).collect(),
+        };
+        let rec_seq = RefRecord::SeqCoded {
+            block_id: 0,
+            hap_to_seq: Arc::from(
+                alleles_tri
+                    .iter()
+                    .map(|&a| a as u16)
+                    .collect::<Vec<u16>>()
+                    .into_boxed_slice(),
+            ),
+            seq_to_allele: Box::from([0u8, 1, 2]),
+        };
+
+        let mut buf = vec![0u8; n_haps];
+        for (rec, expected) in [
+            (&rec_dense1, &alleles_bi),
+            (&rec_dense2, &alleles_tri),
+            (&rec_allele, &alleles_bi),
+            (&rec_seq, &alleles_tri),
+        ] {
+            rec.fill_alleles(&mut buf);
+            for (h, &got) in buf.iter().enumerate() {
+                assert_eq!(got, rec.allele(h));
+                assert_eq!(got, expected[h]);
             }
         }
     }

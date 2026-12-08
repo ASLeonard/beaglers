@@ -365,3 +365,91 @@ fn flat_and_hash_node_tables_and_permitted_fallback_cap() {
         assert!(pairs_def.len() <= 32 * 32);
     }
 }
+
+#[test]
+fn dag_parallel_chunked_stitching_preserves_all_invariants_and_hap_paths() {
+    let n_markers = 700;
+    let markers = make_markers(n_markers, Some(7));
+    let n_samples = 24;
+    let samples = Arc::new(
+        SampleTable::all_diploid((0..n_samples).map(|i| format!("S{i}")).collect()).unwrap(),
+    );
+    let n_haps = 2 * samples.len();
+
+    let mut rng = BeagleRng::new(99173);
+    let mut founders = vec![vec![0u8; n_markers]; 8];
+    for f in &mut founders {
+        for (m, dst) in f.iter_mut().enumerate() {
+            let n_al = markers.n_alleles(m) as i32;
+            *dst = rng.next_int(n_al) as u8;
+        }
+    }
+    let records: Vec<RefRecord> = (0..n_markers)
+        .map(|m| {
+            let mut row = vec![0u8; n_haps];
+            for (h, dst) in row.iter_mut().enumerate() {
+                let switch_blk = (m / 110 + h / 6) % 8;
+                let f_idx = (h + switch_blk) % 8;
+                *dst = founders[f_idx][m];
+            }
+            RefRecord::dense_from_alleles(markers.n_alleles(m), &row)
+        })
+        .collect();
+    let panel = RefPanel::new(markers, samples, records).unwrap();
+
+    for reversed in [false, true] {
+        let dag = MergeableDag::from_ref_panel(&panel, 0.8, 120, reversed).unwrap();
+        assert_eq!(dag.n_levels(), n_markers);
+        assert_eq!(dag.n_parent_nodes(0), 1);
+
+        let pos = dag.pos_array();
+        assert_eq!(pos.len(), n_markers);
+        for w in pos.windows(2) {
+            assert!(w[1] >= w[0]);
+        }
+
+        for lvl in 0..n_markers {
+            let n_p = dag.n_parent_nodes(lvl);
+            let n_c = dag.n_child_nodes(lvl);
+            if lvl + 1 < n_markers {
+                assert_eq!(n_c, dag.n_parent_nodes(lvl + 1));
+            }
+            let mut child_seen = vec![false; n_c];
+            for p in 0..n_p {
+                let mut sum_prob = 0.0f32;
+                let mut syms = Vec::new();
+                for oe in 0..dag.n_out_edges(lvl, p) {
+                    let e = dag.out_edge(lvl, p, oe);
+                    assert_eq!(dag.parent_node(lvl, e), p);
+                    let c = dag.child_node(lvl, e);
+                    assert!(c < n_c);
+                    child_seen[c] = true;
+                    sum_prob += dag.cond_edge_prob(lvl, e);
+                    let sym = dag.symbol(lvl, e);
+                    syms.push(sym);
+                    assert_eq!(dag.out_edge_by_symbol(lvl, p, sym), Some(e));
+                }
+                assert!(
+                    (sum_prob - 1.0).abs() < 1e-5,
+                    "reversed={reversed} level={lvl} parent={p} sum={sum_prob}"
+                );
+                syms.sort_unstable();
+                syms.dedup();
+                assert_eq!(syms.len(), dag.n_out_edges(lvl, p));
+            }
+            assert!(
+                child_seen.into_iter().all(|s| s),
+                "unreachable child node at reversed={reversed} level={lvl}"
+            );
+        }
+
+        let rdag = RestrictedDag::from_ref_panel(dag, &panel, reversed, 0.07, 0.13);
+        let q1: Vec<u8> = (0..n_markers).map(|m| founders[0][m]).collect();
+        let q2: Vec<u8> = (0..n_markers).map(|m| founders[1][m]).collect();
+        let mut perm = rdag.external_states(&q1, &q2);
+        for m in 0..n_markers {
+            let pairs = perm.set_marker(&rdag, m);
+            assert!(!pairs.is_empty(), "empty permitted pairs at m={m}");
+        }
+    }
+}

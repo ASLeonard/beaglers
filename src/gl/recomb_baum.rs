@@ -300,23 +300,29 @@ impl RestrictedDag {
         let n_dag_haps = n_targ_haps + n_ref_haps;
 
         let mut hap_alleles = vec![0u8; n_dag_haps * n_markers];
-        for (i, hp) in target_haps.iter().enumerate() {
-            let h1 = 2 * i;
-            let h2 = h1 + 1;
-            for m in 0..n_markers {
-                let pm = if reversed { n_markers - 1 - m } else { m };
-                hap_alleles[h1 * n_markers + m] = hp.allele1(pm);
-                hap_alleles[h2 * n_markers + m] = hp.allele2(pm);
-            }
-        }
-        if let Some(rp) = ref_panel {
-            for h in 0..n_ref_haps {
-                let off = (n_targ_haps + h) * n_markers;
-                for m in 0..n_markers {
-                    let pm = if reversed { n_markers - 1 - m } else { m };
-                    hap_alleles[off + m] = rp.allele(pm, h);
+        hap_alleles[..n_targ_haps * n_markers]
+            .par_chunks_mut(2 * n_markers)
+            .zip(target_haps.par_iter())
+            .for_each(|(pair_slice, hp)| {
+                let (h1_slice, h2_slice) = pair_slice.split_at_mut(n_markers);
+                if !reversed {
+                    h1_slice.copy_from_slice(&hp.alleles1);
+                    h2_slice.copy_from_slice(&hp.alleles2);
+                } else {
+                    for m in 0..n_markers {
+                        let pm = n_markers - 1 - m;
+                        h1_slice[m] = hp.allele1(pm);
+                        h2_slice[m] = hp.allele2(pm);
+                    }
                 }
-            }
+            });
+        if let Some(rp) = ref_panel {
+            Self::fill_ref_hap_alleles(
+                &mut hap_alleles[n_targ_haps * n_markers..],
+                n_markers,
+                rp,
+                reversed,
+            );
         }
 
         Self::from_hap_alleles(dag, hap_alleles, n_dag_haps, ibd_length, ibd_extend, false)
@@ -333,14 +339,45 @@ impl RestrictedDag {
         let n_markers = dag.n_levels();
         let n_dag_haps = ref_panel.n_haps();
         let mut hap_alleles = vec![0u8; n_dag_haps * n_markers];
-        for h in 0..n_dag_haps {
-            let off = h * n_markers;
-            for m in 0..n_markers {
-                let pm = if reversed { n_markers - 1 - m } else { m };
-                hap_alleles[off + m] = ref_panel.allele(pm, h);
-            }
-        }
+        Self::fill_ref_hap_alleles(&mut hap_alleles, n_markers, ref_panel, reversed);
         Self::from_hap_alleles(dag, hap_alleles, n_dag_haps, ibd_length, ibd_extend, true)
+    }
+
+    fn fill_ref_hap_alleles(
+        out_ref_rows: &mut [u8],
+        n_markers: usize,
+        rp: &RefPanel,
+        reversed: bool,
+    ) {
+        let n_ref_haps = rp.n_haps();
+        if n_markers == 0 || n_ref_haps == 0 {
+            return;
+        }
+        debug_assert_eq!(out_ref_rows.len(), n_ref_haps * n_markers);
+        let tile_markers = ((16 * 1024 * 1024) / n_ref_haps.max(1))
+            .clamp(8, 256)
+            .min(n_markers);
+        let mut tile = vec![0u8; tile_markers * n_ref_haps];
+        for m0 in (0..n_markers).step_by(tile_markers) {
+            let tile_len = (n_markers - m0).min(tile_markers);
+            let active = &mut tile[..tile_len * n_ref_haps];
+            active
+                .par_chunks_mut(n_ref_haps)
+                .enumerate()
+                .for_each(|(off, row)| {
+                    let m = m0 + off;
+                    let pm = if reversed { n_markers - 1 - m } else { m };
+                    rp.fill_marker_alleles(pm, row);
+                });
+            out_ref_rows
+                .par_chunks_mut(n_markers)
+                .enumerate()
+                .for_each(|(h, dst_row)| {
+                    for off in 0..tile_len {
+                        dst_row[m0 + off] = active[off * n_ref_haps + h];
+                    }
+                });
+        }
     }
 
     fn from_hap_alleles(
@@ -358,44 +395,89 @@ impl RestrictedDag {
         }
 
         let mut hap_states = vec![0u32; n_markers * n_dag_haps];
-        for h in 0..n_dag_haps {
-            let mut node = 0usize;
-            let h_off = h * n_markers;
-            for m in 0..n_markers {
-                let sym = hap_alleles[h_off + m] as usize;
-                let edge = dag
-                    .out_edge_by_symbol(m, node, sym)
-                    .expect("DAG haplotype allele missing from DAG");
-                hap_states[m * n_dag_haps + h] = edge as u32;
-                node = dag.child_node(m, edge);
+        if n_markers > 0 && n_dag_haps > 0 {
+            const H_BLOCK: usize = 64;
+            let strip_markers = ((16 * 1024 * 1024) / (n_dag_haps.max(1) * 4))
+                .clamp(16, 1024)
+                .min(n_markers);
+            let mut cur_nodes = vec![0u32; n_dag_haps];
+            for m0 in (0..n_markers).step_by(strip_markers) {
+                let m1 = (m0 + strip_markers).min(n_markers);
+                let strip_len = m1 - m0;
+                let blocks: Vec<Vec<u32>> = cur_nodes
+                    .par_chunks_mut(H_BLOCK)
+                    .enumerate()
+                    .map(|(blk_idx, nodes_chunk)| {
+                        let h0 = blk_idx * H_BLOCK;
+                        let h_len = nodes_chunk.len();
+                        let mut local = vec![0u32; strip_len * h_len];
+                        for (lh, node_ref) in nodes_chunk.iter_mut().enumerate() {
+                            let h = h0 + lh;
+                            let h_off = h * n_markers;
+                            let mut node = *node_ref as usize;
+                            for (off, m) in (m0..m1).enumerate() {
+                                let sym = hap_alleles[h_off + m] as usize;
+                                let edge = dag
+                                    .out_edge_by_symbol(m, node, sym)
+                                    .expect("DAG haplotype allele missing from DAG");
+                                local[off * h_len + lh] = edge as u32;
+                                node = dag.child_node(m, edge);
+                            }
+                            *node_ref = node as u32;
+                        }
+                        local
+                    })
+                    .collect();
+
+                hap_states[m0 * n_dag_haps..m1 * n_dag_haps]
+                    .par_chunks_mut(n_dag_haps)
+                    .enumerate()
+                    .for_each(|(off, row)| {
+                        for (blk_idx, blk) in blocks.iter().enumerate() {
+                            let h0 = blk_idx * H_BLOCK;
+                            let h_len = (n_dag_haps - h0).min(H_BLOCK);
+                            row[h0..h0 + h_len]
+                                .copy_from_slice(&blk[off * h_len..(off + 1) * h_len]);
+                        }
+                    });
             }
         }
 
-        let mut top_fallback_offsets = Vec::with_capacity(n_markers + 1);
-        let mut top_fallback_edges = Vec::new();
-        let mut ranked_buf: Vec<(f32, u32)> = Vec::new();
-        top_fallback_offsets.push(0);
-        for m in 0..n_markers {
-            let n_e = dag.n_edges_at(m);
-            if n_e <= EMPTY_IBS_FALLBACK_CAP {
-                for e in 0..n_e {
-                    top_fallback_edges.push(e as u32);
+        let per_marker_fallbacks: Vec<([u32; EMPTY_IBS_FALLBACK_CAP], u8)> = (0..n_markers)
+            .into_par_iter()
+            .map_init(Vec::<(f32, u32)>::new, |ranked_buf, m| {
+                let n_e = dag.n_edges_at(m);
+                let mut arr = [0u32; EMPTY_IBS_FALLBACK_CAP];
+                if n_e <= EMPTY_IBS_FALLBACK_CAP {
+                    for (e, slot) in arr.iter_mut().take(n_e).enumerate() {
+                        *slot = e as u32;
+                    }
+                    (arr, n_e as u8)
+                } else {
+                    let ep_slice = dag.edge_prob_slice(m);
+                    ranked_buf.clear();
+                    ranked_buf.extend(ep_slice.iter().enumerate().map(|(e, &p)| (p, e as u32)));
+                    ranked_buf.select_nth_unstable_by(EMPTY_IBS_FALLBACK_CAP - 1, |a, b| {
+                        b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+                    });
+                    for (dst, &(_, e)) in arr
+                        .iter_mut()
+                        .zip(ranked_buf[..EMPTY_IBS_FALLBACK_CAP].iter())
+                    {
+                        *dst = e;
+                    }
+                    arr.sort_unstable();
+                    (arr, EMPTY_IBS_FALLBACK_CAP as u8)
                 }
-            } else {
-                let ep_slice = dag.edge_prob_slice(m);
-                ranked_buf.clear();
-                ranked_buf.extend(ep_slice.iter().enumerate().map(|(e, &p)| (p, e as u32)));
-                ranked_buf.select_nth_unstable_by(EMPTY_IBS_FALLBACK_CAP - 1, |a, b| {
-                    b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
-                });
-                let start = top_fallback_edges.len();
-                top_fallback_edges.extend(
-                    ranked_buf[..EMPTY_IBS_FALLBACK_CAP]
-                        .iter()
-                        .map(|&(_, e)| e),
-                );
-                top_fallback_edges[start..].sort_unstable();
-            }
+            })
+            .collect();
+
+        let mut top_fallback_offsets = Vec::with_capacity(n_markers + 1);
+        let total_fallback: usize = per_marker_fallbacks.iter().map(|(_, n)| *n as usize).sum();
+        let mut top_fallback_edges = Vec::with_capacity(total_fallback);
+        top_fallback_offsets.push(0);
+        for (arr, len) in per_marker_fallbacks {
+            top_fallback_edges.extend_from_slice(&arr[..len as usize]);
             top_fallback_offsets.push(top_fallback_edges.len() as u32);
         }
 

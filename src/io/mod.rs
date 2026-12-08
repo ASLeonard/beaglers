@@ -499,6 +499,8 @@ pub fn build_gl_matrix(
     with_gt: bool,
 ) -> Result<GlMatrix> {
     let mut mt = MarkerTable::with_capacity(records.len());
+    let mut biallelic_bytes = 0usize;
+    let mut sidecar_bytes = 0usize;
     for rec in records {
         let mm = &rec.marker;
         mt.push_raw_alleles(
@@ -510,8 +512,16 @@ pub fn build_gl_matrix(
             mm.n_alleles,
             mm.meta.as_deref(),
         )?;
+        if let Some(ref pls) = rec.pls {
+            if mm.n_alleles == 2 {
+                biallelic_bytes += pls.len();
+            } else {
+                sidecar_bytes += pls.len();
+            }
+        }
     }
     let mut builder = GlMatrix::builder(Arc::new(mt), samples.clone(), with_gt);
+    builder.reserve_pls(biallelic_bytes, sidecar_bytes);
     for (m, rec) in records.iter().enumerate() {
         builder.push_marker_pls(rec.pls.as_deref())?;
         if with_gt

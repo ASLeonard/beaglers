@@ -109,6 +109,103 @@ pub fn quantize_pl_values(pl_vals: &[i32], maxlr: f32, out_pls: &mut [u8]) {
     });
 }
 
+/// Precomputed table/log-difference quantizer avoiding `powf`/`log10` calls in hot `PL`/`GL` loops.
+#[derive(Debug, Clone)]
+pub struct PlQuantizer {
+    maxlr: f32,
+    max_diff_log10: f64,
+    min_lr: f64,
+    diff_lut: [u8; 512],
+}
+
+impl PlQuantizer {
+    pub fn new(maxlr: f32) -> Self {
+        let min_lr = 1.0_f64 / (maxlr as f64);
+        let max_diff_log10 = (maxlr as f64).log10();
+        let diff_lut = std::array::from_fn(|d| {
+            let norm = 10.0_f64.powf(-(d as f64) / 10.0);
+            if norm < min_lr || norm <= 0.0 || !norm.is_finite() {
+                255
+            } else {
+                (-10.0 * norm.log10()).round().clamp(0.0, 254.0) as u8
+            }
+        });
+        Self {
+            maxlr,
+            max_diff_log10,
+            min_lr,
+            diff_lut,
+        }
+    }
+
+    /// Quantizes integer Phred-scaled `PL` values equivalently to `quantize_pl_values`.
+    #[inline]
+    pub fn quantize_pls(&self, pls: &[i32], out_pls: &mut [u8]) {
+        debug_assert_eq!(pls.len(), out_pls.len());
+        if pls.is_empty() {
+            return;
+        }
+        let min_p = pls.iter().copied().min().unwrap_or(0);
+        if (-3000..=3000).contains(&min_p) {
+            for (dst, &p) in out_pls.iter_mut().zip(pls.iter()) {
+                let diff = (p as i64) - (min_p as i64);
+                if diff < self.diff_lut.len() as i64 {
+                    *dst = self.diff_lut[diff.max(0) as usize];
+                } else if self.min_lr >= 1e-50 {
+                    *dst = 255;
+                } else {
+                    quantize_pl_values(pls, self.maxlr, out_pls);
+                    return;
+                }
+            }
+        } else {
+            quantize_pl_values(pls, self.maxlr, out_pls);
+        }
+    }
+
+    /// Quantizes log10 `GL` values equivalently to `quantize_gl_values`.
+    #[inline]
+    pub fn quantize_gls(&self, gls: &[f64], out_pls: &mut [u8]) {
+        debug_assert_eq!(gls.len(), out_pls.len());
+        if gls.is_empty() {
+            return;
+        }
+        let mut max_g = f64::NEG_INFINITY;
+        for &g in gls {
+            if g.is_nan() || g == f64::INFINITY {
+                quantize_gl_values(gls, self.maxlr, out_pls);
+                return;
+            }
+            if g > max_g {
+                max_g = g;
+            }
+        }
+        if !(-300.0..=300.0).contains(&max_g) {
+            quantize_gl_values(gls, self.maxlr, out_pls);
+            return;
+        }
+        for (dst, &g) in out_pls.iter_mut().zip(gls.iter()) {
+            if !g.is_finite() {
+                *dst = 255;
+                continue;
+            }
+            let diff = max_g - g;
+            if diff > self.max_diff_log10 + 1e-12 {
+                *dst = 255;
+            } else if diff < self.max_diff_log10 - 1e-12 {
+                *dst = (10.0 * diff).round().clamp(0.0, 254.0) as u8;
+            } else {
+                let norm = 10.0_f64.powf(-diff);
+                if norm < self.min_lr || norm <= 0.0 || !norm.is_finite() {
+                    *dst = 255;
+                } else {
+                    *dst = (-10.0 * norm.log10()).round().clamp(0.0, 254.0) as u8;
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MarkerSlot {
     GtOnly,
@@ -302,6 +399,12 @@ pub struct GlMatrixBuilder {
 }
 
 impl GlMatrixBuilder {
+    /// Pre-allocates biallelic and multiallelic sidecar PL buffers.
+    pub fn reserve_pls(&mut self, biallelic_bytes: usize, sidecar_bytes: usize) {
+        self.biallelic_pls.reserve(biallelic_bytes);
+        self.sidecar_pls.reserve(sidecar_bytes);
+    }
+
     /// Pushes quantized PL bytes for the next marker (`n_samples * n_genotypes` bytes).
     /// Pass `None` if this marker is GT-only (requires `with_gt == true`).
     pub fn push_marker_pls(&mut self, pls: Option<&[u8]>) -> Result<()> {
@@ -453,5 +556,38 @@ mod tests {
         assert_eq!(mat.gl(0, 0, 1, 0), 1.0);
         assert_eq!(mat.gl(0, 0, 1, 1), 1.0);
         assert_eq!(mat.gl(0, 1, 0, 0), 1.0);
+    }
+
+    #[test]
+    fn pl_quantizer_matches_reference_functions() {
+        let q = PlQuantizer::new(5000.0);
+        let pl_cases = [
+            vec![0, 10, 50],
+            vec![25, 30, 80],
+            vec![0, 3, 37, 38, 100, 300],
+            vec![4000, 4010, 4050],
+        ];
+        for pls in &pl_cases {
+            let mut expected = vec![0u8; pls.len()];
+            let mut got = vec![0u8; pls.len()];
+            quantize_pl_values(pls, 5000.0, &mut expected);
+            q.quantize_pls(pls, &mut got);
+            assert_eq!(got, expected, "PL mismatch for {pls:?}");
+        }
+
+        let gl_cases = [
+            vec![-2.0, -0.3, -1.0, 0.0, -3.0, -5.0],
+            vec![-4.2, -4.2, -7.898970004336019],
+            vec![-1.0, f64::NEG_INFINITY, -1.5],
+            vec![f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
+            vec![-400.0, -400.3, -405.0],
+        ];
+        for gls in &gl_cases {
+            let mut expected = vec![0u8; gls.len()];
+            let mut got = vec![0u8; gls.len()];
+            quantize_gl_values(gls, 5000.0, &mut expected);
+            q.quantize_gls(gls, &mut got);
+            assert_eq!(got, expected, "GL mismatch for {gls:?}");
+        }
     }
 }

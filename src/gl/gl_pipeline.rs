@@ -218,7 +218,6 @@ impl RefDagModel {
         reversed: bool,
         with_recomb: bool,
     ) -> Result<Self> {
-        let _prof = profiler::guard_gl_dag();
         let dag = MergeableDag::from_ref_panel(
             ref_panel,
             config.modelscale,
@@ -269,17 +268,20 @@ fn run_ref_dag_chunked(
     let n_dag_passes = config.gl_phase_its.clamp(1, 2);
     let need_rev = n_dag_passes > 1 || config.gl_niterations > 1;
 
-    let model_fwd = RefDagModel::build(config, window, ref_panel, false, with_recomb)?;
-    let model_rev = if need_rev {
-        Some(RefDagModel::build(
-            config,
-            window,
-            ref_panel,
-            true,
-            with_recomb,
-        )?)
-    } else {
-        None
+    let (model_fwd, model_rev) = {
+        let _prof = profiler::guard_gl_dag();
+        if need_rev {
+            let (fwd_res, rev_res) = rayon::join(
+                || RefDagModel::build(config, window, ref_panel, false, with_recomb),
+                || RefDagModel::build(config, window, ref_panel, true, with_recomb),
+            );
+            (fwd_res?, Some(rev_res?))
+        } else {
+            (
+                RefDagModel::build(config, window, ref_panel, false, with_recomb)?,
+                None,
+            )
+        }
     };
 
     let gl_rev = gl_fwd.with_reversed(true);

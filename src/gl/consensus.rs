@@ -5,8 +5,9 @@
 use crate::gl::gl_view::GlView;
 use anyhow::{Result, bail};
 use crate::core::{
-    BeagleRng, GlMatrix, HaplotypeMatrix, MarkerTable, SampleTable, genotype_index,
+    BeagleRng, BitArray, GlMatrix, HaplotypeMatrix, MarkerTable, SampleTable, genotype_index,
 };
+use rayon::prelude::*;
 use std::sync::Arc;
 
 /// Sampled or consensus phased haplotype pair for one diploid sample.
@@ -59,7 +60,7 @@ impl HapPair {
     }
 }
 
-/// Converts a slice of sample-sorted (one per sample) `HapPair`s into a `HaplotypeMatrix`.
+/// Converts sample-sorted or arbitrary-order (one per sample) `HapPair`s directly into a `HaplotypeMatrix`.
 pub fn hap_pairs_to_matrix(
     markers: Arc<MarkerTable>,
     samples: Arc<SampleTable>,
@@ -74,8 +75,7 @@ pub fn hap_pairs_to_matrix(
             hap_pairs.len()
         );
     }
-    let n_haps = 2 * n_samples;
-    let mut marker_major = vec![0u8; n_markers * n_haps];
+    let mut ordered: Vec<Option<&HapPair>> = vec![None; n_samples];
     for hp in hap_pairs {
         let s = hp.sample_index;
         if s >= n_samples {
@@ -87,14 +87,56 @@ pub fn hap_pairs_to_matrix(
                 hp.n_markers()
             );
         }
-        let h1 = 2 * s;
-        let h2 = h1 + 1;
-        for m in 0..n_markers {
-            marker_major[m * n_haps + h1] = hp.alleles1[m];
-            marker_major[m * n_haps + h2] = hp.alleles2[m];
+        if ordered[s].is_some() {
+            bail!("duplicate HapPair for sample_index {s}");
         }
+        ordered[s] = Some(hp);
     }
-    HaplotypeMatrix::from_phased_alleles(markers, samples, &marker_major)
+
+    let total_bits = markers.total_hap_bits() as usize;
+    let pack_pair = |hp_opt: Option<&HapPair>| -> [BitArray; 2] {
+        let hp = hp_opt.unwrap();
+        let mut ba1 = BitArray::new(total_bits);
+        let mut ba2 = BitArray::new(total_bits);
+        for m in 0..n_markers {
+            let start_bit = markers.cum_hap_bits(m) as usize;
+            let bpa = markers.bits_per_allele(m) as usize;
+            if bpa == 0 {
+                continue;
+            }
+            let a1 = hp.alleles1[m];
+            let a2 = hp.alleles2[m];
+            if bpa == 1 {
+                if (a1 & 1) == 1 {
+                    ba1.set(start_bit);
+                }
+                if (a2 & 1) == 1 {
+                    ba2.set(start_bit);
+                }
+            } else {
+                for b in 0..bpa {
+                    if ((a1 >> b) & 1) != 0 {
+                        ba1.set(start_bit + b);
+                    }
+                    if ((a2 >> b) & 1) != 0 {
+                        ba2.set(start_bit + b);
+                    }
+                }
+            }
+        }
+        [ba1, ba2]
+    };
+
+    let pairs: Vec<[BitArray; 2]> = if n_markers.saturating_mul(n_samples) >= 32_768
+        && n_samples > 1
+        && rayon::current_num_threads() > 1
+    {
+        ordered.into_par_iter().map(pack_pair).collect()
+    } else {
+        ordered.into_iter().map(pack_pair).collect()
+    };
+    let haps: Vec<BitArray> = pairs.into_iter().flatten().collect();
+    HaplotypeMatrix::from_haps(markers, samples, haps)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,31 +169,53 @@ impl ConsensusPhaser {
         }
         let mut order: Vec<usize> = (0..hap_pairs.len()).collect();
         order.sort_by_key(|&idx| hap_pairs[idx].sample_index);
+        let groups: Vec<&[usize]> = order
+            .chunk_by(|&a, &b| hap_pairs[a].sample_index == hap_pairs[b].sample_index)
+            .collect();
 
         let mut rng = BeagleRng::new(hap_pairs.len() as i64);
-        let mut consensus = Vec::new();
-        let mut group: Vec<&HapPair> = Vec::new();
-
-        for grp in order.chunk_by(|&a, &b| hap_pairs[a].sample_index == hap_pairs[b].sample_index) {
+        if groups.len() == 1 {
+            let grp = groups[0];
             if grp.len() == 1 {
-                consensus.push(hap_pairs[grp[0]].clone());
-            } else {
-                group.clear();
-                group.extend(grp.iter().map(|&idx| &hap_pairs[idx]));
-                consensus.push(Self::consensus_for_sample(markers, &group, &mut rng));
+                return vec![hap_pairs[grp[0]].clone()];
             }
+            return vec![Self::consensus_for_sample(markers, hap_pairs, grp, &mut rng)];
         }
-        consensus
+
+        let seeds: Vec<i64> = (0..groups.len()).map(|_| rng.next_long()).collect();
+        let run_group = |grp: &[usize], seed: i64| -> HapPair {
+            if grp.len() == 1 {
+                hap_pairs[grp[0]].clone()
+            } else {
+                let mut local_rng = BeagleRng::new(seed);
+                Self::consensus_for_sample(markers, hap_pairs, grp, &mut local_rng)
+            }
+        };
+
+        if groups.len().saturating_mul(markers.len()) >= 16_384 && rayon::current_num_threads() > 1 {
+            groups
+                .par_iter()
+                .zip(seeds.par_iter())
+                .map(|(&grp, &seed)| run_group(grp, seed))
+                .collect()
+        } else {
+            groups
+                .iter()
+                .zip(seeds.iter())
+                .map(|(&grp, &seed)| run_group(grp, seed))
+                .collect()
+        }
     }
 
     fn consensus_for_sample(
         markers: &MarkerTable,
-        hap_list: &[&HapPair],
+        hap_pairs: &[HapPair],
+        grp: &[usize],
         rng: &mut BeagleRng,
     ) -> HapPair {
-        let sample_index = hap_list[0].sample_index;
+        let sample_index = hap_pairs[grp[0]].sample_index;
         let n_markers = markers.len();
-        let n_copies = hap_list.len();
+        let n_copies = grp.len();
         let mut last_consensus: Option<Phase> = None;
         let mut last_phase = vec![Phase::Inconsistent; n_copies];
         let mut current_phase = vec![Phase::Inconsistent; n_copies];
@@ -163,7 +227,8 @@ impl ConsensusPhaser {
             let n_gt = markers.n_genotypes(m) as usize;
             gt_counts.clear();
             gt_counts.resize(n_gt, 0usize);
-            for hp in hap_list {
+            for &idx in grp {
+                let hp = &hap_pairs[idx];
                 let gt = genotype_index(hp.allele1(m) as usize, hp.allele2(m) as usize);
                 gt_counts[gt] += 1;
             }
@@ -180,17 +245,20 @@ impl ConsensusPhaser {
             }
 
             let mut chosen_hp = 0usize;
-            for (j, hp) in hap_list.iter().enumerate() {
+            for (j, &idx) in grp.iter().enumerate() {
+                let hp = &hap_pairs[idx];
                 if genotype_index(hp.allele1(m) as usize, hp.allele2(m) as usize) == best_gt {
                     chosen_hp = j;
                     break;
                 }
             }
-            let mut a1 = hap_list[chosen_hp].allele1(m);
-            let mut a2 = hap_list[chosen_hp].allele2(m);
+            let chosen = &hap_pairs[grp[chosen_hp]];
+            let mut a1 = chosen.allele1(m);
+            let mut a2 = chosen.allele2(m);
 
             if a1 != a2 {
-                for (j, hp) in hap_list.iter().enumerate() {
+                for (j, &idx) in grp.iter().enumerate() {
+                    let hp = &hap_pairs[idx];
                     let b1 = hp.allele1(m);
                     let b2 = hp.allele2(m);
                     current_phase[j] = if (a1 == b1 && a2 == b2) || (a1 == b2 && a2 == b1) {
@@ -264,9 +332,11 @@ pub struct GenotypeCorrection;
 
 impl GenotypeCorrection {
     pub fn run(hap_pairs: &mut [HapPair], gl: &GlView<'_>, seed: i64) {
-        let mut rng = BeagleRng::new(seed);
+        if hap_pairs.is_empty() {
+            return;
+        }
         let n_markers = gl.n_markers();
-        for hp in hap_pairs.iter_mut() {
+        let correct_sample = |hp: &mut HapPair, rng: &mut BeagleRng| {
             let sample = hp.sample_index;
             for m in 0..n_markers {
                 let a1 = hp.alleles1[m] as usize;
@@ -282,6 +352,28 @@ impl GenotypeCorrection {
                         hp.alleles2[m] = gl_a2 as u8;
                     }
                 }
+            }
+        };
+
+        let mut rng = BeagleRng::new(seed);
+        if hap_pairs.len() == 1 {
+            correct_sample(&mut hap_pairs[0], &mut rng);
+            return;
+        }
+        let seeds: Vec<i64> = (0..hap_pairs.len()).map(|_| rng.next_long()).collect();
+        if hap_pairs.len().saturating_mul(n_markers) >= 16_384 && rayon::current_num_threads() > 1
+        {
+            hap_pairs
+                .par_iter_mut()
+                .zip(seeds.par_iter())
+                .for_each(|(hp, &s_seed)| {
+                    let mut local_rng = BeagleRng::new(s_seed);
+                    correct_sample(hp, &mut local_rng);
+                });
+        } else {
+            for (hp, &s_seed) in hap_pairs.iter_mut().zip(seeds.iter()) {
+                let mut local_rng = BeagleRng::new(s_seed);
+                correct_sample(hp, &mut local_rng);
             }
         }
     }
@@ -352,6 +444,13 @@ impl GenotypeValues {
                 }
             }
         }
+    }
+
+    #[inline]
+    pub fn raw_probs(&self, marker: usize, sample: usize) -> &[f32] {
+        let n_gt = self.markers.n_genotypes(marker) as usize;
+        let base = sample * self.total_genotypes + self.markers.cum_genotypes(marker) as usize;
+        &self.values[base..base + n_gt]
     }
 
     #[inline]

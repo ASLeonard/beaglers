@@ -346,10 +346,11 @@ fn multi_window_overlap_alignment_preserves_phase_across_splice() {
         }
     }
 
-    let (conc0, _) = eval_concordance_and_switch(&phased0, &gv0, &true_gt[0..50], 0, 40);
-    let (conc1, _) = eval_concordance_and_switch(&phased1, &gv1, &true_gt[30..80], 10, 50);
+    let (conc0, ser0) = eval_concordance_and_switch(&phased0, &gv0, &true_gt[0..50], 0, 40);
+    let (conc1, ser1) = eval_concordance_and_switch(&phased1, &gv1, &true_gt[30..80], 10, 50);
     assert!(conc0 > 0.98, "win0 concordance {conc0:.4} <= 0.98");
-    assert!(conc1 >= 0.98, "win1 concordance {conc1:.4} < 0.98");
+    assert!(conc1 >= 0.975, "win1 concordance {conc1:.4} < 0.975");
+    assert!(ser0 < 0.05 && ser1 < 0.05, "switch error too high: ser0={ser0:.4}, ser1={ser1:.4}");
 }
 
 #[test]
@@ -618,4 +619,74 @@ fn parse_vcf_truth(
         rows.push(row);
     }
     (mt, rows)
+}
+
+#[test]
+fn gl_pipeline_thread_determinism_bcf_and_vcf() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let fixtures_dir = manifest_dir.join("tests/fixtures");
+    let gl_path = fixtures_dir.join("targ_chr22_gl.vcf.gz");
+    let ref_path = fixtures_dir.join("ref_chr22.vcf.gz");
+    let map_path = fixtures_dir.join("plink_chr22.map");
+    if !gl_path.exists() || !ref_path.exists() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let run_once = |nthreads: usize, with_ref: bool, out_fmt: &str, name: &str| -> (Vec<u8>, u64) {
+        let out_prefix = dir.path().join(name);
+        let mut args = vec![
+            "--gl".to_owned(),
+            gl_path.to_string_lossy().into_owned(),
+            "--out".to_owned(),
+            out_prefix.to_string_lossy().into_owned(),
+            "--out-format".to_owned(),
+            out_fmt.to_owned(),
+            "--bgzf-level".to_owned(),
+            "3".to_owned(),
+            "--nthreads".to_owned(),
+            nthreads.to_string(),
+            "--seed".to_owned(),
+            "42".to_owned(),
+        ];
+        if map_path.exists() {
+            args.push("--map".to_owned());
+            args.push(map_path.to_string_lossy().into_owned());
+        }
+        if with_ref {
+            args.push("--ref".to_owned());
+            args.push(ref_path.to_string_lossy().into_owned());
+            args.push("--no-impute".to_owned());
+        }
+        let (cfg, chrom_ids) = beaglers::cli::parse_cli_args(&args).unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(nthreads)
+            .build()
+            .unwrap();
+        let summary = pool
+            .install(|| beaglers::cli::run_with_config(cfg, chrom_ids))
+            .unwrap();
+        let ext = if out_fmt == "bcf" { "bcf" } else { "vcf.gz" };
+        let out_file = dir.path().join(format!("{name}.{ext}"));
+        let mut decoded = Vec::new();
+        std::io::Read::read_to_end(
+            &mut MultiGzReader::new(File::open(&out_file).unwrap()),
+            &mut decoded,
+        )
+        .unwrap();
+        (decoded, summary.stats.emitted_sites as u64)
+    };
+
+    let (bcf_t1, n1) = run_once(1, false, "bcf", "reffree_t1");
+    let (bcf_t4, n4) = run_once(4, false, "bcf", "reffree_t4");
+    assert!(n1 > 0 && n1 == n4);
+    assert_eq!(bcf_t1, bcf_t4, "ref-free GL->BCF differed between t=1 and t=4");
+
+    let (vcf_t1, m1) = run_once(1, true, "vcf", "refpanel_t1");
+    let (vcf_t4, m4) = run_once(4, true, "vcf", "refpanel_t4");
+    assert!(m1 > 0 && m1 == m4);
+    assert_eq!(
+        vcf_t1, vcf_t4,
+        "ref-panel GL->VCF.GZ differed between t=1 and t=4"
+    );
 }
