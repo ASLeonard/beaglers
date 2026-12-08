@@ -450,14 +450,10 @@ pub struct CliArgs {
     )]
     pub maxlr: f32,
 
-    /// Disable low-memory checkpointing in Beagle 4.1 GL Baum-Welch
-    #[arg(long, hide_short_help = true, help_heading = "Genotype Likelihoods (GL)")]
-    pub no_lowmem: bool,
-
     /// GL sliding window length in markers
     #[arg(
         long,
-        default_value_t = 50_000,
+        default_value_t = 100_000,
         value_parser = parse_pos_usize,
         value_name = "INT",
         hide_short_help = true,
@@ -749,7 +745,6 @@ impl CliArgs {
         cfg.gl_ref_dag = self.gl_ref_dag;
         cfg.gl_err = self.gl_err;
         cfg.maxlr = self.maxlr;
-        cfg.lowmem = !self.no_lowmem;
         cfg.gl_window = self.gl_window;
         cfg.gl_overlap = self.gl_overlap;
         cfg.gl_burnin_its = self.gl_burnin_its;
@@ -832,7 +827,6 @@ mod tests {
             "64",
             "--no-impute",
             "--no-em",
-            "--no-lowmem",
             "--profile",
         ])
         .unwrap();
@@ -859,7 +853,6 @@ mod tests {
         assert_eq!(cfg.max_state_probs, Some(64));
         assert!(!cfg.impute);
         assert!(!cfg.em);
-        assert!(!cfg.lowmem);
         assert!(cfg.profile);
 
         let uncapped_cfg = parse(&[

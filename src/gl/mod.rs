@@ -17,7 +17,7 @@ pub use dag::{Dag, ImmutableDag, LinkageEquilibriumDag, MergeableDag, MergeableD
 pub use gl_pipeline::gl_phase_window;
 pub use gl_view::GlView;
 pub use recomb_baum::{
-    PermittedStates, RecombSingleBaum, RecombSingleBaumLevel, RecombSingleNodes, RestrictedDag,
+    PermittedStates, RecombSingleBaum, RecombSingleNodes, RestrictedDag,
 };
 pub use sampler::{HapPairSampler, RecombHapPairSampler, compute_recomb_rate, compute_weights};
-pub use single_baum::{SingleBaum, SingleBaumLevel, SingleNodes};
+pub use single_baum::{SingleBaum, SingleNodes};

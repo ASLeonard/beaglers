@@ -105,7 +105,6 @@ pub struct Config {
 
     // Beagle 4.1 GL parameters
     pub maxlr: f32,
-    pub lowmem: bool,
     pub gl_burnin_its: usize,
     pub gl_phase_its: usize,
     pub gl_niterations: usize,
@@ -187,7 +186,6 @@ impl Default for Config {
 
             // Exact Beagle 4.1 GL defaults
             maxlr: 5000.0,
-            lowmem: true,
             gl_burnin_its: 5,
             gl_phase_its: 5,
             gl_niterations: 5,
@@ -197,7 +195,7 @@ impl Default for Config {
             gl_err: 0.0001,
             gprobs: false,
             mapscale: 1.0,
-            gl_window: 50_000,
+            gl_window: 100_000,
             gl_overlap: 3_000,
 
             // beaglers extensions
@@ -270,7 +268,7 @@ mod tests {
         assert_eq!(cfg.seed, -99999);
 
         assert_eq!(cfg.maxlr, 5000.0);
-        assert!(cfg.lowmem);
+        assert_eq!(cfg.gl_window, 100_000);
         assert_eq!(cfg.gl_burnin_its, 5);
         assert_eq!(cfg.gl_phase_its, 5);
         assert_eq!(cfg.gl_niterations, 5);

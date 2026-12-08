@@ -154,8 +154,8 @@ fn single_nodes_and_recomb_single_nodes_rehash_and_clear() {
 }
 
 #[test]
-fn single_baum_and_recomb_baum_lowmem_matches_full_mem_exactly() {
-    for n_markers in [1usize, 5, 19, 45] {
+fn single_baum_and_recomb_baum_flat_trace_and_sweep_line_invariants() {
+    for n_markers in [1usize, 2, 17, 120] {
         let markers = make_markers(n_markers, Some(4));
         let samples =
             Arc::new(SampleTable::all_diploid((0..6).map(|i| format!("S{i}")).collect()).unwrap());
@@ -200,32 +200,49 @@ fn single_baum_and_recomb_baum_lowmem_matches_full_mem_exactly() {
         )
         .unwrap();
 
-        let mut sb_full = SingleBaum::new(&dag, &gl_view, 777, 4, false);
-        let mut sb_low = SingleBaum::new(&dag, &gl_view, 777, 4, true);
-
+        let mut sb = SingleBaum::new(&dag, &gl_view, 777, 4);
         let total_gt = markers.total_genotypes() as usize;
-        let mut gp_full = vec![0.0f64; total_gt];
-        let mut gp_low = vec![0.0f64; total_gt];
+        let mut gp1 = vec![0.0f64; total_gt];
+        let mut gp2 = vec![0.0f64; total_gt];
 
-        let hps_full = sb_full.random_sample(0, Some(&mut gp_full));
-        let hps_low = sb_low.random_sample(0, Some(&mut gp_low));
-        assert_eq!(hps_full, hps_low, "SingleBaum lowmem mismatch for M={n_markers}");
-        for (a, b) in gp_full.iter().zip(gp_low.iter()) {
-            assert!((a - b).abs() < 1e-12);
+        let hps1 = sb.random_sample(0, Some(&mut gp1));
+        sb.reseed(777);
+        let hps2 = sb.random_sample(0, Some(&mut gp2));
+        assert_eq!(hps1, hps2, "SingleBaum reseed mismatch for M={n_markers}");
+        assert_eq!(gp1, gp2);
+        let mut off = 0usize;
+        for m in 0..n_markers {
+            let n_gt = markers.n_genotypes(m) as usize;
+            let sum: f64 = gp1[off..off + n_gt].iter().sum();
+            assert!((sum - 1.0).abs() < 1e-5, "SingleBaum gp sum={sum} at m={m}");
+            off += n_gt;
         }
 
         let p_recomb = vec![0.01f32; n_markers];
         let rdag = RestrictedDag::new(dag, &hap_pairs, None, false, 0.07, 0.13);
         let gl_fuzzy = gl_view.with_fuzzy_err(0.0001);
-        let mut rb_full = RecombSingleBaum::new(&rdag, &gl_fuzzy, &p_recomb, 555, 4, false);
-        let mut rb_low = RecombSingleBaum::new(&rdag, &gl_fuzzy, &p_recomb, 555, 4, true);
-        let mut p1 = rdag.single_states(0);
-        let mut p2 = rdag.single_states(0);
-        let rhps_full = rb_full.random_sample(0, &mut p1, Some(&mut gp_full));
-        let rhps_low = rb_low.random_sample(0, &mut p2, Some(&mut gp_low));
-        assert_eq!(rhps_full, rhps_low, "RecombSingleBaum lowmem mismatch for M={n_markers}");
-        for (a, b) in gp_full.iter().zip(gp_low.iter()) {
-            assert!((a - b).abs() < 1e-12);
+        let mut rb = RecombSingleBaum::new(&rdag, &gl_fuzzy, &p_recomb, 555, 4);
+
+        let mut p_fwd = rdag.single_states(0);
+        let fwd_pairs: Vec<Vec<(u32, u32)>> = (0..n_markers)
+            .map(|m| p_fwd.set_marker(&rdag, m).to_vec())
+            .collect();
+        let mut p_rev = rdag.single_states(0);
+        for m in (0..n_markers).rev() {
+            assert_eq!(p_rev.set_marker(&rdag, m), fwd_pairs[m].as_slice());
+        }
+
+        let rhps1 = rb.random_sample(0, &mut p_fwd, Some(&mut gp1));
+        rb.reseed(555);
+        let rhps2 = rb.random_sample(0, &mut p_rev, Some(&mut gp2));
+        assert_eq!(rhps1, rhps2, "RecombSingleBaum reseed mismatch for M={n_markers}");
+        assert_eq!(gp1, gp2);
+        let mut roff = 0usize;
+        for m in 0..n_markers {
+            let n_gt = markers.n_genotypes(m) as usize;
+            let sum: f64 = gp1[roff..roff + n_gt].iter().sum();
+            assert!((sum - 1.0).abs() < 1e-5, "RecombSingleBaum gp sum={sum} at m={m}");
+            roff += n_gt;
         }
     }
 }

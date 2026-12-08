@@ -19,10 +19,10 @@ const CHUNK_INIT_DEPTH: usize = 24;
 const PAR_CHUNK_THRESHOLD: usize = 512;
 const CHUNK_LARGE_THRESHOLD: usize = 16_384;
 const CHUNK_LEN_SMALL: usize = 256;
-const CHUNK_LEN_LARGE: usize = 2048;
+const CHUNK_LEN_LARGE: usize = 1024;
 const MIN_CHUNK_RUNT: usize = 128;
 const BURNIN_LEN_SMALL: usize = 96;
-const BURNIN_LEN_LARGE: usize = 192;
+const BURNIN_LEN_LARGE: usize = 160;
 const MAX_FLAT_ALLELE_BYTES: usize = 128 * 1024 * 1024;
 
 /// Leveled directed acyclic graph (DAG) interface matching `beagle4/dag/Dag.java`.
@@ -1248,13 +1248,17 @@ impl MergeableDag {
             &fill_marker_alleles,
         );
 
-        let mut builder = ArenaDagBuilder::new(markers, reversed, n_markers);
-        for chunk in &chunk_dags {
-            for raw in &chunk.levels {
-                builder.push_raw_level(raw)?;
-            }
-        }
-        Ok(builder.finish())
+        let chunk_arenas: Vec<ArenaDagBuilder> = chunk_dags
+            .par_iter()
+            .map(|chunk| {
+                let mut local = ArenaDagBuilder::new(markers.clone(), reversed, chunk.levels.len());
+                for raw in &chunk.levels {
+                    local.push_raw_level(raw)?;
+                }
+                Ok(local)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ArenaDagBuilder::merge_chunks(markers, reversed, chunk_arenas)
     }
 
     fn validate_build_args(
@@ -2033,8 +2037,7 @@ impl ArenaDagBuilder {
 
         let d = -(mean_score as f64).log10();
         let d_clamped = if d < 0.0 { 0.0 } else { d };
-        let prev_pos = self.pos_array.last().copied().unwrap_or(0.0);
-        self.pos_array.push(prev_pos + d_clamped);
+        self.pos_array.push(d_clamped);
 
         self.n_nodes += n_child_nodes;
         self.max_nodes = self.max_nodes.max(n_child_nodes);
@@ -2070,7 +2073,12 @@ impl ArenaDagBuilder {
         next_rank as usize
     }
 
-    fn finish(self) -> ImmutableDag {
+    fn finish(mut self) -> ImmutableDag {
+        let mut acc = 0.0f64;
+        for p in &mut self.pos_array {
+            acc += *p;
+            *p = acc;
+        }
         let n_edges = self.edge_parent_node.len();
         ImmutableDag {
             markers: self.markers,
@@ -2091,5 +2099,98 @@ impl ArenaDagBuilder {
             max_nodes: self.max_nodes,
             max_edges: self.max_edges,
         }
+    }
+
+    fn merge_chunks(
+        markers: Arc<MarkerTable>,
+        reversed: bool,
+        chunks: Vec<ArenaDagBuilder>,
+    ) -> Result<ImmutableDag> {
+        let total_levels: usize = chunks.iter().map(|c| c.levels.len()).sum();
+        let total_edges: usize = chunks.iter().map(|c| c.edge_parent_node.len()).sum();
+        let total_parents: usize = chunks.iter().map(|c| c.parent_prob.len()).sum();
+        let total_csr_offsets: usize = chunks.iter().map(|c| c.parent_csr_offsets.len()).sum();
+
+        let mut levels: Vec<LevelMeta> = Vec::with_capacity(total_levels);
+        let mut edge_parent_node = Vec::with_capacity(total_edges);
+        let mut edge_child_node = Vec::with_capacity(total_edges);
+        let mut edge_symbol = Vec::with_capacity(total_edges);
+        let mut edge_prob = Vec::with_capacity(total_edges);
+        let mut cond_edge_prob = Vec::with_capacity(total_edges);
+        let mut parent_prob = Vec::with_capacity(total_parents);
+        let mut inv_parent_prob = Vec::with_capacity(total_parents);
+        let mut parent_csr_offsets = Vec::with_capacity(total_csr_offsets);
+        let mut parent_csr_edges = Vec::with_capacity(total_edges);
+        let mut pos_array = Vec::with_capacity(total_levels);
+
+        let mut n_nodes = 1usize;
+        let mut max_nodes = 0usize;
+        let mut max_edges = 0usize;
+
+        for chunk in chunks {
+            if let Some(prev) = levels.last()
+                && let Some(first) = chunk.levels.first()
+                && prev.n_child_nodes != first.n_parent_nodes
+            {
+                bail!(
+                    "inconsistent DAG chunk boundary: prev n_child_nodes={} != next n_parent_nodes={}",
+                    prev.n_child_nodes,
+                    first.n_parent_nodes
+                );
+            }
+            let edge_base = edge_parent_node.len() as u32;
+            let parent_base = parent_prob.len() as u32;
+            let csr_off_base = parent_csr_offsets.len() as u32;
+
+            for mut meta in chunk.levels {
+                meta.edge_offset += edge_base;
+                meta.parent_offset += parent_base;
+                meta.parent_csr_offset += csr_off_base;
+                levels.push(meta);
+            }
+            for off in chunk.parent_csr_offsets {
+                parent_csr_offsets.push(off + edge_base);
+            }
+            edge_parent_node.extend_from_slice(&chunk.edge_parent_node);
+            edge_child_node.extend_from_slice(&chunk.edge_child_node);
+            edge_symbol.extend_from_slice(&chunk.edge_symbol);
+            edge_prob.extend_from_slice(&chunk.edge_prob);
+            cond_edge_prob.extend_from_slice(&chunk.cond_edge_prob);
+            parent_prob.extend_from_slice(&chunk.parent_prob);
+            inv_parent_prob.extend_from_slice(&chunk.inv_parent_prob);
+            parent_csr_edges.extend_from_slice(&chunk.parent_csr_edges);
+            pos_array.extend_from_slice(&chunk.pos_array);
+
+            n_nodes += chunk.n_nodes - 1;
+            max_nodes = max_nodes.max(chunk.max_nodes);
+            max_edges = max_edges.max(chunk.max_edges);
+        }
+
+        let mut acc = 0.0f64;
+        for p in &mut pos_array {
+            acc += *p;
+            *p = acc;
+        }
+
+        let n_edges = edge_parent_node.len();
+        Ok(ImmutableDag {
+            markers,
+            reversed,
+            levels,
+            edge_parent_node,
+            edge_child_node,
+            edge_symbol,
+            edge_prob,
+            cond_edge_prob,
+            parent_prob,
+            inv_parent_prob,
+            parent_csr_offsets,
+            parent_csr_edges,
+            pos_array,
+            n_nodes,
+            n_edges,
+            max_nodes,
+            max_edges,
+        })
     }
 }

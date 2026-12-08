@@ -121,6 +121,7 @@ fn run_parallel_sampling<B>(
             let mut chunks: Vec<&mut [f32]> = gv_ref.sample_chunks_mut().collect();
             chunks[sample_start..sample_end]
                 .par_iter_mut()
+                .with_max_len(1)
                 .enumerate()
                 .map_init(
                     || (make_baum(), vec![0.0f64; total_gt]),
@@ -134,6 +135,7 @@ fn run_parallel_sampling<B>(
         }
         None => (0..(sample_end - sample_start))
             .into_par_iter()
+            .with_max_len(1)
             .map_init(make_baum, |baum, offset| {
                 finalize_hps(sample_one(baum, sample_start + offset, offset, None))
             })
@@ -157,7 +159,6 @@ impl HapPairSampler {
             &dag,
             gl,
             config.nsamples,
-            config.lowmem,
             iter_seed,
             0..gl.n_samples(),
             None,
@@ -196,7 +197,6 @@ impl HapPairSampler {
             &dag,
             &gl,
             config.nsamples,
-            config.lowmem,
             iter_seed,
             0..gl.n_samples(),
             gv,
@@ -208,7 +208,6 @@ impl HapPairSampler {
         dag: &D,
         gl: &GlView<'_>,
         n_copies: usize,
-        low_mem: bool,
         iter_seed: i64,
         sample_range: std::ops::Range<usize>,
         gv: Option<&mut GenotypeValues>,
@@ -219,7 +218,7 @@ impl HapPairSampler {
             gl,
             sample_range,
             gv,
-            || SingleBaum::new(dag, gl, iter_seed, n_copies, low_mem),
+            || SingleBaum::new(dag, gl, iter_seed, n_copies),
             |baum, sample, _offset, gprobs| {
                 baum.reseed(seeds[sample]);
                 baum.random_sample(sample, gprobs)
@@ -277,13 +276,12 @@ impl RecombHapPairSampler {
         let n_samples = gl.n_samples();
         let seeds = per_sample_seeds(iter_seed, n_samples);
         let n_copies = config.nsamples;
-        let low_mem = config.lowmem;
 
         Ok(run_parallel_sampling(
             &gl,
             0..n_samples,
             gv,
-            || RecombSingleBaum::new(&rdag, &gl, &p_recomb, iter_seed, n_copies, low_mem),
+            || RecombSingleBaum::new(&rdag, &gl, &p_recomb, iter_seed, n_copies),
             |baum, sample, _offset, gprobs| {
                 baum.reseed(seeds[sample]);
                 let mut permitted = rdag.single_states(sample);
@@ -302,7 +300,6 @@ impl RecombHapPairSampler {
         p_recomb: &[f32],
         chunk_consensus: Option<&[HapPair]>,
         n_copies: usize,
-        low_mem: bool,
         iter_seed: i64,
         sample_range: std::ops::Range<usize>,
         gv: Option<&mut GenotypeValues>,
@@ -316,7 +313,7 @@ impl RecombHapPairSampler {
             gl,
             sample_range,
             gv,
-            || RecombSingleBaum::new(rdag, gl, p_recomb, iter_seed, n_copies, low_mem),
+            || RecombSingleBaum::new(rdag, gl, p_recomb, iter_seed, n_copies),
             |baum, sample, offset, gprobs| {
                 baum.reseed(seeds[sample]);
                 let mut permitted = match chunk_consensus {
