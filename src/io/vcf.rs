@@ -2434,7 +2434,7 @@ unsafe fn format_biallelic_ds_avx2(
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn format_biallelic_ds_neon(
+fn format_biallelic_ds_neon(
     hap_alleles: &[u8],
     ds: &[f32],
     n_samples: usize,

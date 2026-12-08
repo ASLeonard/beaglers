@@ -176,7 +176,7 @@ impl ImpStates {
             self.update_head_of_q();
             if self.q.len() == self.max_states {
                 let mut head = self.q.pop().expect("non-empty heap").0;
-                let start_marker = coded_steps.step_start((head.last_ibs_step + step) >> 1);
+                let start_marker = coded_steps.step_start(head.last_ibs_step.midpoint(step));
                 self.hap_gen[head.hap as usize] = 0;
                 self.comp_hap_hap[head.comp_hap_index].push(hap);
                 self.comp_hap_end[head.comp_hap_index].push(start_marker);

@@ -184,29 +184,30 @@ impl Pedigree {
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            let fields: Vec<&str> = trimmed.split_whitespace().take(5).collect();
-            if fields.len() < 4 {
+            let mut fields = trimmed.split_whitespace();
+            let (Some(_fid), Some(child_id), Some(father_id), Some(mother_id)) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
                 bail!(
                     "invalid line {} in pedigree/fam file (expected >= 4 fields): {}",
                     line_no + 1,
                     trimmed
                 );
-            }
-            let child_id = fields[1];
+            };
             let Some(child) = samples.index_of(child_id) else {
                 continue;
             };
             if !processed.insert(child) {
                 bail!("duplicate sample in pedigree file: {child_id}");
             }
-            if fields[2] != "0"
-                && let Some(f) = samples.index_of(fields[2])
+            if father_id != "0"
+                && let Some(f) = samples.index_of(father_id)
             {
                 fathers[child] = f as i32;
                 children[f].push(child);
             }
-            if fields[3] != "0"
-                && let Some(m) = samples.index_of(fields[3])
+            if mother_id != "0"
+                && let Some(m) = samples.index_of(mother_id)
             {
                 mothers[child] = m as i32;
                 children[m].push(child);

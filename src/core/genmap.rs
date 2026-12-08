@@ -97,28 +97,33 @@ impl PlinkGenMap {
             if trimmed.is_empty() {
                 continue;
             }
-            let fields: Vec<&str> = trimmed.split_whitespace().collect();
-            if fields.len() != 4 {
+            let mut fields = trimmed.split_whitespace();
+            let (Some(chrom), Some(_id), Some(cm_str), Some(bp_str), None) = (
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+            ) else {
                 bail!(
                     "PLINK map line {} format error (expected 4 fields): {}",
                     line_no + 1,
                     trimmed
                 );
-            }
-            let chrom = fields[0];
+            };
             if let Some(cf) = filter_trimmed
                 && cf != chrom
             {
                 continue;
             }
-            let cm: f64 = fields[2].parse().map_err(|_| {
-                anyhow::anyhow!("invalid cM on map line {}: {}", line_no + 1, fields[2])
+            let cm: f64 = cm_str.parse().map_err(|_| {
+                anyhow::anyhow!("invalid cM on map line {}: {cm_str}", line_no + 1)
             })?;
             if !cm.is_finite() {
                 bail!("non-finite map position: {cm}");
             }
-            let bp: i32 = fields[3].parse().map_err(|_| {
-                anyhow::anyhow!("invalid bp on map line {}: {}", line_no + 1, fields[3])
+            let bp: i32 = bp_str.parse().map_err(|_| {
+                anyhow::anyhow!("invalid bp on map line {}: {bp_str}", line_no + 1)
             })?;
             let cidx = chrom_ids.get_or_insert(chrom)? as usize;
             if cidx >= base_pos.len() {
@@ -174,16 +179,16 @@ impl PlinkGenMap {
             if bps.is_empty() {
                 continue;
             }
-            for w in cms.windows(2) {
-                if !w[0].is_finite() || !w[1].is_finite() || w[1] < w[0] {
+            for [c0, c1] in cms.array_windows::<2>() {
+                if !c0.is_finite() || !c1.is_finite() || c1 < c0 {
                     bail!("invalid genetic map order on chrom index {cidx}");
                 }
             }
             if !cms[0].is_finite() {
                 bail!("non-finite map position on chrom index {cidx}");
             }
-            for w in bps.windows(2) {
-                if w[1] <= w[0] {
+            for [b0, b1] in bps.array_windows::<2>() {
+                if b1 <= b0 {
                     bail!("base positions not strictly ascending on chrom index {cidx}");
                 }
             }
@@ -435,17 +440,17 @@ impl MarkerMap {
         );
         let mut gpos = Vec::with_capacity(indices.len());
         gpos.push(self.gen_pos[indices[0]]);
-        for w in indices.windows(2) {
-            if w[1] <= w[0] {
+        for &[prev, next] in indices.array_windows::<2>() {
+            if next <= prev {
                 bail!("restrict indices must be strictly increasing");
             }
             ensure!(
-                w[1] < self.gen_pos.len(),
+                next < self.gen_pos.len(),
                 "restrict index {} out of bounds (len={})",
-                w[1],
+                next,
                 self.gen_pos.len()
             );
-            gpos.push(self.gen_pos[w[1]]);
+            gpos.push(self.gen_pos[next]);
         }
         Self::from_gen_pos(gpos)
     }

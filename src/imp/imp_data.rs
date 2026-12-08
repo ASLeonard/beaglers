@@ -354,7 +354,7 @@ fn targ_clust_start_end(
 
 fn mid_pos(pos: &[f64], start_end: &[usize]) -> Vec<f64> {
     (1..start_end.len())
-        .map(|j| (pos[start_end[j - 1]] + pos[start_end[j] - 1]) / 2.0)
+        .map(|j| f64::midpoint(pos[start_end[j - 1]], pos[start_end[j] - 1]))
         .collect()
 }
 

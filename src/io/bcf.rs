@@ -1092,7 +1092,7 @@ unsafe fn encode_bcf_diploid_gt_int8_avx2(haps: &[u8], dst: &mut [u8], n_samples
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn encode_bcf_diploid_gt_int8_neon(haps: &[u8], dst: &mut [u8], n_samples: usize) {
+fn encode_bcf_diploid_gt_int8_neon(haps: &[u8], dst: &mut [u8], n_samples: usize) {
     use std::arch::aarch64::*;
     let three_v = vdupq_n_u8(3);
     let total_bytes = 2 * n_samples;

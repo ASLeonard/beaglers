@@ -1,5 +1,5 @@
 //! Pure configuration domain types (`Config`, `OutFormat`, `BedMultiallelic`)
-//! for `beaglers`. CLI flag parsing lives in `beaglers-cli`.
+//! for `beaglers`. CLI flag parsing lives in `crate::cli`.
 
 use crate::core::marker::ChromInterval;
 use anyhow::{Result, bail};

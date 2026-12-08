@@ -515,7 +515,7 @@ impl<'a> LowFreqPhaseStates<'a> {
                 let mut head = self.q.pop().unwrap().0;
                 let index = head.comp_hap_index;
                 let prev_hap = head.hap;
-                let next_start = self.steps.start((head.last_ibs_step + step) >> 1);
+                let next_start = self.steps.start(head.last_ibs_step.midpoint(step));
                 self.hap_to_last_ibs_step.remove(&prev_hap);
                 self.comp_hap_hap[index].push(ibs_hap);
                 self.comp_hap_end[index].push(next_start);

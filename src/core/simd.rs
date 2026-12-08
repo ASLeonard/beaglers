@@ -91,33 +91,27 @@ pub mod wide_f32x8 {
         v.reduce_add()
     }
 
-    /// # Safety
-    /// Caller must ensure `ptr.add(j..j + 8)` is valid and readable.
     #[inline(always)]
-    pub unsafe fn load_ptr(ptr: *const f32, j: usize) -> Vec {
-        let arr = unsafe { ptr.add(j).cast::<[f32; 8]>().read_unaligned() };
-        f32x8::new(arr)
+    pub fn load(chunk: &[f32; LANES]) -> Vec {
+        f32x8::new(*chunk)
     }
 
-    /// # Safety
-    /// Caller must ensure `ptr.add(j..j + 8)` is valid and writable.
     #[inline(always)]
-    pub unsafe fn store_ptr(ptr: *mut f32, j: usize, v: Vec) {
-        unsafe { ptr.add(j).cast::<[f32; 8]>().write_unaligned(v.to_array()) };
+    pub fn store(chunk: &mut [f32; LANES], v: Vec) {
+        *chunk = v.to_array();
     }
 
-    /// # Safety
-    /// Caller must ensure `j & 7 == 0` and `(j >> 6) < bits.len()`.
     #[inline(always)]
-    pub unsafe fn mask_from_bits(bits: &[u64], j: usize) -> Mask {
+    pub fn mask_from_bits(bits: &[u64], j: usize) -> Mask {
         debug_assert_eq!(j & (LANES - 1), 0);
-        let word = unsafe { *bits.get_unchecked(j >> 6) };
+        let word = bits[j >> 6];
         let byte = ((word >> (j & 63)) & 0xFF) as u32;
         (u32x8::splat(byte) & u32x8::new([1, 2, 4, 8, 16, 32, 64, 128])).simd_eq(u32x8::ZERO)
     }
 }
 
 #[cfg(target_arch = "x86_64")]
+#[allow(clippy::missing_safety_doc)]
 pub mod avx512_f32x16 {
     use std::arch::x86_64::*;
 
@@ -185,34 +179,31 @@ pub mod avx512_f32x16 {
         _mm512_reduce_add_ps(v)
     }
 
-    /// # Safety
-    /// Caller must ensure `ptr.add(j..j + 16)` is valid and readable.
     #[inline]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
-    pub unsafe fn load_ptr(ptr: *const f32, j: usize) -> Vec {
-        unsafe { _mm512_loadu_ps(ptr.add(j)) }
+    pub fn load(chunk: &[f32; LANES]) -> Vec {
+        // SAFETY: `chunk` is a valid reference to `LANES` floats.
+        unsafe { _mm512_loadu_ps(chunk.as_ptr()) }
     }
 
-    /// # Safety
-    /// Caller must ensure `ptr.add(j..j + 16)` is valid and writable.
     #[inline]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
-    pub unsafe fn store_ptr(ptr: *mut f32, j: usize, v: Vec) {
-        unsafe { _mm512_storeu_ps(ptr.add(j), v) };
+    pub fn store(chunk: &mut [f32; LANES], v: Vec) {
+        // SAFETY: `chunk` is a valid mutable reference to `LANES` floats.
+        unsafe { _mm512_storeu_ps(chunk.as_mut_ptr(), v) };
     }
 
-    /// # Safety
-    /// Caller must ensure `j & 15 == 0` and `(j >> 6) < bits.len()`.
     #[inline]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
-    pub unsafe fn mask_from_bits(bits: &[u64], j: usize) -> Mask {
+    pub fn mask_from_bits(bits: &[u64], j: usize) -> Mask {
         debug_assert_eq!(j & (LANES - 1), 0);
-        let word = unsafe { *bits.get_unchecked(j >> 6) };
+        let word = bits[j >> 6];
         ((word >> (j & 63)) as u16) as __mmask16
     }
 }
 
 #[cfg(target_arch = "x86_64")]
+#[allow(clippy::missing_safety_doc)]
 pub mod avx2_f32x8 {
     use std::arch::x86_64::*;
 
@@ -285,29 +276,25 @@ pub mod avx2_f32x8 {
         _mm_cvtss_f32(s1)
     }
 
-    /// # Safety
-    /// Caller must ensure `ptr.add(j..j + 8)` is valid and readable.
     #[inline]
     #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn load_ptr(ptr: *const f32, j: usize) -> Vec {
-        unsafe { _mm256_loadu_ps(ptr.add(j)) }
+    pub fn load(chunk: &[f32; LANES]) -> Vec {
+        // SAFETY: `chunk` is a valid reference to `LANES` floats.
+        unsafe { _mm256_loadu_ps(chunk.as_ptr()) }
     }
 
-    /// # Safety
-    /// Caller must ensure `ptr.add(j..j + 8)` is valid and writable.
     #[inline]
     #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn store_ptr(ptr: *mut f32, j: usize, v: Vec) {
-        unsafe { _mm256_storeu_ps(ptr.add(j), v) };
+    pub fn store(chunk: &mut [f32; LANES], v: Vec) {
+        // SAFETY: `chunk` is a valid mutable reference to `LANES` floats.
+        unsafe { _mm256_storeu_ps(chunk.as_mut_ptr(), v) };
     }
 
-    /// # Safety
-    /// Caller must ensure `j & 7 == 0` and `(j >> 6) < bits.len()`.
     #[inline]
     #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn mask_from_bits(bits: &[u64], j: usize) -> Mask {
+    pub fn mask_from_bits(bits: &[u64], j: usize) -> Mask {
         debug_assert_eq!(j & (LANES - 1), 0);
-        let word = unsafe { *bits.get_unchecked(j >> 6) };
+        let word = bits[j >> 6];
         let byte = ((word >> (j & 63)) & 0xFF) as i32;
         let shifts = _mm256_setr_epi32(31, 30, 29, 28, 27, 26, 25, 24);
         _mm256_castsi256_ps(_mm256_sllv_epi32(_mm256_set1_epi32(byte), shifts))
@@ -315,15 +302,16 @@ pub mod avx2_f32x8 {
 }
 
 #[cfg(target_arch = "aarch64")]
+#[allow(clippy::missing_safety_doc)]
 pub mod neon_f32x8 {
     use std::arch::aarch64::*;
 
     pub const LANES: usize = 8;
     pub type Vec = (float32x4_t, float32x4_t);
     pub type Mask = (uint32x4_t, uint32x4_t);
+    const LO_BITS: [u32; 4] = [1, 2, 4, 8];
+    const HI_BITS: [u32; 4] = [16, 32, 64, 128];
 
-    /// # Safety
-    /// Caller must ensure CPU supports ARM NEON.
     #[inline]
     #[target_feature(enable = "neon")]
     pub fn splat(v: f32) -> Vec {
@@ -331,8 +319,6 @@ pub mod neon_f32x8 {
         (x, x)
     }
 
-    /// # Safety
-    /// Caller must ensure CPU supports ARM NEON.
     #[inline]
     #[target_feature(enable = "neon")]
     pub fn zero() -> Vec {
@@ -340,32 +326,24 @@ pub mod neon_f32x8 {
         (x, x)
     }
 
-    /// # Safety
-    /// Caller must ensure CPU supports ARM NEON.
     #[inline]
     #[target_feature(enable = "neon")]
     pub fn add(a: Vec, b: Vec) -> Vec {
         (vaddq_f32(a.0, b.0), vaddq_f32(a.1, b.1))
     }
 
-    /// # Safety
-    /// Caller must ensure CPU supports ARM NEON.
     #[inline]
     #[target_feature(enable = "neon")]
     pub fn mul(a: Vec, b: Vec) -> Vec {
         (vmulq_f32(a.0, b.0), vmulq_f32(a.1, b.1))
     }
 
-    /// # Safety
-    /// Caller must ensure CPU supports ARM NEON.
     #[inline]
     #[target_feature(enable = "neon")]
     pub fn max(a: Vec, b: Vec) -> Vec {
         (vmaxq_f32(a.0, b.0), vmaxq_f32(a.1, b.1))
     }
 
-    /// # Safety
-    /// Caller must ensure CPU supports ARM NEON.
     #[inline]
     #[target_feature(enable = "neon")]
     pub fn fmadd(scale: Vec, x: Vec, shift: Vec) -> Vec {
@@ -375,8 +353,6 @@ pub mod neon_f32x8 {
         )
     }
 
-    /// # Safety
-    /// Caller must ensure CPU supports ARM NEON.
     #[inline]
     #[target_feature(enable = "neon")]
     pub fn select(mask: Mask, if_zero: Vec, if_one: Vec) -> Vec {
@@ -386,67 +362,58 @@ pub mod neon_f32x8 {
         )
     }
 
-    /// # Safety
-    /// Caller must ensure CPU supports ARM NEON.
     #[inline]
     #[target_feature(enable = "neon")]
     pub fn gt_bitmask(a: Vec, cut: Vec) -> u32 {
-        // SAFETY: 4-element `u32` array has valid alignment/length for `vld1q_u32`.
-        let bit_v: uint32x4_t = unsafe { vld1q_u32([1u32, 2, 4, 8].as_ptr()) };
+        // SAFETY: `LO_BITS` is a 4-element `u32` constant array.
+        let bit_v: uint32x4_t = unsafe { vld1q_u32(LO_BITS.as_ptr()) };
         let m0 = vaddvq_u32(vandq_u32(vcgtq_f32(a.0, cut.0), bit_v));
         let m1 = vaddvq_u32(vandq_u32(vcgtq_f32(a.1, cut.1), bit_v));
         m0 | (m1 << 4)
     }
 
-    /// # Safety
-    /// Caller must ensure CPU supports ARM NEON.
     #[inline]
     #[target_feature(enable = "neon")]
     pub fn store_lanes(v: Vec, out: &mut [f32; 16]) {
+        // SAFETY: `out` has 16 `f32` elements (>= 8).
         unsafe {
             vst1q_f32(out.as_mut_ptr(), v.0);
             vst1q_f32(out.as_mut_ptr().add(4), v.1);
         }
     }
 
-    /// # Safety
-    /// Caller must ensure CPU supports ARM NEON.
     #[inline]
     #[target_feature(enable = "neon")]
     pub fn reduce_add(v: Vec) -> f32 {
         vaddvq_f32(vaddq_f32(v.0, v.1))
     }
 
-    /// # Safety
-    /// Caller must ensure `ptr.add(j..j + 8)` is valid and readable.
     #[inline]
     #[target_feature(enable = "neon")]
-    pub unsafe fn load_ptr(ptr: *const f32, j: usize) -> Vec {
-        unsafe { (vld1q_f32(ptr.add(j)), vld1q_f32(ptr.add(j + 4))) }
+    pub fn load(chunk: &[f32; LANES]) -> Vec {
+        // SAFETY: `chunk` has 8 `f32` elements.
+        unsafe { (vld1q_f32(chunk.as_ptr()), vld1q_f32(chunk.as_ptr().add(4))) }
     }
 
-    /// # Safety
-    /// Caller must ensure `ptr.add(j..j + 8)` is valid and writable.
     #[inline]
     #[target_feature(enable = "neon")]
-    pub unsafe fn store_ptr(ptr: *mut f32, j: usize, v: Vec) {
+    pub fn store(chunk: &mut [f32; LANES], v: Vec) {
+        // SAFETY: `chunk` has 8 mutable `f32` elements.
         unsafe {
-            vst1q_f32(ptr.add(j), v.0);
-            vst1q_f32(ptr.add(j + 4), v.1);
+            vst1q_f32(chunk.as_mut_ptr(), v.0);
+            vst1q_f32(chunk.as_mut_ptr().add(4), v.1);
         }
     }
 
-    /// # Safety
-    /// Caller must ensure `j & 7 == 0` and `(j >> 6) < bits.len()`.
     #[inline]
     #[target_feature(enable = "neon")]
-    pub unsafe fn mask_from_bits(bits: &[u64], j: usize) -> Mask {
+    pub fn mask_from_bits(bits: &[u64], j: usize) -> Mask {
         debug_assert_eq!(j & (LANES - 1), 0);
-        let w8 = unsafe { ((*bits.get_unchecked(j >> 6) >> (j & 63)) & 0xFF) as u32 };
+        let w8 = ((bits[j >> 6] >> (j & 63)) & 0xFF) as u32;
         let wv = vdupq_n_u32(w8);
-        // SAFETY: 4-element `u32` arrays have valid alignment/length for `vld1q_u32`.
-        let m0: uint32x4_t = unsafe { vld1q_u32([1u32, 2, 4, 8].as_ptr()) };
-        let m1: uint32x4_t = unsafe { vld1q_u32([16u32, 32, 64, 128].as_ptr()) };
+        // SAFETY: `LO_BITS` and `HI_BITS` are 4-element `u32` constant arrays.
+        let m0: uint32x4_t = unsafe { vld1q_u32(LO_BITS.as_ptr()) };
+        let m1: uint32x4_t = unsafe { vld1q_u32(HI_BITS.as_ptr()) };
         (vtstq_u32(wv, m0), vtstq_u32(wv, m1))
     }
 }
@@ -485,27 +452,25 @@ macro_rules! dispatch_f32_simd {
         #[cfg(target_arch = "x86_64")]
         {
             if $use_avx512 {
-                // SAFETY: caller verified AVX-512 support (`$use_avx512`) and slice bounds.
+                // SAFETY: caller verified AVX-512 support (`$use_avx512`).
                 unsafe { avx512::$fn_name($($arg),*) }
             } else if $crate::core::simd::has_avx2_fma() {
-                // SAFETY: runtime AVX2+FMA feature check and caller slice bounds verified.
+                // SAFETY: runtime AVX2+FMA feature check verified.
                 unsafe { avx2::$fn_name($($arg),*) }
             } else {
-                // SAFETY: caller verified slice bounds.
-                unsafe { portable::$fn_name($($arg),*) }
+                portable::$fn_name($($arg),*)
             }
         }
         #[cfg(target_arch = "aarch64")]
         {
             let _ = $use_avx512;
-            // SAFETY: NEON is mandatory on aarch64 and caller verified slice bounds.
+            // SAFETY: NEON is baseline on aarch64.
             unsafe { neon::$fn_name($($arg),*) }
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             let _ = $use_avx512;
-            // SAFETY: caller verified slice bounds.
-            unsafe { portable::$fn_name($($arg),*) }
+            portable::$fn_name($($arg),*)
         }
     }};
 }
@@ -521,21 +486,21 @@ mod tests {
                 use $simd_path as S;
 
                 $(#[$tf])?
-                pub unsafe fn run_smoke() {
+                pub fn run_smoke() {
                     let mut out = [0.0f32; 16];
                     let bits = [0xA55Au64, 0x0F0Fu64];
                     let mut xs = [0.0f32; 32];
                     for (i, x) in xs.iter_mut().enumerate() {
                         *x = (i as f32) * 0.25 + 0.5;
                     }
-                    let v = unsafe { S::load_ptr(xs.as_ptr(), S::LANES) };
-                    let m = unsafe { S::mask_from_bits(&bits, S::LANES) };
+                    let v = S::load(xs[S::LANES..S::LANES * 2].try_into().unwrap());
+                    let m = S::mask_from_bits(&bits, S::LANES);
                     let p0 = S::splat(2.0);
                     let p1 = S::splat(-3.0);
                     let sel = S::select(m, p0, p1);
                     let res = S::fmadd(S::splat(0.5), S::add(v, S::splat(1.0)), sel);
                     let mut dst = [0.0f32; 32];
-                    unsafe { S::store_ptr(dst.as_mut_ptr(), S::LANES, res) };
+                    S::store((&mut dst[S::LANES..S::LANES * 2]).try_into().unwrap(), res);
                     S::store_lanes(res, &mut out);
                     let gt = S::gt_bitmask(res, S::splat(1.0));
                     let sum = S::reduce_add(res);
@@ -565,7 +530,7 @@ mod tests {
 
     #[test]
     fn f32_simd_adapters_match_scalar_semantics() {
-        unsafe { portable::run_smoke() };
+        portable::run_smoke();
         dispatch_f32_simd!(has_avx512(), run_smoke());
     }
 }

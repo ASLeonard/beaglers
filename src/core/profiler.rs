@@ -1,21 +1,80 @@
 //! Lightweight atomic wall-clock subsystem profiler enabled by `--profile`.
 
 use std::cell::Cell;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static THREADS_HINT: AtomicUsize = AtomicUsize::new(1);
 
-macro_rules! define_atomic_counters {
-    ($($name:ident),* $(,)?) => {
-        $(pub static $name: AtomicU64 = AtomicU64::new(0);)*
+macro_rules! define_profiler_metrics {
+    (
+        mapped: {
+            $($ctr:ident => $kind:ident $field:ident),* $(,)?
+        },
+        extra_counters: {
+            $($extra_ctr:ident),* $(,)?
+        }
+    ) => {
+        $(pub static $ctr: AtomicU64 = AtomicU64::new(0);)*
+        $(pub static $extra_ctr: AtomicU64 = AtomicU64::new(0);)*
 
         /// Resets all subsystem accumulators to zero.
         pub fn reset() {
-            $($name.store(0, Ordering::Relaxed);)*
+            $($ctr.store(0, Ordering::Relaxed);)*
+            $($extra_ctr.store(0, Ordering::Relaxed);)*
+        }
+
+        /// Snapshot of accumulated subsystem wall-clock seconds and I/O/CPU telemetry.
+        #[derive(Debug, Clone, Copy, Default)]
+        pub struct ProfileSnapshot {
+            $(pub $field: define_profiler_metrics!(@ty $kind),)*
+            pub output_write_s: f64,
+            pub nonpipe_output_write_s: f64,
+            pub pipe_output_write_s: f64,
+            pub total_s: f64,
+            pub cpu_time_s: f64,
+            pub avg_cores: f64,
+            pub threads_hint: usize,
+            pub peak_rss_mib: f64,
+        }
+
+        impl ProfileSnapshot {
+            pub fn capture(total_ns: u64) -> Self {
+                Self::capture_with_rusage(total_ns, 0, 0, THREADS_HINT.load(Ordering::Relaxed).max(1))
+            }
+
+            pub fn capture_with_rusage(
+                total_ns: u64,
+                cpu_ns: u64,
+                peak_rss_bytes: u64,
+                threads_hint: usize,
+            ) -> Self {
+                let to_s = |ns: u64| (ns as f64) * 1e-9;
+                let nonpipe_output_write_s = to_s(OUTPUT_WRITE_NS.load(Ordering::Relaxed));
+                let pipe_output_write_s = to_s(PIPE_OUTPUT_WRITE_NS.load(Ordering::Relaxed));
+                let total_s = to_s(total_ns);
+                let cpu_time_s = to_s(cpu_ns);
+                let avg_cores = safe_div(cpu_time_s, total_s);
+                Self {
+                    $($field: define_profiler_metrics!(@load $kind $ctr to_s),)*
+                    output_write_s: nonpipe_output_write_s + pipe_output_write_s,
+                    nonpipe_output_write_s,
+                    pipe_output_write_s,
+                    total_s,
+                    cpu_time_s,
+                    avg_cores,
+                    threads_hint: threads_hint.max(1),
+                    peak_rss_mib: (peak_rss_bytes as f64) / (1024.0 * 1024.0),
+                }
+            }
         }
     };
+    (@ty ns) => { f64 };
+    (@ty count) => { u64 };
+    (@load ns $ctr:ident $to_s:ident) => { $to_s($ctr.load(Ordering::Relaxed)) };
+    (@load count $ctr:ident $to_s:ident) => { $ctr.load(Ordering::Relaxed) };
 }
 
 macro_rules! define_add_counters {
@@ -50,55 +109,104 @@ macro_rules! define_profile_guards {
     };
 }
 
-define_atomic_counters!(
-    WINDOW_READ_NS,
-    PHASE_INIT_NS,
-    PHASE_PBWT_IBS_NS,
-    PHASE_EM_NS,
-    PHASE_STATES_NS,
-    PHASE_BAUM_NS,
-    PHASE_STAGE2_NS,
-    IMP_SETUP_NS,
-    IMP_BAUM_NS,
-    IMP_EMIT_NS,
-    OUTPUT_WRITE_NS,
-    GL_DAG_NS,
-    GL_BAUM_NS,
-    EMIT_WRITE_WALL_NS,
-    PIPE_OUTPUT_WRITE_NS,
-    EMIT_QUEUE_WAIT_NS,
-    WRITER_IDLE_WAIT_NS,
-    VCF_FMT_BGZF_NS,
-    IO_WAIT_NS,
-    IO_THREAD_WRITE_NS,
-    UNCOMPRESSED_BYTES_OUT,
-    DISK_BYTES_OUT,
-    EMIT_BATCHES,
-    EMIT_CLUSTERS,
-    EMIT_SPARSE_VISITED,
-    EMIT_SPARSE_TOTAL,
-    FUSED_EMIT_CPU_NS,
-    FUSED_VCF_CPU_NS,
-    IBS2_BUILD_NS,
-    IBS2_SEGS_TOTAL,
-    IBS2_SAMPLES_TOTAL,
-    PBWT_INIT_NS,
-    PBWT_HAPS_NS,
-    PBWT_CODE_NS,
-    PBWT_WARMUP_NS,
-    PBWT_UPDATE_NS,
-    PBWT_SELECT_NS,
-    PBWT_STEPS,
-    PBWT_STEPS_LUT,
-    PBWT_STEPS_LARGE_AL,
-    PBWT_SEQS_SUM,
-    PBWT_SELECT_TARGETS,
-    PBWT_SELECT_PROBES,
-    PBWT_IBS2_QUERIES,
-    PBWT_IBS2_REJECTS,
-    PBWT_IBS2_REF_SKIPS,
-    PBWT_IBS2_EMPTY_SKIPS,
+macro_rules! write_json_fields {
+    ($out:expr, $key0:literal : $kind0:tt = $val0:expr $(, $key:literal : $kind:tt = $val:expr)* $(,)?) => {{
+        write_json_fields!(@one $out, $key0, $kind0, $val0);
+        $(
+            $out.push(',');
+            write_json_fields!(@one $out, $key, $kind, $val);
+        )*
+    }};
+    (@one $out:expr, $key:literal, f6, $val:expr) => {
+        let _ = write!($out, "\"{}\":{:.6}", $key, $val);
+    };
+    (@one $out:expr, $key:literal, f3, $val:expr) => {
+        let _ = write!($out, "\"{}\":{:.3}", $key, $val);
+    };
+    (@one $out:expr, $key:literal, f2, $val:expr) => {
+        let _ = write!($out, "\"{}\":{:.2}", $key, $val);
+    };
+    (@one $out:expr, $key:literal, u, $val:expr) => {
+        let _ = write!($out, "\"{}\":{}", $key, $val);
+    };
+}
+
+define_profiler_metrics!(
+    mapped: {
+        WINDOW_READ_NS => ns window_read_s,
+        PHASE_INIT_NS => ns phase_init_s,
+        PHASE_PBWT_IBS_NS => ns phase_pbwt_ibs_s,
+        PHASE_EM_NS => ns phase_em_s,
+        PHASE_STATES_NS => ns phase_states_s,
+        PHASE_BAUM_NS => ns phase_baum_s,
+        PHASE_STAGE2_NS => ns phase_stage2_s,
+        IMP_SETUP_NS => ns imp_setup_s,
+        IMP_BAUM_NS => ns imp_baum_s,
+        IMP_EMIT_NS => ns imp_emit_s,
+        GL_DAG_NS => ns gl_dag_s,
+        GL_BAUM_NS => ns gl_baum_s,
+        EMIT_WRITE_WALL_NS => ns emit_write_wall_s,
+        EMIT_QUEUE_WAIT_NS => ns emit_wait_s,
+        WRITER_IDLE_WAIT_NS => ns write_wait_s,
+        VCF_FMT_BGZF_NS => ns vcf_fmt_bgzf_s,
+        IO_WAIT_NS => ns io_wait_s,
+        IO_THREAD_WRITE_NS => ns io_write_s,
+        UNCOMPRESSED_BYTES_OUT => count uncomp_bytes_out,
+        DISK_BYTES_OUT => count disk_bytes_out,
+        EMIT_BATCHES => count emit_batches,
+        EMIT_CLUSTERS => count emit_clusters,
+        EMIT_SPARSE_VISITED => count sparse_visited,
+        EMIT_SPARSE_TOTAL => count sparse_total,
+        FUSED_EMIT_CPU_NS => ns fused_emit_cpu_s,
+        FUSED_VCF_CPU_NS => ns fused_vcf_cpu_s,
+        IBS2_BUILD_NS => ns ibs2_build_s,
+        IBS2_SEGS_TOTAL => count ibs2_segs_total,
+        IBS2_SAMPLES_TOTAL => count ibs2_samples_total,
+        PBWT_INIT_NS => ns pbwt_init_s,
+        PBWT_HAPS_NS => ns pbwt_haps_s,
+        PBWT_CODE_NS => ns pbwt_code_s,
+        PBWT_WARMUP_NS => ns pbwt_warmup_s,
+        PBWT_UPDATE_NS => ns pbwt_update_s,
+        PBWT_SELECT_NS => ns pbwt_select_s,
+        PBWT_STEPS => count pbwt_steps,
+        PBWT_STEPS_LUT => count pbwt_steps_lut,
+        PBWT_STEPS_LARGE_AL => count pbwt_steps_large_al,
+        PBWT_SEQS_SUM => count pbwt_seqs_sum,
+        PBWT_SELECT_TARGETS => count pbwt_select_targets,
+        PBWT_SELECT_PROBES => count pbwt_select_probes,
+        PBWT_IBS2_QUERIES => count pbwt_ibs2_queries,
+        PBWT_IBS2_REJECTS => count pbwt_ibs2_rejects,
+        PBWT_IBS2_REF_SKIPS => count pbwt_ibs2_ref_skips,
+        PBWT_IBS2_EMPTY_SKIPS => count pbwt_ibs2_empty_skips,
+    },
+    extra_counters: {
+        OUTPUT_WRITE_NS,
+        PIPE_OUTPUT_WRITE_NS,
+    }
 );
+
+#[inline]
+fn safe_div(num: f64, den: f64) -> f64 {
+    if den > 0.0 { num / den } else { 0.0 }
+}
+
+#[inline]
+fn safe_pct(num: u64, den: u64) -> f64 {
+    if den > 0 {
+        100.0 * (num as f64) / (den as f64)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn safe_ratio_u64(num: u64, den: u64) -> f64 {
+    if den > 0 {
+        (num as f64) / (den as f64)
+    } else {
+        0.0
+    }
+}
 
 thread_local! {
     static WINDOW_READ_DEPTH: Cell<u32> = const { Cell::new(0) };
@@ -258,12 +366,10 @@ pub struct ProfileGuard {
 impl ProfileGuard {
     #[inline(always)]
     pub fn new(slot: &'static AtomicU64) -> Self {
-        let start = if is_enabled() {
-            Some(Instant::now())
-        } else {
-            None
-        };
-        Self { slot, start }
+        Self {
+            slot,
+            start: is_enabled().then(Instant::now),
+        }
     }
 }
 
@@ -304,11 +410,7 @@ impl ReentrantProfileGuard {
             d.set(v + 1);
             v
         });
-        let start = if prev == 0 {
-            Some(Instant::now())
-        } else {
-            None
-        };
+        let start = (prev == 0).then(Instant::now);
         Self {
             slot,
             depth_key,
@@ -419,146 +521,7 @@ fn process_rusage() -> (u64, u64) {
     (0, 0)
 }
 
-/// Snapshot of accumulated subsystem wall-clock seconds and I/O/CPU telemetry.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ProfileSnapshot {
-    pub window_read_s: f64,
-    pub phase_init_s: f64,
-    pub phase_pbwt_ibs_s: f64,
-    pub phase_em_s: f64,
-    pub phase_states_s: f64,
-    pub phase_baum_s: f64,
-    pub phase_stage2_s: f64,
-    pub imp_setup_s: f64,
-    pub imp_baum_s: f64,
-    pub imp_emit_s: f64,
-    pub output_write_s: f64,
-    pub nonpipe_output_write_s: f64,
-    pub pipe_output_write_s: f64,
-    pub gl_dag_s: f64,
-    pub gl_baum_s: f64,
-    pub total_s: f64,
-
-    pub emit_write_wall_s: f64,
-    pub emit_wait_s: f64,
-    pub write_wait_s: f64,
-    pub vcf_fmt_bgzf_s: f64,
-    pub io_wait_s: f64,
-    pub io_write_s: f64,
-    pub uncomp_bytes_out: u64,
-    pub disk_bytes_out: u64,
-    pub emit_batches: u64,
-    pub emit_clusters: u64,
-    pub sparse_visited: u64,
-    pub sparse_total: u64,
-    pub fused_emit_cpu_s: f64,
-    pub fused_vcf_cpu_s: f64,
-    pub cpu_time_s: f64,
-    pub avg_cores: f64,
-    pub threads_hint: usize,
-    pub peak_rss_mib: f64,
-
-    pub ibs2_build_s: f64,
-    pub ibs2_segs_total: u64,
-    pub ibs2_samples_total: u64,
-    pub pbwt_init_s: f64,
-    pub pbwt_haps_s: f64,
-    pub pbwt_code_s: f64,
-    pub pbwt_warmup_s: f64,
-    pub pbwt_update_s: f64,
-    pub pbwt_select_s: f64,
-    pub pbwt_steps: u64,
-    pub pbwt_steps_lut: u64,
-    pub pbwt_steps_large_al: u64,
-    pub pbwt_seqs_sum: u64,
-    pub pbwt_select_targets: u64,
-    pub pbwt_select_probes: u64,
-    pub pbwt_ibs2_queries: u64,
-    pub pbwt_ibs2_rejects: u64,
-    pub pbwt_ibs2_ref_skips: u64,
-    pub pbwt_ibs2_empty_skips: u64,
-}
-
 impl ProfileSnapshot {
-    pub fn capture(total_ns: u64) -> Self {
-        Self::capture_with_rusage(total_ns, 0, 0, THREADS_HINT.load(Ordering::Relaxed).max(1))
-    }
-
-    pub fn capture_with_rusage(
-        total_ns: u64,
-        cpu_ns: u64,
-        peak_rss_bytes: u64,
-        threads_hint: usize,
-    ) -> Self {
-        let to_s = |ns: u64| (ns as f64) * 1e-9;
-        let nonpipe_write_s = to_s(OUTPUT_WRITE_NS.load(Ordering::Relaxed));
-        let pipe_write_s = to_s(PIPE_OUTPUT_WRITE_NS.load(Ordering::Relaxed));
-        let total_s = to_s(total_ns);
-        let cpu_time_s = to_s(cpu_ns);
-        let avg_cores = if total_s > 0.0 {
-            cpu_time_s / total_s
-        } else {
-            0.0
-        };
-        Self {
-            window_read_s: to_s(WINDOW_READ_NS.load(Ordering::Relaxed)),
-            phase_init_s: to_s(PHASE_INIT_NS.load(Ordering::Relaxed)),
-            phase_pbwt_ibs_s: to_s(PHASE_PBWT_IBS_NS.load(Ordering::Relaxed)),
-            phase_em_s: to_s(PHASE_EM_NS.load(Ordering::Relaxed)),
-            phase_states_s: to_s(PHASE_STATES_NS.load(Ordering::Relaxed)),
-            phase_baum_s: to_s(PHASE_BAUM_NS.load(Ordering::Relaxed)),
-            phase_stage2_s: to_s(PHASE_STAGE2_NS.load(Ordering::Relaxed)),
-            imp_setup_s: to_s(IMP_SETUP_NS.load(Ordering::Relaxed)),
-            imp_baum_s: to_s(IMP_BAUM_NS.load(Ordering::Relaxed)),
-            imp_emit_s: to_s(IMP_EMIT_NS.load(Ordering::Relaxed)),
-            output_write_s: nonpipe_write_s + pipe_write_s,
-            nonpipe_output_write_s: nonpipe_write_s,
-            pipe_output_write_s: pipe_write_s,
-            gl_dag_s: to_s(GL_DAG_NS.load(Ordering::Relaxed)),
-            gl_baum_s: to_s(GL_BAUM_NS.load(Ordering::Relaxed)),
-            total_s,
-
-            emit_write_wall_s: to_s(EMIT_WRITE_WALL_NS.load(Ordering::Relaxed)),
-            emit_wait_s: to_s(EMIT_QUEUE_WAIT_NS.load(Ordering::Relaxed)),
-            write_wait_s: to_s(WRITER_IDLE_WAIT_NS.load(Ordering::Relaxed)),
-            vcf_fmt_bgzf_s: to_s(VCF_FMT_BGZF_NS.load(Ordering::Relaxed)),
-            io_wait_s: to_s(IO_WAIT_NS.load(Ordering::Relaxed)),
-            io_write_s: to_s(IO_THREAD_WRITE_NS.load(Ordering::Relaxed)),
-            uncomp_bytes_out: UNCOMPRESSED_BYTES_OUT.load(Ordering::Relaxed),
-            disk_bytes_out: DISK_BYTES_OUT.load(Ordering::Relaxed),
-            emit_batches: EMIT_BATCHES.load(Ordering::Relaxed),
-            emit_clusters: EMIT_CLUSTERS.load(Ordering::Relaxed),
-            sparse_visited: EMIT_SPARSE_VISITED.load(Ordering::Relaxed),
-            sparse_total: EMIT_SPARSE_TOTAL.load(Ordering::Relaxed),
-            fused_emit_cpu_s: to_s(FUSED_EMIT_CPU_NS.load(Ordering::Relaxed)),
-            fused_vcf_cpu_s: to_s(FUSED_VCF_CPU_NS.load(Ordering::Relaxed)),
-            cpu_time_s,
-            avg_cores,
-            threads_hint: threads_hint.max(1),
-            peak_rss_mib: (peak_rss_bytes as f64) / (1024.0 * 1024.0),
-
-            ibs2_build_s: to_s(IBS2_BUILD_NS.load(Ordering::Relaxed)),
-            ibs2_segs_total: IBS2_SEGS_TOTAL.load(Ordering::Relaxed),
-            ibs2_samples_total: IBS2_SAMPLES_TOTAL.load(Ordering::Relaxed),
-            pbwt_init_s: to_s(PBWT_INIT_NS.load(Ordering::Relaxed)),
-            pbwt_haps_s: to_s(PBWT_HAPS_NS.load(Ordering::Relaxed)),
-            pbwt_code_s: to_s(PBWT_CODE_NS.load(Ordering::Relaxed)),
-            pbwt_warmup_s: to_s(PBWT_WARMUP_NS.load(Ordering::Relaxed)),
-            pbwt_update_s: to_s(PBWT_UPDATE_NS.load(Ordering::Relaxed)),
-            pbwt_select_s: to_s(PBWT_SELECT_NS.load(Ordering::Relaxed)),
-            pbwt_steps: PBWT_STEPS.load(Ordering::Relaxed),
-            pbwt_steps_lut: PBWT_STEPS_LUT.load(Ordering::Relaxed),
-            pbwt_steps_large_al: PBWT_STEPS_LARGE_AL.load(Ordering::Relaxed),
-            pbwt_seqs_sum: PBWT_SEQS_SUM.load(Ordering::Relaxed),
-            pbwt_select_targets: PBWT_SELECT_TARGETS.load(Ordering::Relaxed),
-            pbwt_select_probes: PBWT_SELECT_PROBES.load(Ordering::Relaxed),
-            pbwt_ibs2_queries: PBWT_IBS2_QUERIES.load(Ordering::Relaxed),
-            pbwt_ibs2_rejects: PBWT_IBS2_REJECTS.load(Ordering::Relaxed),
-            pbwt_ibs2_ref_skips: PBWT_IBS2_REF_SKIPS.load(Ordering::Relaxed),
-            pbwt_ibs2_empty_skips: PBWT_IBS2_EMPTY_SKIPS.load(Ordering::Relaxed),
-        }
-    }
-
     pub fn tracked_sum_s(&self) -> f64 {
         let base = self.window_read_s
             + self.phase_init_s
@@ -581,60 +544,64 @@ impl ProfileSnapshot {
     /// Formats the `[PROFILE] {...}` JSON line.
     pub fn to_json_line(&self) -> String {
         let other_s = (self.total_s - self.tracked_sum_s()).max(0.0);
-        format!(
-            "[PROFILE] {{\"window_read_s\":{:.6},\"phase_init_s\":{:.6},\"phase_pbwt_ibs_s\":{:.6},\"phase_em_s\":{:.6},\"phase_states_s\":{:.6},\"phase_baum_s\":{:.6},\"phase_stage2_s\":{:.6},\"imp_setup_s\":{:.6},\"imp_baum_s\":{:.6},\"imp_emit_s\":{:.6},\"output_write_s\":{:.6},\"gl_dag_s\":{:.6},\"gl_baum_s\":{:.6},\"other_s\":{:.6},\"total_s\":{:.6},\"emit_write_wall_s\":{:.6},\"emit_wait_s\":{:.6},\"write_wait_s\":{:.6},\"vcf_fmt_bgzf_s\":{:.6},\"io_wait_s\":{:.6},\"io_write_s\":{:.6},\"uncomp_bytes_out\":{},\"disk_bytes_out\":{},\"emit_batches\":{},\"emit_clusters\":{},\"sparse_visited\":{},\"sparse_total\":{},\"fused_emit_cpu_s\":{:.6},\"fused_vcf_cpu_s\":{:.6},\"cpu_time_s\":{:.6},\"avg_cores\":{:.3},\"peak_rss_mib\":{:.2},\"ibs2_build_s\":{:.6},\"ibs2_segs_total\":{},\"ibs2_samples_total\":{},\"pbwt_init_s\":{:.6},\"pbwt_haps_s\":{:.6},\"pbwt_code_s\":{:.6},\"pbwt_warmup_s\":{:.6},\"pbwt_update_s\":{:.6},\"pbwt_select_s\":{:.6},\"pbwt_steps\":{},\"pbwt_steps_lut\":{},\"pbwt_steps_large_al\":{},\"pbwt_seqs_sum\":{},\"pbwt_select_targets\":{},\"pbwt_select_probes\":{},\"pbwt_ibs2_queries\":{},\"pbwt_ibs2_rejects\":{},\"pbwt_ibs2_ref_skips\":{},\"pbwt_ibs2_empty_skips\":{}}}",
-            self.window_read_s,
-            self.phase_init_s,
-            self.phase_pbwt_ibs_s,
-            self.phase_em_s,
-            self.phase_states_s,
-            self.phase_baum_s,
-            self.phase_stage2_s,
-            self.imp_setup_s,
-            self.imp_baum_s,
-            self.imp_emit_s,
-            self.output_write_s,
-            self.gl_dag_s,
-            self.gl_baum_s,
-            other_s,
-            self.total_s,
-            self.emit_write_wall_s,
-            self.emit_wait_s,
-            self.write_wait_s,
-            self.vcf_fmt_bgzf_s,
-            self.io_wait_s,
-            self.io_write_s,
-            self.uncomp_bytes_out,
-            self.disk_bytes_out,
-            self.emit_batches,
-            self.emit_clusters,
-            self.sparse_visited,
-            self.sparse_total,
-            self.fused_emit_cpu_s,
-            self.fused_vcf_cpu_s,
-            self.cpu_time_s,
-            self.avg_cores,
-            self.peak_rss_mib,
-            self.ibs2_build_s,
-            self.ibs2_segs_total,
-            self.ibs2_samples_total,
-            self.pbwt_init_s,
-            self.pbwt_haps_s,
-            self.pbwt_code_s,
-            self.pbwt_warmup_s,
-            self.pbwt_update_s,
-            self.pbwt_select_s,
-            self.pbwt_steps,
-            self.pbwt_steps_lut,
-            self.pbwt_steps_large_al,
-            self.pbwt_seqs_sum,
-            self.pbwt_select_targets,
-            self.pbwt_select_probes,
-            self.pbwt_ibs2_queries,
-            self.pbwt_ibs2_rejects,
-            self.pbwt_ibs2_ref_skips,
-            self.pbwt_ibs2_empty_skips,
-        )
+        let mut out = String::with_capacity(1024);
+        out.push_str("[PROFILE] {");
+        write_json_fields!(
+            out,
+            "window_read_s": f6 = self.window_read_s,
+            "phase_init_s": f6 = self.phase_init_s,
+            "phase_pbwt_ibs_s": f6 = self.phase_pbwt_ibs_s,
+            "phase_em_s": f6 = self.phase_em_s,
+            "phase_states_s": f6 = self.phase_states_s,
+            "phase_baum_s": f6 = self.phase_baum_s,
+            "phase_stage2_s": f6 = self.phase_stage2_s,
+            "imp_setup_s": f6 = self.imp_setup_s,
+            "imp_baum_s": f6 = self.imp_baum_s,
+            "imp_emit_s": f6 = self.imp_emit_s,
+            "output_write_s": f6 = self.output_write_s,
+            "gl_dag_s": f6 = self.gl_dag_s,
+            "gl_baum_s": f6 = self.gl_baum_s,
+            "other_s": f6 = other_s,
+            "total_s": f6 = self.total_s,
+            "emit_write_wall_s": f6 = self.emit_write_wall_s,
+            "emit_wait_s": f6 = self.emit_wait_s,
+            "write_wait_s": f6 = self.write_wait_s,
+            "vcf_fmt_bgzf_s": f6 = self.vcf_fmt_bgzf_s,
+            "io_wait_s": f6 = self.io_wait_s,
+            "io_write_s": f6 = self.io_write_s,
+            "uncomp_bytes_out": u = self.uncomp_bytes_out,
+            "disk_bytes_out": u = self.disk_bytes_out,
+            "emit_batches": u = self.emit_batches,
+            "emit_clusters": u = self.emit_clusters,
+            "sparse_visited": u = self.sparse_visited,
+            "sparse_total": u = self.sparse_total,
+            "fused_emit_cpu_s": f6 = self.fused_emit_cpu_s,
+            "fused_vcf_cpu_s": f6 = self.fused_vcf_cpu_s,
+            "cpu_time_s": f6 = self.cpu_time_s,
+            "avg_cores": f3 = self.avg_cores,
+            "peak_rss_mib": f2 = self.peak_rss_mib,
+            "ibs2_build_s": f6 = self.ibs2_build_s,
+            "ibs2_segs_total": u = self.ibs2_segs_total,
+            "ibs2_samples_total": u = self.ibs2_samples_total,
+            "pbwt_init_s": f6 = self.pbwt_init_s,
+            "pbwt_haps_s": f6 = self.pbwt_haps_s,
+            "pbwt_code_s": f6 = self.pbwt_code_s,
+            "pbwt_warmup_s": f6 = self.pbwt_warmup_s,
+            "pbwt_update_s": f6 = self.pbwt_update_s,
+            "pbwt_select_s": f6 = self.pbwt_select_s,
+            "pbwt_steps": u = self.pbwt_steps,
+            "pbwt_steps_lut": u = self.pbwt_steps_lut,
+            "pbwt_steps_large_al": u = self.pbwt_steps_large_al,
+            "pbwt_seqs_sum": u = self.pbwt_seqs_sum,
+            "pbwt_select_targets": u = self.pbwt_select_targets,
+            "pbwt_select_probes": u = self.pbwt_select_probes,
+            "pbwt_ibs2_queries": u = self.pbwt_ibs2_queries,
+            "pbwt_ibs2_rejects": u = self.pbwt_ibs2_rejects,
+            "pbwt_ibs2_ref_skips": u = self.pbwt_ibs2_ref_skips,
+            "pbwt_ibs2_empty_skips": u = self.pbwt_ibs2_empty_skips,
+        );
+        out.push('}');
+        out
     }
 
     /// Formats a human-readable summary line for `stderr`.
@@ -676,33 +643,17 @@ impl ProfileSnapshot {
     /// Formats detailed CPU utilization, pipeline overlap, VCF/BGZF throughput, and sparse emit stats.
     pub fn to_detail_line(&self) -> String {
         let threads = self.threads_hint.max(1);
-        let cpu_util_pct = if threads > 0 {
-            100.0 * self.avg_cores / (threads as f64)
-        } else {
-            0.0
-        };
+        let cpu_util_pct = 100.0 * self.avg_cores / (threads as f64);
         let uncomp_mib = (self.uncomp_bytes_out as f64) / (1024.0 * 1024.0);
         let disk_mib = (self.disk_bytes_out as f64) / (1024.0 * 1024.0);
-        let uncomp_rate = if self.vcf_fmt_bgzf_s > 0.0 {
-            uncomp_mib / self.vcf_fmt_bgzf_s
+        let uncomp_rate = safe_div(uncomp_mib, self.vcf_fmt_bgzf_s);
+        let disk_rate = safe_div(disk_mib, self.io_write_s);
+        let ratio = if self.uncomp_bytes_out > 0 {
+            safe_ratio_u64(self.uncomp_bytes_out, self.disk_bytes_out)
         } else {
             0.0
         };
-        let disk_rate = if self.io_write_s > 0.0 {
-            disk_mib / self.io_write_s
-        } else {
-            0.0
-        };
-        let ratio = if self.disk_bytes_out > 0 && self.uncomp_bytes_out > 0 {
-            (self.uncomp_bytes_out as f64) / (self.disk_bytes_out as f64)
-        } else {
-            0.0
-        };
-        let sparse_pct = if self.sparse_total > 0 {
-            100.0 * (self.sparse_visited as f64) / (self.sparse_total as f64)
-        } else {
-            0.0
-        };
+        let sparse_pct = safe_pct(self.sparse_visited, self.sparse_total);
         format!(
             "[PROFILE_DETAIL] cpu={:.2}s ({:.2}/{threads} cores, {:.1}% util) | peak_rss={:.1} MiB | pipe_wall={:.2}s emit={:.2}s pipe_write={:.2}s emit_cpu={:.2}s vcf_cpu={:.2}s emit_wait={:.2}s write_wait={:.2}s tasks={} clusters={} | vcf_bgzf={:.2}s ({:.1} MiB, {:.1} MiB/s) | io_wait={:.2}s io_write={:.2}s ({:.1} MiB, {:.1} MiB/s, ratio={:.2}x) | sparse_active={:.2}% ({}/{})",
             self.cpu_time_s,
@@ -739,46 +690,14 @@ impl ProfileSnapshot {
         }
         let ibs_tot = self.phase_pbwt_ibs_s.max(1e-9);
         let pct_ibs = |x: f64| 100.0 * x / ibs_tot;
-        let avg_segs = if self.ibs2_samples_total > 0 {
-            (self.ibs2_segs_total as f64) / (self.ibs2_samples_total as f64)
-        } else {
-            0.0
-        };
-        let lut_pct = if self.pbwt_steps > 0 {
-            100.0 * (self.pbwt_steps_lut as f64) / (self.pbwt_steps as f64)
-        } else {
-            0.0
-        };
-        let large_al_pct = if self.pbwt_steps > 0 {
-            100.0 * (self.pbwt_steps_large_al as f64) / (self.pbwt_steps as f64)
-        } else {
-            0.0
-        };
-        let avg_seqs = if self.pbwt_steps > 0 {
-            (self.pbwt_seqs_sum as f64) / (self.pbwt_steps as f64)
-        } else {
-            0.0
-        };
-        let probes_per_hap = if self.pbwt_select_targets > 0 {
-            (self.pbwt_select_probes as f64) / (self.pbwt_select_targets as f64)
-        } else {
-            0.0
-        };
-        let rej_pct = if self.pbwt_ibs2_queries > 0 {
-            100.0 * (self.pbwt_ibs2_rejects as f64) / (self.pbwt_ibs2_queries as f64)
-        } else {
-            0.0
-        };
-        let ref_skip_pct = if self.pbwt_select_probes > 0 {
-            100.0 * (self.pbwt_ibs2_ref_skips as f64) / (self.pbwt_select_probes as f64)
-        } else {
-            0.0
-        };
-        let empty_skip_pct = if self.pbwt_select_probes > 0 {
-            100.0 * (self.pbwt_ibs2_empty_skips as f64) / (self.pbwt_select_probes as f64)
-        } else {
-            0.0
-        };
+        let avg_segs = safe_ratio_u64(self.ibs2_segs_total, self.ibs2_samples_total);
+        let lut_pct = safe_pct(self.pbwt_steps_lut, self.pbwt_steps);
+        let large_al_pct = safe_pct(self.pbwt_steps_large_al, self.pbwt_steps);
+        let avg_seqs = safe_ratio_u64(self.pbwt_seqs_sum, self.pbwt_steps);
+        let probes_per_hap = safe_ratio_u64(self.pbwt_select_probes, self.pbwt_select_targets);
+        let rej_pct = safe_pct(self.pbwt_ibs2_rejects, self.pbwt_ibs2_queries);
+        let ref_skip_pct = safe_pct(self.pbwt_ibs2_ref_skips, self.pbwt_select_probes);
+        let empty_skip_pct = safe_pct(self.pbwt_ibs2_empty_skips, self.pbwt_select_probes);
         Some(format!(
             "[PROFILE_PHASE] ibs2_build={:.2}s (avg_segs={:.1}/samp) pbwt_init={:.2}s | pbwt_ibs={:.2}s: haps={:.2}s ({:.1}%) code={:.2}s ({:.1}%) warmup={:.2}s ({:.1}%) update={:.2}s ({:.1}%) select={:.2}s ({:.1}%) | steps={} (lut={:.1}%, large_al={:.1}%, avg_seqs={:.1}) | probes={:.2}/hap (ibs2_q={}, rej={:.1}%, ref_skip={:.1}%, empty_skip={:.1}%)",
             self.ibs2_build_s,

@@ -330,55 +330,58 @@ macro_rules! impl_imp_baum_isa {
             use $simd_path as S;
 
             $(#[$tf])?
-            unsafe fn fwd_row0(
+            #[inline]
+            fn norm_slice(cur_p: &mut [f32], inv_state_sum: f32) {
+                let inv_v = S::splat(inv_state_sum);
+                let (chunks, tail) = cur_p.as_chunks_mut::<{ S::LANES }>();
+                for c in chunks.iter_mut() {
+                    S::store(c, S::mul(S::load(c), inv_v));
+                }
+                for p in tail {
+                    *p *= inv_state_sum;
+                }
+            }
+
+            $(#[$tf])?
+            fn fwd_row0(
                 bits0: &[u64],
                 n_states: usize,
                 p_err: f32,
                 p_no_err: f32,
                 out_row: &mut [f32],
             ) -> f32 {
-                let ptr = out_row.as_mut_ptr();
                 let p_err_v = S::splat(p_err);
                 let p_no_err_v = S::splat(p_no_err);
                 let mut acc0 = S::zero();
                 let mut acc1 = S::zero();
-                let step2 = S::LANES * 2;
-                let mut j = 0usize;
-                while j + step2 <= n_states {
-                    let em0 = S::select(
-                        unsafe { S::mask_from_bits(bits0, j) },
-                        p_err_v,
-                        p_no_err_v,
-                    );
-                    let em1 = S::select(
-                        unsafe { S::mask_from_bits(bits0, j + S::LANES) },
-                        p_err_v,
-                        p_no_err_v,
-                    );
-                    unsafe {
-                        S::store_ptr(ptr, j, em0);
-                        S::store_ptr(ptr, j + S::LANES, em1);
-                    }
+                let (chunks, tail) = out_row[..n_states].as_chunks_mut::<{ S::LANES }>();
+                let (pairs, rem) = chunks.as_chunks_mut::<2>();
+                for (p_idx, [c0, c1]) in pairs.iter_mut().enumerate() {
+                    let j = p_idx * (S::LANES * 2);
+                    let em0 = S::select(S::mask_from_bits(bits0, j), p_err_v, p_no_err_v);
+                    let em1 =
+                        S::select(S::mask_from_bits(bits0, j + S::LANES), p_err_v, p_no_err_v);
+                    S::store(c0, em0);
+                    S::store(c1, em1);
                     acc0 = S::add(acc0, em0);
                     acc1 = S::add(acc1, em1);
-                    j += step2;
                 }
-                if j + S::LANES <= n_states {
-                    let em0 = S::select(
-                        unsafe { S::mask_from_bits(bits0, j) },
-                        p_err_v,
-                        p_no_err_v,
-                    );
-                    unsafe { S::store_ptr(ptr, j, em0) };
+                if let [c0] = rem {
+                    let j = pairs.len() * (S::LANES * 2);
+                    let em0 = S::select(S::mask_from_bits(bits0, j), p_err_v, p_no_err_v);
+                    S::store(c0, em0);
                     acc0 = S::add(acc0, em0);
-                    j += S::LANES;
                 }
+                let base = chunks.len() * S::LANES;
                 let mut tail_sum = 0.0_f32;
-                while j < n_states {
-                    let em = if bit_at(bits0, j) != 0 { p_no_err } else { p_err };
-                    out_row[j] = em;
+                for (off, x) in tail.iter_mut().enumerate() {
+                    let em = if bit_at(bits0, base + off) != 0 {
+                        p_no_err
+                    } else {
+                        p_err
+                    };
+                    *x = em;
                     tail_sum += em;
-                    j += 1;
                 }
                 let sum = S::reduce_add(S::add(acc0, acc1)) + tail_sum;
                 if sum > 0.0 { sum } else { 1.0 }
@@ -386,7 +389,7 @@ macro_rules! impl_imp_baum_isa {
 
             #[allow(clippy::too_many_arguments)]
             $(#[$tf])?
-            unsafe fn fwd_row_step(
+            fn fwd_row_step(
                 bits_m: &[u64],
                 prev_row: &[f32],
                 cur_row: &mut [f32],
@@ -397,62 +400,48 @@ macro_rules! impl_imp_baum_isa {
                 p_no_err: f32,
                 inv_n_states: f32,
             ) -> f32 {
-                let prev_ptr = prev_row.as_ptr();
-                let cur_ptr = cur_row.as_mut_ptr();
                 let p_err_v = S::splat(p_err);
                 let p_no_err_v = S::splat(p_no_err);
                 let shift_v = S::splat(shift);
                 let scale_v = S::splat(scale);
                 let mut acc0 = S::zero();
                 let mut acc1 = S::zero();
-                let step2 = S::LANES * 2;
-                let mut j = 0usize;
-                while j + step2 <= n_states {
-                    let em0 = S::select(
-                        unsafe { S::mask_from_bits(bits_m, j) },
-                        p_err_v,
-                        p_no_err_v,
-                    );
-                    let em1 = S::select(
-                        unsafe { S::mask_from_bits(bits_m, j + S::LANES) },
-                        p_err_v,
-                        p_no_err_v,
-                    );
-                    let (p0, p1) = unsafe {
-                        (
-                            S::load_ptr(prev_ptr, j),
-                            S::load_ptr(prev_ptr, j + S::LANES),
-                        )
-                    };
-                    let v0 = S::mul(em0, S::fmadd(scale_v, p0, shift_v));
-                    let v1 = S::mul(em1, S::fmadd(scale_v, p1, shift_v));
-                    unsafe {
-                        S::store_ptr(cur_ptr, j, v0);
-                        S::store_ptr(cur_ptr, j + S::LANES, v1);
-                    }
+                let (p_chunks, p_tail) = prev_row[..n_states].as_chunks::<{ S::LANES }>();
+                let (c_chunks, c_tail) = cur_row[..n_states].as_chunks_mut::<{ S::LANES }>();
+                let (p_pairs, p_rem) = p_chunks.as_chunks::<2>();
+                let (c_pairs, c_rem) = c_chunks.as_chunks_mut::<2>();
+                for (p_idx, ([pr0, pr1], [cu0, cu1])) in
+                    p_pairs.iter().zip(c_pairs.iter_mut()).enumerate()
+                {
+                    let j = p_idx * (S::LANES * 2);
+                    let em0 = S::select(S::mask_from_bits(bits_m, j), p_err_v, p_no_err_v);
+                    let em1 =
+                        S::select(S::mask_from_bits(bits_m, j + S::LANES), p_err_v, p_no_err_v);
+                    let v0 = S::mul(em0, S::fmadd(scale_v, S::load(pr0), shift_v));
+                    let v1 = S::mul(em1, S::fmadd(scale_v, S::load(pr1), shift_v));
+                    S::store(cu0, v0);
+                    S::store(cu1, v1);
                     acc0 = S::add(acc0, v0);
                     acc1 = S::add(acc1, v1);
-                    j += step2;
                 }
-                if j + S::LANES <= n_states {
-                    let em0 = S::select(
-                        unsafe { S::mask_from_bits(bits_m, j) },
-                        p_err_v,
-                        p_no_err_v,
-                    );
-                    let p0 = unsafe { S::load_ptr(prev_ptr, j) };
-                    let v0 = S::mul(em0, S::fmadd(scale_v, p0, shift_v));
-                    unsafe { S::store_ptr(cur_ptr, j, v0) };
+                if let ([pr0], [cu0]) = (p_rem, c_rem) {
+                    let j = p_pairs.len() * (S::LANES * 2);
+                    let em0 = S::select(S::mask_from_bits(bits_m, j), p_err_v, p_no_err_v);
+                    let v0 = S::mul(em0, S::fmadd(scale_v, S::load(pr0), shift_v));
+                    S::store(cu0, v0);
                     acc0 = S::add(acc0, v0);
-                    j += S::LANES;
                 }
+                let base = p_chunks.len() * S::LANES;
                 let mut tail_sum = 0.0_f32;
-                while j < n_states {
-                    let em = if bit_at(bits_m, j) != 0 { p_no_err } else { p_err };
-                    let v = em * scale.mul_add(prev_row[j], shift);
-                    cur_row[j] = v;
+                for (off, (&pr, cu)) in p_tail.iter().zip(c_tail.iter_mut()).enumerate() {
+                    let em = if bit_at(bits_m, base + off) != 0 {
+                        p_no_err
+                    } else {
+                        p_err
+                    };
+                    let v = em * scale.mul_add(pr, shift);
+                    *cu = v;
                     tail_sum += v;
-                    j += 1;
                 }
                 let sum = S::reduce_add(S::add(acc0, acc1)) + tail_sum;
                 if sum == 0.0 {
@@ -464,7 +453,7 @@ macro_rules! impl_imp_baum_isa {
             }
 
             $(#[$tf])?
-            unsafe fn bwd_step_only(
+            fn bwd_step_only(
                 bits_m: &[u64],
                 bwd_val: &mut [f32],
                 n_states: usize,
@@ -473,58 +462,45 @@ macro_rules! impl_imp_baum_isa {
                 p_err: f32,
                 p_no_err: f32,
             ) -> f32 {
-                let bptr = bwd_val.as_mut_ptr();
                 let p_err_v = S::splat(p_err);
                 let p_no_err_v = S::splat(p_no_err);
                 let scale_v = S::splat(scale);
                 let shift_v = S::splat(shift);
                 let mut bwd_acc0 = S::zero();
                 let mut bwd_acc1 = S::zero();
-                let step2 = S::LANES * 2;
-                let mut j = 0usize;
-                while j + step2 <= n_states {
-                    let em0 = S::select(
-                        unsafe { S::mask_from_bits(bits_m, j) },
-                        p_err_v,
-                        p_no_err_v,
-                    );
-                    let em1 = S::select(
-                        unsafe { S::mask_from_bits(bits_m, j + S::LANES) },
-                        p_err_v,
-                        p_no_err_v,
-                    );
-                    let (bw0, bw1) =
-                        unsafe { (S::load_ptr(bptr, j), S::load_ptr(bptr, j + S::LANES)) };
-                    let bem0 = S::mul(S::fmadd(scale_v, bw0, shift_v), em0);
-                    let bem1 = S::mul(S::fmadd(scale_v, bw1, shift_v), em1);
-                    unsafe {
-                        S::store_ptr(bptr, j, bem0);
-                        S::store_ptr(bptr, j + S::LANES, bem1);
-                    }
+                let (chunks, tail) = bwd_val[..n_states].as_chunks_mut::<{ S::LANES }>();
+                let (pairs, rem) = chunks.as_chunks_mut::<2>();
+                for (p_idx, [c0, c1]) in pairs.iter_mut().enumerate() {
+                    let j = p_idx * (S::LANES * 2);
+                    let em0 = S::select(S::mask_from_bits(bits_m, j), p_err_v, p_no_err_v);
+                    let em1 =
+                        S::select(S::mask_from_bits(bits_m, j + S::LANES), p_err_v, p_no_err_v);
+                    let bem0 = S::mul(S::fmadd(scale_v, S::load(c0), shift_v), em0);
+                    let bem1 = S::mul(S::fmadd(scale_v, S::load(c1), shift_v), em1);
+                    S::store(c0, bem0);
+                    S::store(c1, bem1);
                     bwd_acc0 = S::add(bwd_acc0, bem0);
                     bwd_acc1 = S::add(bwd_acc1, bem1);
-                    j += step2;
                 }
-                if j + S::LANES <= n_states {
-                    let em0 = S::select(
-                        unsafe { S::mask_from_bits(bits_m, j) },
-                        p_err_v,
-                        p_no_err_v,
-                    );
-                    let bw0 = unsafe { S::load_ptr(bptr, j) };
-                    let bem0 = S::mul(S::fmadd(scale_v, bw0, shift_v), em0);
-                    unsafe { S::store_ptr(bptr, j, bem0) };
+                if let [c0] = rem {
+                    let j = pairs.len() * (S::LANES * 2);
+                    let em0 = S::select(S::mask_from_bits(bits_m, j), p_err_v, p_no_err_v);
+                    let bem0 = S::mul(S::fmadd(scale_v, S::load(c0), shift_v), em0);
+                    S::store(c0, bem0);
                     bwd_acc0 = S::add(bwd_acc0, bem0);
-                    j += S::LANES;
                 }
+                let base = chunks.len() * S::LANES;
                 let mut bwd_tail_sum = 0.0_f32;
-                while j < n_states {
-                    let b = scale.mul_add(bwd_val[j], shift);
-                    let em = if bit_at(bits_m, j) != 0 { p_no_err } else { p_err };
+                for (off, x) in tail.iter_mut().enumerate() {
+                    let b = scale.mul_add(*x, shift);
+                    let em = if bit_at(bits_m, base + off) != 0 {
+                        p_no_err
+                    } else {
+                        p_err
+                    };
                     let b_em = b * em;
-                    bwd_val[j] = b_em;
+                    *x = b_em;
                     bwd_tail_sum += b_em;
-                    j += 1;
                 }
                 let bwd_sum = S::reduce_add(S::add(bwd_acc0, bwd_acc1)) + bwd_tail_sum;
                 if bwd_sum > 0.0 { bwd_sum } else { 1.0 }
@@ -532,11 +508,11 @@ macro_rules! impl_imp_baum_isa {
 
             #[allow(clippy::too_many_arguments)]
             $(#[$tf])?
-            unsafe fn bwd_step_with_post_ptr(
+            fn bwd_step_with_post(
                 bits_m: &[u64],
-                fptr: *const f32,
-                bptr: *mut f32,
-                pptr: *mut f32,
+                fwd_row: &[f32],
+                bwd_val: &mut [f32],
+                post_row: &mut [f32],
                 n_states: usize,
                 scale: f32,
                 shift: f32,
@@ -551,76 +527,69 @@ macro_rules! impl_imp_baum_isa {
                 let mut bwd_acc1 = S::zero();
                 let mut state_acc0 = S::zero();
                 let mut state_acc1 = S::zero();
-                let step2 = S::LANES * 2;
-                let mut j = 0usize;
-                while j + step2 <= n_states {
-                    let em0 = S::select(
-                        unsafe { S::mask_from_bits(bits_m, j) },
-                        p_err_v,
-                        p_no_err_v,
-                    );
-                    let em1 = S::select(
-                        unsafe { S::mask_from_bits(bits_m, j + S::LANES) },
-                        p_err_v,
-                        p_no_err_v,
-                    );
-                    let (fw0, fw1, bw0, bw1) = unsafe {
-                        (
-                            S::load_ptr(fptr, j),
-                            S::load_ptr(fptr, j + S::LANES),
-                            S::load_ptr(bptr, j),
-                            S::load_ptr(bptr, j + S::LANES),
-                        )
-                    };
-                    let b0 = S::fmadd(scale_v, bw0, shift_v);
-                    let b1 = S::fmadd(scale_v, bw1, shift_v);
-                    let post0 = S::mul(fw0, b0);
-                    let post1 = S::mul(fw1, b1);
+                let (f_chunks, f_tail) = fwd_row[..n_states].as_chunks::<{ S::LANES }>();
+                let (b_chunks, b_tail) = bwd_val[..n_states].as_chunks_mut::<{ S::LANES }>();
+                let (p_chunks, p_tail) = post_row[..n_states].as_chunks_mut::<{ S::LANES }>();
+                let (f_pairs, f_rem) = f_chunks.as_chunks::<2>();
+                let (b_pairs, b_rem) = b_chunks.as_chunks_mut::<2>();
+                let (p_pairs, p_rem) = p_chunks.as_chunks_mut::<2>();
+                for (p_idx, (([fw0, fw1], [bw0, bw1]), [po0, po1])) in f_pairs
+                    .iter()
+                    .zip(b_pairs.iter_mut())
+                    .zip(p_pairs.iter_mut())
+                    .enumerate()
+                {
+                    let j = p_idx * (S::LANES * 2);
+                    let em0 = S::select(S::mask_from_bits(bits_m, j), p_err_v, p_no_err_v);
+                    let em1 =
+                        S::select(S::mask_from_bits(bits_m, j + S::LANES), p_err_v, p_no_err_v);
+                    let b0 = S::fmadd(scale_v, S::load(bw0), shift_v);
+                    let b1 = S::fmadd(scale_v, S::load(bw1), shift_v);
+                    let post0 = S::mul(S::load(fw0), b0);
+                    let post1 = S::mul(S::load(fw1), b1);
                     let bem0 = S::mul(b0, em0);
                     let bem1 = S::mul(b1, em1);
-                    unsafe {
-                        S::store_ptr(pptr, j, post0);
-                        S::store_ptr(pptr, j + S::LANES, post1);
-                        S::store_ptr(bptr, j, bem0);
-                        S::store_ptr(bptr, j + S::LANES, bem1);
-                    }
+                    S::store(po0, post0);
+                    S::store(po1, post1);
+                    S::store(bw0, bem0);
+                    S::store(bw1, bem1);
                     state_acc0 = S::add(state_acc0, post0);
                     state_acc1 = S::add(state_acc1, post1);
                     bwd_acc0 = S::add(bwd_acc0, bem0);
                     bwd_acc1 = S::add(bwd_acc1, bem1);
-                    j += step2;
                 }
-                if j + S::LANES <= n_states {
-                    let em0 = S::select(
-                        unsafe { S::mask_from_bits(bits_m, j) },
-                        p_err_v,
-                        p_no_err_v,
-                    );
-                    let (fw0, bw0) =
-                        unsafe { (S::load_ptr(fptr, j), S::load_ptr(bptr, j)) };
-                    let b0 = S::fmadd(scale_v, bw0, shift_v);
-                    let post0 = S::mul(fw0, b0);
+                if let ([fw0], [bw0], [po0]) = (f_rem, b_rem, p_rem) {
+                    let j = f_pairs.len() * (S::LANES * 2);
+                    let em0 = S::select(S::mask_from_bits(bits_m, j), p_err_v, p_no_err_v);
+                    let b0 = S::fmadd(scale_v, S::load(bw0), shift_v);
+                    let post0 = S::mul(S::load(fw0), b0);
                     let bem0 = S::mul(b0, em0);
-                    unsafe {
-                        S::store_ptr(pptr, j, post0);
-                        S::store_ptr(bptr, j, bem0);
-                    }
+                    S::store(po0, post0);
+                    S::store(bw0, bem0);
                     state_acc0 = S::add(state_acc0, post0);
                     bwd_acc0 = S::add(bwd_acc0, bem0);
-                    j += S::LANES;
                 }
+                let base = f_chunks.len() * S::LANES;
                 let mut bwd_tail_sum = 0.0_f32;
                 let mut state_tail_sum = 0.0_f32;
-                while j < n_states {
-                    let b = unsafe { scale.mul_add(*bptr.add(j), shift) };
-                    let post = unsafe { (*fptr.add(j)) * b };
-                    unsafe { *pptr.add(j) = post };
+                for (off, ((&fw, bw), po)) in f_tail
+                    .iter()
+                    .zip(b_tail.iter_mut())
+                    .zip(p_tail.iter_mut())
+                    .enumerate()
+                {
+                    let b = scale.mul_add(*bw, shift);
+                    let post = fw * b;
+                    *po = post;
                     state_tail_sum += post;
-                    let em = if bit_at(bits_m, j) != 0 { p_no_err } else { p_err };
+                    let em = if bit_at(bits_m, base + off) != 0 {
+                        p_no_err
+                    } else {
+                        p_err
+                    };
                     let b_em = b * em;
-                    unsafe { *bptr.add(j) = b_em };
+                    *bw = b_em;
                     bwd_tail_sum += b_em;
-                    j += 1;
                 }
                 let state_sum = S::reduce_add(S::add(state_acc0, state_acc1)) + state_tail_sum;
                 let bwd_val_sum = S::reduce_add(S::add(bwd_acc0, bwd_acc1)) + bwd_tail_sum;
@@ -629,7 +598,7 @@ macro_rules! impl_imp_baum_isa {
 
             #[allow(clippy::too_many_arguments)]
             $(#[$tf])?
-            unsafe fn norm_and_scan_post(
+            fn norm_and_scan_post(
                 cur_p: &mut [f32],
                 next_p: &[f32],
                 n_states: usize,
@@ -639,58 +608,44 @@ macro_rules! impl_imp_baum_isa {
                 cut: f32,
                 candidates: &mut Vec<(u32, f32)>,
             ) {
-                let inv_v = S::splat(inv_state_sum);
-                let cur_ptr = cur_p.as_mut_ptr();
                 if !is_active {
-                    let mut j = 0usize;
-                    while j + S::LANES <= n_states {
-                        let p = S::mul(unsafe { S::load_ptr(cur_ptr, j) }, inv_v);
-                        unsafe { S::store_ptr(cur_ptr, j, p) };
-                        j += S::LANES;
-                    }
-                    while j < n_states {
-                        cur_p[j] *= inv_state_sum;
-                        j += 1;
-                    }
+                    norm_slice(&mut cur_p[..n_states], inv_state_sum);
                     return;
                 }
+                let inv_v = S::splat(inv_state_sum);
                 let cut_v = S::splat(cut);
-                let next_ptr = next_p.as_ptr();
-                let mut j = 0usize;
-                while j + S::LANES <= n_states {
-                    let p = S::mul(unsafe { S::load_ptr(cur_ptr, j) }, inv_v);
-                    unsafe { S::store_ptr(cur_ptr, j, p) };
-                    let vmax = if same_p1 {
-                        p
-                    } else {
-                        S::max(p, unsafe { S::load_ptr(next_ptr, j) })
-                    };
+                let (c_chunks, c_tail) = cur_p[..n_states].as_chunks_mut::<{ S::LANES }>();
+                let (n_chunks, n_tail) = next_p[..n_states].as_chunks::<{ S::LANES }>();
+                let mut arr = [0.0_f32; 16];
+                for (c_idx, (cc, nc)) in c_chunks.iter_mut().zip(n_chunks.iter()).enumerate() {
+                    let p = S::mul(S::load(cc), inv_v);
+                    S::store(cc, p);
+                    let vmax = if same_p1 { p } else { S::max(p, S::load(nc)) };
                     let mut mask = S::gt_bitmask(vmax, cut_v);
                     if mask != 0 {
-                        let mut arr = [0.0_f32; 16];
                         S::store_lanes(vmax, &mut arr);
+                        let base = c_idx * S::LANES;
                         while mask != 0 {
                             let lane = mask.trailing_zeros() as usize;
-                            candidates.push(((j + lane) as u32, arr[lane]));
+                            candidates.push(((base + lane) as u32, arr[lane]));
                             mask &= mask - 1;
                         }
                     }
-                    j += S::LANES;
                 }
-                while j < n_states {
-                    let np = cur_p[j] * inv_state_sum;
-                    cur_p[j] = np;
-                    let s = if same_p1 { np } else { np.max(next_p[j]) };
+                let base = c_chunks.len() * S::LANES;
+                for (off, (cp, &np_next)) in c_tail.iter_mut().zip(n_tail.iter()).enumerate() {
+                    let np = (*cp) * inv_state_sum;
+                    *cp = np;
+                    let s = if same_p1 { np } else { np.max(np_next) };
                     if s > cut {
-                        candidates.push((j as u32, s));
+                        candidates.push(((base + off) as u32, s));
                     }
-                    j += 1;
                 }
             }
 
             #[cfg(test)]
             $(#[$tf])?
-            pub unsafe fn set_fwd_values(
+            pub fn set_fwd_values(
                 n_clusters: usize,
                 n_states: usize,
                 n_words: usize,
@@ -700,15 +655,14 @@ macro_rules! impl_imp_baum_isa {
                 fwd_val: &mut [f32],
             ) {
                 let inv_n_states = 1.0_f32 / (n_states as f32);
-                let mut last_sum = unsafe {
-                    fwd_row0(
-                        &alleles_match_bits[..n_words],
-                        n_states,
-                        err_prob_at(0),
-                        1.0_f32 - err_prob_at(0),
-                        &mut fwd_val[..n_states],
-                    )
-                };
+                let p_err0 = err_prob_at(0);
+                let mut last_sum = fwd_row0(
+                    &alleles_match_bits[..n_words],
+                    n_states,
+                    p_err0,
+                    1.0_f32 - p_err0,
+                    &mut fwd_val[..n_states],
+                );
                 for m in 1..n_clusters {
                     let p_recomb = p_recomb_at(m);
                     let p_err = err_prob_at(m);
@@ -717,26 +671,24 @@ macro_rules! impl_imp_baum_isa {
                     let scale = (1.0_f32 - p_recomb) / last_sum;
                     let match_bits = &alleles_match_bits[m * n_words..(m + 1) * n_words];
                     let (prev_slice, cur_slice) = fwd_val.split_at_mut(m * n_states);
-                    last_sum = unsafe {
-                        fwd_row_step(
-                            match_bits,
-                            &prev_slice[(m - 1) * n_states..m * n_states],
-                            &mut cur_slice[..n_states],
-                            n_states,
-                            scale,
-                            shift,
-                            p_err,
-                            p_no_err,
-                            inv_n_states,
-                        )
-                    };
+                    last_sum = fwd_row_step(
+                        match_bits,
+                        &prev_slice[(m - 1) * n_states..m * n_states],
+                        &mut cur_slice[..n_states],
+                        n_states,
+                        scale,
+                        shift,
+                        p_err,
+                        p_no_err,
+                        inv_n_states,
+                    );
                 }
             }
 
             #[cfg(test)]
             #[allow(clippy::too_many_arguments)]
             $(#[$tf])?
-            pub unsafe fn set_bwd_values(
+            pub fn set_bwd_values(
                 n_clusters: usize,
                 n_states: usize,
                 n_words: usize,
@@ -748,7 +700,7 @@ macro_rules! impl_imp_baum_isa {
             ) {
                 let inv_n_states = 1.0_f32 / (n_states as f32);
                 let mut last_sum = 1.0_f32;
-                let bptr = bwd_val.as_mut_ptr();
+                let mut post_scratch = vec![0.0_f32; n_states];
                 for m in (0..n_clusters).rev() {
                     let p_recomb = if m + 1 < n_clusters {
                         p_recomb_at(m + 1)
@@ -760,35 +712,21 @@ macro_rules! impl_imp_baum_isa {
                     let scale = (1.0_f32 - p_recomb) / last_sum;
                     let shift = p_recomb * inv_n_states;
                     let match_bits = &alleles_match_bits[m * n_words..(m + 1) * n_words];
-                    let row_ptr = fwd_val[m * n_states..(m + 1) * n_states].as_mut_ptr();
-                    let (state_sum, bwd_val_sum) = unsafe {
-                        bwd_step_with_post_ptr(
-                            match_bits,
-                            row_ptr,
-                            bptr,
-                            row_ptr,
-                            n_states,
-                            scale,
-                            shift,
-                            p_err,
-                            p_no_err,
-                        )
-                    };
                     let fwd_row = &mut fwd_val[m * n_states..(m + 1) * n_states];
+                    let (state_sum, bwd_val_sum) = bwd_step_with_post(
+                        match_bits,
+                        fwd_row,
+                        &mut bwd_val[..n_states],
+                        &mut post_scratch,
+                        n_states,
+                        scale,
+                        shift,
+                        p_err,
+                        p_no_err,
+                    );
                     if state_sum > 0.0 {
-                        let inv_state_sum = 1.0_f32 / state_sum;
-                        let inv_v = S::splat(inv_state_sum);
-                        let fptr = fwd_row.as_mut_ptr();
-                        let mut j = 0usize;
-                        while j + S::LANES <= n_states {
-                            let v = S::mul(unsafe { S::load_ptr(fptr, j) }, inv_v);
-                            unsafe { S::store_ptr(fptr, j, v) };
-                            j += S::LANES;
-                        }
-                        while j < n_states {
-                            fwd_row[j] *= inv_state_sum;
-                            j += 1;
-                        }
+                        norm_slice(&mut post_scratch, 1.0_f32 / state_sum);
+                        fwd_row.copy_from_slice(&post_scratch);
                     } else {
                         fwd_row.fill(inv_n_states);
                     }
@@ -798,7 +736,7 @@ macro_rules! impl_imp_baum_isa {
 
             #[allow(clippy::too_many_arguments)]
             $(#[$tf])?
-            pub unsafe fn run_checkpointed_q16<'a>(
+            pub fn run_checkpointed_q16<'a>(
                 hmm_len: usize,
                 n_states: usize,
                 n_words: usize,
@@ -827,39 +765,33 @@ macro_rules! impl_imp_baum_isa {
                 // 1. Forward checkpoint pass over 0 .. b_last * 64 using two L1 rows.
                 if b_last > 0 {
                     let p_err = err_prob_at(0);
-                    let p_no_err = 1.0_f32 - p_err;
-                    let mut last_sum = unsafe {
-                        fwd_row0(
-                            &alleles_match_bits[..n_words],
-                            n_states,
-                            p_err,
-                            p_no_err,
-                            &mut cur_post[..n_states],
-                        )
-                    };
+                    let mut last_sum = fwd_row0(
+                        &alleles_match_bits[..n_words],
+                        n_states,
+                        p_err,
+                        1.0_f32 - p_err,
+                        &mut cur_post[..n_states],
+                    );
                     let end_chk = b_last * IMP_CHK_STRIDE;
                     for m in 1..end_chk {
                         let p_recomb = p_recomb_at(m);
                         let p_err = err_prob_at(m);
-                        let p_no_err = 1.0_f32 - p_err;
                         let shift = p_recomb * inv_n_states;
                         let scale = (1.0_f32 - p_recomb) / last_sum;
                         let bits_m = &alleles_match_bits[m * n_words..(m + 1) * n_words];
-                        last_sum = unsafe {
-                            fwd_row_step(
-                                bits_m,
-                                &cur_post[..n_states],
-                                &mut next_post[..n_states],
-                                n_states,
-                                scale,
-                                shift,
-                                p_err,
-                                p_no_err,
-                                inv_n_states,
-                            )
-                        };
+                        last_sum = fwd_row_step(
+                            bits_m,
+                            &cur_post[..n_states],
+                            &mut next_post[..n_states],
+                            n_states,
+                            scale,
+                            shift,
+                            p_err,
+                            1.0_f32 - p_err,
+                            inv_n_states,
+                        );
                         std::mem::swap(&mut cur_post, &mut next_post);
-                        if (m + 1) % IMP_CHK_STRIDE == 0 {
+                        if (m + 1).is_multiple_of(IMP_CHK_STRIDE) {
                             let chk_idx = (m + 1) / IMP_CHK_STRIDE - 1;
                             chk_rows[chk_idx * n_states..(chk_idx + 1) * n_states]
                                 .copy_from_slice(&cur_post[..n_states]);
@@ -878,21 +810,18 @@ macro_rules! impl_imp_baum_isa {
                         0.0_f32
                     };
                     let p_err = err_prob_at(m);
-                    let p_no_err = 1.0_f32 - p_err;
                     let scale = (1.0_f32 - p_recomb) / last_sum;
                     let shift = p_recomb * inv_n_states;
                     let bits_m = &alleles_match_bits[m * n_words..(m + 1) * n_words];
-                    last_sum = unsafe {
-                        bwd_step_only(
-                            bits_m,
-                            &mut bwd_val[..n_states],
-                            n_states,
-                            scale,
-                            shift,
-                            p_err,
-                            p_no_err,
-                        )
-                    };
+                    last_sum = bwd_step_only(
+                        bits_m,
+                        &mut bwd_val[..n_states],
+                        n_states,
+                        scale,
+                        shift,
+                        p_err,
+                        1.0_f32 - p_err,
+                    );
                 }
 
                 // 3. Block-by-block backward pass + L2 forward replay + fused candidate selection.
@@ -910,63 +839,52 @@ macro_rules! impl_imp_baum_isa {
 
                     let mut fwd_last_sum = if b_idx == 0 {
                         let p_err = err_prob_at(0);
-                        let p_no_err = 1.0_f32 - p_err;
-                        unsafe {
-                            fwd_row0(
-                                &alleles_match_bits[..n_words],
-                                n_states,
-                                p_err,
-                                p_no_err,
-                                &mut block_fwd[..n_states],
-                            )
-                        }
+                        fwd_row0(
+                            &alleles_match_bits[..n_words],
+                            n_states,
+                            p_err,
+                            1.0_f32 - p_err,
+                            &mut block_fwd[..n_states],
+                        )
                     } else {
                         let chk_idx = b_idx - 1;
                         let p_recomb = p_recomb_at(b_start);
                         let p_err = err_prob_at(b_start);
-                        let p_no_err = 1.0_f32 - p_err;
                         let shift = p_recomb * inv_n_states;
                         let scale = (1.0_f32 - p_recomb) / chk_sums[chk_idx];
                         let bits_m = &alleles_match_bits[b_start * n_words..(b_start + 1) * n_words];
-                        unsafe {
-                            fwd_row_step(
-                                bits_m,
-                                &chk_rows[chk_idx * n_states..(chk_idx + 1) * n_states],
-                                &mut block_fwd[..n_states],
-                                n_states,
-                                scale,
-                                shift,
-                                p_err,
-                                p_no_err,
-                                inv_n_states,
-                            )
-                        }
+                        fwd_row_step(
+                            bits_m,
+                            &chk_rows[chk_idx * n_states..(chk_idx + 1) * n_states],
+                            &mut block_fwd[..n_states],
+                            n_states,
+                            scale,
+                            shift,
+                            p_err,
+                            1.0_f32 - p_err,
+                            inv_n_states,
+                        )
                     };
 
                     for m in (b_start + 1)..b_end {
                         let lm = m - b_start;
                         let p_recomb = p_recomb_at(m);
                         let p_err = err_prob_at(m);
-                        let p_no_err = 1.0_f32 - p_err;
                         let shift = p_recomb * inv_n_states;
                         let scale = (1.0_f32 - p_recomb) / fwd_last_sum;
                         let bits_m = &alleles_match_bits[m * n_words..(m + 1) * n_words];
                         let (prev_slice, cur_slice) = block_fwd.split_at_mut(lm * n_states);
-                        let prev_row = &prev_slice[(lm - 1) * n_states..lm * n_states];
-                        let cur_row = &mut cur_slice[..n_states];
-                        fwd_last_sum = unsafe {
-                            fwd_row_step(
-                                bits_m,
-                                prev_row,
-                                cur_row,
-                                n_states,
-                                scale,
-                                shift,
-                                p_err,
-                                p_no_err,
-                                inv_n_states,
-                            )
-                        };
+                        fwd_last_sum = fwd_row_step(
+                            bits_m,
+                            &prev_slice[(lm - 1) * n_states..lm * n_states],
+                            &mut cur_slice[..n_states],
+                            n_states,
+                            scale,
+                            shift,
+                            p_err,
+                            1.0_f32 - p_err,
+                            inv_n_states,
+                        );
                     }
 
                     let m_lo = b_start.max(local_active_start);
@@ -978,25 +896,22 @@ macro_rules! impl_imp_baum_isa {
                             0.0_f32
                         };
                         let p_err = err_prob_at(m);
-                        let p_no_err = 1.0_f32 - p_err;
                         let scale = (1.0_f32 - p_recomb) / last_sum;
                         let shift = p_recomb * inv_n_states;
                         let bits_m = &alleles_match_bits[m * n_words..(m + 1) * n_words];
                         let fwd_row = &block_fwd[lm * n_states..(lm + 1) * n_states];
 
-                        let (state_sum, bwd_val_sum) = unsafe {
-                            bwd_step_with_post_ptr(
-                                bits_m,
-                                fwd_row.as_ptr(),
-                                bwd_val.as_mut_ptr(),
-                                cur_p.as_mut_ptr(),
-                                n_states,
-                                scale,
-                                shift,
-                                p_err,
-                                p_no_err,
-                            )
-                        };
+                        let (state_sum, bwd_val_sum) = bwd_step_with_post(
+                            bits_m,
+                            fwd_row,
+                            &mut bwd_val[..n_states],
+                            &mut cur_p[..n_states],
+                            n_states,
+                            scale,
+                            shift,
+                            p_err,
+                            1.0_f32 - p_err,
+                        );
                         last_sum = if bwd_val_sum > 0.0 { bwd_val_sum } else { 1.0 };
 
                         let is_active = m < local_active_end;
@@ -1004,18 +919,16 @@ macro_rules! impl_imp_baum_isa {
                         csr_candidates.clear();
                         if state_sum > 0.0 {
                             let inv_state_sum = 1.0_f32 / state_sum;
-                            unsafe {
-                                norm_and_scan_post(
-                                    &mut cur_p[..n_states],
-                                    &next_p[..n_states],
-                                    n_states,
-                                    is_active,
-                                    same_p1,
-                                    inv_state_sum,
-                                    initial_cut,
-                                    csr_candidates,
-                                );
-                            }
+                            norm_and_scan_post(
+                                &mut cur_p[..n_states],
+                                &next_p[..n_states],
+                                n_states,
+                                is_active,
+                                same_p1,
+                                inv_state_sum,
+                                initial_cut,
+                                csr_candidates,
+                            );
                         } else {
                             cur_p[..n_states].fill(inv_n_states);
                         }
@@ -1370,17 +1283,15 @@ mod tests {
                 &match_bits,
                 &mut fwd_simd,
             );
-            unsafe {
-                portable::set_fwd_values(
-                    n_clusters,
-                    n_states,
-                    n_words,
-                    &|m| err_probs[m],
-                    &|m| p_recombs[m],
-                    &match_bits,
-                    &mut fwd_wide,
-                );
-            }
+            portable::set_fwd_values(
+                n_clusters,
+                n_states,
+                n_words,
+                &|m| err_probs[m],
+                &|m| p_recombs[m],
+                &match_bits,
+                &mut fwd_wide,
+            );
             scalar_set_fwd(
                 n_clusters,
                 n_states,
@@ -1412,18 +1323,16 @@ mod tests {
                 &mut bwd_simd,
             );
             bwd_wide.fill(1.0_f32 / (n_states as f32));
-            unsafe {
-                portable::set_bwd_values(
-                    n_clusters,
-                    n_states,
-                    n_words,
-                    &|m| err_probs[m],
-                    &|m| p_recombs[m],
-                    &match_bits,
-                    &mut fwd_wide,
-                    &mut bwd_wide,
-                );
-            }
+            portable::set_bwd_values(
+                n_clusters,
+                n_states,
+                n_words,
+                &|m| err_probs[m],
+                &|m| p_recombs[m],
+                &match_bits,
+                &mut fwd_wide,
+                &mut bwd_wide,
+            );
             scalar_set_bwd_all(
                 n_clusters,
                 n_states,
@@ -1469,25 +1378,16 @@ mod tests {
 
             for n_ref_haps in [5000usize, 80000usize] {
                 let mut ref_states = ImpStates::new(n_states);
-                let mut ref_haps_flat = vec![0u32; n_clusters * n_states];
-                let mut base_haps = vec![0u32; n_states];
                 for j in 0..n_states {
-                    base_haps[j] = ((j * 97 + 11) % n_ref_haps) as u32;
+                    let base_hap = ((j * 97 + 11) % n_ref_haps) as u32;
                     ref_states.comp_hap_hap[j].clear();
                     ref_states.comp_hap_end[j].clear();
                     let switch_c = ((j * 17) % (n_clusters - 20)) + 10;
                     let alt_h = ((j * 131 + 29) % n_ref_haps) as u32;
-                    ref_states.comp_hap_hap[j].push(base_haps[j]);
+                    ref_states.comp_hap_hap[j].push(base_hap);
                     ref_states.comp_hap_end[j].push(switch_c);
                     ref_states.comp_hap_hap[j].push(alt_h);
                     ref_states.comp_hap_end[j].push(n_clusters);
-                    for m in 0..n_clusters {
-                        ref_haps_flat[m * n_states + j] = if m < switch_c {
-                            base_haps[j]
-                        } else {
-                            alt_h
-                        };
-                    }
                 }
 
                 for (hmm_range, active_clusters) in [
@@ -1522,160 +1422,74 @@ mod tests {
                         &mut bwd_full,
                     );
 
+                    let mut fwd_wide = vec![0.0_f32; hmm_len * n_states];
+                    let mut bwd_wide = vec![1.0_f32 / (n_states as f32); n_states];
+                    portable::set_fwd_values(
+                        hmm_len,
+                        n_states,
+                        n_words,
+                        &|lm| err_prob_at(hmm_start + lm),
+                        &|lm| p_recomb_at(hmm_start + lm),
+                        hmm_bits,
+                        &mut fwd_wide,
+                    );
+                    portable::set_bwd_values(
+                        hmm_len,
+                        n_states,
+                        n_words,
+                        &|lm| err_prob_at(hmm_start + lm),
+                        &|lm| p_recomb_at(hmm_start + lm),
+                        hmm_bits,
+                        &mut fwd_wide,
+                        &mut bwd_wide,
+                    );
+
+                    type ChkRunner<'a> = dyn FnMut(
+                        &mut [f32],
+                        &mut [f32],
+                        &mut [f32],
+                        &mut [f32],
+                        &mut [f32],
+                        &mut [f32],
+                        &mut Vec<(u32, f32)>,
+                        &mut Vec<(u32, u16, u16)>,
+                        &mut [(u32, u32)],
+                    ) + 'a;
                     for max_sp in [None, Some(4usize)] {
-                        let threshold = CsrStateProbs::threshold(n_states);
-
-                        let mut ref_staging = BlockStateStaging::new();
-                        ref_staging.prepare_block(active_clusters.len(), 1);
-                        let mut ref_cands = Vec::new();
-                        ref_staging.compact_hap_subwindow(
-                            0,
-                            hmm_range.clone(),
-                            active_clusters.clone(),
-                            n_clusters,
-                            n_states,
-                            n_ref_haps,
-                            &mut ref_states,
-                            &fwd_full,
-                            max_sp,
-                            &mut ref_cands,
-                        );
-                        let ref_bricks = ref_staging.into_bucket_bricks(
-                            1,
-                            active_clusters.len(),
-                            n_ref_haps,
-                        );
-
-                        let local_need_last = local_active_end.min(hmm_len - 1);
-                        let b_last = local_need_last / IMP_CHK_STRIDE;
-                        let mut chk_rows = vec![0.0_f32; b_last * n_states];
-                        let mut chk_sums = vec![0.0_f32; b_last];
-                        let mut block_fwd = vec![0.0_f32; IMP_CHK_STRIDE * n_states];
-                        let mut cur_post = vec![0.0_f32; n_states];
-                        let mut next_post = vec![0.0_f32; n_states];
-                        let mut bwd_val = vec![0.0_f32; n_states];
-                        let mut csr_cands = Vec::new();
-                        let mut rev_cand_q16 = Vec::new();
-                        let mut cluster_spans = vec![(0u32, 0u32); active_clusters.len()];
-
-                        run_checkpointed_q16_raw_bits(
-                            hmm_len,
-                            n_states,
-                            local_active_start,
-                            local_active_end,
-                            max_sp,
-                            threshold,
-                            |lm| err_prob_at(hmm_start + lm),
-                            |lm| p_recomb_at(hmm_start + lm),
-                            hmm_bits,
-                            &mut chk_rows,
-                            &mut chk_sums,
-                            &mut block_fwd,
-                            &mut cur_post,
-                            &mut next_post,
-                            &mut bwd_val,
-                            &mut csr_cands,
-                            &mut rev_cand_q16,
-                            &mut cluster_spans,
-                        );
-
-                        let mut chk_staging = BlockStateStaging::new();
-                        chk_staging.prepare_block(active_clusters.len(), 1);
-                        chk_staging.append_hap_preselected(
-                            0,
-                            active_clusters.clone(),
-                            n_states,
-                            n_ref_haps,
-                            &mut ref_states,
-                            &cluster_spans,
-                            &rev_cand_q16,
-                        );
-                        let chk_bricks = chk_staging.into_bucket_bricks(
-                            1,
-                            active_clusters.len(),
-                            n_ref_haps,
-                        );
-
-                        assert_eq!(chk_bricks, ref_bricks);
-                        if hmm_range == (0..n_clusters) && active_clusters == (0..n_clusters) {
-                            let ref_csr = CsrStateProbs::from_imp_states_and_baum(
+                        let mut verify_impl = |fwd_ref: &[f32], run_chk: &mut ChkRunner<'_>| {
+                            let mut ref_staging = BlockStateStaging::new();
+                            ref_staging.prepare_block(active_clusters.len(), 1);
+                            let mut ref_cands = Vec::new();
+                            ref_staging.compact_hap_subwindow(
                                 0,
+                                hmm_range.clone(),
+                                active_clusters.clone(),
                                 n_clusters,
                                 n_states,
                                 n_ref_haps,
                                 &mut ref_states,
-                                &fwd_full,
+                                fwd_ref,
                                 max_sp,
                                 &mut ref_cands,
                             );
-                            let chk_csr = CsrStateProbs::from_imp_states_and_preselected(
-                                0,
-                                n_clusters,
-                                n_states,
+                            let ref_bricks = ref_staging.into_bucket_bricks(
+                                1,
+                                active_clusters.len(),
                                 n_ref_haps,
-                                &mut ref_states,
-                                &cluster_spans,
-                                &rev_cand_q16,
                             );
-                            assert_eq!(chk_csr, ref_csr);
-                        }
 
-                        // Also verify portable wide checkpointed kernel against portable full-matrix reference.
-                        let mut fwd_wide = vec![0.0_f32; hmm_len * n_states];
-                        let mut bwd_wide = vec![1.0_f32 / (n_states as f32); n_states];
-                        unsafe {
-                            portable::set_fwd_values(
-                                hmm_len,
-                                n_states,
-                                n_words,
-                                &|lm| err_prob_at(hmm_start + lm),
-                                &|lm| p_recomb_at(hmm_start + lm),
-                                hmm_bits,
-                                &mut fwd_wide,
-                            );
-                            portable::set_bwd_values(
-                                hmm_len,
-                                n_states,
-                                n_words,
-                                &|lm| err_prob_at(hmm_start + lm),
-                                &|lm| p_recomb_at(hmm_start + lm),
-                                hmm_bits,
-                                &mut fwd_wide,
-                                &mut bwd_wide,
-                            );
-                        }
-                        let mut ref_wide_staging = BlockStateStaging::new();
-                        ref_wide_staging.prepare_block(active_clusters.len(), 1);
-                        ref_wide_staging.compact_hap_subwindow(
-                            0,
-                            hmm_range.clone(),
-                            active_clusters.clone(),
-                            n_clusters,
-                            n_states,
-                            n_ref_haps,
-                            &mut ref_states,
-                            &fwd_wide,
-                            max_sp,
-                            &mut ref_cands,
-                        );
-                        let ref_wide_bricks = ref_wide_staging.into_bucket_bricks(
-                            1,
-                            active_clusters.len(),
-                            n_ref_haps,
-                        );
-                        rev_cand_q16.clear();
-                        unsafe {
-                            portable::run_checkpointed_q16(
-                                hmm_len,
-                                n_states,
-                                n_words,
-                                local_active_start,
-                                local_active_end,
-                                max_sp,
-                                threshold,
-                                &|lm| err_prob_at(hmm_start + lm),
-                                &|lm| p_recomb_at(hmm_start + lm),
-                                hmm_bits,
+                            let b_last = local_active_end.min(hmm_len - 1) / IMP_CHK_STRIDE;
+                            let mut chk_rows = vec![0.0_f32; b_last * n_states];
+                            let mut chk_sums = vec![0.0_f32; b_last];
+                            let mut block_fwd = vec![0.0_f32; IMP_CHK_STRIDE * n_states];
+                            let mut cur_post = vec![0.0_f32; n_states];
+                            let mut next_post = vec![0.0_f32; n_states];
+                            let mut bwd_val = vec![0.0_f32; n_states];
+                            let mut csr_cands = Vec::new();
+                            let mut rev_cand_q16 = Vec::new();
+                            let mut cluster_spans = vec![(0u32, 0u32); active_clusters.len()];
+
+                            run_chk(
                                 &mut chk_rows,
                                 &mut chk_sums,
                                 &mut block_fwd,
@@ -1686,47 +1500,101 @@ mod tests {
                                 &mut rev_cand_q16,
                                 &mut cluster_spans,
                             );
-                        }
-                        let mut chk_wide_staging = BlockStateStaging::new();
-                        chk_wide_staging.prepare_block(active_clusters.len(), 1);
-                        chk_wide_staging.append_hap_preselected(
-                            0,
-                            active_clusters.clone(),
-                            n_states,
-                            n_ref_haps,
-                            &mut ref_states,
-                            &cluster_spans,
-                            &rev_cand_q16,
-                        );
-                        let chk_wide_bricks = chk_wide_staging.into_bucket_bricks(
-                            1,
-                            active_clusters.len(),
-                            n_ref_haps,
-                        );
-                        assert_eq!(chk_wide_bricks, ref_wide_bricks);
 
-                        if hmm_range == (0..n_clusters) && active_clusters == (0..n_clusters) {
-                            let ref_wide_csr = CsrStateProbs::from_imp_states_and_baum(
+                            let mut chk_staging = BlockStateStaging::new();
+                            chk_staging.prepare_block(active_clusters.len(), 1);
+                            chk_staging.append_hap_preselected(
                                 0,
-                                n_clusters,
-                                n_states,
-                                n_ref_haps,
-                                &mut ref_states,
-                                &fwd_wide,
-                                max_sp,
-                                &mut ref_cands,
-                            );
-                            let chk_wide_csr = CsrStateProbs::from_imp_states_and_preselected(
-                                0,
-                                n_clusters,
+                                active_clusters.clone(),
                                 n_states,
                                 n_ref_haps,
                                 &mut ref_states,
                                 &cluster_spans,
                                 &rev_cand_q16,
                             );
-                            assert_eq!(chk_wide_csr, ref_wide_csr);
-                        }
+                            let chk_bricks = chk_staging.into_bucket_bricks(
+                                1,
+                                active_clusters.len(),
+                                n_ref_haps,
+                            );
+                            assert_eq!(chk_bricks, ref_bricks);
+
+                            if hmm_range == (0..n_clusters) && active_clusters == (0..n_clusters) {
+                                let ref_csr = CsrStateProbs::from_imp_states_and_baum(
+                                    0,
+                                    n_clusters,
+                                    n_states,
+                                    n_ref_haps,
+                                    &mut ref_states,
+                                    fwd_ref,
+                                    max_sp,
+                                    &mut ref_cands,
+                                );
+                                let chk_csr = CsrStateProbs::from_imp_states_and_preselected(
+                                    0,
+                                    n_clusters,
+                                    n_states,
+                                    n_ref_haps,
+                                    &mut ref_states,
+                                    &cluster_spans,
+                                    &rev_cand_q16,
+                                );
+                                assert_eq!(chk_csr, ref_csr);
+                            }
+                        };
+
+                        let threshold = CsrStateProbs::threshold(n_states);
+                        verify_impl(
+                            &fwd_full,
+                            &mut |cr, cs, bf, cp, np, bv, cc, rc, sp| {
+                                run_checkpointed_q16_raw_bits(
+                                    hmm_len,
+                                    n_states,
+                                    local_active_start,
+                                    local_active_end,
+                                    max_sp,
+                                    threshold,
+                                    |lm| err_prob_at(hmm_start + lm),
+                                    |lm| p_recomb_at(hmm_start + lm),
+                                    hmm_bits,
+                                    cr,
+                                    cs,
+                                    bf,
+                                    cp,
+                                    np,
+                                    bv,
+                                    cc,
+                                    rc,
+                                    sp,
+                                );
+                            },
+                        );
+                        verify_impl(
+                            &fwd_wide,
+                            &mut |cr, cs, bf, cp, np, bv, cc, rc, sp| {
+                                portable::run_checkpointed_q16(
+                                    hmm_len,
+                                    n_states,
+                                    n_words,
+                                    local_active_start,
+                                    local_active_end,
+                                    max_sp,
+                                    threshold,
+                                    &|lm| err_prob_at(hmm_start + lm),
+                                    &|lm| p_recomb_at(hmm_start + lm),
+                                    hmm_bits,
+                                    cr,
+                                    cs,
+                                    bf,
+                                    cp,
+                                    np,
+                                    bv,
+                                    cc,
+                                    rc,
+                                    sp,
+                                );
+                            },
+                        );
                     }
                 }
             }

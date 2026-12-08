@@ -51,7 +51,13 @@ pub fn fwd_update_bits_with_isa(
 
     dispatch_f32_simd!(
         use_avx512,
-        fwd_update_bits(fwd, fwd_sum, p_switch, p_mismatch, mismatch_bits, n_states)
+        affine_emit_update_bits(
+            &mut fwd[..n_states],
+            (1.0f32 - p_switch) / fwd_sum,
+            p_switch / (n_states as f32),
+            p_mismatch,
+            mismatch_bits,
+        )
     )
 }
 
@@ -139,7 +145,13 @@ pub fn bwd_lazy_update_bits_with_isa(
 
     let sum = dispatch_f32_simd!(
         use_avx512,
-        bwd_lazy_update_bits(raw, cur_scale, cur_shift, p_mismatch, mismatch_bits, n_states)
+        affine_emit_update_bits(
+            &mut raw[..n_states],
+            cur_scale,
+            cur_shift,
+            p_mismatch,
+            mismatch_bits,
+        )
     );
 
     if sum > 0.0 {
@@ -180,7 +192,7 @@ pub fn bwd_lazy_update_3chains_bits_with_isa(
 
     let sums = dispatch_f32_simd!(
         use_avx512,
-        bwd_lazy_update_3chains(
+        affine_emit_update_3chains(
             &mut b0[..n_states],
             &mut b1[..n_states],
             &mut b2[..n_states],
@@ -189,7 +201,6 @@ pub fn bwd_lazy_update_3chains_bits_with_isa(
             p_mismatch,
             mm0,
             mm12,
-            n_states,
         )
     );
 
@@ -238,16 +249,15 @@ pub fn fwd_update_3chains_bits_with_isa(
 
     *fwd_sums = dispatch_f32_simd!(
         use_avx512,
-        fwd_update_3chains(
+        affine_emit_update_3chains(
             &mut f0[..n_states],
             &mut f1[..n_states],
             &mut f2[..n_states],
             scales,
-            shift,
+            [shift; 3],
             p_mismatch,
             mm0,
             mm12,
-            n_states,
         )
     );
 }
@@ -395,169 +405,128 @@ macro_rules! impl_phase_hmm_isa {
             use $simd_path as S;
 
             $(#[$tf])?
-            pub unsafe fn fwd_update_bits(
-                fwd: &mut [f32],
-                fwd_sum: f32,
-                p_switch: f32,
-                p_mismatch: &[f32; 2],
-                mismatch_bits: &[u64],
-                n_states: usize,
-            ) -> f32 {
-                let shift = p_switch / (n_states as f32);
-                let scale = (1.0f32 - p_switch) / fwd_sum;
-                let pm0 = p_mismatch[0];
-                let pm1 = p_mismatch[1];
-
-                let shift_v = S::splat(shift);
-                let scale_v = S::splat(scale);
+            #[inline]
+            fn emit_mul_sum(buf: &mut [f32], bits: &[u64], pm0: f32, pm1: f32) -> f32 {
                 let pm0_v = S::splat(pm0);
                 let pm1_v = S::splat(pm1);
                 let mut acc0 = S::zero();
                 let mut acc1 = S::zero();
-
-                let ptr = fwd.as_mut_ptr();
-                let step2 = S::LANES * 2;
-                let mut j = 0usize;
-                while j + step2 <= n_states {
-                    let em0 = S::select(
-                        unsafe { S::mask_from_bits(mismatch_bits, j) },
-                        pm0_v,
-                        pm1_v,
-                    );
-                    let em1 = S::select(
-                        unsafe { S::mask_from_bits(mismatch_bits, j + S::LANES) },
-                        pm0_v,
-                        pm1_v,
-                    );
-                    let (f0, f1) =
-                        unsafe { (S::load_ptr(ptr, j), S::load_ptr(ptr, j + S::LANES)) };
-                    let v0 = S::mul(em0, S::fmadd(scale_v, f0, shift_v));
-                    let v1 = S::mul(em1, S::fmadd(scale_v, f1, shift_v));
-                    unsafe {
-                        S::store_ptr(ptr, j, v0);
-                        S::store_ptr(ptr, j + S::LANES, v1);
-                    }
+                let (chunks, tail) = buf.as_chunks_mut::<{ S::LANES }>();
+                let (pairs, rem) = chunks.as_chunks_mut::<2>();
+                for (p_idx, [c0, c1]) in pairs.iter_mut().enumerate() {
+                    let j = p_idx * (S::LANES * 2);
+                    let em0 = S::select(S::mask_from_bits(bits, j), pm0_v, pm1_v);
+                    let em1 = S::select(S::mask_from_bits(bits, j + S::LANES), pm0_v, pm1_v);
+                    let v0 = S::mul(S::load(c0), em0);
+                    let v1 = S::mul(S::load(c1), em1);
+                    S::store(c0, v0);
+                    S::store(c1, v1);
                     acc0 = S::add(acc0, v0);
                     acc1 = S::add(acc1, v1);
-                    j += step2;
                 }
-                if j + S::LANES <= n_states {
-                    let em0 = S::select(
-                        unsafe { S::mask_from_bits(mismatch_bits, j) },
-                        pm0_v,
-                        pm1_v,
-                    );
-                    let f0 = unsafe { S::load_ptr(ptr, j) };
-                    let v0 = S::mul(em0, S::fmadd(scale_v, f0, shift_v));
-                    unsafe { S::store_ptr(ptr, j, v0) };
+                if let [c0] = rem {
+                    let j = pairs.len() * (S::LANES * 2);
+                    let em0 = S::select(S::mask_from_bits(bits, j), pm0_v, pm1_v);
+                    let v0 = S::mul(S::load(c0), em0);
+                    S::store(c0, v0);
                     acc0 = S::add(acc0, v0);
-                    j += S::LANES;
                 }
+                let base = chunks.len() * S::LANES;
                 let mut tail_sum = 0.0f32;
-                while j < n_states {
-                    let em = if bit_at(mismatch_bits, j) == 0 { pm0 } else { pm1 };
-                    let val = em * scale.mul_add(fwd[j], shift);
-                    fwd[j] = val;
-                    tail_sum += val;
-                    j += 1;
+                for (off, x) in tail.iter_mut().enumerate() {
+                    let em = if bit_at(bits, base + off) == 0 { pm0 } else { pm1 };
+                    let v = (*x) * em;
+                    *x = v;
+                    tail_sum += v;
                 }
                 S::reduce_add(S::add(acc0, acc1)) + tail_sum
             }
 
             $(#[$tf])?
-            pub unsafe fn bwd_update_bits(
+            pub fn affine_emit_update_bits(
+                vals: &mut [f32],
+                scale: f32,
+                shift: f32,
+                p_mismatch: &[f32; 2],
+                mismatch_bits: &[u64],
+            ) -> f32 {
+                let pm0 = p_mismatch[0];
+                let pm1 = p_mismatch[1];
+                let pm0_v = S::splat(pm0);
+                let pm1_v = S::splat(pm1);
+                let scale_v = S::splat(scale);
+                let shift_v = S::splat(shift);
+                let mut acc0 = S::zero();
+                let mut acc1 = S::zero();
+
+                let (chunks, tail) = vals.as_chunks_mut::<{ S::LANES }>();
+                let (pairs, rem) = chunks.as_chunks_mut::<2>();
+                for (p_idx, [c0, c1]) in pairs.iter_mut().enumerate() {
+                    let j = p_idx * (S::LANES * 2);
+                    let em0 = S::select(S::mask_from_bits(mismatch_bits, j), pm0_v, pm1_v);
+                    let em1 =
+                        S::select(S::mask_from_bits(mismatch_bits, j + S::LANES), pm0_v, pm1_v);
+                    let v0 = S::mul(em0, S::fmadd(scale_v, S::load(c0), shift_v));
+                    let v1 = S::mul(em1, S::fmadd(scale_v, S::load(c1), shift_v));
+                    S::store(c0, v0);
+                    S::store(c1, v1);
+                    acc0 = S::add(acc0, v0);
+                    acc1 = S::add(acc1, v1);
+                }
+                if let [c0] = rem {
+                    let j = pairs.len() * (S::LANES * 2);
+                    let em0 = S::select(S::mask_from_bits(mismatch_bits, j), pm0_v, pm1_v);
+                    let v0 = S::mul(em0, S::fmadd(scale_v, S::load(c0), shift_v));
+                    S::store(c0, v0);
+                    acc0 = S::add(acc0, v0);
+                }
+                let base = chunks.len() * S::LANES;
+                let mut tail_sum = 0.0f32;
+                for (off, x) in tail.iter_mut().enumerate() {
+                    let em = if bit_at(mismatch_bits, base + off) == 0 {
+                        pm0
+                    } else {
+                        pm1
+                    };
+                    let val = em * scale.mul_add(*x, shift);
+                    *x = val;
+                    tail_sum += val;
+                }
+                S::reduce_add(S::add(acc0, acc1)) + tail_sum
+            }
+
+            $(#[$tf])?
+            pub fn bwd_update_bits(
                 bwd: &mut [f32],
                 p_switch: f32,
                 p_mismatch: &[f32; 2],
                 mismatch_bits: &[u64],
                 n_states: usize,
             ) {
-                let pm0 = p_mismatch[0];
-                let pm1 = p_mismatch[1];
-                let pm0_v = S::splat(pm0);
-                let pm1_v = S::splat(pm1);
-                let mut acc0 = S::zero();
-                let mut acc1 = S::zero();
-
-                let ptr = bwd.as_mut_ptr();
-                let step2 = S::LANES * 2;
-                let mut j = 0usize;
-                while j + step2 <= n_states {
-                    let em0 = S::select(
-                        unsafe { S::mask_from_bits(mismatch_bits, j) },
-                        pm0_v,
-                        pm1_v,
-                    );
-                    let em1 = S::select(
-                        unsafe { S::mask_from_bits(mismatch_bits, j + S::LANES) },
-                        pm0_v,
-                        pm1_v,
-                    );
-                    let (b0, b1) =
-                        unsafe { (S::load_ptr(ptr, j), S::load_ptr(ptr, j + S::LANES)) };
-                    let v0 = S::mul(b0, em0);
-                    let v1 = S::mul(b1, em1);
-                    unsafe {
-                        S::store_ptr(ptr, j, v0);
-                        S::store_ptr(ptr, j + S::LANES, v1);
-                    }
-                    acc0 = S::add(acc0, v0);
-                    acc1 = S::add(acc1, v1);
-                    j += step2;
-                }
-                if j + S::LANES <= n_states {
-                    let em0 = S::select(
-                        unsafe { S::mask_from_bits(mismatch_bits, j) },
-                        pm0_v,
-                        pm1_v,
-                    );
-                    let b0 = unsafe { S::load_ptr(ptr, j) };
-                    let v0 = S::mul(b0, em0);
-                    unsafe { S::store_ptr(ptr, j, v0) };
-                    acc0 = S::add(acc0, v0);
-                    j += S::LANES;
-                }
-                let mut tail_sum = 0.0f32;
-                while j < n_states {
-                    let em = if bit_at(mismatch_bits, j) == 0 { pm0 } else { pm1 };
-                    let val = bwd[j] * em;
-                    bwd[j] = val;
-                    tail_sum += val;
-                    j += 1;
-                }
-
-                let sum = S::reduce_add(S::add(acc0, acc1)) + tail_sum;
+                let sum = emit_mul_sum(&mut bwd[..n_states], mismatch_bits, p_mismatch[0], p_mismatch[1]);
                 let shift = p_switch / (n_states as f32);
                 let scale = (1.0f32 - p_switch) / sum;
                 let shift_v = S::splat(shift);
                 let scale_v = S::splat(scale);
 
-                let ptr2 = bwd.as_mut_ptr();
-                let mut k = 0usize;
-                while k + step2 <= n_states {
-                    let (b0, b1) =
-                        unsafe { (S::load_ptr(ptr2, k), S::load_ptr(ptr2, k + S::LANES)) };
-                    let n0 = S::fmadd(scale_v, b0, shift_v);
-                    let n1 = S::fmadd(scale_v, b1, shift_v);
-                    unsafe {
-                        S::store_ptr(ptr2, k, n0);
-                        S::store_ptr(ptr2, k + S::LANES, n1);
-                    }
-                    k += step2;
+                let (chunks, tail) = bwd[..n_states].as_chunks_mut::<{ S::LANES }>();
+                let (pairs, rem) = chunks.as_chunks_mut::<2>();
+                for [c0, c1] in pairs.iter_mut() {
+                    let n0 = S::fmadd(scale_v, S::load(c0), shift_v);
+                    let n1 = S::fmadd(scale_v, S::load(c1), shift_v);
+                    S::store(c0, n0);
+                    S::store(c1, n1);
                 }
-                while k + S::LANES <= n_states {
-                    let b0 = unsafe { S::load_ptr(ptr2, k) };
-                    unsafe { S::store_ptr(ptr2, k, S::fmadd(scale_v, b0, shift_v)) };
-                    k += S::LANES;
+                if let [c0] = rem {
+                    S::store(c0, S::fmadd(scale_v, S::load(c0), shift_v));
                 }
-                while k < n_states {
-                    bwd[k] = scale.mul_add(bwd[k], shift);
-                    k += 1;
+                for x in tail {
+                    *x = scale.mul_add(*x, shift);
                 }
             }
 
             $(#[$tf])?
-            pub unsafe fn materialize_bwd_lazy(
+            pub fn materialize_bwd_lazy(
                 raw: &[f32],
                 scale: f32,
                 shift: f32,
@@ -566,109 +535,35 @@ macro_rules! impl_phase_hmm_isa {
             ) {
                 let scale_v = S::splat(scale);
                 let shift_v = S::splat(shift);
-                let ptr_r = raw.as_ptr();
-                let ptr_d = dst.as_mut_ptr();
-                let step2 = S::LANES * 2;
-                let mut j = 0usize;
-                while j + step2 <= n_states {
-                    let (r0, r1) =
-                        unsafe { (S::load_ptr(ptr_r, j), S::load_ptr(ptr_r, j + S::LANES)) };
-                    unsafe {
-                        S::store_ptr(ptr_d, j, S::fmadd(scale_v, r0, shift_v));
-                        S::store_ptr(ptr_d, j + S::LANES, S::fmadd(scale_v, r1, shift_v));
-                    }
-                    j += step2;
+                let (r_chunks, r_tail) = raw[..n_states].as_chunks::<{ S::LANES }>();
+                let (d_chunks, d_tail) = dst[..n_states].as_chunks_mut::<{ S::LANES }>();
+                let (r_pairs, r_rem) = r_chunks.as_chunks::<2>();
+                let (d_pairs, d_rem) = d_chunks.as_chunks_mut::<2>();
+                for ([r0, r1], [d0, d1]) in r_pairs.iter().zip(d_pairs.iter_mut()) {
+                    S::store(d0, S::fmadd(scale_v, S::load(r0), shift_v));
+                    S::store(d1, S::fmadd(scale_v, S::load(r1), shift_v));
                 }
-                if j + S::LANES <= n_states {
-                    let r0 = unsafe { S::load_ptr(ptr_r, j) };
-                    unsafe { S::store_ptr(ptr_d, j, S::fmadd(scale_v, r0, shift_v)) };
-                    j += S::LANES;
+                if let ([r0], [d0]) = (r_rem, d_rem) {
+                    S::store(d0, S::fmadd(scale_v, S::load(r0), shift_v));
                 }
-                while j < n_states {
-                    dst[j] = scale.mul_add(raw[j], shift);
-                    j += 1;
+                for (&r, d) in r_tail.iter().zip(d_tail.iter_mut()) {
+                    *d = scale.mul_add(r, shift);
                 }
-            }
-
-            $(#[$tf])?
-            pub unsafe fn bwd_lazy_update_bits(
-                raw: &mut [f32],
-                scale: f32,
-                shift: f32,
-                p_mismatch: &[f32; 2],
-                mismatch_bits: &[u64],
-                n_states: usize,
-            ) -> f32 {
-                let pm0 = p_mismatch[0];
-                let pm1 = p_mismatch[1];
-                let pm0_v = S::splat(pm0);
-                let pm1_v = S::splat(pm1);
-                let scale_v = S::splat(scale);
-                let shift_v = S::splat(shift);
-                let mut acc0 = S::zero();
-                let mut acc1 = S::zero();
-
-                let ptr = raw.as_mut_ptr();
-                let step2 = S::LANES * 2;
-                let mut j = 0usize;
-                while j + step2 <= n_states {
-                    let em0 = S::select(
-                        unsafe { S::mask_from_bits(mismatch_bits, j) },
-                        pm0_v,
-                        pm1_v,
-                    );
-                    let em1 = S::select(
-                        unsafe { S::mask_from_bits(mismatch_bits, j + S::LANES) },
-                        pm0_v,
-                        pm1_v,
-                    );
-                    let (r0, r1) =
-                        unsafe { (S::load_ptr(ptr, j), S::load_ptr(ptr, j + S::LANES)) };
-                    let v0 = S::mul(S::fmadd(scale_v, r0, shift_v), em0);
-                    let v1 = S::mul(S::fmadd(scale_v, r1, shift_v), em1);
-                    unsafe {
-                        S::store_ptr(ptr, j, v0);
-                        S::store_ptr(ptr, j + S::LANES, v1);
-                    }
-                    acc0 = S::add(acc0, v0);
-                    acc1 = S::add(acc1, v1);
-                    j += step2;
-                }
-                if j + S::LANES <= n_states {
-                    let em0 = S::select(
-                        unsafe { S::mask_from_bits(mismatch_bits, j) },
-                        pm0_v,
-                        pm1_v,
-                    );
-                    let r0 = unsafe { S::load_ptr(ptr, j) };
-                    let v0 = S::mul(S::fmadd(scale_v, r0, shift_v), em0);
-                    unsafe { S::store_ptr(ptr, j, v0) };
-                    acc0 = S::add(acc0, v0);
-                    j += S::LANES;
-                }
-                let mut tail_sum = 0.0f32;
-                while j < n_states {
-                    let em = if bit_at(mismatch_bits, j) == 0 { pm0 } else { pm1 };
-                    let v = scale.mul_add(raw[j], shift) * em;
-                    raw[j] = v;
-                    tail_sum += v;
-                    j += 1;
-                }
-                S::reduce_add(S::add(acc0, acc1)) + tail_sum
             }
 
             #[allow(clippy::too_many_arguments)]
             $(#[$tf])?
-            pub unsafe fn bwd_lazy_update_3chains(
-                b0: &mut [f32],
-                b1: &mut [f32],
-                b2: &mut [f32],
+            #[inline]
+            fn affine_emit_3chains_inner<const DISTINCT_MASKS: bool>(
+                c0: &mut [f32],
+                c1: &mut [f32],
+                c2: &mut [f32],
                 scales: [f32; 3],
                 shifts: [f32; 3],
                 p_mismatch: &[f32; 2],
                 mm0: &[u64],
-                mm12: Option<(&[u64], &[u64])>,
-                n_states: usize,
+                mm1: &[u64],
+                mm2: &[u64],
             ) -> [f32; 3] {
                 let pm0 = p_mismatch[0];
                 let pm1 = p_mismatch[1];
@@ -683,102 +578,57 @@ macro_rules! impl_phase_hmm_isa {
                 let mut a0 = S::zero();
                 let mut a1 = S::zero();
                 let mut a2 = S::zero();
-                let p0 = b0.as_mut_ptr();
-                let p1 = b1.as_mut_ptr();
-                let p2 = b2.as_mut_ptr();
-                let mut j = 0usize;
 
-                if let Some((mm1, mm2)) = mm12 {
-                    while j + S::LANES <= n_states {
-                        let em0 = S::select(
-                            unsafe { S::mask_from_bits(mm0, j) },
-                            pm0_v,
-                            pm1_v,
-                        );
-                        let em1 = S::select(
-                            unsafe { S::mask_from_bits(mm1, j) },
-                            pm0_v,
-                            pm1_v,
-                        );
-                        let em2 = S::select(
-                            unsafe { S::mask_from_bits(mm2, j) },
-                            pm0_v,
-                            pm1_v,
-                        );
-                        let (x0, x1, x2) = unsafe {
-                            (S::load_ptr(p0, j), S::load_ptr(p1, j), S::load_ptr(p2, j))
-                        };
-                        let v0 = S::mul(S::fmadd(sc0, x0, sh0), em0);
-                        let v1 = S::mul(S::fmadd(sc1, x1, sh1), em1);
-                        let v2 = S::mul(S::fmadd(sc2, x2, sh2), em2);
-                        unsafe {
-                            S::store_ptr(p0, j, v0);
-                            S::store_ptr(p1, j, v1);
-                            S::store_ptr(p2, j, v2);
-                        }
-                        a0 = S::add(a0, v0);
-                        a1 = S::add(a1, v1);
-                        a2 = S::add(a2, v2);
-                        j += S::LANES;
-                    }
-                    let (mut ts0, mut ts1, mut ts2) = (0.0f32, 0.0f32, 0.0f32);
-                    while j < n_states {
-                        let v0 = scales[0].mul_add(b0[j], shifts[0])
-                            * if bit_at(mm0, j) == 0 { pm0 } else { pm1 };
-                        let v1 = scales[1].mul_add(b1[j], shifts[1])
-                            * if bit_at(mm1, j) == 0 { pm0 } else { pm1 };
-                        let v2 = scales[2].mul_add(b2[j], shifts[2])
-                            * if bit_at(mm2, j) == 0 { pm0 } else { pm1 };
-                        b0[j] = v0;
-                        b1[j] = v1;
-                        b2[j] = v2;
-                        ts0 += v0;
-                        ts1 += v1;
-                        ts2 += v2;
-                        j += 1;
-                    }
-                    return [
-                        S::reduce_add(a0) + ts0,
-                        S::reduce_add(a1) + ts1,
-                        S::reduce_add(a2) + ts2,
-                    ];
-                }
-
-                while j + S::LANES <= n_states {
-                    let em = S::select(
-                        unsafe { S::mask_from_bits(mm0, j) },
-                        pm0_v,
-                        pm1_v,
-                    );
-                    let (x0, x1, x2) = unsafe {
-                        (S::load_ptr(p0, j), S::load_ptr(p1, j), S::load_ptr(p2, j))
+                let (ch0, tl0) = c0.as_chunks_mut::<{ S::LANES }>();
+                let (ch1, tl1) = c1.as_chunks_mut::<{ S::LANES }>();
+                let (ch2, tl2) = c2.as_chunks_mut::<{ S::LANES }>();
+                for (c_idx, ((k0, k1), k2)) in
+                    ch0.iter_mut().zip(ch1.iter_mut()).zip(ch2.iter_mut()).enumerate()
+                {
+                    let j = c_idx * S::LANES;
+                    let em0 = S::select(S::mask_from_bits(mm0, j), pm0_v, pm1_v);
+                    let (em1, em2) = if DISTINCT_MASKS {
+                        (
+                            S::select(S::mask_from_bits(mm1, j), pm0_v, pm1_v),
+                            S::select(S::mask_from_bits(mm2, j), pm0_v, pm1_v),
+                        )
+                    } else {
+                        (em0, em0)
                     };
-                    let v0 = S::mul(S::fmadd(sc0, x0, sh0), em);
-                    let v1 = S::mul(S::fmadd(sc1, x1, sh1), em);
-                    let v2 = S::mul(S::fmadd(sc2, x2, sh2), em);
-                    unsafe {
-                        S::store_ptr(p0, j, v0);
-                        S::store_ptr(p1, j, v1);
-                        S::store_ptr(p2, j, v2);
-                    }
+                    let v0 = S::mul(em0, S::fmadd(sc0, S::load(k0), sh0));
+                    let v1 = S::mul(em1, S::fmadd(sc1, S::load(k1), sh1));
+                    let v2 = S::mul(em2, S::fmadd(sc2, S::load(k2), sh2));
+                    S::store(k0, v0);
+                    S::store(k1, v1);
+                    S::store(k2, v2);
                     a0 = S::add(a0, v0);
                     a1 = S::add(a1, v1);
                     a2 = S::add(a2, v2);
-                    j += S::LANES;
                 }
+                let base = ch0.len() * S::LANES;
                 let (mut ts0, mut ts1, mut ts2) = (0.0f32, 0.0f32, 0.0f32);
-                while j < n_states {
-                    let em = if bit_at(mm0, j) == 0 { pm0 } else { pm1 };
-                    let v0 = scales[0].mul_add(b0[j], shifts[0]) * em;
-                    let v1 = scales[1].mul_add(b1[j], shifts[1]) * em;
-                    let v2 = scales[2].mul_add(b2[j], shifts[2]) * em;
-                    b0[j] = v0;
-                    b1[j] = v1;
-                    b2[j] = v2;
+                for (off, ((x0, x1), x2)) in
+                    tl0.iter_mut().zip(tl1.iter_mut()).zip(tl2.iter_mut()).enumerate()
+                {
+                    let j = base + off;
+                    let em0 = if bit_at(mm0, j) == 0 { pm0 } else { pm1 };
+                    let (em1, em2) = if DISTINCT_MASKS {
+                        (
+                            if bit_at(mm1, j) == 0 { pm0 } else { pm1 },
+                            if bit_at(mm2, j) == 0 { pm0 } else { pm1 },
+                        )
+                    } else {
+                        (em0, em0)
+                    };
+                    let v0 = em0 * scales[0].mul_add(*x0, shifts[0]);
+                    let v1 = em1 * scales[1].mul_add(*x1, shifts[1]);
+                    let v2 = em2 * scales[2].mul_add(*x2, shifts[2]);
+                    *x0 = v0;
+                    *x1 = v1;
+                    *x2 = v2;
                     ts0 += v0;
                     ts1 += v1;
                     ts2 += v2;
-                    j += 1;
                 }
                 [
                     S::reduce_add(a0) + ts0,
@@ -789,134 +639,29 @@ macro_rules! impl_phase_hmm_isa {
 
             #[allow(clippy::too_many_arguments)]
             $(#[$tf])?
-            pub unsafe fn fwd_update_3chains(
-                f0: &mut [f32],
-                f1: &mut [f32],
-                f2: &mut [f32],
+            pub fn affine_emit_update_3chains(
+                c0: &mut [f32],
+                c1: &mut [f32],
+                c2: &mut [f32],
                 scales: [f32; 3],
-                shift: f32,
+                shifts: [f32; 3],
                 p_mismatch: &[f32; 2],
                 mm0: &[u64],
                 mm12: Option<(&[u64], &[u64])>,
-                n_states: usize,
             ) -> [f32; 3] {
-                let pm0 = p_mismatch[0];
-                let pm1 = p_mismatch[1];
-                let pm0_v = S::splat(pm0);
-                let pm1_v = S::splat(pm1);
-                let sh_v = S::splat(shift);
-                let sc0 = S::splat(scales[0]);
-                let sc1 = S::splat(scales[1]);
-                let sc2 = S::splat(scales[2]);
-                let mut a0 = S::zero();
-                let mut a1 = S::zero();
-                let mut a2 = S::zero();
-                let p0 = f0.as_mut_ptr();
-                let p1 = f1.as_mut_ptr();
-                let p2 = f2.as_mut_ptr();
-                let mut j = 0usize;
-
                 if let Some((mm1, mm2)) = mm12 {
-                    while j + S::LANES <= n_states {
-                        let em0 = S::select(
-                            unsafe { S::mask_from_bits(mm0, j) },
-                            pm0_v,
-                            pm1_v,
-                        );
-                        let em1 = S::select(
-                            unsafe { S::mask_from_bits(mm1, j) },
-                            pm0_v,
-                            pm1_v,
-                        );
-                        let em2 = S::select(
-                            unsafe { S::mask_from_bits(mm2, j) },
-                            pm0_v,
-                            pm1_v,
-                        );
-                        let (x0, x1, x2) = unsafe {
-                            (S::load_ptr(p0, j), S::load_ptr(p1, j), S::load_ptr(p2, j))
-                        };
-                        let v0 = S::mul(em0, S::fmadd(sc0, x0, sh_v));
-                        let v1 = S::mul(em1, S::fmadd(sc1, x1, sh_v));
-                        let v2 = S::mul(em2, S::fmadd(sc2, x2, sh_v));
-                        unsafe {
-                            S::store_ptr(p0, j, v0);
-                            S::store_ptr(p1, j, v1);
-                            S::store_ptr(p2, j, v2);
-                        }
-                        a0 = S::add(a0, v0);
-                        a1 = S::add(a1, v1);
-                        a2 = S::add(a2, v2);
-                        j += S::LANES;
-                    }
-                    let (mut ts0, mut ts1, mut ts2) = (0.0f32, 0.0f32, 0.0f32);
-                    while j < n_states {
-                        let v0 = if bit_at(mm0, j) == 0 { pm0 } else { pm1 }
-                            * scales[0].mul_add(f0[j], shift);
-                        let v1 = if bit_at(mm1, j) == 0 { pm0 } else { pm1 }
-                            * scales[1].mul_add(f1[j], shift);
-                        let v2 = if bit_at(mm2, j) == 0 { pm0 } else { pm1 }
-                            * scales[2].mul_add(f2[j], shift);
-                        f0[j] = v0;
-                        f1[j] = v1;
-                        f2[j] = v2;
-                        ts0 += v0;
-                        ts1 += v1;
-                        ts2 += v2;
-                        j += 1;
-                    }
-                    return [
-                        S::reduce_add(a0) + ts0,
-                        S::reduce_add(a1) + ts1,
-                        S::reduce_add(a2) + ts2,
-                    ];
+                    affine_emit_3chains_inner::<true>(
+                        c0, c1, c2, scales, shifts, p_mismatch, mm0, mm1, mm2,
+                    )
+                } else {
+                    affine_emit_3chains_inner::<false>(
+                        c0, c1, c2, scales, shifts, p_mismatch, mm0, mm0, mm0,
+                    )
                 }
-
-                while j + S::LANES <= n_states {
-                    let em = S::select(
-                        unsafe { S::mask_from_bits(mm0, j) },
-                        pm0_v,
-                        pm1_v,
-                    );
-                    let (x0, x1, x2) = unsafe {
-                        (S::load_ptr(p0, j), S::load_ptr(p1, j), S::load_ptr(p2, j))
-                    };
-                    let v0 = S::mul(em, S::fmadd(sc0, x0, sh_v));
-                    let v1 = S::mul(em, S::fmadd(sc1, x1, sh_v));
-                    let v2 = S::mul(em, S::fmadd(sc2, x2, sh_v));
-                    unsafe {
-                        S::store_ptr(p0, j, v0);
-                        S::store_ptr(p1, j, v1);
-                        S::store_ptr(p2, j, v2);
-                    }
-                    a0 = S::add(a0, v0);
-                    a1 = S::add(a1, v1);
-                    a2 = S::add(a2, v2);
-                    j += S::LANES;
-                }
-                let (mut ts0, mut ts1, mut ts2) = (0.0f32, 0.0f32, 0.0f32);
-                while j < n_states {
-                    let em = if bit_at(mm0, j) == 0 { pm0 } else { pm1 };
-                    let v0 = em * scales[0].mul_add(f0[j], shift);
-                    let v1 = em * scales[1].mul_add(f1[j], shift);
-                    let v2 = em * scales[2].mul_add(f2[j], shift);
-                    f0[j] = v0;
-                    f1[j] = v1;
-                    f2[j] = v2;
-                    ts0 += v0;
-                    ts1 += v1;
-                    ts2 += v2;
-                    j += 1;
-                }
-                [
-                    S::reduce_add(a0) + ts0,
-                    S::reduce_add(a1) + ts1,
-                    S::reduce_add(a2) + ts2,
-                ]
             }
 
             $(#[$tf])?
-            pub unsafe fn dot4(
+            pub fn dot4(
                 f1: &[f32],
                 f2: &[f32],
                 b1: &[f32],
@@ -927,47 +672,48 @@ macro_rules! impl_phase_hmm_isa {
                 let mut acc12 = S::zero();
                 let mut acc21 = S::zero();
                 let mut acc22 = S::zero();
-                let pf1 = f1.as_ptr();
-                let pf2 = f2.as_ptr();
-                let pb1 = b1.as_ptr();
-                let pb2 = b2.as_ptr();
-                let mut j = 0usize;
-                while j + S::LANES <= n {
-                    let (vf1, vf2, vb1, vb2) = unsafe {
-                        (
-                            S::load_ptr(pf1, j),
-                            S::load_ptr(pf2, j),
-                            S::load_ptr(pb1, j),
-                            S::load_ptr(pb2, j),
-                        )
-                    };
+                let (cf1, tf1) = f1[..n].as_chunks::<{ S::LANES }>();
+                let (cf2, tf2) = f2[..n].as_chunks::<{ S::LANES }>();
+                let (cb1, tb1) = b1[..n].as_chunks::<{ S::LANES }>();
+                let (cb2, tb2) = b2[..n].as_chunks::<{ S::LANES }>();
+                for (((kf1, kf2), kb1), kb2) in cf1
+                    .iter()
+                    .zip(cf2.iter())
+                    .zip(cb1.iter())
+                    .zip(cb2.iter())
+                {
+                    let (vf1, vf2, vb1, vb2) = (
+                        S::load(kf1),
+                        S::load(kf2),
+                        S::load(kb1),
+                        S::load(kb2),
+                    );
                     acc11 = S::fmadd(vf1, vb1, acc11);
                     acc12 = S::fmadd(vf1, vb2, acc12);
                     acc21 = S::fmadd(vf2, vb1, acc21);
                     acc22 = S::fmadd(vf2, vb2, acc22);
-                    j += S::LANES;
                 }
                 let mut p11 = S::reduce_add(acc11);
                 let mut p12 = S::reduce_add(acc12);
                 let mut p21 = S::reduce_add(acc21);
                 let mut p22 = S::reduce_add(acc22);
-                while j < n {
-                    let vf1 = f1[j];
-                    let vf2 = f2[j];
-                    let vb1 = b1[j];
-                    let vb2 = b2[j];
+                for (((&vf1, &vf2), &vb1), &vb2) in tf1
+                    .iter()
+                    .zip(tf2.iter())
+                    .zip(tb1.iter())
+                    .zip(tb2.iter())
+                {
                     p11 = vf1.mul_add(vb1, p11);
                     p12 = vf1.mul_add(vb2, p12);
                     p21 = vf2.mul_add(vb1, p21);
                     p22 = vf2.mul_add(vb2, p22);
-                    j += 1;
                 }
                 (p11, p12, p21, p22)
             }
 
             #[allow(clippy::too_many_arguments)]
             $(#[$tf])?
-            pub unsafe fn em_fwd_step_bits(
+            pub fn em_fwd_step_bits(
                 fwd: &mut [f32],
                 bwd_m: &[f32],
                 mismatch_bits: &[u64],
@@ -989,42 +735,40 @@ macro_rules! impl_phase_hmm_isa {
                 let mut state_acc = S::zero();
                 let mut mm_acc = S::zero();
 
-                let fptr = fwd.as_mut_ptr();
-                let bptr = bwd_m.as_ptr();
-                let mut j = 0usize;
-                while j + S::LANES <= n_states {
-                    let m = unsafe { S::mask_from_bits(mismatch_bits, j) };
+                let (f_chunks, f_tail) = fwd[..n_states].as_chunks_mut::<{ S::LANES }>();
+                let (b_chunks, b_tail) = bwd_m[..n_states].as_chunks::<{ S::LANES }>();
+                for (c_idx, (fc, bc)) in f_chunks.iter_mut().zip(b_chunks.iter()).enumerate() {
+                    let m = S::mask_from_bits(mismatch_bits, c_idx * S::LANES);
                     let em = S::select(m, pm0_v, pm1_v);
-                    let (fk, bk) = unsafe { (S::load_ptr(fptr, j), S::load_ptr(bptr, j)) };
+                    let fk = S::load(fc);
+                    let bk = S::load(bc);
                     joint_acc = S::fmadd(S::mul(fk, bk), em, joint_acc);
                     let new_fk = S::mul(em, S::fmadd(scale_v, fk, shift_v));
-                    unsafe { S::store_ptr(fptr, j, new_fk) };
+                    S::store(fc, new_fk);
                     fwd_acc = S::add(fwd_acc, new_fk);
                     let sp = S::mul(new_fk, bk);
                     state_acc = S::add(state_acc, sp);
                     mm_acc = S::add(mm_acc, S::select(m, S::zero(), sp));
-                    j += S::LANES;
                 }
 
+                let base = f_chunks.len() * S::LANES;
                 let mut fwd_tail_sum = 0.0f32;
                 let mut joint_tail_sum = 0.0f32;
                 let mut state_tail_sum = 0.0f32;
                 let mut mm_tail_sum = 0.0f32;
-                while j < n_states {
-                    let mm = bit_at(mismatch_bits, j);
+                for (off, (fk_mut, &bk)) in f_tail.iter_mut().zip(b_tail.iter()).enumerate() {
+                    let mm = bit_at(mismatch_bits, base + off);
                     let em = if mm == 0 { pm0 } else { pm1 };
-                    let fk = fwd[j];
-                    let bk = bwd_m[j];
+                    let fk = *fk_mut;
                     joint_tail_sum += fk * bk * em;
                     let new_fk = em * scale.mul_add(fk, shift);
-                    fwd[j] = new_fk;
+                    *fk_mut = new_fk;
                     fwd_tail_sum += new_fk;
                     let sp = new_fk * bk;
                     state_tail_sum += sp;
                     if mm != 0 {
                         mm_tail_sum += sp;
                     }
-                    j += 1;
                 }
 
                 let fwd_sum = S::reduce_add(fwd_acc) + fwd_tail_sum;
@@ -1037,7 +781,7 @@ macro_rules! impl_phase_hmm_isa {
 
             #[allow(clippy::too_many_arguments)]
             $(#[$tf])?
-            pub unsafe fn stage2_run_fwd_bits(
+            pub fn stage2_run_fwd_bits(
                 probs: &mut [f32],
                 mismatch_bits: &[u64],
                 p_recomb: &[f32],
@@ -1051,44 +795,35 @@ macro_rules! impl_phase_hmm_isa {
                 let pm1 = p_mismatch[1];
                 let pm0_v = S::splat(pm0);
                 let pm1_v = S::splat(pm1);
-                let step2 = S::LANES * 2;
 
                 let mut last_sum = {
                     let row0 = &mut probs[..n_states];
                     let bits0 = &mismatch_bits[..bit_stride];
-                    let p0 = row0.as_mut_ptr();
                     let mut acc0 = S::zero();
                     let mut acc1 = S::zero();
-                    let mut j = 0usize;
-                    while j + step2 <= n_states {
-                        let em0 =
-                            S::select(unsafe { S::mask_from_bits(bits0, j) }, pm0_v, pm1_v);
-                        let em1 = S::select(
-                            unsafe { S::mask_from_bits(bits0, j + S::LANES) },
-                            pm0_v,
-                            pm1_v,
-                        );
-                        unsafe {
-                            S::store_ptr(p0, j, em0);
-                            S::store_ptr(p0, j + S::LANES, em1);
-                        }
+                    let (chunks, tail) = row0.as_chunks_mut::<{ S::LANES }>();
+                    let (pairs, rem) = chunks.as_chunks_mut::<2>();
+                    for (p_idx, [c0, c1]) in pairs.iter_mut().enumerate() {
+                        let j = p_idx * (S::LANES * 2);
+                        let em0 = S::select(S::mask_from_bits(bits0, j), pm0_v, pm1_v);
+                        let em1 = S::select(S::mask_from_bits(bits0, j + S::LANES), pm0_v, pm1_v);
+                        S::store(c0, em0);
+                        S::store(c1, em1);
                         acc0 = S::add(acc0, em0);
                         acc1 = S::add(acc1, em1);
-                        j += step2;
                     }
-                    if j + S::LANES <= n_states {
-                        let em0 =
-                            S::select(unsafe { S::mask_from_bits(bits0, j) }, pm0_v, pm1_v);
-                        unsafe { S::store_ptr(p0, j, em0) };
+                    if let [c0] = rem {
+                        let j = pairs.len() * (S::LANES * 2);
+                        let em0 = S::select(S::mask_from_bits(bits0, j), pm0_v, pm1_v);
+                        S::store(c0, em0);
                         acc0 = S::add(acc0, em0);
-                        j += S::LANES;
                     }
+                    let base = chunks.len() * S::LANES;
                     let mut ts = 0.0f32;
-                    while j < n_states {
-                        let v = if bit_at(bits0, j) == 0 { pm0 } else { pm1 };
-                        row0[j] = v;
+                    for (off, x) in tail.iter_mut().enumerate() {
+                        let v = if bit_at(bits0, base + off) == 0 { pm0 } else { pm1 };
+                        *x = v;
                         ts += v;
-                        j += 1;
                     }
                     S::reduce_add(S::add(acc0, acc1)) + ts
                 };
@@ -1104,53 +839,44 @@ macro_rules! impl_phase_hmm_isa {
                     let cur_row = &mut cur_all[..n_states];
                     let bits_m = &mismatch_bits[m * bit_stride..(m + 1) * bit_stride];
 
-                    let pp = prev_row.as_ptr();
-                    let cp = cur_row.as_mut_ptr();
                     let mut acc0 = S::zero();
                     let mut acc1 = S::zero();
-                    let mut j = 0usize;
-                    while j + step2 <= n_states {
-                        let em0 = S::select(
-                            unsafe { S::mask_from_bits(bits_m, j) },
-                            pm0_v,
-                            pm1_v,
-                        );
-                        let em1 = S::select(
-                            unsafe { S::mask_from_bits(bits_m, j + S::LANES) },
-                            pm0_v,
-                            pm1_v,
-                        );
-                        let (pr0, pr1) =
-                            unsafe { (S::load_ptr(pp, j), S::load_ptr(pp, j + S::LANES)) };
-                        let v0 = S::mul(em0, S::fmadd(scale_v, pr0, shift_v));
-                        let v1 = S::mul(em1, S::fmadd(scale_v, pr1, shift_v));
-                        unsafe {
-                            S::store_ptr(cp, j, v0);
-                            S::store_ptr(cp, j + S::LANES, v1);
-                        }
+                    let (p_chunks, p_tail) = prev_row.as_chunks::<{ S::LANES }>();
+                    let (c_chunks, c_tail) = cur_row.as_chunks_mut::<{ S::LANES }>();
+                    let (p_pairs, p_rem) = p_chunks.as_chunks::<2>();
+                    let (c_pairs, c_rem) = c_chunks.as_chunks_mut::<2>();
+                    for (p_idx, ([pr0, pr1], [cu0, cu1])) in
+                        p_pairs.iter().zip(c_pairs.iter_mut()).enumerate()
+                    {
+                        let j = p_idx * (S::LANES * 2);
+                        let em0 = S::select(S::mask_from_bits(bits_m, j), pm0_v, pm1_v);
+                        let em1 =
+                            S::select(S::mask_from_bits(bits_m, j + S::LANES), pm0_v, pm1_v);
+                        let v0 = S::mul(em0, S::fmadd(scale_v, S::load(pr0), shift_v));
+                        let v1 = S::mul(em1, S::fmadd(scale_v, S::load(pr1), shift_v));
+                        S::store(cu0, v0);
+                        S::store(cu1, v1);
                         acc0 = S::add(acc0, v0);
                         acc1 = S::add(acc1, v1);
-                        j += step2;
                     }
-                    if j + S::LANES <= n_states {
-                        let em0 = S::select(
-                            unsafe { S::mask_from_bits(bits_m, j) },
-                            pm0_v,
-                            pm1_v,
-                        );
-                        let pr0 = unsafe { S::load_ptr(pp, j) };
-                        let v0 = S::mul(em0, S::fmadd(scale_v, pr0, shift_v));
-                        unsafe { S::store_ptr(cp, j, v0) };
+                    if let ([pr0], [cu0]) = (p_rem, c_rem) {
+                        let j = p_pairs.len() * (S::LANES * 2);
+                        let em0 = S::select(S::mask_from_bits(bits_m, j), pm0_v, pm1_v);
+                        let v0 = S::mul(em0, S::fmadd(scale_v, S::load(pr0), shift_v));
+                        S::store(cu0, v0);
                         acc0 = S::add(acc0, v0);
-                        j += S::LANES;
                     }
+                    let base = p_chunks.len() * S::LANES;
                     let mut ts = 0.0f32;
-                    while j < n_states {
-                        let em = if bit_at(bits_m, j) == 0 { pm0 } else { pm1 };
-                        let v = em * scale.mul_add(prev_row[j], shift);
-                        cur_row[j] = v;
+                    for (off, (&pr, cu)) in p_tail.iter().zip(c_tail.iter_mut()).enumerate() {
+                        let em = if bit_at(bits_m, base + off) == 0 {
+                            pm0
+                        } else {
+                            pm1
+                        };
+                        let v = em * scale.mul_add(pr, shift);
+                        *cu = v;
                         ts += v;
-                        j += 1;
                     }
                     last_sum = S::reduce_add(S::add(acc0, acc1)) + ts;
                 }
@@ -1158,7 +884,7 @@ macro_rules! impl_phase_hmm_isa {
 
             #[allow(clippy::too_many_arguments)]
             $(#[$tf])?
-            pub unsafe fn stage2_run_bwd_bits(
+            pub fn stage2_run_bwd_bits(
                 probs: &mut [f32],
                 bwd: &mut [f32],
                 mismatch_bits: &[u64],
@@ -1171,66 +897,13 @@ macro_rules! impl_phase_hmm_isa {
             ) {
                 let pm0 = p_mismatch[0];
                 let pm1 = p_mismatch[1];
-                let pm0_v = S::splat(pm0);
-                let pm1_v = S::splat(pm1);
                 let incl_end = n_markers - 1;
-                let step2 = S::LANES * 2;
                 bwd[..n_states].fill(1.0f32 / (n_states as f32));
 
                 for m in (0..incl_end).rev() {
                     let m_p1 = m + 1;
                     let bits_p1 = &mismatch_bits[m_p1 * bit_stride..(m_p1 + 1) * bit_stride];
-
-                    let sum = {
-                        let bp = bwd.as_mut_ptr();
-                        let mut acc0 = S::zero();
-                        let mut acc1 = S::zero();
-                        let mut j = 0usize;
-                        while j + step2 <= n_states {
-                            let em0 = S::select(
-                                unsafe { S::mask_from_bits(bits_p1, j) },
-                                pm0_v,
-                                pm1_v,
-                            );
-                            let em1 = S::select(
-                                unsafe { S::mask_from_bits(bits_p1, j + S::LANES) },
-                                pm0_v,
-                                pm1_v,
-                            );
-                            let (bv0, bv1) =
-                                unsafe { (S::load_ptr(bp, j), S::load_ptr(bp, j + S::LANES)) };
-                            let v0 = S::mul(bv0, em0);
-                            let v1 = S::mul(bv1, em1);
-                            unsafe {
-                                S::store_ptr(bp, j, v0);
-                                S::store_ptr(bp, j + S::LANES, v1);
-                            }
-                            acc0 = S::add(acc0, v0);
-                            acc1 = S::add(acc1, v1);
-                            j += step2;
-                        }
-                        if j + S::LANES <= n_states {
-                            let em0 = S::select(
-                                unsafe { S::mask_from_bits(bits_p1, j) },
-                                pm0_v,
-                                pm1_v,
-                            );
-                            let bv0 = unsafe { S::load_ptr(bp, j) };
-                            let v0 = S::mul(bv0, em0);
-                            unsafe { S::store_ptr(bp, j, v0) };
-                            acc0 = S::add(acc0, v0);
-                            j += S::LANES;
-                        }
-                        let mut ts = 0.0f32;
-                        while j < n_states {
-                            let em = if bit_at(bits_p1, j) == 0 { pm0 } else { pm1 };
-                            let v = bwd[j] * em;
-                            bwd[j] = v;
-                            ts += v;
-                            j += 1;
-                        }
-                        S::reduce_add(S::add(acc0, acc1)) + ts
-                    };
+                    let sum = emit_mul_sum(&mut bwd[..n_states], bits_p1, pm0, pm1);
 
                     let p_rec = p_recomb[m_p1];
                     let scale = (1.0f32 - p_rec) / sum;
@@ -1240,78 +913,55 @@ macro_rules! impl_phase_hmm_isa {
                     let cur_row = &mut probs[m * val_stride..m * val_stride + n_states];
 
                     let state_sum = {
-                        let bp = bwd.as_mut_ptr();
-                        let cp = cur_row.as_mut_ptr();
+                        let (b_chunks, b_tail) = bwd[..n_states].as_chunks_mut::<{ S::LANES }>();
+                        let (c_chunks, c_tail) = cur_row.as_chunks_mut::<{ S::LANES }>();
+                        let (b_pairs, b_rem) = b_chunks.as_chunks_mut::<2>();
+                        let (c_pairs, c_rem) = c_chunks.as_chunks_mut::<2>();
                         let mut acc0 = S::zero();
                         let mut acc1 = S::zero();
-                        let mut j = 0usize;
-                        while j + step2 <= n_states {
-                            let (bv0, bv1, pv0, pv1) = unsafe {
-                                (
-                                    S::load_ptr(bp, j),
-                                    S::load_ptr(bp, j + S::LANES),
-                                    S::load_ptr(cp, j),
-                                    S::load_ptr(cp, j + S::LANES),
-                                )
-                            };
-                            let nb0 = S::fmadd(scale_v, bv0, shift_v);
-                            let nb1 = S::fmadd(scale_v, bv1, shift_v);
-                            let post0 = S::mul(pv0, nb0);
-                            let post1 = S::mul(pv1, nb1);
-                            unsafe {
-                                S::store_ptr(bp, j, nb0);
-                                S::store_ptr(bp, j + S::LANES, nb1);
-                                S::store_ptr(cp, j, post0);
-                                S::store_ptr(cp, j + S::LANES, post1);
-                            }
+                        for ([b0, b1], [p0, p1]) in b_pairs.iter_mut().zip(c_pairs.iter_mut()) {
+                            let nb0 = S::fmadd(scale_v, S::load(b0), shift_v);
+                            let nb1 = S::fmadd(scale_v, S::load(b1), shift_v);
+                            let post0 = S::mul(S::load(p0), nb0);
+                            let post1 = S::mul(S::load(p1), nb1);
+                            S::store(b0, nb0);
+                            S::store(b1, nb1);
+                            S::store(p0, post0);
+                            S::store(p1, post1);
                             acc0 = S::add(acc0, post0);
                             acc1 = S::add(acc1, post1);
-                            j += step2;
                         }
-                        if j + S::LANES <= n_states {
-                            let (bv0, pv0) = unsafe { (S::load_ptr(bp, j), S::load_ptr(cp, j)) };
-                            let nb0 = S::fmadd(scale_v, bv0, shift_v);
-                            let post0 = S::mul(pv0, nb0);
-                            unsafe {
-                                S::store_ptr(bp, j, nb0);
-                                S::store_ptr(cp, j, post0);
-                            }
+                        if let ([b0], [p0]) = (b_rem, c_rem) {
+                            let nb0 = S::fmadd(scale_v, S::load(b0), shift_v);
+                            let post0 = S::mul(S::load(p0), nb0);
+                            S::store(b0, nb0);
+                            S::store(p0, post0);
                             acc0 = S::add(acc0, post0);
-                            j += S::LANES;
                         }
                         let mut ts = 0.0f32;
-                        while j < n_states {
-                            let nb = scale.mul_add(bwd[j], shift);
-                            bwd[j] = nb;
-                            let post = cur_row[j] * nb;
-                            cur_row[j] = post;
+                        for (b, p) in b_tail.iter_mut().zip(c_tail.iter_mut()) {
+                            let nb = scale.mul_add(*b, shift);
+                            *b = nb;
+                            let post = (*p) * nb;
+                            *p = post;
                             ts += post;
-                            j += 1;
                         }
                         S::reduce_add(S::add(acc0, acc1)) + ts
                     };
 
                     let inv_sum = 1.0f32 / state_sum;
                     let inv_v = S::splat(inv_sum);
-                    let cp = cur_row.as_mut_ptr();
-                    let mut j = 0usize;
-                    while j + step2 <= n_states {
-                        let (pv0, pv1) =
-                            unsafe { (S::load_ptr(cp, j), S::load_ptr(cp, j + S::LANES)) };
-                        unsafe {
-                            S::store_ptr(cp, j, S::mul(pv0, inv_v));
-                            S::store_ptr(cp, j + S::LANES, S::mul(pv1, inv_v));
-                        }
-                        j += step2;
+                    let (c_chunks, c_tail) = cur_row.as_chunks_mut::<{ S::LANES }>();
+                    let (c_pairs, c_rem) = c_chunks.as_chunks_mut::<2>();
+                    for [p0, p1] in c_pairs.iter_mut() {
+                        S::store(p0, S::mul(S::load(p0), inv_v));
+                        S::store(p1, S::mul(S::load(p1), inv_v));
                     }
-                    while j + S::LANES <= n_states {
-                        let pv0 = unsafe { S::load_ptr(cp, j) };
-                        unsafe { S::store_ptr(cp, j, S::mul(pv0, inv_v)) };
-                        j += S::LANES;
+                    if let [p0] = c_rem {
+                        S::store(p0, S::mul(S::load(p0), inv_v));
                     }
-                    while j < n_states {
-                        cur_row[j] *= inv_sum;
-                        j += 1;
+                    for p in c_tail {
+                        *p *= inv_sum;
                     }
                 }
             }
@@ -1415,16 +1065,13 @@ mod tests {
             let mut fwd_scal = init.clone();
             let sum_bits =
                 fwd_update_bits(&mut fwd_bits, fwd_sum, p_switch, &p_mismatch, &mm_bits, n_states);
-            let sum_wide = unsafe {
-                portable::fwd_update_bits(
-                    &mut fwd_wide,
-                    fwd_sum,
-                    p_switch,
-                    &p_mismatch,
-                    &mm_bits,
-                    n_states,
-                )
-            };
+            let sum_wide = portable::affine_emit_update_bits(
+                &mut fwd_wide[..n_states],
+                (1.0f32 - p_switch) / fwd_sum,
+                p_switch / (n_states as f32),
+                &p_mismatch,
+                &mm_bits,
+            );
             let sum_scal = scalar_fwd_update(&mut fwd_scal, fwd_sum, p_switch, &p_mismatch, &mm, n_states);
             assert!((sum_bits - sum_scal).abs() < 1e-5, "n={n_states}");
             assert!((sum_wide - sum_scal).abs() < 1e-5, "n={n_states}");
@@ -1437,15 +1084,13 @@ mod tests {
             let mut bwd_wide = init.clone();
             let mut bwd_scal = init.clone();
             bwd_update_bits(&mut bwd_bits, p_switch, &p_mismatch, &mm_bits, n_states);
-            unsafe {
-                portable::bwd_update_bits(
-                    &mut bwd_wide,
-                    p_switch,
-                    &p_mismatch,
-                    &mm_bits,
-                    n_states,
-                );
-            }
+            portable::bwd_update_bits(
+                &mut bwd_wide,
+                p_switch,
+                &p_mismatch,
+                &mm_bits,
+                n_states,
+            );
             scalar_bwd_update(&mut bwd_scal, p_switch, &p_mismatch, &mm, n_states);
             for i in 0..n_states {
                 assert!((bwd_bits[i] - bwd_scal[i]).abs() < 1e-5);
@@ -1466,7 +1111,7 @@ mod tests {
                 .map(|i| ((i % 13) as f32) * 0.017 + 0.03)
                 .collect();
             let (s11, s12, s21, s22) = dot4(&f1, &f2, &b1, &b2);
-            let (w11, w12, w21, w22) = unsafe { portable::dot4(&f1, &f2, &b1, &b2, n_states) };
+            let (w11, w12, w21, w22) = portable::dot4(&f1, &f2, &b1, &b2, n_states);
             let (r11, r12, r21, r22) = scalar_dot4(&f1, &f2, &b1, &b2);
             assert!((s11 - r11).abs() < 1e-5, "n={n_states} p11: {s11} vs {r11}");
             assert!((s12 - r12).abs() < 1e-5, "n={n_states} p12: {s12} vs {r12}");
@@ -1495,18 +1140,16 @@ mod tests {
                 &p_mismatch,
                 has_avx512(),
             );
-            let (fs2, js2, ss2, ms2) = unsafe {
-                portable::em_fwd_step_bits(
-                    &mut em_fwd_wide,
-                    &b1,
-                    &mm_bits,
-                    n_states,
-                    shift,
-                    scale,
-                    no_switch_scale,
-                    &p_mismatch,
-                )
-            };
+            let (fs2, js2, ss2, ms2) = portable::em_fwd_step_bits(
+                &mut em_fwd_wide,
+                &b1,
+                &mm_bits,
+                n_states,
+                shift,
+                scale,
+                no_switch_scale,
+                &p_mismatch,
+            );
             let mut fs_ref = 0.0f32;
             let mut js_ref = 0.0f32;
             let mut ss_ref = 0.0f32;
@@ -1584,29 +1227,27 @@ mod tests {
                 bit_stride,
             );
 
-            unsafe {
-                portable::stage2_run_fwd_bits(
-                    &mut probs_wide,
-                    &mm_bits,
-                    &p_recomb,
-                    &p_mismatch,
-                    n_markers,
-                    n_states,
-                    val_stride,
-                    bit_stride,
-                );
-                portable::stage2_run_bwd_bits(
-                    &mut probs_wide,
-                    &mut bwd_wide,
-                    &mm_bits,
-                    &p_recomb,
-                    &p_mismatch,
-                    n_markers,
-                    n_states,
-                    val_stride,
-                    bit_stride,
-                );
-            }
+            portable::stage2_run_fwd_bits(
+                &mut probs_wide,
+                &mm_bits,
+                &p_recomb,
+                &p_mismatch,
+                n_markers,
+                n_states,
+                val_stride,
+                bit_stride,
+            );
+            portable::stage2_run_bwd_bits(
+                &mut probs_wide,
+                &mut bwd_wide,
+                &mm_bits,
+                &p_recomb,
+                &p_mismatch,
+                n_markers,
+                n_states,
+                val_stride,
+                bit_stride,
+            );
 
             // Scalar reference
             let mut last_sum = 0.0f32;
@@ -1803,61 +1444,54 @@ mod tests {
                 );
 
                 // Also test portable wide kernels directly across all platforms.
-                unsafe {
-                    portable::bwd_update_bits(&mut bwd_wide_ref, p_switch, &p_mismatch, &mm0, n_states);
-                    let ws1 = portable::bwd_lazy_update_bits(
-                        &mut bwd_wide_lazy,
-                        w_sc,
-                        w_sh,
-                        &p_mismatch,
-                        &mm0,
-                        n_states,
-                    );
-                    w_sh = p_switch / (n_states as f32);
-                    w_sc = (1.0f32 - p_switch) / ws1;
-                    let [bw0, bw1, bw2] = &mut bwd_w3;
-                    let ws3 = portable::bwd_lazy_update_3chains(
-                        bw0,
-                        bw1,
-                        bw2,
-                        w_sc3,
-                        w_sh3,
-                        &p_mismatch,
-                        &mm0,
-                        mm12,
-                        n_states,
-                    );
-                    for k in 0..3 {
-                        w_sh3[k] = p_switch / (n_states as f32);
-                        w_sc3[k] = (1.0f32 - p_switch) / ws3[k];
-                    }
-                    let sh_f = p_switch / (n_states as f32);
-                    let sc_f = [
-                        (1.0f32 - p_switch) / w_fs3[0],
-                        (1.0f32 - p_switch) / w_fs3[1],
-                        (1.0f32 - p_switch) / w_fs3[2],
-                    ];
-                    let [fw0, fw1, fw2] = &mut fwd_w3;
-                    w_fs3 = portable::fwd_update_3chains(
-                        fw0,
-                        fw1,
-                        fw2,
-                        sc_f,
-                        sh_f,
-                        &p_mismatch,
-                        &mm0,
-                        mm12,
-                        n_states,
-                    );
+                portable::bwd_update_bits(&mut bwd_wide_ref, p_switch, &p_mismatch, &mm0, n_states);
+                let ws1 = portable::affine_emit_update_bits(
+                    &mut bwd_wide_lazy[..n_states],
+                    w_sc,
+                    w_sh,
+                    &p_mismatch,
+                    &mm0,
+                );
+                w_sh = p_switch / (n_states as f32);
+                w_sc = (1.0f32 - p_switch) / ws1;
+                let [bw0, bw1, bw2] = &mut bwd_w3;
+                let ws3 = portable::affine_emit_update_3chains(
+                    bw0,
+                    bw1,
+                    bw2,
+                    w_sc3,
+                    w_sh3,
+                    &p_mismatch,
+                    &mm0,
+                    mm12,
+                );
+                for k in 0..3 {
+                    w_sh3[k] = p_switch / (n_states as f32);
+                    w_sc3[k] = (1.0f32 - p_switch) / ws3[k];
                 }
+                let sh_f = p_switch / (n_states as f32);
+                let sc_f = [
+                    (1.0f32 - p_switch) / w_fs3[0],
+                    (1.0f32 - p_switch) / w_fs3[1],
+                    (1.0f32 - p_switch) / w_fs3[2],
+                ];
+                let [fw0, fw1, fw2] = &mut fwd_w3;
+                w_fs3 = portable::affine_emit_update_3chains(
+                    fw0,
+                    fw1,
+                    fw2,
+                    sc_f,
+                    [sh_f; 3],
+                    &p_mismatch,
+                    &mm0,
+                    mm12,
+                );
             }
 
             let mut mat_1 = vec![0.0f32; n_states];
             materialize_bwd_lazy_with_isa(&bwd_lazy, scale_1, shift_1, &mut mat_1, n_states, use_avx512);
             let mut mat_w = vec![0.0f32; n_states];
-            unsafe {
-                portable::materialize_bwd_lazy(&bwd_wide_lazy, w_sc, w_sh, &mut mat_w, n_states);
-            }
+            portable::materialize_bwd_lazy(&bwd_wide_lazy, w_sc, w_sh, &mut mat_w, n_states);
 
             let mut mat_3 = [vec![0.0f32; n_states], vec![0.0f32; n_states], vec![0.0f32; n_states]];
             for k in 0..3 {
@@ -1871,15 +1505,13 @@ mod tests {
                 );
             }
             let mut mat_w3 = vec![0.0f32; n_states];
-            unsafe {
-                portable::materialize_bwd_lazy(
-                    &bwd_w3[0],
-                    w_sc3[0],
-                    w_sh3[0],
-                    &mut mat_w3,
-                    n_states,
-                );
-            }
+            portable::materialize_bwd_lazy(
+                &bwd_w3[0],
+                w_sc3[0],
+                w_sh3[0],
+                &mut mat_w3,
+                n_states,
+            );
 
             for j in 0..n_states {
                 assert!((mat_1[j] - bwd_ref[j]).abs() < 1e-5, "n={n_states} mat_1[{j}]");

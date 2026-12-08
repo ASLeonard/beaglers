@@ -216,7 +216,7 @@ impl<'a> BasicPhaseStates<'a> {
                 let index = head.comp_hap_index;
                 let prev_hap = head.hap;
                 let prev_start = head.start_marker;
-                let next_start = self.steps.start((head.last_ibs_step + step) >> 1);
+                let next_start = self.steps.start(head.last_ibs_step.midpoint(step));
                 self.hap_state[prev_hap].0 = 0;
                 let start_bit = self.markers.cum_hap_bits(prev_start) as usize;
                 let end_bit = self.markers.cum_hap_bits(next_start) as usize;

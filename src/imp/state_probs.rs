@@ -38,39 +38,35 @@ macro_rules! impl_collect_simd_above {
             use $simd_path as S;
 
             $(#[$tf])?
-            pub unsafe fn collect_simd_above(
+            pub fn collect_simd_above(
                 row_m: &[f32],
                 row_p1: &[f32],
                 cut: f32,
                 candidates: &mut Vec<(u32, f32)>,
             ) {
-                let n = row_m.len();
                 let cut_v = S::splat(cut);
-                let mut j = 0usize;
-                let m_ptr = row_m.as_ptr();
-                let p1_ptr = row_p1.as_ptr();
-                while j + S::LANES <= n {
-                    let vm = unsafe { S::load_ptr(m_ptr, j) };
-                    let vp1 = unsafe { S::load_ptr(p1_ptr, j) };
-                    let vmax = S::max(vm, vp1);
+                let (m_chunks, m_tail) = row_m.as_chunks::<{ S::LANES }>();
+                let (p1_chunks, p1_tail) = row_p1.as_chunks::<{ S::LANES }>();
+                let mut arr = [0.0_f32; 16];
+                for (c_idx, (cm, cp1)) in m_chunks.iter().zip(p1_chunks.iter()).enumerate() {
+                    let vmax = S::max(S::load(cm), S::load(cp1));
                     let mut mask = S::gt_bitmask(vmax, cut_v);
                     if mask != 0 {
-                        let mut arr = [0.0_f32; 16];
                         S::store_lanes(vmax, &mut arr);
+                        let base = c_idx * S::LANES;
                         while mask != 0 {
                             let lane = mask.trailing_zeros() as usize;
-                            candidates.push(((j + lane) as u32, arr[lane]));
+                            candidates.push(((base + lane) as u32, arr[lane]));
                             mask &= mask - 1;
                         }
                     }
-                    j += S::LANES;
                 }
-                while j < n {
-                    let s = row_m[j].max(row_p1[j]);
+                let base = m_chunks.len() * S::LANES;
+                for (off, (&m, &p1)) in m_tail.iter().zip(p1_tail.iter()).enumerate() {
+                    let s = m.max(p1);
                     if s > cut {
-                        candidates.push((j as u32, s));
+                        candidates.push(((base + off) as u32, s));
                     }
-                    j += 1;
                 }
             }
         }
@@ -93,7 +89,7 @@ fn collect_simd_above(
     );
 }
 
-/// Vectorized `!exact` candidate selection for one cluster row pair `(row_m, row_p1)`.
+/// Vectorized candidate selection for one cluster row pair `(row_m, row_p1)`.
 pub(crate) fn select_compact_candidates(
     row_m: &[f32],
     row_p1: &[f32],
@@ -135,8 +131,8 @@ pub(crate) fn select_compact_candidates(
     candidates.push((best_j as u32, best_score));
 }
 
-/// Storage backend for retained reference haplotype indices (`u16` when `n_ref_haps <= 65536`
-/// in `!exact` mode, `u32` otherwise).
+/// Storage backend for retained reference haplotype indices (`u16` when `n_ref_haps <= 65536`,
+/// `u32` otherwise).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StateHapIndices {
     U16(Vec<u16>),
@@ -1416,8 +1412,7 @@ mod tests {
             let mut got = Vec::new();
             let mut want = Vec::new();
             collect_simd_above(&row_m, &row_p1, cut, &mut got);
-            // SAFETY: `portable::collect_simd_above` handles arbitrary lengths cleanly when slices match.
-            unsafe { portable::collect_simd_above(&row_m, &row_p1, cut, &mut want) };
+            portable::collect_simd_above(&row_m, &row_p1, cut, &mut want);
             assert_eq!(got, want, "mismatch at len={len}");
         }
     }

@@ -1096,7 +1096,7 @@ impl PbwtPhaser {
         s_start: usize,
         s_end: usize,
     ) {
-        let copy_start = (self.start + overlap_end) >> 1;
+        let copy_start = self.start.midpoint(overlap_end);
         let mut flipped = vec![false; s_end - s_start];
         if self.start > 0 {
             for s in s_start..s_end {

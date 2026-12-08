@@ -106,16 +106,16 @@ pub fn quantize_pgen_dosage_slice(dosages: &[f32], out_le_bytes: &mut Vec<u8>) {
     }
     #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is baseline on aarch64.
         unsafe { quantize_pgen_dosage_neon(dosages, out_le_bytes) };
-        return;
     }
-    #[allow(unreachable_code)]
+    #[cfg(not(target_arch = "aarch64"))]
     quantize_pgen_dosage_scalar_from(dosages, out_le_bytes, 0);
 }
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn quantize_pgen_dosage_neon(dosages: &[f32], out_le_bytes: &mut Vec<u8>) {
+fn quantize_pgen_dosage_neon(dosages: &[f32], out_le_bytes: &mut Vec<u8>) {
     use std::arch::aarch64::*;
     let zero = vdupq_n_f32(0.0);
     let two = vdupq_n_f32(2.0);

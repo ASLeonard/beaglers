@@ -23,7 +23,6 @@ pub static PL_TO_LIKE_LUT: [f32; 256] = {
     let mut lut = [0.0f32; 256];
     let mut i = 0usize;
     while i < 255 {
-        // Compute 10^(-i/10) at compile time or via const Taylor? Use const helper below.
         lut[i] = const_pow10_neg_tenth(i);
         i += 1;
     }
@@ -80,35 +79,34 @@ pub fn quantize_likelihoods(raw_likes: &[f64], maxlr: f32, out_pls: &mut [u8]) {
     }
 }
 
-/// Converts log10 genotype likelihoods (`GL` tag) to quantized `u8` Phred scores.
-pub fn quantize_gl_values(gl_vals: &[f64], maxlr: f32, out_pls: &mut [u8]) {
-    if gl_vals.len() <= 16 {
+fn quantize_with_likes<T: Copy>(
+    vals: &[T],
+    maxlr: f32,
+    out_pls: &mut [u8],
+    to_like: impl Fn(T) -> f64,
+) {
+    if vals.len() <= 16 {
         let mut likes = [0.0f64; 16];
-        for (dst, &g) in likes.iter_mut().zip(gl_vals.iter()) {
-            *dst = 10.0_f64.powf(g);
+        for (dst, &v) in likes.iter_mut().zip(vals.iter()) {
+            *dst = to_like(v);
         }
-        quantize_likelihoods(&likes[..gl_vals.len()], maxlr, out_pls);
+        quantize_likelihoods(&likes[..vals.len()], maxlr, out_pls);
     } else {
-        let likes: Vec<f64> = gl_vals.iter().map(|&g| 10.0_f64.powf(g)).collect();
+        let likes: Vec<f64> = vals.iter().map(|&v| to_like(v)).collect();
         quantize_likelihoods(&likes, maxlr, out_pls);
     }
 }
 
+/// Converts log10 genotype likelihoods (`GL` tag) to quantized `u8` Phred scores.
+pub fn quantize_gl_values(gl_vals: &[f64], maxlr: f32, out_pls: &mut [u8]) {
+    quantize_with_likes(gl_vals, maxlr, out_pls, |g| 10.0_f64.powf(g));
+}
+
 /// Converts integer Phred-scaled likelihoods (`PL` tag) to quantized `u8` Phred scores.
 pub fn quantize_pl_values(pl_vals: &[i32], maxlr: f32, out_pls: &mut [u8]) {
-    if pl_vals.len() <= 16 {
-        let mut likes = [0.0f64; 16];
-        for (dst, &p) in likes.iter_mut().zip(pl_vals.iter()) {
-            *dst = 10.0_f64.powf(-(p as f64) / 10.0);
-        }
-        quantize_likelihoods(&likes[..pl_vals.len()], maxlr, out_pls);
-    } else {
-        let likes: Vec<f64> = pl_vals
-            .iter()
-            .map(|&p| 10.0_f64.powf(-(p as f64) / 10.0))
-            .collect();
-        quantize_likelihoods(&likes, maxlr, out_pls);
-    }
+    quantize_with_likes(pl_vals, maxlr, out_pls, |p| {
+        10.0_f64.powf(-(p as f64) / 10.0)
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
