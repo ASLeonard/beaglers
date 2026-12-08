@@ -1,0 +1,96 @@
+# Design Changes from Java Beagle (Beagle 4.1 & 5.5)
+
+`beaglers` is a pure-Rust reimplementation and unification of **Beagle 5.5** (`beagle.27Feb25.75f.jar`, hard-call `GT` phasing & `ImpLS` imputation) and **Beagle 4.1** (`beagle.27Jan18.7e1.jar`, genotype-likelihood `GL`/`PL`/`gtgl` haplotype-cluster DAG calling & phasing).
+
+While the statistical models match the upstream Beagle papers and Java implementations, **`beaglers` deliberately diverges from Java Beagle's exact numerical quirks, data layouts, concurrency architecture, RNG stream, and I/O stack** whenever doing so improves numerical stability, algorithmic scaling, code clarity, or 96-core HPC throughput.
+
+> **Pre-v1.0 Policy:** Bit-for-bit reproducibility against Java Beagle (`--exact` mode, `JavaRng`, `JavaMinHeap`, `bit_exact_parity`, and legacy CLI/compression clamping) has been removed. All interfaces and statistical paths move forward cleanly as idiomatic Rust until v1.0.
+
+---
+
+## 1. Architecture & Pipeline Unification
+
+| Area | Upstream Java Beagle | `beaglers` | Source |
+| :--- | :--- | :--- | :--- |
+| **Binaries & Codebases** | Two separate codebases/JARs (Beagle 4.1 for `GL`/`PL`, Beagle 5.5 for `GT` phasing & imputation) | Single unified Rust crate + binary seamlessly feeding Beagle 4.1 GL calling/phasing into Beagle 5.5 `ImpLS` imputation | [src/cli/mod.rs](src/cli/mod.rs) |
+| **Bit-Exact Parity Mode** | Reference baseline | Removed `--exact`, `JavaRng`, `JavaMinHeap`, and `1e-18` exact-parity heuristics | [src/core/config.rs](src/core/config.rs), [src/core/rng.rs](src/core/rng.rs) |
+| **CLI Interface** | `key=value` Java argument parser (`Par.java`), requiring `.vcf.gz` conversion and Java `-Xmx` tuning | `clap` v4 derive CLI (`--flag value`), extension-inferred `--out-format`, grouped help, `--ne`, `--min-dr2`, `--min-maf`, `--profile` | [src/cli/cli.rs](src/cli/cli.rs) |
+| **Memory Lifecycle** | JVM heap + stop-the-world GC headroom (commonly 30–50% RSS overhead) | Deterministic Rust ownership + `mimalloc` global allocator | [src/main.rs](src/main.rs) |
+| **Scoped Non-Goals (v1)** | Refined IBD (`ibd/`), `.bref` v1/v2, arbitrary `INFO`/`FORMAT` pass-through | Focused strictly on phasing, GL calling, imputation, core VCF tags (`GT`, `DS`, `AP1`/`AP2`, `GP`, `DR2`, `AF`, `IMP`, `END`), and native PLINK1/PLINK2/BCF/BREF3 I/O | [README.md](README.md) |
+
+---
+
+## 2. RNG & Monte Carlo Reproducibility
+
+- **Native PRNG (`BeagleRng`):** `src/core/rng.rs` wraps `fastrand::Rng` (`WyRand`) instead of reimplementing `java.util.Random`'s 48-bit LCG (`JavaRng`).
+- **Thread-Count Invariance:** Per-sample/per-window sub-seeds are derived deterministically from `--seed`, and reusable worker buffers (e.g., `SingleBaum::reseed` and `RecombSingleBaum::reseed` in [src/gl/sampler.rs](src/gl/sampler.rs)) reseed deterministically before every sample. Output is invariant to `--nthreads` (`--nthreads 1` vs `--nthreads 10` tested at 1.000000 concordance and `0.000000` `DR2` MAE).
+- **Expected Behavioral Effect:** Because `fastrand` draws a different pseudorandom sequence from `java.util.Random`, stochastic steps (PBWT EM sample selection, GL haplotype-cluster sampling, consensus tie-breaking) yield an independent realization from the same posterior distribution rather than bit-identical ties to Java Beagle.
+
+---
+
+## 3. Data Layouts & Biobank-Scale Memory Engineering
+
+| Structure | Java Beagle | `beaglers` Design | Source |
+| :--- | :--- | :--- | :--- |
+| **Marker & Sample Metadata** | Array of `Marker` / `BasicMarker` objects | Structure-of-Arrays `MarkerTable` & `SampleTable` | [src/core/marker.rs](src/core/marker.rs), [src/core/sample.rs](src/core/sample.rs) |
+| **Target Genotypes** | Object-wrapped genotype records | Bit-packed `HaplotypeMatrix` & compact `TargetRow` (`Dense` 2-bit / difflist sparse encodings) | [src/core/gt.rs](src/core/gt.rs) |
+| **Genotype Likelihoods** | Per-marker float arrays | Quantized `u8` `GlMatrix` | [src/core/gl.rs](src/core/gl.rs) |
+| **Imputation `StateProbs`** | Ragged per-haplotype `BasicStateProbs` (`int[][] haps`, `float[][] probs`, `float[][] probsP1`) | Flat CSR `CsrStateProbs` + cluster-major `WindowStateProbs`: stores `u16`-quantized probabilities (`encode_q16`/`decode_q16`, step `1/65535`) and `u16` ref-hap indices (`n_ref_haps <= 65536`), with 64-cluster `ClusterBucket` progressive deallocation & optional `--max-state-probs` cap | [src/imp/state_probs.rs](src/imp/state_probs.rs), [src/imp/imp_ls_baum.rs](src/imp/imp_ls_baum.rs) |
+| **Sub-Window Memory Budget** | Fixed full-window `StateProbs` in heap | Adaptive sub-window `ImpLS` streaming (`--imp-state-mem-gb`, default `32.0` GiB) splits large windows dynamically with no temporary disk shards | [src/imp/mod.rs](src/imp/mod.rs) |
+| **Cohort Sample Chunking** | All target samples held resident per window | `--sample-chunk` (default `DEFAULT_SAMPLE_CHUNK = 100_000`) processes target chunks sequentially against the shared reference panel and merges shards via `--tmp-dir` (`Chunked` orchestrator) | [src/cli/chunked.rs](src/cli/chunked.rs), [src/core/config.rs](src/core/config.rs) |
+| **`Ibs2` Pair Storage** | `Ibs2Sets` per-sample segment lists (`O(N^2)` clone pressure at biobank $N$) | Bucketed `Ibs2` hash table indexed by PBWT step | [src/phase/ibs2.rs](src/phase/ibs2.rs) |
+
+---
+
+## 4. Concurrency & Parallel Execution Model
+
+- **Work-Stealing Pool (`rayon`):** Replaces Java's manual `ExecutorService` + `AtomicInteger` work loops across all stages with persistent `rayon` parallel iterators:
+  - **Stage 1 Phasing (`src/phase/em.rs`):** Lock-free `par_iter_mut().with_min_len(64).fold(...).reduce(...)` reusing per-worker `PhaseBaum2` and `BasicPhaseStates` scratch.
+  - **Stage 2 Rare-Variant Phasing (`src/phase/stage2.rs`):** Lock-free `par_iter_mut().map_init(...)` reusing `Stage2Baum` buffers.
+  - **GL Calling & Phasing (`src/gl/sampler.rs`):** `par_iter_mut().map_init(...)` reusing `SingleBaum` / `RecombSingleBaum` + `gprobs` scratch across samples, accumulating directly into pre-sliced `GenotypeValues` chunks without `Mutex` contention.
+- **Barrier-Free Fused Imputation Output (`src/imp/emitter.rs`):**
+  - Instead of separate synchronized emit → format → compress barriers, worker threads run fused L2-tiled pipelines (HMM state emission → VCF/BCF/BED/PGEN record formatting → BGZF compression) and stream pre-compressed/encoded blocks to a bounded `AsyncStreamWriter`.
+
+---
+
+## 5. Algorithmic & Numerical Improvements
+
+### Multi-ISA Runtime SIMD (`src/core/simd.rs`, `src/phase/hmm.rs`)
+- Shared macro/adapter abstraction dispatching at runtime to **AVX-512F+BW+VL**, **AVX2+FMA**, **ARM NEON**, or portable `wide::f32x8` for:
+  - Phasing 3-chain forward/backward HMM transitions and EM sufficient statistics (`PhaseBaum2`, `HmmParamData`).
+  - Imputation `StateProbs` candidate thresholding (`collect_simd_above`) and backward selection.
+  - VCF `GT:DS`, BCF `GT`, PLINK1 `.bed` 2-bit row packing, and PLINK2 `.pgen` dosage quantization.
+
+### Phasing (`src/phase/`)
+- **Const-Generic Fwd/Bwd Unification:** Forward and backward PBWT/phase passes share unified generic implementations (`PbwtPhaser`, `PbwtPhaseIbs`) instead of duplicated Java classes (`Fwd*` vs `Rev*`).
+- **Large-Alphabet PBWT (`src/phase/pbwt.rs`):** $O(n_{\text{haps}})$ monotonic-stack + counting-scatter `PbwtDivUpdater` for step sequences with `n_alleles > 16`.
+- **$O(\log C)$ Candidate Selection (`src/phase/phase_ibs.rs`):** Sample-major tiled `PbwtPhaseIbs` with binary-search window selection and word-column step coding.
+- **Fused `PhaseBaum2` (`src/phase/phase_baum2.rs`):** Single-pass lazy backward scaling fused with 3-chain SIMD forward/backward updates and bit-packed allele-discordance planes (`mismatches_{0,1,2}_bits`).
+- **EM Parameter Estimation (`src/phase/em.rs`):** Fixed Java's dead early-stop counter bug (see [ACCURACY_VALIDATION_AND_UPSTREAM_ISSUES.md](ACCURACY_VALIDATION_AND_UPSTREAM_ISSUES.md)) and executes Stage 1 EM reduction lock-free.
+
+### Imputation (`src/imp/`)
+- **Checkpointed `ImpLSBaum` (`src/imp/imp_ls_baum.rs`):** L2-cache-friendly forward checkpointing fused directly with backward candidate selection and `WindowStateProbs` emission.
+- **64-Bit `DR2` & `AF` Accumulators (`src/imp/emitter.rs`):** Replaces Java's `float` (`f32`) `sumAlProbs` / `sumAlProbs2` accumulators in `ImputedRecBuilder.java` with `f64` sums (`beagle_dr2`), preventing catastrophic cancellation on large cohorts.
+- **Rounding Mode:** Output formatting (`DS`, `AP1`/`AP2`, `GP`, `DR2` at 2 decimal places) uses IEEE 754 `.round_ties_even()` matching Java `Math.rint` / `BigDecimal` half-even semantics without decimal string round-trips.
+
+### GL Calling & Phasing (`src/gl/`)
+- **Arena-Flattened DAG (`src/gl/dag.rs`):** Replaces pointer-heavy Java DAG object graphs with contiguous `ImmutableDag` CSR arenas and precomputed `edge_prob`, `parent_prob`, and `inv_parent_prob` arrays.
+- **Generation-Stamped `SingleNodes` / `RecombSingleNodes` (`src/gl/single_baum.rs`, `src/gl/recomb_baum.rs`):** Uses a `u32`-stamped flat lookup table when level `n_nodes <= 512` and falls back to open-addressed double hashing above `512` (zero per-level clearing allocation).
+- **Bounded Pruning & Underflow Guards:**
+  - `SingleBaumLevel` applies relative beam pruning (`BEAM_REL_CUTOFF = 1e-6 * max_val`) when `nodes.size() > 1`.
+  - `RestrictedDag` caps empty-IBS fallback edges to the top `EMPTY_IBS_FALLBACK_CAP = 32` by edge probability.
+  - `SingleBaumLevel` guards against zero reachable emissions (`self.edges1.is_empty()` unmasked fallback) and `bwd_sum <= 0.0` / `gt_probs_sum <= 0.0` uniform genotype fallbacks instead of dividing by zero.
+- **Reference-Guided DAG (`--gl-ref-dag`, `src/gl/gl_pipeline.rs`):** Builds `MergeableDag` / `RestrictedDag` purely from `--ref` haplotypes and streams target GL chunks directly through `HapPairSampler` / `RecombHapPairSampler`.
+
+---
+
+## 6. I/O, Compression & Output Formats
+
+| Feature | Java Beagle | `beaglers` | Source |
+| :--- | :--- | :--- | :--- |
+| **BGZF Engine** | Single-stream Java `GZIPOutputStream` / HTSJDK blocks | Pure-Rust parallel BGZF powered by `sirocco` (`0.4.2`) + `crc32fast` (`1.5.6`), eliminating C `libdeflate-sys`; `--bgzf-level` uses `sirocco`'s native `u8` `1..=9` range (default `4`, Pareto sweet spot between `Fast` lvl 3 and `Greedy` lvl 4) | [src/io/bgzip.rs](src/io/bgzip.rs), [src/cli/cli.rs](src/cli/cli.rs) |
+| **BGZF Reader** | Sequential buffered gzip reading | `ParallelBgzfReader` (parallel BGZF block decompression via `sirocco` with pure-Rust `MultiGzReader` fallback via `sirocco`, removing both `flate2` and `noodles-bgzf`) | [src/io/bgzip.rs](src/io/bgzip.rs) |
+| **HPC Filesystem I/O** | Standard Java buffered streams / `mmap` caveats | Lustre-aware `DirectBufWriter` & parallel `pread` (`--direct-io`, `--io-buffer-mb`) bypassing page-cache thrashing | [src/io/direct_io.rs](src/io/direct_io.rs) |
+| **On-the-Fly Indexing** | Requires external `tabix` / `bcftools index` | Built-in `StreamingIndexBuilder` writes `.tbi` or `.csi` (`--csi`, `--no-index`), auto-upgrading TBI to CSI above 512 MiB | [src/io/index.rs](src/io/index.rs) |
+| **Native Binary Formats** | VCF.GZ only (read `.bref3`) | Reads `.vcf`, `.vcf.gz`, `.bcf`, `.bref3`, PLINK1 `.bed`/`.bim`/`.fam`; writes `.vcf`, `.vcf.gz`, `.bcf`, PLINK1 `.bed` + `.dr2.tsv`, PLINK2 `.pgen` mode `0x02` (hardcalls) and sparse mode `0x10` (dosages, `--out-format pgen-dosages`) | [src/io/bcf.rs](src/io/bcf.rs), [src/io/plink_bed.rs](src/io/plink_bed.rs), [src/io/plink_pgen.rs](src/io/plink_pgen.rs) |
+| **Genetic Map Handling** | Throws on telomeric `int` overflow; buggy `closestIndex` bounds check | `PlinkGenMap::base_pos` clamps extrapolated `base_pos` to `[i32::MIN, i32::MAX]` with finite validation | [src/core/genmap.rs](src/core/genmap.rs) |
