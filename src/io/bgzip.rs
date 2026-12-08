@@ -3,7 +3,6 @@
 use anyhow::{Result, bail};
 use crate::core::profiler;
 use crossbeam_channel::{Sender, bounded};
-use flate2::read::MultiGzDecoder;
 use rayon::prelude::*;
 use sirocco::{
     Format,
@@ -194,9 +193,94 @@ fn scan_bgzf_prefix(data: &[u8], spans: &mut Vec<BgzfBlockSpan>) -> (usize, bool
     (pos, need_more)
 }
 
-/// Parallel BGZF `Read + BufRead` decompressor with transparent fallback to `MultiGzDecoder`
+const MULTI_GZ_BUF_LEN: usize = 256 * 1024;
+
+/// Streaming gzip decompressor backed by pure-Rust `sirocco` supporting single-member,
+/// multi-member concatenated gzip, and BGZF streams (including empty 28-byte EOF blocks).
+pub struct MultiGzReader<R: Read> {
+    inner: BufReader<R>,
+    decoder: Box<sirocco::inflate::Decoder>,
+    buf: Vec<u8>,
+    pos: usize,
+    pending: std::ops::Range<usize>,
+    full: bool,
+    member_done: bool,
+    started: bool,
+    eof: bool,
+}
+
+impl<R: Read> MultiGzReader<R> {
+    pub fn new(inner: R) -> Self {
+        Self {
+            inner: BufReader::new(inner),
+            decoder: Box::new(sirocco::inflate::Decoder::new(sirocco::Format::Gzip)),
+            buf: Vec::new(),
+            pos: 0,
+            pending: 0..0,
+            full: false,
+            member_done: false,
+            started: false,
+            eof: false,
+        }
+    }
+
+    fn fill(&mut self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            self.buf = vec![0u8; MULTI_GZ_BUF_LEN];
+        }
+        while self.pending.is_empty() && !self.eof {
+            if !self.started {
+                if self.inner.fill_buf()?.is_empty() {
+                    self.eof = true;
+                    break;
+                }
+                self.started = true;
+            } else if self.member_done {
+                if self.inner.fill_buf()?.is_empty() {
+                    self.eof = true;
+                    break;
+                }
+                self.decoder.reset();
+                self.pos = 0;
+                self.full = false;
+                self.member_done = false;
+            }
+            if self.full {
+                let dropped = self.decoder.make_room(&mut self.buf);
+                self.pos -= dropped;
+                self.full = false;
+            }
+            let input = self.inner.fill_buf()?;
+            let at_eof = input.is_empty();
+            let p = self.decoder.decompress(input, &mut self.buf, at_eof)?;
+            let (consumed, len, done, full) = (p.consumed, p.output.len(), p.done, p.full);
+            self.inner.consume(consumed);
+            let start = self.pos;
+            self.pos += len;
+            self.pending = start..self.pos;
+            self.full = full;
+            self.member_done = done;
+        }
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for MultiGzReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.fill()?;
+        let n = self.pending.len().min(buf.len());
+        buf[..n].copy_from_slice(&self.buf[self.pending.start..self.pending.start + n]);
+        self.pending.start += n;
+        Ok(n)
+    }
+}
+
+/// Parallel BGZF `Read + BufRead` decompressor with transparent fallback to `MultiGzReader`
 /// for non-BGZF gzip streams.
-type PlainGzFallback<R> = BufReader<MultiGzDecoder<Chain<Cursor<Vec<u8>>, R>>>;
+type PlainGzFallback<R> = BufReader<MultiGzReader<Chain<Cursor<Vec<u8>>, R>>>;
 
 pub struct ParallelBgzfReader<R: Read + Send> {
     inner: Option<R>,
@@ -376,7 +460,7 @@ impl<R: Read + Send> ParallelBgzfReader<R> {
             let chained = Cursor::new(prefix).chain(inner);
             self.fallback = Some(BufReader::with_capacity(
                 1024 * 1024,
-                MultiGzDecoder::new(chained),
+                MultiGzReader::new(chained),
             ));
             self.raw_buf = Vec::new();
             self.raw_len = 0;
@@ -956,7 +1040,7 @@ mod tests {
         }
         assert!(compressed.ends_with(&BGZF_EOF_BLOCK));
 
-        let mut dec = MultiGzDecoder::new(&compressed[..]);
+        let mut dec = MultiGzReader::new(&compressed[..]);
         let mut roundtrip = Vec::new();
         dec.read_to_end(&mut roundtrip).unwrap();
         assert_eq!(roundtrip, payload);
@@ -972,7 +1056,7 @@ mod tests {
             writer.write_parallel_chunks(&[&c1, &c2]).unwrap();
             writer.finish_in_place().unwrap();
         }
-        let mut dec = MultiGzDecoder::new(&compressed[..]);
+        let mut dec = MultiGzReader::new(&compressed[..]);
         let mut out = Vec::new();
         dec.read_to_end(&mut out).unwrap();
         let mut expected = c1;
@@ -1030,19 +1114,77 @@ mod tests {
         r.read_to_end(&mut got).unwrap();
         assert_eq!(got, expected);
 
-        // Plain non-BGZF gzip stream via flate2::GzEncoder
-        let mut plain_gz = Vec::new();
-        {
-            let mut enc = flate2::write::GzEncoder::new(
-                &mut plain_gz,
-                flate2::Compression::default(),
-            );
-            enc.write_all(&expected).unwrap();
-            enc.finish().unwrap();
-        }
+        // Plain non-BGZF gzip stream via sirocco::compress
+        let plain_gz = sirocco::compress(
+            sirocco::Format::Gzip,
+            sirocco::deflate::Level::DEFAULT,
+            &expected,
+        );
         let mut r_fb = ParallelBgzfReader::new(&plain_gz[..], 4);
         let mut got_fb = Vec::new();
         r_fb.read_to_end(&mut got_fb).unwrap();
         assert_eq!(got_fb, expected);
+    }
+
+    #[test]
+    fn multi_gz_reader_handles_single_multi_large_bgzf_empty_and_truncated() {
+        let lvl = sirocco::deflate::Level::DEFAULT;
+
+        // 0-byte empty input -> Ok(0)
+        let mut out = Vec::new();
+        assert_eq!(MultiGzReader::new(&[][..]).read_to_end(&mut out).unwrap(), 0);
+
+        // Single-member gzip
+        let single_payload = b"single gzip member payload\n";
+        let single_gz = sirocco::compress(sirocco::Format::Gzip, lvl, single_payload);
+        out.clear();
+        MultiGzReader::new(&single_gz[..])
+            .read_to_end(&mut out)
+            .unwrap();
+        assert_eq!(out, single_payload);
+
+        // Multi-member concatenated gzip including an empty member between non-empty members
+        let m1 = b"first-member|";
+        let m_empty = b"";
+        let m2 = b"second-member\n";
+        let mut multi_gz = Vec::new();
+        multi_gz.extend_from_slice(&sirocco::compress(sirocco::Format::Gzip, lvl, m1));
+        multi_gz.extend_from_slice(&sirocco::compress(sirocco::Format::Gzip, lvl, m_empty));
+        multi_gz.extend_from_slice(&sirocco::compress(sirocco::Format::Gzip, lvl, m2));
+        out.clear();
+        MultiGzReader::new(&multi_gz[..])
+            .read_to_end(&mut out)
+            .unwrap();
+        assert_eq!(out, b"first-member|second-member\n");
+
+        // > 300 KiB stream exercising make_room sliding window across 256 KiB buffer
+        let large_payload: Vec<u8> = (0..320_000)
+            .map(|i| ((i * 31 + (i >> 5)) & 0xff) as u8)
+            .collect();
+        let large_gz = sirocco::compress(sirocco::Format::Gzip, lvl, &large_payload);
+        out.clear();
+        MultiGzReader::new(&large_gz[..])
+            .read_to_end(&mut out)
+            .unwrap();
+        assert_eq!(out, large_payload);
+
+        // BGZF stream with empty 28-byte EOF block
+        let mut bgzf_bytes = Vec::new();
+        {
+            let mut w = BgzipWriter::with_options(&mut bgzf_bytes, 4, 2);
+            w.write_all(&large_payload[..90_000]).unwrap();
+            w.finish_in_place().unwrap();
+        }
+        assert!(bgzf_bytes.ends_with(&BGZF_EOF_BLOCK));
+        out.clear();
+        MultiGzReader::new(&bgzf_bytes[..])
+            .read_to_end(&mut out)
+            .unwrap();
+        assert_eq!(out, large_payload[..90_000]);
+
+        // Truncated gzip returns Err
+        let truncated = &single_gz[..single_gz.len() / 2];
+        out.clear();
+        assert!(MultiGzReader::new(truncated).read_to_end(&mut out).is_err());
     }
 }

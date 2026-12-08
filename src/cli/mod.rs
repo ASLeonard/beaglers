@@ -8,24 +8,22 @@ pub mod ref_gl_window;
 pub use cli::CliArgs;
 
 use anyhow::{Context, Result, bail};
+use crate::cli::chunked::ChunkAssemblyWriter;
 use crate::core::{
-    ChromIds, Config, GeneticMap, HaplotypeMatrix, OutFormat, Pedigree, TargetGT, Window,
-    profiler,
+    ChromIds, Config, GeneticMap, HaplotypeMatrix, OutFormat, Pedigree, SampleTable, TargetGT,
+    Window, profiler,
 };
 use crate::gl::{GenotypeValues, gl_phase_window};
 use crate::imp::{EmitStats, impute_window};
 use crate::io::{
-    BcfGlReader, BcfImputedWriter, BcfRefReader, BcfTargetReader, Bref3Reader, ExcludeFilters,
-    GlRecordIter, GlSlidingWindow, ImputedSiteSummary, ImputedWriter, IoOptions, PgenWriteMode,
-    PlinkBedReader, PlinkBedWriter, PlinkPgenWriter, RefRecordIter, RefTargSlidingWindow,
-    SharedChromIds, TargSlidingWindow, TargetRecordIter, VcfGlReader, VcfImputedWriter,
-    VcfRefReader, VcfTargetReader, is_bcf_path, new_shared_chrom_ids,
+    BcfGlReader, BcfRefReader, BcfTargetReader, Bref3Reader, ExcludeFilters, GlRecordIter,
+    GlSlidingWindow, ImputedSiteSummary, ImputedWriter, IoOptions, PlinkBedReader, RefRecordIter,
+    RefTargSlidingWindow, SharedChromIds, TargSlidingWindow, TargetRecordIter, VcfGlReader,
+    VcfRefReader, VcfTargetReader, is_bcf_path, load_optional_pedigree, new_shared_chrom_ids,
 };
 use crate::phase::phase_window;
 use clap::Parser;
 use ref_gl_window::RefGlSlidingWindow;
-use std::fs::File;
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -124,92 +122,31 @@ pub fn run_with_config(cfg: Config, chrom_ids: SharedChromIds) -> Result<RunSumm
                 Some(gm) => gm,
                 None => targ_it.genetic_map_fallback().unwrap_or_default(),
             });
-            let ped = match cfg.ped.as_deref() {
-                Some(ped_path) => {
-                    let f = File::open(ped_path).with_context(|| {
-                        format!("failed to open pedigree file: {}", ped_path.display())
-                    })?;
-                    Some(Pedigree::from_reader(targ_it.samples(), BufReader::new(f))?)
-                }
-                None => Some(targ_it.pedigree().clone()),
-            };
+            let ped = load_optional_pedigree(cfg.ped.as_deref(), targ_it.samples())?
+                .or_else(|| Some(targ_it.pedigree().clone()));
             (targ_it, gen_map, ped)
         };
         dispatch_ref_and_run_gt(&cfg, chrom_ids, filters, gen_map, ped, targ_it)?
     } else if let Some(ref gl_path) = cfg.gl {
-        let gen_map = Arc::new(explicit_map.unwrap_or_default());
-        if is_bcf_path(gl_path) {
-            let (gl_it, ped) = {
-                let _prof = profiler::guard_window_read();
-                let gl_it = BcfGlReader::open_with_io(
-                    gl_path,
-                    Arc::clone(&chrom_ids),
-                    filters.clone(),
-                    cfg.ped.as_deref(),
-                    false,
-                    true,
-                    cfg.maxlr,
-                    io_opts,
-                )?;
-                let ped = gl_it.pedigree().cloned();
-                (gl_it, ped)
-            };
-            dispatch_ref_and_run_gl(&cfg, chrom_ids, filters, gen_map, ped, gl_it)?
-        } else {
-            let (gl_it, ped) = {
-                let _prof = profiler::guard_window_read();
-                let gl_it = VcfGlReader::open_with_io(
-                    gl_path,
-                    Arc::clone(&chrom_ids),
-                    filters.clone(),
-                    cfg.ped.as_deref(),
-                    false,
-                    true,
-                    cfg.maxlr,
-                    io_opts,
-                )?;
-                let ped = gl_it.pedigree().cloned();
-                (gl_it, ped)
-            };
-            dispatch_ref_and_run_gl(&cfg, chrom_ids, filters, gen_map, ped, gl_it)?
-        }
+        open_gl_reader_and_dispatch(
+            &cfg,
+            chrom_ids,
+            filters,
+            explicit_map,
+            gl_path,
+            false,
+            io_opts,
+        )?
     } else if let Some(ref gtgl_path) = cfg.gtgl {
-        let gen_map = Arc::new(explicit_map.unwrap_or_default());
-        if is_bcf_path(gtgl_path) {
-            let (gl_it, ped) = {
-                let _prof = profiler::guard_window_read();
-                let gl_it = BcfGlReader::open_with_io(
-                    gtgl_path,
-                    Arc::clone(&chrom_ids),
-                    filters.clone(),
-                    cfg.ped.as_deref(),
-                    true,
-                    true,
-                    cfg.maxlr,
-                    io_opts,
-                )?;
-                let ped = gl_it.pedigree().cloned();
-                (gl_it, ped)
-            };
-            dispatch_ref_and_run_gl(&cfg, chrom_ids, filters, gen_map, ped, gl_it)?
-        } else {
-            let (gl_it, ped) = {
-                let _prof = profiler::guard_window_read();
-                let gl_it = VcfGlReader::open_with_io(
-                    gtgl_path,
-                    Arc::clone(&chrom_ids),
-                    filters.clone(),
-                    cfg.ped.as_deref(),
-                    true,
-                    true,
-                    cfg.maxlr,
-                    io_opts,
-                )?;
-                let ped = gl_it.pedigree().cloned();
-                (gl_it, ped)
-            };
-            dispatch_ref_and_run_gl(&cfg, chrom_ids, filters, gen_map, ped, gl_it)?
-        }
+        open_gl_reader_and_dispatch(
+            &cfg,
+            chrom_ids,
+            filters,
+            explicit_map,
+            gtgl_path,
+            true,
+            io_opts,
+        )?
     } else {
         unreachable!("validated in validate_config")
     };
@@ -242,51 +179,27 @@ fn validate_config(cfg: &Config) -> Result<()> {
             cfg.overlap
         );
     }
-    match cfg.out_format {
-        OutFormat::Vcf => {
-            let vcf_out = vcf_output_path(&cfg.out);
-            for input in [
-                cfg.gt.as_deref(),
-                cfg.gl.as_deref(),
-                cfg.gtgl.as_deref(),
-                cfg.ref_panel.as_deref(),
-            ]
+    let seq_out = match cfg.out_format {
+        OutFormat::Vcf => Some(("VCF", vcf_output_path(&cfg.out))),
+        OutFormat::Bcf => Some(("BCF", bcf_output_path(&cfg.out))),
+        _ => None,
+    };
+    if let Some((fmt_label, out_file)) = seq_out {
+        for input in [&cfg.gt, &cfg.gl, &cfg.gtgl, &cfg.ref_panel]
             .into_iter()
             .flatten()
-            {
-                if input == vcf_out.as_path() {
-                    bail!("VCF output file equals input file: {}", vcf_out.display());
-                }
+        {
+            if input == &out_file {
+                bail!("{fmt_label} output file equals input file: {}", out_file.display());
             }
         }
-        OutFormat::Bcf => {
-            let bcf_out = bcf_output_path(&cfg.out);
-            for input in [
-                cfg.gt.as_deref(),
-                cfg.gl.as_deref(),
-                cfg.gtgl.as_deref(),
-                cfg.ref_panel.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if input == bcf_out.as_path() {
-                    bail!("BCF output file equals input file: {}", bcf_out.display());
-                }
+    } else if cfg.out_format == OutFormat::Bed {
+        let (bed_out, _, _, _) = crate::io::plink_bed::resolve_plink_output_paths(out_path);
+        if let Some(ref bed_in) = cfg.bed {
+            let (bed_in_path, _, _) = crate::io::plink_bed::resolve_plink_input_paths(bed_in);
+            if bed_in_path == bed_out {
+                bail!("BED output file equals input bed file: {}", bed_out.display());
             }
-        }
-        OutFormat::Bed => {
-            let (bed_out, _, _, _) = crate::io::plink_bed::resolve_plink_output_paths(out_path);
-            if let Some(ref bed_in) = cfg.bed {
-                let (bed_in_path, _, _) =
-                    crate::io::plink_bed::resolve_plink_input_paths(bed_in);
-                if bed_in_path == bed_out {
-                    bail!("BED output file equals input bed file: {}", bed_out.display());
-                }
-            }
-        }
-        OutFormat::Pgen | OutFormat::PgenDosage => {
-            let _ = crate::io::resolve_pgen_output_paths(out_path);
         }
     }
     Ok(())
@@ -309,8 +222,108 @@ fn load_explicit_genetic_map(
 
 fn is_bref3_path(path: &Path) -> bool {
     path.extension()
-        .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("bref3"))
+}
+
+enum AnyRefReader {
+    Bref3(Box<Bref3Reader>),
+    Bcf(Box<BcfRefReader>),
+    Vcf(Box<VcfRefReader>),
+}
+
+impl RefRecordIter for AnyRefReader {
+    fn samples(&self) -> &Arc<SampleTable> {
+        match self {
+            Self::Bref3(r) => r.samples(),
+            Self::Bcf(r) => r.samples(),
+            Self::Vcf(r) => r.samples(),
+        }
+    }
+
+    fn chrom_ids(&self) -> &SharedChromIds {
+        match self {
+            Self::Bref3(r) => r.chrom_ids(),
+            Self::Bcf(r) => r.chrom_ids(),
+            Self::Vcf(r) => r.chrom_ids(),
+        }
+    }
+
+    fn next_record(&mut self) -> Result<Option<crate::io::RefMarkerRecord>> {
+        match self {
+            Self::Bref3(r) => r.next_record(),
+            Self::Bcf(r) => r.next_record(),
+            Self::Vcf(r) => r.next_record(),
+        }
+    }
+}
+
+fn open_ref_reader(
+    ref_path: &Path,
+    chrom_ids: SharedChromIds,
+    filters: ExcludeFilters,
+    io_opts: IoOptions,
+) -> Result<AnyRefReader> {
+    let _prof = profiler::guard_window_read();
+    if is_bref3_path(ref_path) {
+        Ok(AnyRefReader::Bref3(Box::new(Bref3Reader::open_with_io(
+            ref_path, chrom_ids, filters, io_opts,
+        )?)))
+    } else if is_bcf_path(ref_path) {
+        Ok(AnyRefReader::Bcf(Box::new(BcfRefReader::open_with_io(
+            ref_path, chrom_ids, filters, io_opts,
+        )?)))
+    } else {
+        Ok(AnyRefReader::Vcf(Box::new(VcfRefReader::open_with_io(
+            ref_path, chrom_ids, filters, io_opts,
+        )?)))
+    }
+}
+
+fn open_gl_reader_and_dispatch(
+    cfg: &Config,
+    chrom_ids: SharedChromIds,
+    filters: ExcludeFilters,
+    explicit_map: Option<GeneticMap>,
+    path: &Path,
+    with_gt: bool,
+    io_opts: IoOptions,
+) -> Result<RunSummary> {
+    let gen_map = Arc::new(explicit_map.unwrap_or_default());
+    if is_bcf_path(path) {
+        let (gl_it, ped) = {
+            let _prof = profiler::guard_window_read();
+            let gl_it = BcfGlReader::open_with_io(
+                path,
+                Arc::clone(&chrom_ids),
+                filters.clone(),
+                cfg.ped.as_deref(),
+                with_gt,
+                true,
+                cfg.maxlr,
+                io_opts,
+            )?;
+            let ped = gl_it.pedigree().cloned();
+            (gl_it, ped)
+        };
+        dispatch_ref_and_run_gl(cfg, chrom_ids, filters, gen_map, ped, gl_it)
+    } else {
+        let (gl_it, ped) = {
+            let _prof = profiler::guard_window_read();
+            let gl_it = VcfGlReader::open_with_io(
+                path,
+                Arc::clone(&chrom_ids),
+                filters.clone(),
+                cfg.ped.as_deref(),
+                with_gt,
+                true,
+                cfg.maxlr,
+                io_opts,
+            )?;
+            let ped = gl_it.pedigree().cloned();
+            (gl_it, ped)
+        };
+        dispatch_ref_and_run_gl(cfg, chrom_ids, filters, gen_map, ped, gl_it)
+    }
 }
 
 fn dispatch_ref_and_run_gt<T: TargetRecordIter + 'static>(
@@ -323,25 +336,8 @@ fn dispatch_ref_and_run_gt<T: TargetRecordIter + 'static>(
 ) -> Result<RunSummary> {
     let io_opts = io_options_from_config(cfg);
     if let Some(ref ref_path) = cfg.ref_panel {
-        if is_bref3_path(ref_path) {
-            let ref_it = {
-                let _prof = profiler::guard_window_read();
-                Bref3Reader::open_with_io(ref_path, Arc::clone(&chrom_ids), filters, io_opts)?
-            };
-            run_ref_targ_pipeline(cfg, chrom_ids, gen_map, ped, ref_it, targ_it)
-        } else if is_bcf_path(ref_path) {
-            let ref_it = {
-                let _prof = profiler::guard_window_read();
-                BcfRefReader::open_with_io(ref_path, Arc::clone(&chrom_ids), filters, io_opts)?
-            };
-            run_ref_targ_pipeline(cfg, chrom_ids, gen_map, ped, ref_it, targ_it)
-        } else {
-            let ref_it = {
-                let _prof = profiler::guard_window_read();
-                VcfRefReader::open_with_io(ref_path, Arc::clone(&chrom_ids), filters, io_opts)?
-            };
-            run_ref_targ_pipeline(cfg, chrom_ids, gen_map, ped, ref_it, targ_it)
-        }
+        let ref_it = open_ref_reader(ref_path, Arc::clone(&chrom_ids), filters, io_opts)?;
+        run_ref_targ_pipeline(cfg, chrom_ids, gen_map, ped, ref_it, targ_it)
     } else {
         run_targ_only_pipeline(cfg, chrom_ids, gen_map, ped, targ_it)
     }
@@ -357,31 +353,13 @@ fn dispatch_ref_and_run_gl<G: GlRecordIter + 'static>(
 ) -> Result<RunSummary> {
     let io_opts = io_options_from_config(cfg);
     if let Some(ref ref_path) = cfg.ref_panel {
-        if is_bref3_path(ref_path) {
-            let ref_it = {
-                let _prof = profiler::guard_window_read();
-                Bref3Reader::open_with_io(ref_path, Arc::clone(&chrom_ids), filters, io_opts)?
-            };
-            run_ref_gl_pipeline(cfg, chrom_ids, gen_map, ped, ref_it, gl_it)
-        } else if is_bcf_path(ref_path) {
-            let ref_it = {
-                let _prof = profiler::guard_window_read();
-                BcfRefReader::open_with_io(ref_path, Arc::clone(&chrom_ids), filters, io_opts)?
-            };
-            run_ref_gl_pipeline(cfg, chrom_ids, gen_map, ped, ref_it, gl_it)
-        } else {
-            let ref_it = {
-                let _prof = profiler::guard_window_read();
-                VcfRefReader::open_with_io(ref_path, Arc::clone(&chrom_ids), filters, io_opts)?
-            };
-            run_ref_gl_pipeline(cfg, chrom_ids, gen_map, ped, ref_it, gl_it)
-        }
+        let ref_it = open_ref_reader(ref_path, Arc::clone(&chrom_ids), filters, io_opts)?;
+        run_ref_gl_pipeline(cfg, chrom_ids, gen_map, ped, ref_it, gl_it)
     } else {
         run_gl_only_pipeline(cfg, chrom_ids, gen_map, ped, gl_it)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_window_loop<F>(
     chrom_ids: &SharedChromIds,
     targ_samples: &crate::core::SampleTable,
@@ -970,83 +948,7 @@ fn create_writer(
     gen_map: &GeneticMap,
     default_write_gp: bool,
 ) -> Result<Box<dyn ImputedWriter>> {
-    let io_opts = io_options_from_config(cfg);
-    match cfg.out_format {
-        OutFormat::Vcf => {
-            let out_path = vcf_output_path(&cfg.out);
-            let write_gp = cfg.gp || cfg.gprobs || default_write_gp;
-            Ok(Box::new(
-                VcfImputedWriter::with_options(
-                    &out_path,
-                    true,
-                    cfg.ap,
-                    write_gp,
-                    cfg.min_dr2,
-                    cfg.min_maf,
-                    cfg.nthreads,
-                )
-                .with_bgzf_level(cfg.bgzf_level)
-                .with_indexing(cfg.write_index, cfg.csi_index)
-                .with_io_options(io_opts),
-            ))
-        }
-        OutFormat::Bcf => {
-            let out_path = bcf_output_path(&cfg.out);
-            let write_gp = cfg.gp || cfg.gprobs || default_write_gp;
-            Ok(Box::new(
-                BcfImputedWriter::with_options(
-                    &out_path,
-                    true,
-                    cfg.ap,
-                    write_gp,
-                    cfg.min_dr2,
-                    cfg.min_maf,
-                    cfg.nthreads,
-                )
-                .with_bgzf_level(cfg.bgzf_level)
-                .with_indexing(cfg.write_index)
-                .with_io_options(io_opts),
-            ))
-        }
-        OutFormat::Bed => Ok(Box::new(
-            PlinkBedWriter::with_options(
-                Path::new(&cfg.out),
-                cfg.hardcall_thresh,
-                cfg.bed_multiallelic,
-                cfg.min_dr2,
-                cfg.min_maf,
-            )
-            .with_pedigree(pedigree.clone())
-            .with_genetic_map(gen_map.clone())
-            .with_io_options(io_opts),
-        )),
-        OutFormat::Pgen => Ok(Box::new(
-            PlinkPgenWriter::with_options(
-                Path::new(&cfg.out),
-                PgenWriteMode::HardcallOnly,
-                cfg.hardcall_thresh,
-                cfg.bed_multiallelic,
-                cfg.min_dr2,
-                cfg.min_maf,
-            )
-            .with_pedigree(pedigree.clone())
-            .with_tmp_dir(cfg.tmp_dir.clone())
-            .with_io_options(io_opts),
-        )),
-        OutFormat::PgenDosage => Ok(Box::new(
-            PlinkPgenWriter::with_options(
-                Path::new(&cfg.out),
-                PgenWriteMode::HardcallAndDosage,
-                cfg.hardcall_thresh,
-                cfg.bed_multiallelic,
-                cfg.min_dr2,
-                cfg.min_maf,
-            )
-            .with_pedigree(pedigree.clone())
-            .with_tmp_dir(cfg.tmp_dir.clone())
-            .with_io_options(io_opts),
-        )),
-    }
+    Ok(ChunkAssemblyWriter::from_config(cfg, pedigree, gen_map, default_write_gp).into_writer())
 }
 
 pub(crate) fn format_window_span(window: &Window, chrom_ids: &ChromIds) -> String {

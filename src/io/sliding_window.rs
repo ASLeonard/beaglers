@@ -180,6 +180,244 @@ impl TargSlidingWindow {
     }
 }
 
+#[inline]
+fn compute_cm_overlap_start<T>(
+    recs: &[T],
+    pos_fn: impl Fn(&T) -> u32,
+    gen_map: &GeneticMap,
+    (chrom_idx, ref_cm_pos, overlap_cm): (u16, u32, f32),
+    overlap_markers: usize,
+    overlap_end: usize,
+) -> Result<usize> {
+    let end_gen_pos = gen_map.gen_pos(chrom_idx, ref_cm_pos)?;
+    let start_gen_pos = end_gen_pos - overlap_cm as f64;
+    let key = gen_map.base_pos(chrom_idx, start_gen_pos)? as i64;
+    let mut ov = find_overlap_start_pos(recs, pos_fn, key, overlap_markers);
+    if ov <= overlap_end && recs.len() > overlap_end {
+        ov = (overlap_end + 1).min(recs.len());
+    }
+    Ok(ov)
+}
+
+pub(crate) trait HasMarkerMeta {
+    fn marker(&self) -> &crate::io::MarkerMeta;
+}
+
+impl HasMarkerMeta for TargetRecord {
+    #[inline]
+    fn marker(&self) -> &crate::io::MarkerMeta {
+        &self.marker
+    }
+}
+
+impl HasMarkerMeta for GlMarkerRecord {
+    #[inline]
+    fn marker(&self) -> &crate::io::MarkerMeta {
+        &self.marker
+    }
+}
+
+/// Synchronized reference + target/GL sliding-window driver shared by `RefTargSlidingWindow` and
+/// `RefGlSlidingWindow`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_ref_synced_loop<R, TRec, Ctx>(
+    ref_it: &mut R,
+    mut next_targ_rec: impl FnMut() -> Result<Option<TRec>>,
+    gen_map: &Arc<GeneticMap>,
+    window_cm: f32,
+    window_markers: usize,
+    overlap_cm: f32,
+    impute: bool,
+    missing_msg: &str,
+    tx: &crossbeam_channel::Sender<Result<Window>>,
+    ctx: &mut Ctx,
+    mut try_match: impl FnMut(&mut Ctx, &RefMarkerRecord, &TRec) -> Option<TRec>,
+    mut on_missing_ref: impl FnMut(&mut Ctx, usize),
+    mut on_unmatched_targs: impl FnMut(&mut Ctx, &[TRec], &[bool]),
+    mut build_window: impl FnMut(
+        usize,
+        bool,
+        MarkerIndices,
+        &[TRec],
+        &[RefMarkerRecord],
+    ) -> Result<Window>,
+) -> Result<()>
+where
+    R: RefRecordIter,
+    TRec: HasMarkerMeta,
+{
+    let overlap_markers = (window_markers >> 2).max(1);
+    let mut next_targ = next_targ_rec()?;
+    let mut next_ref = ref_it.next_record()?;
+    if next_targ.is_none() || next_ref.is_none() {
+        bail!("{missing_msg}");
+    }
+
+    let mut targ_overlap: Vec<TRec> = Vec::new();
+    let mut ref_overlap: Vec<RefMarkerRecord> = Vec::new();
+    let mut in_targ_overlap: Vec<bool> = Vec::new();
+
+    let mut targ_recs: Vec<TRec> = Vec::with_capacity(1024);
+    let mut ref_recs: Vec<RefMarkerRecord> = Vec::with_capacity(4096);
+    let mut in_targ: Vec<bool> = Vec::with_capacity(4096);
+
+    let mut pos_ref_buf: Vec<RefMarkerRecord> = Vec::new();
+    let mut pos_targ_buf: Vec<TRec> = Vec::new();
+    let mut window_index = 0usize;
+
+    while let Some(ref nt) = next_targ {
+        let chrom_idx = nt.marker().chrom_idx;
+        while let Some(ref nr) = next_ref
+            && nr.marker.chrom_idx != chrom_idx
+        {
+            next_ref = ref_it.next_record()?;
+        }
+        let Some(ref nr) = next_ref else {
+            break;
+        };
+
+        let next_cm = gen_map.gen_pos(chrom_idx, nr.marker.pos)?;
+        let end_cm = if ref_overlap.is_empty() {
+            next_cm + window_cm as f64
+        } else {
+            next_cm + (window_cm - overlap_cm) as f64
+        };
+        let end_pos = gen_map.base_pos(chrom_idx, end_cm)? as i64;
+
+        let ref_overlap_end = ref_overlap.len();
+        targ_recs.clear();
+        ref_recs.clear();
+        in_targ.clear();
+        targ_recs.append(&mut targ_overlap);
+        ref_recs.append(&mut ref_overlap);
+        in_targ.append(&mut in_targ_overlap);
+
+        while let Some(ref cur_t) = next_targ
+            && cur_t.marker().chrom_idx == chrom_idx
+            && (cur_t.marker().pos as i64) < end_pos
+            && ref_recs.len() < window_markers
+        {
+            let targ_pos = cur_t.marker().pos;
+
+            pos_targ_buf.clear();
+            while let Some(ref ct) = next_targ
+                && ct.marker().chrom_idx == chrom_idx
+                && ct.marker().pos == targ_pos
+            {
+                pos_targ_buf.push(next_targ.take().unwrap());
+                next_targ = next_targ_rec()?;
+            }
+
+            while let Some(ref cr) = next_ref
+                && cr.marker.chrom_idx == chrom_idx
+                && cr.marker.pos < targ_pos
+            {
+                let r = next_ref.take().unwrap();
+                next_ref = ref_it.next_record()?;
+                if impute {
+                    ref_recs.push(r);
+                    in_targ.push(false);
+                }
+            }
+
+            pos_ref_buf.clear();
+            while let Some(ref cr) = next_ref
+                && cr.marker.chrom_idx == chrom_idx
+                && cr.marker.pos == targ_pos
+            {
+                pos_ref_buf.push(next_ref.take().unwrap());
+                next_ref = ref_it.next_record()?;
+            }
+
+            if pos_ref_buf.is_empty() {
+                on_missing_ref(ctx, pos_targ_buf.len());
+                continue;
+            }
+
+            let mut targ_used = vec![false; pos_targ_buf.len()];
+            for r_rec in pos_ref_buf.drain(..) {
+                let mut matched = false;
+                for (ti, t_rec) in pos_targ_buf.iter().enumerate() {
+                    if !targ_used[ti]
+                        && let Some(adj_t) = try_match(ctx, &r_rec, t_rec)
+                    {
+                        targ_used[ti] = true;
+                        targ_recs.push(adj_t);
+                        matched = true;
+                        break;
+                    }
+                }
+                if matched {
+                    ref_recs.push(r_rec);
+                    in_targ.push(true);
+                } else if impute {
+                    ref_recs.push(r_rec);
+                    in_targ.push(false);
+                }
+            }
+            on_unmatched_targs(ctx, &pos_targ_buf, &targ_used);
+        }
+
+        if impute {
+            while let Some(ref cr) = next_ref
+                && cr.marker.chrom_idx == chrom_idx
+                && (cr.marker.pos as i64) < end_pos
+                && ref_recs.len() < window_markers
+            {
+                let r = next_ref.take().unwrap();
+                next_ref = ref_it.next_record()?;
+                ref_recs.push(r);
+                in_targ.push(false);
+            }
+        }
+
+        if targ_recs.is_empty() || ref_recs.is_empty() {
+            bail!(
+                "empty synchronized window at chrom_idx={chrom_idx}, end_pos={end_pos}: ref_recs={}, targ_recs={}",
+                ref_recs.len(),
+                targ_recs.len()
+            );
+        }
+
+        window_index += 1;
+        let last_window = next_targ.is_none() || next_ref.is_none();
+        let chrom_end = last_window
+            || next_ref
+                .as_ref()
+                .is_none_or(|nr| nr.marker.chrom_idx != chrom_idx);
+        let ref_overlap_start = if chrom_end {
+            ref_recs.len()
+        } else {
+            let end_ref_pos = (end_pos - 1).max(0) as u32;
+            let last_pos = ref_recs.last().unwrap().marker.pos;
+            compute_cm_overlap_start(
+                &ref_recs,
+                |r| r.marker.pos,
+                gen_map,
+                (chrom_idx, end_ref_pos.min(last_pos), overlap_cm),
+                overlap_markers,
+                ref_overlap_end,
+            )?
+        };
+
+        let indices = MarkerIndices::new(&in_targ, ref_overlap_end, ref_overlap_start)?;
+        let window = build_window(window_index, last_window, indices, &targ_recs, &ref_recs)?;
+        let targ_ov_start = window.indices.targ_overlap_start;
+        let ref_ov_start = window.indices.overlap_start;
+        if tx.send(Ok(window)).is_err() {
+            return Ok(());
+        }
+        targ_overlap.extend(targ_recs.drain(targ_ov_start..));
+        targ_recs.clear();
+        ref_overlap.extend(ref_recs.drain(ref_ov_start..));
+        ref_recs.clear();
+        in_targ_overlap.extend(in_targ.drain(ref_ov_start..));
+        in_targ.clear();
+    }
+
+    Ok(())
+}
+
 fn run_targ_loop<T: TargetRecordIter>(
     targ_it: &mut T,
     samples: &Arc<SampleTable>,
@@ -213,13 +451,11 @@ fn run_targ_loop<T: TargetRecordIter>(
         recs.clear();
         recs.append(&mut overlap);
 
-        while let Some(ref c) = next_rec {
-            if c.marker.chrom_idx != chrom_idx
-                || (c.marker.pos as i64) >= end_pos
-                || recs.len() >= window_markers
-            {
-                break;
-            }
+        while let Some(ref c) = next_rec
+            && c.marker.chrom_idx == chrom_idx
+            && (c.marker.pos as i64) < end_pos
+            && recs.len() < window_markers
+        {
             recs.push(next_rec.take().unwrap());
             next_rec = targ_it.next_record()?;
         }
@@ -232,15 +468,15 @@ fn run_targ_loop<T: TargetRecordIter>(
         let overlap_start = if chrom_end {
             recs.len()
         } else {
-            let last_m = recs.len() - 1;
-            let end_gen_pos = gen_map.gen_pos(chrom_idx, recs[last_m].marker.pos)?;
-            let start_gen_pos = end_gen_pos - overlap_cm as f64;
-            let key = gen_map.base_pos(chrom_idx, start_gen_pos)? as i64;
-            let mut ov = find_overlap_start_pos(&recs, |r| r.marker.pos, key, overlap_markers);
-            if ov <= overlap_end && recs.len() > overlap_end {
-                ov = (overlap_end + 1).min(recs.len());
-            }
-            ov
+            let last_pos = recs.last().unwrap().marker.pos;
+            compute_cm_overlap_start(
+                &recs,
+                |r| r.marker.pos,
+                gen_map,
+                (chrom_idx, last_pos, overlap_cm),
+                overlap_markers,
+                overlap_end,
+            )?
         };
 
         let targ_gt = build_target_gt(&recs, Arc::clone(samples))?;
@@ -406,156 +642,56 @@ fn run_ref_targ_loop<R: RefRecordIter, T: TargetRecordIter>(
     allow_strand_flip: bool,
     tx: &crossbeam_channel::Sender<Result<Window>>,
 ) -> Result<Option<ReconcileStats>> {
-    let overlap_markers = (window_markers >> 2).max(1);
     let is_plink = targ_it.is_plink_bed();
-    let mut next_targ = targ_it.next_record()?;
-    let mut next_ref = ref_it.next_record()?;
-    if next_targ.is_none() || next_ref.is_none() {
-        bail!("missing reference or target genotype records");
-    }
-
-    let mut targ_overlap: Vec<TargetRecord> = Vec::new();
-    let mut ref_overlap: Vec<RefMarkerRecord> = Vec::new();
-    let mut in_targ_overlap: Vec<bool> = Vec::new();
-
-    let mut targ_recs: Vec<TargetRecord> = Vec::with_capacity(1024);
-    let mut ref_recs: Vec<RefMarkerRecord> = Vec::with_capacity(4096);
-    let mut in_targ: Vec<bool> = Vec::with_capacity(4096);
-
-    let mut pos_ref_buf: Vec<RefMarkerRecord> = Vec::new();
-    let mut pos_targ_buf: Vec<TargetRecord> = Vec::new();
     let mut stats = ReconcileStats::default();
-    let mut window_index = 0usize;
+    let n_targ_samples = targ_samples.len();
 
-    while let Some(ref nt) = next_targ {
-        let chrom_idx = nt.marker.chrom_idx;
-        // Advance ref iterator to target chromosome
-        while let Some(ref nr) = next_ref {
-            if nr.marker.chrom_idx == chrom_idx {
-                break;
-            }
-            next_ref = ref_it.next_record()?;
-        }
-        let Some(ref nr) = next_ref else {
-            break;
-        };
-
-        let next_cm = gen_map.gen_pos(chrom_idx, nr.marker.pos)?;
-        let end_cm = if ref_overlap.is_empty() {
-            next_cm + window_cm as f64
-        } else {
-            next_cm + (window_cm - overlap_cm) as f64
-        };
-        let end_pos = gen_map.base_pos(chrom_idx, end_cm)? as i64;
-
-        let ref_overlap_end = ref_overlap.len();
-        targ_recs.clear();
-        ref_recs.clear();
-        in_targ.clear();
-        targ_recs.append(&mut targ_overlap);
-        ref_recs.append(&mut ref_overlap);
-        in_targ.append(&mut in_targ_overlap);
-
-        while let Some(ref cur_t) = next_targ {
-            if cur_t.marker.chrom_idx != chrom_idx
-                || (cur_t.marker.pos as i64) >= end_pos
-                || ref_recs.len() >= window_markers
-            {
-                break;
-            }
-            let targ_pos = cur_t.marker.pos;
-
-            // Gather all target records at targ_pos
-            pos_targ_buf.clear();
-            while let Some(ref ct) = next_targ {
-                if ct.marker.chrom_idx == chrom_idx && ct.marker.pos == targ_pos {
-                    pos_targ_buf.push(next_targ.take().unwrap());
-                    next_targ = targ_it.next_record()?;
-                } else {
-                    break;
+    run_ref_synced_loop(
+        ref_it,
+        || targ_it.next_record(),
+        gen_map,
+        window_cm,
+        window_markers,
+        overlap_cm,
+        impute,
+        "missing reference or target genotype records",
+        tx,
+        &mut stats,
+        |stats, r_ref, t_rec| {
+            if is_plink {
+                if r_ref.marker.n_alleles != 2 || t_rec.marker.n_alleles != 2 {
+                    return None;
                 }
-            }
-
-            // Advance ref records strictly before targ_pos
-            while let Some(ref cr) = next_ref {
-                if cr.marker.chrom_idx == chrom_idx && cr.marker.pos < targ_pos {
-                    let r = next_ref.take().unwrap();
-                    next_ref = ref_it.next_record()?;
-                    if impute {
-                        ref_recs.push(r);
-                        in_targ.push(false);
+                let m_res = reconcile_biallelic_alleles(
+                    t_rec.marker.alt_raw(),
+                    t_rec.marker.ref_allele(),
+                    r_ref.marker.ref_allele(),
+                    r_ref.marker.alt_raw(),
+                    allow_strand_flip,
+                );
+                if m_res.is_kept() {
+                    stats.record(m_res);
+                    let mut adj_t = t_rec.clone();
+                    adj_t.marker = r_ref.marker.clone();
+                    if m_res.needs_dosage_flip() {
+                        adj_t.row = Arc::new(t_rec.row.flip_biallelic(n_targ_samples));
                     }
+                    Some(adj_t)
                 } else {
-                    break;
+                    None
                 }
+            } else if r_ref.marker.same_marker(&t_rec.marker) {
+                Some(t_rec.clone())
+            } else {
+                None
             }
-
-            // Gather all ref records at targ_pos
-            pos_ref_buf.clear();
-            while let Some(ref cr) = next_ref {
-                if cr.marker.chrom_idx == chrom_idx && cr.marker.pos == targ_pos {
-                    pos_ref_buf.push(next_ref.take().unwrap());
-                    next_ref = ref_it.next_record()?;
-                } else {
-                    break;
-                }
+        },
+        |stats, missing_cnt| {
+            if is_plink {
+                stats.dropped_not_in_ref += missing_cnt;
             }
-
-            if pos_ref_buf.is_empty() {
-                if is_plink {
-                    stats.dropped_not_in_ref += pos_targ_buf.len();
-                }
-                continue;
-            }
-
-            // Match each ref record at targ_pos against available target records
-            let mut targ_used = vec![false; pos_targ_buf.len()];
-            for r_rec in pos_ref_buf.drain(..) {
-                let mut r_opt = Some(r_rec);
-                for (ti, t_rec) in pos_targ_buf.iter().enumerate() {
-                    if targ_used[ti] {
-                        continue;
-                    }
-                    let r_ref = r_opt.as_ref().unwrap();
-                    if is_plink {
-                        if r_ref.marker.n_alleles != 2 || t_rec.marker.n_alleles != 2 {
-                            continue;
-                        }
-                        let m_res = reconcile_biallelic_alleles(
-                            t_rec.marker.alt_raw(), // .bim A1
-                            t_rec.marker.ref_allele(), // .bim A2
-                            r_ref.marker.ref_allele(),
-                            r_ref.marker.alt_raw(),
-                            allow_strand_flip,
-                        );
-                        if m_res.is_kept() {
-                            stats.record(m_res);
-                            targ_used[ti] = true;
-                            let mut adj_t = t_rec.clone();
-                            adj_t.marker = r_ref.marker.clone();
-                            if m_res.needs_dosage_flip() {
-                                adj_t.row = Arc::new(t_rec.row.flip_biallelic(targ_samples.len()));
-                            }
-                            targ_recs.push(adj_t);
-                            ref_recs.push(r_opt.take().unwrap());
-                            in_targ.push(true);
-                            break;
-                        }
-                    } else if r_ref.marker.same_marker(&t_rec.marker) {
-                        targ_used[ti] = true;
-                        targ_recs.push(t_rec.clone());
-                        ref_recs.push(r_opt.take().unwrap());
-                        in_targ.push(true);
-                        break;
-                    }
-                }
-                if let Some(r_rec) = r_opt
-                    && impute
-                {
-                    ref_recs.push(r_rec);
-                    in_targ.push(false);
-                }
-            }
+        },
+        |stats, pos_targ_buf, targ_used| {
             if is_plink {
                 for (ti, &used) in targ_used.iter().enumerate() {
                     if !used {
@@ -573,81 +709,23 @@ fn run_ref_targ_loop<R: RefRecordIter, T: TargetRecordIter>(
                     }
                 }
             }
-        }
+        },
+        |window_index, last_window, indices, targ_recs, ref_recs| {
+            let ref_panel = build_ref_panel(ref_recs, Arc::clone(ref_samples))?;
+            let targ_gt = build_target_gt(targ_recs, Arc::clone(targ_samples))?;
+            Window::new(
+                Arc::clone(gen_map),
+                window_index,
+                last_window,
+                indices,
+                Some(targ_gt),
+                None,
+                Some(ref_panel),
+            )
+        },
+    )?;
 
-        if impute {
-            while let Some(ref cr) = next_ref {
-                if cr.marker.chrom_idx != chrom_idx
-                    || (cr.marker.pos as i64) >= end_pos
-                    || ref_recs.len() >= window_markers
-                {
-                    break;
-                }
-                let r = next_ref.take().unwrap();
-                next_ref = ref_it.next_record()?;
-                ref_recs.push(r);
-                in_targ.push(false);
-            }
-        }
-
-        if targ_recs.is_empty() || ref_recs.is_empty() {
-            bail!(
-                "empty window at chrom_idx={chrom_idx}, end_pos={end_pos}: ref_recs={}, targ_recs={}",
-                ref_recs.len(),
-                targ_recs.len()
-            );
-        }
-
-        window_index += 1;
-        let last_window = next_targ.is_none() || next_ref.is_none();
-        let chrom_end = last_window
-            || next_ref
-                .as_ref()
-                .is_none_or(|nr| nr.marker.chrom_idx != chrom_idx);
-        let ref_overlap_start = if chrom_end {
-            ref_recs.len()
-        } else {
-            let end_ref_pos = (end_pos - 1).max(0) as u32;
-            let last_pos = ref_recs.last().unwrap().marker.pos;
-            let ref_cm_pos = end_ref_pos.min(last_pos);
-            let end_gen_pos = gen_map.gen_pos(chrom_idx, ref_cm_pos)?;
-            let start_gen_pos = end_gen_pos - overlap_cm as f64;
-            let key = gen_map.base_pos(chrom_idx, start_gen_pos)? as i64;
-            let mut ov =
-                find_overlap_start_pos(&ref_recs, |r| r.marker.pos, key, overlap_markers);
-            if ov <= ref_overlap_end && ref_recs.len() > ref_overlap_end {
-                ov = (ref_overlap_end + 1).min(ref_recs.len());
-            }
-            ov
-        };
-
-        let indices = MarkerIndices::new(&in_targ, ref_overlap_end, ref_overlap_start)?;
-        let ref_panel = build_ref_panel(&ref_recs, Arc::clone(ref_samples))?;
-        let targ_gt = build_target_gt(&targ_recs, Arc::clone(targ_samples))?;
-        let window = Window::new(
-            Arc::clone(gen_map),
-            window_index,
-            last_window,
-            indices,
-            Some(targ_gt),
-            None,
-            Some(ref_panel),
-        )?;
-
-        let targ_ov_start = window.indices.targ_overlap_start;
-        let ref_ov_start = window.indices.overlap_start;
-        targ_overlap.extend(targ_recs.drain(targ_ov_start..));
-        targ_recs.clear();
-        ref_overlap.extend(ref_recs.drain(ref_ov_start..));
-        ref_recs.clear();
-        in_targ_overlap.extend(in_targ.drain(ref_ov_start..));
-        in_targ.clear();
-        if tx.send(Ok(window)).is_err() {
-            return Ok(None);
-        }
-    }
-
-    Ok(if is_plink { Some(stats) } else { None })
+    Ok(is_plink.then_some(stats))
 }
 
 /// Sliding window over genotype likelihoods (`beagle4/vcf/VcfWindow.java` marker-count mode
@@ -763,22 +841,21 @@ fn run_gl_marker_loop<G: GlRecordIter>(
         recs.clear();
         recs.append(&mut overlap);
 
-        while let Some(ref c) = next_rec {
-            if recs.len() >= max_markers || c.marker.chrom_idx != chrom_idx {
-                break;
-            }
+        while let Some(ref c) = next_rec
+            && recs.len() < max_markers
+            && c.marker.chrom_idx == chrom_idx
+        {
             recs.push(next_rec.take().unwrap());
             next_rec = gl_it.next_record()?;
         }
         if let Some(last) = recs.last() {
             let last_pos = last.marker.pos;
-            while let Some(ref c) = next_rec {
-                if c.marker.chrom_idx == chrom_idx && c.marker.pos == last_pos {
-                    recs.push(next_rec.take().unwrap());
-                    next_rec = gl_it.next_record()?;
-                } else {
-                    break;
-                }
+            while let Some(ref c) = next_rec
+                && c.marker.chrom_idx == chrom_idx
+                && c.marker.pos == last_pos
+            {
+                recs.push(next_rec.take().unwrap());
+                next_rec = gl_it.next_record()?;
             }
         }
 

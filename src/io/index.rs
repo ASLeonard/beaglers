@@ -876,7 +876,7 @@ mod tests {
         idx.push_site(1, "chr2", 500, 3, (0x200 << 16) | 10);
         let p = idx.finish(&tbi_base, 0x300, 3).unwrap().unwrap();
         assert_eq!(p, dir.path().join("normal.vcf.gz.tbi"));
-        let mut dec = flate2::read::MultiGzDecoder::new(File::open(&p).unwrap());
+        let mut dec = crate::io::bgzip::MultiGzReader::new(File::open(&p).unwrap());
         let mut raw = Vec::new();
         dec.read_to_end(&mut raw).unwrap();
         assert_eq!(&raw[..4], b"TBI\x01");
@@ -887,7 +887,7 @@ mod tests {
         idx_big.push_site(0, "chr1", (1u32 << 29) + 500, 1, 0x100 << 16);
         let p_big = idx_big.finish(&big_base, 0x200, 3).unwrap().unwrap();
         assert_eq!(p_big, dir.path().join("big.vcf.gz.csi"));
-        let mut dec_big = flate2::read::MultiGzDecoder::new(File::open(&p_big).unwrap());
+        let mut dec_big = crate::io::bgzip::MultiGzReader::new(File::open(&p_big).unwrap());
         let mut raw_big = Vec::new();
         dec_big.read_to_end(&mut raw_big).unwrap();
         assert_eq!(&raw_big[..4], b"CSI\x01");

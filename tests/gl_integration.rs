@@ -4,7 +4,7 @@ use beaglers::core::{
     RefPanel, RefRecord, SampleTable, Window,
 };
 use beaglers::gl::gl_phase_window;
-use flate2::read::MultiGzDecoder;
+use beaglers::io::bgzip::MultiGzReader;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -495,7 +495,7 @@ fn gtgl_mode_preserves_known_gts_and_calls_gl_sites() {
 }
 
 fn parse_vcf_gl(path: &Path, chrom_ids: &mut beaglers::core::ChromIds) -> (GlMatrix, Arc<MarkerTable>) {
-    let reader = BufReader::new(MultiGzDecoder::new(File::open(path).unwrap()));
+    let reader = BufReader::new(MultiGzReader::new(File::open(path).unwrap()));
     let mut mt = MarkerTable::new();
     let mut samples_opt = None;
     let mut pl_rows: Vec<Vec<u8>> = Vec::new();
@@ -554,7 +554,7 @@ fn parse_vcf_gl(path: &Path, chrom_ids: &mut beaglers::core::ChromIds) -> (GlMat
 }
 
 fn parse_vcf_ref(path: &Path, chrom_ids: &mut beaglers::core::ChromIds) -> RefPanel {
-    let reader = BufReader::new(MultiGzDecoder::new(File::open(path).unwrap()));
+    let reader = BufReader::new(MultiGzReader::new(File::open(path).unwrap()));
     let mut mt = MarkerTable::new();
     let mut samples_opt = None;
     let mut recs = Vec::new();
@@ -594,7 +594,7 @@ fn parse_vcf_truth(
     path: &Path,
     chrom_ids: &mut beaglers::core::ChromIds,
 ) -> (MarkerTable, Vec<Vec<(u8, u8)>>) {
-    let reader = BufReader::new(MultiGzDecoder::new(File::open(path).unwrap()));
+    let reader = BufReader::new(MultiGzReader::new(File::open(path).unwrap()));
     let mut mt = MarkerTable::new();
     let mut rows = Vec::new();
     for line in reader.lines() {

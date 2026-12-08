@@ -55,106 +55,71 @@ impl From<CliBedMultiallelic> for BedMultiallelic {
     }
 }
 
-fn parse_pos_f32(s: &str) -> std::result::Result<f32, String> {
+fn parse_f32_checked(
+    s: &str,
+    constraint: &str,
+    ok: impl FnOnce(f32) -> bool,
+) -> std::result::Result<f32, String> {
     let v: f32 = s
         .parse()
         .map_err(|_| format!("invalid floating-point number '{s}'"))?;
-    if !v.is_finite() || v <= 0.0 {
-        return Err(format!("value must be > 0, got {v}"));
+    if !v.is_finite() || !ok(v) {
+        return Err(format!("value must be {constraint}, got {v}"));
     }
     Ok(v)
+}
+
+fn parse_pos_f32(s: &str) -> std::result::Result<f32, String> {
+    parse_f32_checked(s, "> 0", |v| v > 0.0)
 }
 
 fn parse_nonneg_f32(s: &str) -> std::result::Result<f32, String> {
-    let v: f32 = s
-        .parse()
-        .map_err(|_| format!("invalid floating-point number '{s}'"))?;
-    if !v.is_finite() || v < 0.0 {
-        return Err(format!("value must be >= 0, got {v}"));
-    }
-    Ok(v)
+    parse_f32_checked(s, ">= 0", |v| v >= 0.0)
 }
 
 fn parse_prob_f32(s: &str) -> std::result::Result<f32, String> {
-    let v: f32 = s
-        .parse()
-        .map_err(|_| format!("invalid floating-point number '{s}'"))?;
-    if !v.is_finite() || !(0.0..=1.0).contains(&v) {
-        return Err(format!("value must be in [0.0, 1.0], got {v}"));
-    }
-    Ok(v)
+    parse_f32_checked(s, "in [0.0, 1.0]", |v| (0.0..=1.0).contains(&v))
 }
 
 fn parse_maf_f32(s: &str) -> std::result::Result<f32, String> {
-    let v: f32 = s
-        .parse()
-        .map_err(|_| format!("invalid floating-point number '{s}'"))?;
-    if !v.is_finite() || !(0.0..=0.5).contains(&v) {
-        return Err(format!("value must be in [0.0, 0.5], got {v}"));
-    }
-    Ok(v)
+    parse_f32_checked(s, "in [0.0, 0.5]", |v| (0.0..=0.5).contains(&v))
 }
 
 fn parse_rare_f32(s: &str) -> std::result::Result<f32, String> {
-    let v: f32 = s
-        .parse()
-        .map_err(|_| format!("invalid floating-point number '{s}'"))?;
-    if !v.is_finite() || v <= 0.0 || v > 0.5 {
-        return Err(format!("value must be in (0.0, 0.5], got {v}"));
-    }
-    Ok(v)
+    parse_f32_checked(s, "in (0.0, 0.5]", |v| v > 0.0 && v <= 0.5)
 }
 
 fn parse_ge_1_f32(s: &str) -> std::result::Result<f32, String> {
-    let v: f32 = s
-        .parse()
-        .map_err(|_| format!("invalid floating-point number '{s}'"))?;
-    if !v.is_finite() || v < 1.0 {
-        return Err(format!("value must be >= 1.0, got {v}"));
-    }
-    Ok(v)
+    parse_f32_checked(s, ">= 1.0", |v| v >= 1.0)
 }
 
 fn parse_maxlr_f32(s: &str) -> std::result::Result<f32, String> {
-    let v: f32 = s
-        .parse()
-        .map_err(|_| format!("invalid floating-point number '{s}'"))?;
-    if !v.is_finite() || v < 1.1 {
-        return Err(format!("value must be >= 1.1, got {v}"));
+    parse_f32_checked(s, ">= 1.1", |v| v >= 1.1)
+}
+
+fn parse_usize_range(
+    s: &str,
+    min: usize,
+    max: usize,
+    msg: &str,
+) -> std::result::Result<usize, String> {
+    let v: usize = s.parse().map_err(|_| format!("invalid integer '{s}'"))?;
+    if !(min..=max).contains(&v) {
+        return Err(format!("{msg}, got {v}"));
     }
     Ok(v)
 }
 
 fn parse_pos_usize(s: &str) -> std::result::Result<usize, String> {
-    let v: usize = s.parse().map_err(|_| format!("invalid integer '{s}'"))?;
-    if v < 1 {
-        return Err(format!("value must be >= 1, got {v}"));
-    }
-    Ok(v)
+    parse_usize_range(s, 1, usize::MAX, "value must be >= 1")
 }
 
 fn parse_window_markers(s: &str) -> std::result::Result<usize, String> {
-    let v: usize = s.parse().map_err(|_| format!("invalid integer '{s}'"))?;
-    if v < 100_000 {
-        return Err(format!("window-markers must be >= 100000, got {v}"));
-    }
-    Ok(v)
+    parse_usize_range(s, 100_000, usize::MAX, "window-markers must be >= 100000")
 }
 
 fn parse_io_buffer_mb(s: &str) -> std::result::Result<usize, String> {
-    let v: usize = s.parse().map_err(|_| format!("invalid integer '{s}'"))?;
-    if !(1..=256).contains(&v) {
-        return Err(format!("io-buffer-mb must be in [1, 256], got {v}"));
-    }
-    Ok(v)
-}
-
-fn parse_bgzf_level(s: &str) -> std::result::Result<u8, String> {
-    let v: u8 = s.parse().map_err(|_| format!("invalid integer '{s}'"))?;
-    if !(1..=9).contains(&v) {
-        return Err(format!("bgzf-level must be in [1, 9], got {v}"));
-    }
-    Ok(v)
+    parse_usize_range(s, 1, 256, "io-buffer-mb must be in [1, 256]")
 }
 
 /// High-throughput Rust genotype phasing, GL calling, and imputation engine.
@@ -664,7 +629,7 @@ pub struct CliArgs {
     #[arg(
         long,
         default_value_t = 4,
-        value_parser = parse_bgzf_level,
+        value_parser = clap::value_parser!(u8).range(1..=9),
         value_name = "INT",
         help_heading = "Performance & HPC I/O"
     )]

@@ -17,7 +17,7 @@ use crate::io::{
     BcfImputedWriter, ImputedSiteSummary, ImputedWriter, PlinkBedWriter, PlinkPgenWriter,
     TargSlidingWindow, VcfImputedWriter, bit_interleave_2bit_rows, encode_pgen_biallelic_row,
     encode_raw_pgen_biallelic_row, format_raw_vcf_sample_cells, format_vcf_record_prefix,
-    format_vcf_sample_cells,
+    format_vcf_sample_cells, push_f32_le_slice,
 };
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -34,10 +34,9 @@ use crate::io::RefTargSlidingWindow;
 const MAX_OPEN_SHARDS: usize = 256;
 
 /// Concrete writer wrapper supporting both unchunked streaming and chunked prebuilt-row assembly.
-#[allow(clippy::large_enum_variant)]
 pub enum ChunkAssemblyWriter {
     Vcf {
-        writer: VcfImputedWriter,
+        writer: Box<VcfImputedWriter>,
         write_ds: bool,
         write_ap: bool,
         write_gp: bool,
@@ -45,19 +44,19 @@ pub enum ChunkAssemblyWriter {
         min_maf: f32,
     },
     Bcf {
-        writer: BcfImputedWriter,
+        writer: Box<BcfImputedWriter>,
         min_dr2: f32,
         min_maf: f32,
     },
     Bed {
-        writer: PlinkBedWriter,
+        writer: Box<PlinkBedWriter>,
         hardcall_thresh: f32,
         multiallelic: BedMultiallelic,
         min_dr2: f32,
         min_maf: f32,
     },
     Pgen {
-        writer: PlinkPgenWriter,
+        writer: Box<PlinkPgenWriter>,
         hardcall_only: bool,
         hardcall_thresh: f32,
         multiallelic: BedMultiallelic,
@@ -79,18 +78,20 @@ impl ChunkAssemblyWriter {
                 let out_path = vcf_output_path(&cfg.out);
                 let write_gp = cfg.gp || cfg.gprobs || default_write_gp;
                 Self::Vcf {
-                    writer: VcfImputedWriter::with_options(
-                        &out_path,
-                        true,
-                        cfg.ap,
-                        write_gp,
-                        cfg.min_dr2,
-                        cfg.min_maf,
-                        cfg.nthreads,
-                    )
-                    .with_bgzf_level(cfg.bgzf_level)
-                    .with_indexing(cfg.write_index, cfg.csi_index)
-                    .with_io_options(io_opts),
+                    writer: Box::new(
+                        VcfImputedWriter::with_options(
+                            &out_path,
+                            true,
+                            cfg.ap,
+                            write_gp,
+                            cfg.min_dr2,
+                            cfg.min_maf,
+                            cfg.nthreads,
+                        )
+                        .with_bgzf_level(cfg.bgzf_level)
+                        .with_indexing(cfg.write_index, cfg.csi_index)
+                        .with_io_options(io_opts),
+                    ),
                     write_ds: true,
                     write_ap: cfg.ap,
                     write_gp,
@@ -102,93 +103,97 @@ impl ChunkAssemblyWriter {
                 let out_path = bcf_output_path(&cfg.out);
                 let write_gp = cfg.gp || cfg.gprobs || default_write_gp;
                 Self::Bcf {
-                    writer: BcfImputedWriter::with_options(
-                        &out_path,
-                        true,
-                        cfg.ap,
-                        write_gp,
-                        cfg.min_dr2,
-                        cfg.min_maf,
-                        cfg.nthreads,
-                    )
-                    .with_bgzf_level(cfg.bgzf_level)
-                    .with_indexing(cfg.write_index)
-                    .with_io_options(io_opts),
+                    writer: Box::new(
+                        BcfImputedWriter::with_options(
+                            &out_path,
+                            true,
+                            cfg.ap,
+                            write_gp,
+                            cfg.min_dr2,
+                            cfg.min_maf,
+                            cfg.nthreads,
+                        )
+                        .with_bgzf_level(cfg.bgzf_level)
+                        .with_indexing(cfg.write_index)
+                        .with_io_options(io_opts),
+                    ),
                     min_dr2: cfg.min_dr2,
                     min_maf: cfg.min_maf,
                 }
             }
             crate::core::OutFormat::Bed => Self::Bed {
-                writer: PlinkBedWriter::with_options(
-                    Path::new(&cfg.out),
-                    cfg.hardcall_thresh,
-                    cfg.bed_multiallelic,
-                    cfg.min_dr2,
-                    cfg.min_maf,
-                )
-                .with_pedigree(pedigree.clone())
-                .with_genetic_map(gen_map.clone())
-                .with_io_options(io_opts),
+                writer: Box::new(
+                    PlinkBedWriter::with_options(
+                        Path::new(&cfg.out),
+                        cfg.hardcall_thresh,
+                        cfg.bed_multiallelic,
+                        cfg.min_dr2,
+                        cfg.min_maf,
+                    )
+                    .with_pedigree(pedigree.clone())
+                    .with_genetic_map(gen_map.clone())
+                    .with_io_options(io_opts),
+                ),
                 hardcall_thresh: cfg.hardcall_thresh,
                 multiallelic: cfg.bed_multiallelic,
                 min_dr2: cfg.min_dr2,
                 min_maf: cfg.min_maf,
             },
-            crate::core::OutFormat::Pgen => Self::Pgen {
-                writer: PlinkPgenWriter::with_options(
-                    Path::new(&cfg.out),
-                    crate::io::PgenWriteMode::HardcallOnly,
-                    cfg.hardcall_thresh,
-                    cfg.bed_multiallelic,
-                    cfg.min_dr2,
-                    cfg.min_maf,
-                )
-                .with_pedigree(pedigree.clone())
-                .with_tmp_dir(cfg.tmp_dir.clone())
-                .with_io_options(io_opts),
-                hardcall_only: true,
-                hardcall_thresh: cfg.hardcall_thresh,
-                multiallelic: cfg.bed_multiallelic,
-                min_dr2: cfg.min_dr2,
-                min_maf: cfg.min_maf,
-            },
-            crate::core::OutFormat::PgenDosage => Self::Pgen {
-                writer: PlinkPgenWriter::with_options(
-                    Path::new(&cfg.out),
-                    crate::io::PgenWriteMode::HardcallAndDosage,
-                    cfg.hardcall_thresh,
-                    cfg.bed_multiallelic,
-                    cfg.min_dr2,
-                    cfg.min_maf,
-                )
-                .with_pedigree(pedigree.clone())
-                .with_tmp_dir(cfg.tmp_dir.clone())
-                .with_io_options(io_opts),
-                hardcall_only: false,
-                hardcall_thresh: cfg.hardcall_thresh,
-                multiallelic: cfg.bed_multiallelic,
-                min_dr2: cfg.min_dr2,
-                min_maf: cfg.min_maf,
-            },
+            crate::core::OutFormat::Pgen | crate::core::OutFormat::PgenDosage => {
+                let hardcall_only = cfg.out_format == crate::core::OutFormat::Pgen;
+                let mode = if hardcall_only {
+                    crate::io::PgenWriteMode::HardcallOnly
+                } else {
+                    crate::io::PgenWriteMode::HardcallAndDosage
+                };
+                Self::Pgen {
+                    writer: Box::new(
+                        PlinkPgenWriter::with_options(
+                            Path::new(&cfg.out),
+                            mode,
+                            cfg.hardcall_thresh,
+                            cfg.bed_multiallelic,
+                            cfg.min_dr2,
+                            cfg.min_maf,
+                        )
+                        .with_pedigree(pedigree.clone())
+                        .with_tmp_dir(cfg.tmp_dir.clone())
+                        .with_io_options(io_opts),
+                    ),
+                    hardcall_only,
+                    hardcall_thresh: cfg.hardcall_thresh,
+                    multiallelic: cfg.bed_multiallelic,
+                    min_dr2: cfg.min_dr2,
+                    min_maf: cfg.min_maf,
+                }
+            }
+        }
+    }
+
+    pub(crate) fn into_writer(self) -> Box<dyn ImputedWriter> {
+        match self {
+            Self::Vcf { writer, .. } => writer,
+            Self::Bcf { writer, .. } => writer,
+            Self::Bed { writer, .. } => writer,
+            Self::Pgen { writer, .. } => writer,
+        }
+    }
+
+    fn as_writer_mut(&mut self) -> &mut dyn ImputedWriter {
+        match self {
+            Self::Vcf { writer, .. } => writer.as_mut(),
+            Self::Bcf { writer, .. } => writer.as_mut(),
+            Self::Bed { writer, .. } => writer.as_mut(),
+            Self::Pgen { writer, .. } => writer.as_mut(),
         }
     }
 
     fn write_header(&mut self, samples: &SampleTable, chrom_ids: &ChromIds) -> Result<()> {
-        match self {
-            Self::Vcf { writer, .. } => writer.write_header(samples, chrom_ids),
-            Self::Bcf { writer, .. } => writer.write_header(samples, chrom_ids),
-            Self::Bed { writer, .. } => writer.write_header(samples, chrom_ids),
-            Self::Pgen { writer, .. } => writer.write_header(samples, chrom_ids),
-        }
+        self.as_writer_mut().write_header(samples, chrom_ids)
     }
 
     fn finish(&mut self) -> Result<()> {
-        match self {
-            Self::Vcf { writer, .. } => writer.finish(),
-            Self::Bcf { writer, .. } => writer.finish(),
-            Self::Bed { writer, .. } => writer.finish(),
-            Self::Pgen { writer, .. } => writer.finish(),
-        }
+        self.as_writer_mut().finish()
     }
 
     fn shard_format(&self) -> ChunkShardFormat {
@@ -277,26 +282,6 @@ struct ChunkShardWorkerBufs {
     row_buf: Vec<u8>,
     cell_buf: Vec<u8>,
     sample_scratch: Vec<u8>,
-}
-
-#[inline]
-fn push_f32_le_slice(dst: &mut Vec<u8>, vals: &[f32]) {
-    #[cfg(target_endian = "little")]
-    {
-        // SAFETY: `f32` has no padding bytes and on little-endian targets its in-memory
-        // representation matches IEEE-754 little-endian wire bytes.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), std::mem::size_of_val(vals))
-        };
-        dst.extend_from_slice(bytes);
-    }
-    #[cfg(not(target_endian = "little"))]
-    {
-        dst.reserve(std::mem::size_of_val(vals));
-        for &v in vals {
-            dst.extend_from_slice(&v.to_le_bytes());
-        }
-    }
 }
 
 struct WindowSiteMeta {
@@ -461,32 +446,43 @@ fn finish_window_shards(
     Ok(())
 }
 
-/// Runs reference-panel phasing + imputation in `--sample-chunk` sample batches (`O(N_ref + N_chunk)` RAM).
-pub fn run_ref_targ_chunked(
+#[allow(clippy::too_many_arguments)]
+fn run_gt_chunked_windows(
     cfg: &Config,
     chrom_ids: &crate::io::SharedChromIds,
     gen_map: &Arc<GeneticMap>,
-    mut sw: RefTargSlidingWindow,
+    ped_owned: &Pedigree,
+    full_samples: &Arc<SampleTable>,
     chunk_size: usize,
+    has_ref: bool,
+    mut next_win: impl FnMut() -> Result<Option<Window>>,
 ) -> Result<crate::cli::RunSummary> {
-    let ped_owned = sw.ped().clone();
-    let full_samples = Arc::clone(sw.targ_samples_arc());
-    let (n_samples, total_targ_haps, n_chunks) = init_chunk_layout(&full_samples, chunk_size);
-
-    let mut out_writer = ChunkAssemblyWriter::from_config(cfg, &ped_owned, gen_map, false);
-    let mut next_window = sw.next_window()?;
-    out_writer.write_header(&full_samples, &*read_chrom_ids(chrom_ids)?)?;
+    let (n_samples, total_targ_haps, n_chunks) = init_chunk_layout(full_samples, chunk_size);
+    let mut out_writer = ChunkAssemblyWriter::from_config(cfg, ped_owned, gen_map, false);
+    let mut next_window = next_win()?;
+    out_writer.write_header(full_samples, &*read_chrom_ids(chrom_ids)?)?;
 
     let tmp_dir = create_chunk_temp_dir(cfg)?;
     let mut summary = crate::cli::RunSummary::default();
     let mut chunk_overlaps: Vec<Option<Arc<HaplotypeMatrix>>> = vec![None; n_chunks];
+    let log_prefix = if has_ref {
+        Some("window")
+    } else {
+        None
+    };
 
     while let Some(mut window) = next_window {
         summary.windows += 1;
         let span = crate::cli::format_window_span(&window, &*read_chrom_ids(chrom_ids)?);
-        log::info!("Processing window {} ({span})", window.window_index);
-        let do_impute =
-            cfg.impute && window.indices.n_markers() > window.indices.n_targ_markers();
+        let label = if has_ref {
+            "window"
+        } else {
+            "target-only window"
+        };
+        log::info!("Processing {label} {} ({span})", window.window_index);
+        let do_impute = has_ref
+            && cfg.impute
+            && window.indices.n_markers() > window.indices.n_targ_markers();
 
         let mut full_targ_gt = Some(
             window
@@ -518,20 +514,21 @@ pub fn run_ref_targ_chunked(
 
             let (mut chunk_window, phased_targ) = prepare_gt_chunk_haps(
                 cfg,
-                &ped_owned,
+                ped_owned,
                 &mut full_targ_gt,
                 c_idx + 1 == n_chunks,
                 start,
                 end,
                 &mut window,
-                true,
+                has_ref,
                 all_phased,
                 overlap_slot,
             )?;
 
+            let shard_tag = if has_ref { "" } else { "_targ" };
             let shard_path = tmp_dir
                 .path()
-                .join(format!("w{}_c{c_idx}.shard", window.window_index));
+                .join(format!("w{}{shard_tag}_c{c_idx}.shard", window.window_index));
             {
                 let mut shard_w =
                     BufWriter::with_capacity(1024 * 1024, File::create(&shard_path)?);
@@ -561,8 +558,10 @@ pub fn run_ref_targ_chunked(
                 }
                 shard_w.flush()?;
             }
-            window.ref_gt = chunk_window.ref_gt.take();
-            window.restrict_ref_gt = chunk_window.restrict_ref_gt.take();
+            if has_ref {
+                window.ref_gt = chunk_window.ref_gt.take();
+                window.restrict_ref_gt = chunk_window.restrict_ref_gt.take();
+            }
             shard_paths.push(shard_path);
         }
 
@@ -575,12 +574,35 @@ pub fn run_ref_targ_chunked(
             &site_metas,
             &mut out_writer,
             &mut summary,
-            Some("window"),
+            log_prefix,
         )?;
-        next_window = sw.next_window()?;
+        next_window = next_win()?;
     }
 
     out_writer.finish()?;
+    Ok(summary)
+}
+
+/// Runs reference-panel phasing + imputation in `--sample-chunk` sample batches (`O(N_ref + N_chunk)` RAM).
+pub fn run_ref_targ_chunked(
+    cfg: &Config,
+    chrom_ids: &crate::io::SharedChromIds,
+    gen_map: &Arc<GeneticMap>,
+    mut sw: RefTargSlidingWindow,
+    chunk_size: usize,
+) -> Result<crate::cli::RunSummary> {
+    let ped_owned = sw.ped().clone();
+    let full_samples = Arc::clone(sw.targ_samples_arc());
+    let mut summary = run_gt_chunked_windows(
+        cfg,
+        chrom_ids,
+        gen_map,
+        &ped_owned,
+        &full_samples,
+        chunk_size,
+        true,
+        || sw.next_window(),
+    )?;
     summary.cum_targ_markers = sw.cum_targ_markers();
     summary.cum_ref_markers = sw.cum_markers();
     Ok(summary)
@@ -619,20 +641,14 @@ pub fn run_ref_gl_chunked(
             cfg.impute && window.indices.n_markers() > window.indices.n_targ_markers();
         if !do_impute {
             let ids = read_chrom_ids(chrom_ids)?;
-            let w_stats = match out_writer {
-                ChunkAssemblyWriter::Vcf { ref mut writer, .. } => {
-                    crate::cli::emit_gv_window(cfg, &window, &phased_targ, &gv, &ids, writer)?
-                }
-                ChunkAssemblyWriter::Bcf { ref mut writer, .. } => {
-                    crate::cli::emit_gv_window(cfg, &window, &phased_targ, &gv, &ids, writer)?
-                }
-                ChunkAssemblyWriter::Bed { ref mut writer, .. } => {
-                    crate::cli::emit_gv_window(cfg, &window, &phased_targ, &gv, &ids, writer)?
-                }
-                ChunkAssemblyWriter::Pgen { ref mut writer, .. } => {
-                    crate::cli::emit_gv_window(cfg, &window, &phased_targ, &gv, &ids, writer)?
-                }
-            };
+            let w_stats = crate::cli::emit_gv_window(
+                cfg,
+                &window,
+                &phased_targ,
+                &gv,
+                &ids,
+                out_writer.as_writer_mut(),
+            )?;
             summary.stats.merge(&w_stats);
             log::info!(
                 "Processed GL window {}: {} target markers, {} reference markers, {} emitted / {} total sites",
@@ -737,100 +753,16 @@ pub fn run_targ_only_chunked(
 ) -> Result<crate::cli::RunSummary> {
     let ped_owned = sw.ped().clone();
     let full_samples = Arc::clone(sw.targ_samples_arc());
-    let (n_samples, total_targ_haps, n_chunks) = init_chunk_layout(&full_samples, chunk_size);
-
-    let mut out_writer = ChunkAssemblyWriter::from_config(cfg, &ped_owned, gen_map, false);
-    let mut next_window = sw.next_window()?;
-    out_writer.write_header(&full_samples, &*read_chrom_ids(chrom_ids)?)?;
-
-    let tmp_dir = create_chunk_temp_dir(cfg)?;
-    let mut summary = crate::cli::RunSummary::default();
-    let mut chunk_overlaps: Vec<Option<Arc<HaplotypeMatrix>>> = vec![None; n_chunks];
-
-    while let Some(mut window) = next_window {
-        summary.windows += 1;
-        let span = crate::cli::format_window_span(&window, &*read_chrom_ids(chrom_ids)?);
-        log::info!(
-            "Processing target-only window {} ({span})",
-            window.window_index
-        );
-
-        let mut full_targ_gt = Some(
-            window
-                .targ_gt
-                .take()
-                .context("sliding window missing targ_gt")?,
-        );
-        let all_phased = {
-            let gt = full_targ_gt.as_ref().unwrap();
-            gt.is_all_phased() && !has_missing_alleles(gt)
-        };
-
-        let mut shard_paths = Vec::with_capacity(n_chunks);
-        let mut chunk_counts = Vec::with_capacity(n_chunks);
-        let mut site_metas: Vec<WindowSiteMeta> = Vec::new();
-
-        for (c_idx, overlap_slot) in chunk_overlaps.iter_mut().enumerate() {
-            let start = c_idx * chunk_size;
-            let end = (start + chunk_size).min(n_samples);
-            let n_c = end - start;
-            log::info!(
-                "processing chunk {}/{} (samples {}..{}, n={n_c})",
-                c_idx + 1,
-                n_chunks,
-                start,
-                end
-            );
-            chunk_counts.push(n_c);
-
-            let (chunk_window, phased_targ) = prepare_gt_chunk_haps(
-                cfg,
-                &ped_owned,
-                &mut full_targ_gt,
-                c_idx + 1 == n_chunks,
-                start,
-                end,
-                &mut window,
-                false,
-                all_phased,
-                overlap_slot,
-            )?;
-
-            let shard_path = tmp_dir
-                .path()
-                .join(format!("w{}_targ_c{c_idx}.shard", window.window_index));
-            {
-                let mut shard_w =
-                    BufWriter::with_capacity(1024 * 1024, File::create(&shard_path)?);
-                let ids = read_chrom_ids(chrom_ids)?;
-                emit_phased_chunk_to_shard(
-                    &chunk_window,
-                    &phased_targ,
-                    &ids,
-                    &out_writer,
-                    &mut site_metas,
-                    &mut shard_w,
-                )?;
-                shard_w.flush()?;
-            }
-            shard_paths.push(shard_path);
-        }
-
-        finish_window_shards(
-            tmp_dir.path(),
-            &window,
-            shard_paths,
-            &chunk_counts,
-            total_targ_haps,
-            &site_metas,
-            &mut out_writer,
-            &mut summary,
-            None,
-        )?;
-        next_window = sw.next_window()?;
-    }
-
-    out_writer.finish()?;
+    let mut summary = run_gt_chunked_windows(
+        cfg,
+        chrom_ids,
+        gen_map,
+        &ped_owned,
+        &full_samples,
+        chunk_size,
+        false,
+        || sw.next_window(),
+    )?;
     summary.cum_targ_markers = sw.cum_targ_markers();
     summary.cum_ref_markers = sw.cum_markers();
     Ok(summary)
@@ -1118,6 +1050,20 @@ fn record_or_accum_marker_meta(
     }
 }
 
+#[inline]
+fn plink_alt_indices(
+    n_alt: usize,
+    multiallelic: BedMultiallelic,
+) -> Option<std::ops::RangeInclusive<usize>> {
+    if n_alt <= 1 {
+        Some(1..=1)
+    } else if multiallelic == BedMultiallelic::Split {
+        Some(1..=n_alt)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_raw_site_to_buf(
     fmt: ChunkShardFormat,
@@ -1131,29 +1077,20 @@ fn encode_raw_site_to_buf(
 ) -> Result<()> {
     match fmt {
         ChunkShardFormat::Bed { multiallelic, .. } => {
-            let row_bytes = n_c.div_ceil(4);
-            bufs.row_buf.resize(row_bytes, 0);
-            let n_alt = site.n_alleles.saturating_sub(1);
-            if n_alt <= 1 {
+            let Some(range) = plink_alt_indices(site.n_alleles.saturating_sub(1), multiallelic)
+            else {
+                return Ok(());
+            };
+            bufs.row_buf.resize(n_c.div_ceil(4), 0);
+            for alt_idx in range {
                 PlinkBedWriter::encode_raw_biallelic_row_from_haps(
                     site.hap_alleles,
                     n_c,
-                    1,
+                    alt_idx,
                     site.n_alleles,
                     &mut bufs.row_buf,
                 );
                 out.extend_from_slice(&bufs.row_buf);
-            } else if multiallelic == BedMultiallelic::Split {
-                for alt_idx in 1..=n_alt {
-                    PlinkBedWriter::encode_raw_biallelic_row_from_haps(
-                        site.hap_alleles,
-                        n_c,
-                        alt_idx,
-                        site.n_alleles,
-                        &mut bufs.row_buf,
-                    );
-                    out.extend_from_slice(&bufs.row_buf);
-                }
             }
         }
         ChunkShardFormat::Pgen {
@@ -1161,17 +1098,19 @@ fn encode_raw_site_to_buf(
             multiallelic,
             ..
         } => {
-            let row_bytes = n_c.div_ceil(4);
             let n_al = site.n_alleles;
-            let n_alt = n_al.saturating_sub(1);
+            let Some(range) = plink_alt_indices(n_al.saturating_sub(1), multiallelic) else {
+                return Ok(());
+            };
+            let row_bytes = n_c.div_ceil(4);
             let has_ds = !hardcall_only && site.dosages.is_some();
-            if n_alt <= 1 {
+            for alt_idx in range {
                 bufs.row_buf.resize(row_bytes, 0);
                 encode_raw_pgen_biallelic_row(
                     site.hap_alleles,
                     site.dosages,
                     n_c,
-                    1,
+                    alt_idx,
                     n_al,
                     has_ds,
                     &mut bufs.row_buf,
@@ -1180,24 +1119,6 @@ fn encode_raw_site_to_buf(
                 out.extend_from_slice(&bufs.row_buf);
                 if has_ds {
                     out.extend_from_slice(&bufs.cell_buf);
-                }
-            } else if multiallelic == BedMultiallelic::Split {
-                for alt_idx in 1..=n_alt {
-                    bufs.row_buf.resize(row_bytes, 0);
-                    encode_raw_pgen_biallelic_row(
-                        site.hap_alleles,
-                        site.dosages,
-                        n_c,
-                        alt_idx,
-                        n_al,
-                        has_ds,
-                        &mut bufs.row_buf,
-                        &mut bufs.cell_buf,
-                    );
-                    out.extend_from_slice(&bufs.row_buf);
-                    if has_ds {
-                        out.extend_from_slice(&bufs.cell_buf);
-                    }
                 }
             }
         }
@@ -1249,28 +1170,19 @@ fn encode_summary_site_to_buf(
             hardcall_thresh,
             multiallelic,
         } => {
-            let row_bytes = n_c.div_ceil(4);
-            bufs.row_buf.resize(row_bytes, 0);
-            if site.alt_alleles.len() <= 1 {
+            let Some(range) = plink_alt_indices(site.alt_alleles.len(), multiallelic) else {
+                return Ok(());
+            };
+            bufs.row_buf.resize(n_c.div_ceil(4), 0);
+            for alt_idx in range {
                 PlinkBedWriter::encode_biallelic_row(
                     site,
                     n_c,
-                    1,
+                    alt_idx,
                     hardcall_thresh,
                     &mut bufs.row_buf,
                 );
                 out.extend_from_slice(&bufs.row_buf);
-            } else if multiallelic == BedMultiallelic::Split {
-                for alt_idx in 1..=site.alt_alleles.len() {
-                    PlinkBedWriter::encode_biallelic_row(
-                        site,
-                        n_c,
-                        alt_idx,
-                        hardcall_thresh,
-                        &mut bufs.row_buf,
-                    );
-                    out.extend_from_slice(&bufs.row_buf);
-                }
             }
         }
         ChunkShardFormat::Pgen {
@@ -1278,37 +1190,29 @@ fn encode_summary_site_to_buf(
             hardcall_thresh,
             multiallelic,
         } => {
+            let Some(range) = plink_alt_indices(site.alt_alleles.len(), multiallelic) else {
+                return Ok(());
+            };
             let row_bytes = n_c.div_ceil(4);
             let n_al = 1 + site.alt_alleles.len();
             let has_ds = !hardcall_only
                 && (site.dosages.is_some()
                     || site.hap_allele_probs.is_some()
                     || (site.genotype_probs.is_some() && n_al == 2));
-            let encode_row = |alt_idx: usize,
-                              row_buf: &mut Vec<u8>,
-                              cell_buf: &mut Vec<u8>,
-                              out: &mut Vec<u8>| {
-                row_buf.resize(row_bytes, 0);
+            for alt_idx in range {
+                bufs.row_buf.resize(row_bytes, 0);
                 encode_pgen_biallelic_row(
                     site,
                     n_c,
                     alt_idx,
                     hardcall_thresh,
                     has_ds,
-                    row_buf,
-                    cell_buf,
+                    &mut bufs.row_buf,
+                    &mut bufs.cell_buf,
                 );
-                out.extend_from_slice(row_buf);
+                out.extend_from_slice(&bufs.row_buf);
                 if has_ds {
-                    out.extend_from_slice(cell_buf);
-                }
-            };
-
-            if site.alt_alleles.len() <= 1 {
-                encode_row(1, &mut bufs.row_buf, &mut bufs.cell_buf, out);
-            } else if multiallelic == BedMultiallelic::Split {
-                for alt_idx in 1..=site.alt_alleles.len() {
-                    encode_row(alt_idx, &mut bufs.row_buf, &mut bufs.cell_buf, out);
+                    out.extend_from_slice(&bufs.cell_buf);
                 }
             }
         }

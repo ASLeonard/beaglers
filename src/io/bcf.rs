@@ -9,18 +9,15 @@ use crate::io::index::{BatchSiteIndex, IndexFormat, IndexedStreamSink, SiteIndex
 use crate::io::vcf::{RawSiteMeta, site_rlen};
 use crate::io::{
     DirectBufReader, ExcludeFilters, FusedEncoder, GlMarkerRecord, GlRecordIter,
-    ImputedSiteSummary, ImputedWriter, IoOptions, MarkerMeta, RefMarkerRecord, RefRecordIter,
-    SharedChromIds, TargetRecord, TargetRecordIter, build_gl_matrix, build_ref_panel,
-    build_target_gt, intern_chrom, new_shared_chrom_ids,
+    ImputedSiteSummary, ImputedWriter, IncludedSamples, IoOptions, MarkerMeta, RefMarkerRecord,
+    RefRecordIter, SharedChromIds, TargetRecord, TargetRecordIter, build_gl_matrix,
+    build_ref_panel, build_ref_record_from_haps, build_target_gt, filter_included_samples,
+    intern_chrom, load_optional_pedigree, new_shared_chrom_ids, passes_site_qc, push_f32_le_slice,
 };
 use anyhow::{Context, Result, bail};
 use crate::core::gl::quantize_likelihoods;
-use crate::core::{
-    ChromIds, GlMatrix, Pedigree, RefPanel, RefRecord, SampleTable, TargetGT, n_genotypes,
-    profiler,
-};
+use crate::core::{ChromIds, GlMatrix, Pedigree, RefPanel, SampleTable, TargetGT, n_genotypes, profiler};
 use noodles_bcf as bcf;
-use noodles_bgzf as bgzf;
 use noodles_vcf as vcf;
 use noodles_vcf::variant::record::info::field::Value as InfoValue;
 use noodles_vcf::variant::record::samples::Series as _;
@@ -30,37 +27,29 @@ use noodles_vcf::variant::record::samples::series::value::genotype::Phasing;
 use noodles_vcf::variant::record::{AlternateBases as _, Ids as _};
 use rayon::prelude::*;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const SEQ_COMPRESS_FREQ_THRESHOLD: f64 = 0.995;
-
 /// Returns `true` if `path` has a `.bcf` extension or starts with raw `BCF` magic bytes.
 pub fn is_bcf_path(path: &Path) -> bool {
-    if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("bcf"))
-    {
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("bcf")) {
         return true;
     }
-    if let Ok(mut f) = File::open(path) {
-        let mut magic = [0u8; 3];
-        if f.read_exact(&mut magic).is_ok() {
-            if &magic == b"BCF" {
-                return true;
-            }
-            if magic[0] == 0x1f && magic[1] == 0x8b {
-                // Check decompressed first 3 bytes inside BGZF stream
-                if f.seek(SeekFrom::Start(0)).is_ok() {
-                    let mut bgzf = bgzf::io::Reader::new(f);
-                    let mut inner = [0u8; 3];
-                    if bgzf.read_exact(&mut inner).is_ok() && &inner == b"BCF" {
-                        return true;
-                    }
-                }
-            }
+    let mut magic = [0u8; 3];
+    if let Ok(mut f) = File::open(path)
+        && f.read_exact(&mut magic).is_ok()
+    {
+        if &magic == b"BCF" {
+            return true;
+        }
+        if magic[0] == 0x1f
+            && magic[1] == 0x8b
+            && f.seek(SeekFrom::Start(0)).is_ok()
+        {
+            let mut bgzf = crate::io::bgzip::MultiGzReader::new(f);
+            let mut inner = [0u8; 3];
+            return bgzf.read_exact(&mut inner).is_ok() && &inner == b"BCF";
         }
     }
     false
@@ -135,21 +124,16 @@ impl BcfStream {
             bail!("BCF header has 0 samples: {}", path.display());
         }
 
-        let mut included_sample_mask = vec![false; unfiltered_n_samples];
-        let mut filtered_ids = Vec::with_capacity(unfiltered_n_samples);
-        let mut included_orig_indices = Vec::with_capacity(unfiltered_n_samples);
-
-        for (i, id) in header.sample_names().iter().enumerate() {
-            if filters.accept_sample(id) {
-                included_sample_mask[i] = true;
-                included_orig_indices.push(i);
-                filtered_ids.push(id.clone());
-            }
-        }
-        if filtered_ids.is_empty() {
-            bail!("all samples in BCF file were excluded: {}", path.display());
-        }
-        let all_samples_included = filtered_ids.len() == unfiltered_n_samples;
+        let IncludedSamples {
+            mask: included_sample_mask,
+            orig_indices: included_orig_indices,
+            ids: filtered_ids,
+            all_included: all_samples_included,
+        } = filter_included_samples(
+            header.sample_names().iter().map(String::as_str),
+            &filters,
+            "BCF",
+        )?;
 
         let mut first_rec = bcf::Record::default();
         let first_len = reader.read_record(&mut first_rec)?;
@@ -401,17 +385,7 @@ impl BcfTargetReader {
         io_opts: IoOptions,
     ) -> Result<Self> {
         let stream = BcfStream::open(path, chrom_ids, filters, true, io_opts)?;
-        let pedigree = match ped_path {
-            Some(p) => {
-                let ped_file = File::open(p)
-                    .with_context(|| format!("failed to open pedigree file: {}", p.display()))?;
-                Some(Pedigree::from_reader(
-                    &stream.samples,
-                    BufReader::new(ped_file),
-                )?)
-            }
-            None => None,
-        };
+        let pedigree = load_optional_pedigree(ped_path, &stream.samples)?;
         Ok(Self {
             stream,
             pedigree,
@@ -574,7 +548,6 @@ impl RefRecordIter for BcfRefReader {
             })??;
 
         let n_out = self.stream.samples.len();
-        let n_haps = n_out * 2;
         let n_alleles = marker.n_alleles as usize;
         self.hap_scratch.clear();
         let mut counts = vec![0usize; n_alleles];
@@ -609,39 +582,7 @@ impl RefRecordIter for BcfRefReader {
             );
         }
 
-        let mut major_allele = 0usize;
-        for a in 1..n_alleles {
-            if counts[a] > counts[major_allele] {
-                major_allele = a;
-            }
-        }
-        let major_cnt = counts[major_allele];
-        let use_allele_coded =
-            (major_cnt as f64) > (n_haps as f64) * SEQ_COMPRESS_FREQ_THRESHOLD - 1.0;
-
-        let record = if use_allele_coded {
-            let mut minor_haps: Vec<Vec<u32>> = (0..n_alleles)
-                .map(|a| {
-                    if a == major_allele {
-                        Vec::new()
-                    } else {
-                        Vec::with_capacity(counts[a])
-                    }
-                })
-                .collect();
-            for (h, &al) in self.hap_scratch.iter().enumerate() {
-                let a = al as usize;
-                if a != major_allele {
-                    minor_haps[a].push(h as u32);
-                }
-            }
-            RefRecord::AlleleCoded {
-                major_allele: major_allele as u8,
-                minor_haps: minor_haps.into_iter().map(Vec::into_boxed_slice).collect(),
-            }
-        } else {
-            RefRecord::dense_from_alleles(marker.n_alleles, &self.hap_scratch)
-        };
+        let record = build_ref_record_from_haps(n_alleles, &counts, &self.hap_scratch);
 
         Ok(Some(RefMarkerRecord { marker, record }))
     }
@@ -722,17 +663,7 @@ impl BcfGlReader {
             bail!("BcfGlReader requires at least one of use_gt or use_gl");
         }
         let stream = BcfStream::open(path, chrom_ids, filters, use_gt, io_opts)?;
-        let pedigree = match ped_path {
-            Some(p) => {
-                let ped_file = File::open(p)
-                    .with_context(|| format!("failed to open pedigree file: {}", p.display()))?;
-                Some(Pedigree::from_reader(
-                    &stream.samples,
-                    BufReader::new(ped_file),
-                )?)
-            }
-            None => None,
-        };
+        let pedigree = load_optional_pedigree(ped_path, &stream.samples)?;
         Ok(Self {
             stream,
             pedigree,
@@ -1186,22 +1117,7 @@ impl BcfFusedEncoder {
 
     #[inline]
     pub fn passes_raw_qc(&self, has_alt: bool, dr2: f32, af: &[f32]) -> bool {
-        if dr2 < self.min_dr2 {
-            return false;
-        }
-        if self.min_maf > 0.0 {
-            if !has_alt {
-                return false;
-            }
-            let max_maf = af
-                .iter()
-                .map(|&f| f.min(1.0 - f))
-                .fold(0.0f32, f32::max);
-            if max_maf < self.min_maf {
-                return false;
-            }
-        }
-        true
+        passes_site_qc(dr2, self.min_dr2, has_alt, af, self.min_maf)
     }
 
     fn encode_shared_header(
@@ -1433,21 +1349,20 @@ impl BcfFusedEncoder {
             push_bcf_type_len(BCF_TYPE_FLOAT, n_alt, &mut bufs.ds_hdr_buf);
             let ds_byte_len = std::mem::size_of_val(ds);
             l_indiv += bufs.ds_hdr_buf.len() + ds_byte_len;
-            let l_indiv_u32 = u32::try_from(l_indiv)?;
-            let mut prefix = [0u8; 8];
-            prefix[..4].copy_from_slice(&l_shared.to_le_bytes());
-            prefix[4..8].copy_from_slice(&l_indiv_u32.to_le_bytes());
-
-            // SAFETY: little-endian IEEE-754 `f32` matches BCF binary `FLOAT` byte layout.
-            let ds_bytes = unsafe {
-                std::slice::from_raw_parts(ds.as_ptr() as *const u8, ds_byte_len)
-            };
-            append_slice_as_bgzf(&prefix, &mut bufs.stage, &mut bufs.comp, out)?;
-            append_slice_as_bgzf(&bufs.shared_buf, &mut bufs.stage, &mut bufs.comp, out)?;
-            append_slice_as_bgzf(&bufs.indiv_buf, &mut bufs.stage, &mut bufs.comp, out)?;
-            append_slice_as_bgzf(&bufs.ds_hdr_buf, &mut bufs.stage, &mut bufs.comp, out)?;
-            append_slice_as_bgzf(ds_bytes, &mut bufs.stage, &mut bufs.comp, out)?;
-            return Ok(Some((8 + u64::from(l_shared) + u64::from(l_indiv_u32), idx_rec)));
+            let bytes = emit_bcf_record_slices(
+                l_shared,
+                l_indiv,
+                &[
+                    &bufs.shared_buf,
+                    &bufs.indiv_buf,
+                    &bufs.ds_hdr_buf,
+                    crate::io::f32_as_le_bytes(ds),
+                ],
+                &mut bufs.stage,
+                &mut bufs.comp,
+                out,
+            )?;
+            return Ok(Some((bytes, idx_rec)));
         }
 
         if let Some(ds) = ds_slice {
@@ -1462,20 +1377,19 @@ impl BcfFusedEncoder {
             }
             push_bcf_key(self.dict.idx_ds, &mut bufs.indiv_buf);
             push_bcf_type_len(BCF_TYPE_FLOAT, n_alt, &mut bufs.indiv_buf);
-            for &v in ds {
-                bufs.indiv_buf.extend_from_slice(&v.to_le_bytes());
-            }
+            push_f32_le_slice(&mut bufs.indiv_buf, ds);
             l_indiv = bufs.indiv_buf.len();
         }
 
-        let l_indiv_u32 = u32::try_from(l_indiv)?;
-        let mut prefix = [0u8; 8];
-        prefix[..4].copy_from_slice(&l_shared.to_le_bytes());
-        prefix[4..8].copy_from_slice(&l_indiv_u32.to_le_bytes());
-        append_slice_as_bgzf(&prefix, &mut bufs.stage, &mut bufs.comp, out)?;
-        append_slice_as_bgzf(&bufs.shared_buf, &mut bufs.stage, &mut bufs.comp, out)?;
-        append_slice_as_bgzf(&bufs.indiv_buf, &mut bufs.stage, &mut bufs.comp, out)?;
-        Ok(Some((8 + u64::from(l_shared) + u64::from(l_indiv_u32), idx_rec)))
+        let bytes = emit_bcf_record_slices(
+            l_shared,
+            l_indiv,
+            &[&bufs.shared_buf, &bufs.indiv_buf],
+            &mut bufs.stage,
+            &mut bufs.comp,
+            out,
+        )?;
+        Ok(Some((bytes, idx_rec)))
     }
 
     /// Encodes and BGZF-compresses a general `ImputedSiteSummary` (supporting `DS`, `AP1`, `AP2`, `GP`, and mixed ploidy).
@@ -1553,9 +1467,7 @@ impl BcfFusedEncoder {
                     }
                 }
             } else if let Some(ref ds) = site.dosages {
-                for &v in ds {
-                    bufs.indiv_buf.extend_from_slice(&v.to_le_bytes());
-                }
+                push_f32_le_slice(&mut bufs.indiv_buf, ds);
             }
         }
 
@@ -1601,9 +1513,7 @@ impl BcfFusedEncoder {
                 }
                 if let Some(ref gp) = site.genotype_probs {
                     let base = s * n_gt;
-                    for &p in &gp[base..base + n_gt] {
-                        bufs.indiv_buf.extend_from_slice(&p.to_le_bytes());
-                    }
+                    push_f32_le_slice(&mut bufs.indiv_buf, &gp[base..base + n_gt]);
                 } else if let Some(ref ap) = site.hap_allele_probs {
                     let h1 = s << 1;
                     let h2 = h1 | 1;
@@ -1628,20 +1538,40 @@ impl BcfFusedEncoder {
             uoffset: bufs.stage.len() as u16,
         };
         let l_shared = u32::try_from(bufs.shared_buf.len())?;
-        let l_indiv = u32::try_from(bufs.indiv_buf.len())?;
-        let mut prefix = [0u8; 8];
-        prefix[..4].copy_from_slice(&l_shared.to_le_bytes());
-        prefix[4..8].copy_from_slice(&l_indiv.to_le_bytes());
-        append_slice_as_bgzf(&prefix, &mut bufs.stage, &mut bufs.comp, out)?;
-        append_slice_as_bgzf(&bufs.shared_buf, &mut bufs.stage, &mut bufs.comp, out)?;
-        append_slice_as_bgzf(&bufs.indiv_buf, &mut bufs.stage, &mut bufs.comp, out)?;
-        Ok(Some((8 + u64::from(l_shared) + u64::from(l_indiv), idx_rec)))
+        let bytes = emit_bcf_record_slices(
+            l_shared,
+            bufs.indiv_buf.len(),
+            &[&bufs.shared_buf, &bufs.indiv_buf],
+            &mut bufs.stage,
+            &mut bufs.comp,
+            out,
+        )?;
+        Ok(Some((bytes, idx_rec)))
     }
 
     /// Flushes any partial trailing BGZF block from `bufs.stage` into `out`.
     pub fn finish_chunk(&self, bufs: &mut BcfWorkerBufs, out: &mut Vec<u8>) -> Result<()> {
         flush_stage_as_bgzf(&mut bufs.stage, &mut bufs.comp, out)
     }
+}
+
+fn emit_bcf_record_slices(
+    l_shared: u32,
+    l_indiv: usize,
+    slices: &[&[u8]],
+    stage: &mut Vec<u8>,
+    comp: &mut BgzfCompressor,
+    out: &mut Vec<u8>,
+) -> Result<u64> {
+    let l_indiv_u32 = u32::try_from(l_indiv)?;
+    let mut prefix = [0u8; 8];
+    prefix[..4].copy_from_slice(&l_shared.to_le_bytes());
+    prefix[4..8].copy_from_slice(&l_indiv_u32.to_le_bytes());
+    append_slice_as_bgzf(&prefix, stage, comp, out)?;
+    for s in slices {
+        append_slice_as_bgzf(s, stage, comp, out)?;
+    }
+    Ok(8 + u64::from(l_shared) + u64::from(l_indiv_u32))
 }
 
 /// Streaming BGZF-compressed binary BCF v2.2 writer with optional on-the-fly `.csi` indexing.

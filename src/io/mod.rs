@@ -12,7 +12,7 @@ pub mod plink_pgen;
 pub mod sliding_window;
 pub mod vcf;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use crate::core::{
     ChromIds, ChromInterval, GeneticMap, GlMatrix, MarkerTable, Pedigree, RefPanel,
     RefRecord, SampleTable, TargetGT, TargetRow,
@@ -22,6 +22,8 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
+
+const SEQ_COMPRESS_FREQ_THRESHOLD: f64 = 0.995;
 
 pub use bcf::{
     BcfFusedEncoder, BcfGlReader, BcfImputedWriter, BcfRefReader, BcfTargetReader, BcfWorkerBufs,
@@ -537,4 +539,142 @@ pub(crate) fn intern_chrom(chrom_ids: &SharedChromIds, chrom: &str) -> Result<u1
         .write()
         .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
     w.get_or_insert(chrom)
+}
+
+#[inline]
+pub(crate) fn passes_site_qc(
+    dr2: f32,
+    min_dr2: f32,
+    has_alt: bool,
+    af: &[f32],
+    min_maf: f32,
+) -> bool {
+    if dr2 < min_dr2 {
+        return false;
+    }
+    if min_maf > 0.0 {
+        if !has_alt {
+            return false;
+        }
+        let max_maf = af
+            .iter()
+            .map(|&f| f.min(1.0 - f))
+            .fold(0.0f32, f32::max);
+        if max_maf < min_maf {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(target_endian = "little")]
+#[inline]
+pub(crate) fn f32_as_le_bytes(vals: &[f32]) -> &[u8] {
+    // SAFETY: `f32` has no padding bytes and little-endian in-memory layout matches LE wire bytes.
+    unsafe { std::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), std::mem::size_of_val(vals)) }
+}
+
+#[inline]
+pub(crate) fn push_f32_le_slice(dst: &mut Vec<u8>, vals: &[f32]) {
+    #[cfg(target_endian = "little")]
+    {
+        dst.extend_from_slice(f32_as_le_bytes(vals));
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        dst.reserve(vals.len() * 4);
+        for &v in vals {
+            dst.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+pub(crate) fn load_optional_pedigree(
+    ped_path: Option<&Path>,
+    samples: &SampleTable,
+) -> Result<Option<Pedigree>> {
+    let Some(p) = ped_path else {
+        return Ok(None);
+    };
+    let ped_file =
+        File::open(p).with_context(|| format!("failed to open pedigree file: {}", p.display()))?;
+    Ok(Some(Pedigree::from_reader(
+        samples,
+        BufReader::new(ped_file),
+    )?))
+}
+
+pub(crate) struct IncludedSamples {
+    pub mask: Vec<bool>,
+    pub orig_indices: Vec<usize>,
+    pub ids: Vec<String>,
+    pub all_included: bool,
+}
+
+pub(crate) fn filter_included_samples<'a>(
+    unfiltered_ids: impl ExactSizeIterator<Item = &'a str>,
+    filters: &ExcludeFilters,
+    fmt_label: &str,
+) -> Result<IncludedSamples> {
+    let n_raw = unfiltered_ids.len();
+    let mut mask = vec![false; n_raw];
+    let mut ids = Vec::with_capacity(n_raw);
+    let mut orig_indices = Vec::with_capacity(n_raw);
+    for (i, id) in unfiltered_ids.enumerate() {
+        if filters.accept_sample(id) {
+            mask[i] = true;
+            orig_indices.push(i);
+            ids.push(id.to_owned());
+        }
+    }
+    if ids.is_empty() {
+        bail!("all samples in {fmt_label} file were excluded");
+    }
+    let all_included = ids.len() == n_raw;
+    Ok(IncludedSamples {
+        mask,
+        orig_indices,
+        ids,
+        all_included,
+    })
+}
+
+pub(crate) fn build_ref_record_from_haps(
+    n_alleles: usize,
+    counts: &[usize],
+    haps: &[u8],
+) -> RefRecord {
+    let mut major_allele = 0usize;
+    for a in 1..n_alleles {
+        if counts[a] > counts[major_allele] {
+            major_allele = a;
+        }
+    }
+    let major_cnt = counts[major_allele];
+    let use_allele_coded =
+        (major_cnt as f64) > (haps.len() as f64) * SEQ_COMPRESS_FREQ_THRESHOLD - 1.0;
+
+    if use_allele_coded {
+        let mut minor_haps: Vec<Vec<u32>> = (0..n_alleles)
+            .map(|a| {
+                if a == major_allele {
+                    Vec::new()
+                } else {
+                    Vec::with_capacity(counts[a])
+                }
+            })
+            .collect();
+        for (h, &al) in haps.iter().enumerate() {
+            let a = al as usize;
+            if a != major_allele {
+                minor_haps[a].push(h as u32);
+            }
+        }
+        RefRecord::AlleleCoded {
+            major_allele: major_allele as u8,
+            minor_haps: minor_haps.into_iter().map(Vec::into_boxed_slice).collect(),
+        }
+    } else {
+        RefRecord::dense_from_alleles(n_alleles as u16, haps)
+    }
 }

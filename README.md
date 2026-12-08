@@ -26,7 +26,7 @@
   - Supports `--gl-ref-dag` for reference-guided DAG construction and feeds directly into the Beagle 5.5 `ImpLS` imputation engine.
 - **Reference Panels & Output Formats**
   - **Reference inputs (`--ref` / `-r`):** Native `.bref3`, `.vcf`, `.vcf.gz`, and `.bcf`.
-  - **Outputs (`--out-format` / `-F`):** Compressed `.vcf.gz` (via `libdeflate`), native PLINK1 `.bed`/`.bim`/`.fam` (with `REF`/`ALT` allele reconciliation, optional `--allow-strand-flip`, `--bed-multiallelic <skip|split>`, `--hardcall-thresh`, and `<out>.dr2.tsv` QC sidecar), and PLINK2 `.pgen` (`pgen`, `pgen-gt`, `--pgen-hardcall`).
+  - **Outputs (`--out-format` / `-F`):** BGZF-compressed `.vcf.gz` and `.bcf` (pure-Rust `sirocco`, with on-the-fly `.tbi`/`.csi` indexing), native PLINK1 `.bed`/`.bim`/`.fam` (with `REF`/`ALT` allele reconciliation, optional `--allow-strand-flip`, `--bed-multiallelic <skip|split>`, `--hardcall-thresh`, and `<out>.dr2.tsv` QC sidecar), and PLINK2 `.pgen` (`pgen` hardcall-only mode `0x02`, or `pgen-dosages` mode `0x10`).
   - **Inline QC filtering:** Filter variants on `--min-dr2` and `--min-maf` prior to serialization.
 - **Memory & Throughput Engineering**
   - Deterministic memory lifecycle (`mimalloc` global allocator), Structure-of-Arrays `MarkerTable`, flat CSR `StateProbs`, quantized `u8` `GlMatrix`, persistent `rayon` thread pool, SIMD-accelerated HMM kernels, bounded-RSS `--sample-chunk` streaming, Lustre-friendly `--direct-io`, and `--exact` scalar Beagle 5.5 parity mode.
@@ -43,7 +43,7 @@
 | Module | Responsibility | Upstream Counterpart |
 | :--- | :--- | :--- |
 | [`src/core`](src/core) | `MarkerTable`, `SampleTable`, `Pedigree`, `GeneticMap`, bit-packed `HaplotypeMatrix`, `RefPanel`, quantized `GlMatrix`, `Config` | `beagle5/vcf`, `beagle5/blbutil`, `beagle5/main`, `beagle4/vcf` |
-| [`src/io`](src/io) | `.bref3` reader, `&[u8]` VCF + `libdeflate` BGZIP, BCF (`noodles-bcf`), native PLINK1 BED & PLINK2 PGEN I/O, sliding windows | `beagle5/bref`, `beagle5/vcf`, `beagle5/main/WindowWriter` |
+| [`src/io`](src/io) | `.bref3` reader, `&[u8]` VCF + `sirocco` parallel BGZF/gzip, BCF (`noodles-bcf` reader + direct writer), native PLINK1 BED & PLINK2 PGEN I/O, sliding windows | `beagle5/bref`, `beagle5/vcf`, `beagle5/main/WindowWriter` |
 | [`src/phase`](src/phase) | Two-stage PBWT + Li & Stephens phasing (`PhaseBaum2`, `Stage2Baum`, EM updates) | `beagle5/phase`, `beagle5/beagleutil` |
 | [`src/gl`](src/gl) | Arena-flattened haplotype-cluster DAG, `SingleBaum`, `RecombSingleBaum`, consensus phasing & genotype calling | `beagle4/dag`, `beagle4/sample`, `beagle4/main` |
 | [`src/imp`](src/imp) | `ImpLS` imputation (`ImpIbs`, `ImpStates`, `ImpLSBaum`), CSR `StateProbs`, streaming QC emission | `beagle5/imp` |
@@ -51,7 +51,7 @@
 
 ## Building & Basic Usage
 
-Build or install the release binary with Cargo:
+Build or install the release binary with Cargo (Rust Edition 2024, `rustc` 1.100+):
 
 ```bash
 cargo build --release
@@ -65,7 +65,7 @@ Run `target/release/beaglers --help` for the grouped option list:
 target/release/beaglers --gt target.vcf.gz --ref panel.bref3 --map genetic_map.txt --out imputed --threads 8
 
 # 2. Native PLINK1 BED input to PLINK2 hardcall PGEN with cattle Ne and Lustre O_DIRECT I/O
-target/release/beaglers --bed cohort --ref panel.bref3 --map genetic_map.txt --out imputed_hc --out-format pgen-gt --ne 500 --direct-io --threads 8
+target/release/beaglers --bed cohort --ref panel.bref3 --map genetic_map.txt --out imputed_hc --out-format pgen --ne 500 --direct-io --threads 8
 
 # 3. Low-coverage sequencing (GL/PL) calling, phasing, and reference imputation
 target/release/beaglers --gl lowcov.vcf.gz --ref panel.bref3 --map genetic_map.txt --out called_imputed --gl-ref-dag --threads 8

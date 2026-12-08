@@ -1,17 +1,54 @@
-//! Shared 2-bit SIMD/scalar biallelic genotype row encoders for PLINK `.bed` and `.pgen` writers.
+//! Shared 2-bit SIMD/scalar encoders, QC/allele walkers, and sidecar writers for PLINK
+//! `.bed` and `.pgen` outputs.
+
+use crate::core::{BedMultiallelic, Pedigree, SampleTable};
+use crate::io::ImputedSiteSummary;
+use anyhow::Result;
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::path::Path;
 
 #[inline(always)]
-fn code_2bit_biallelic<const IS_BED: bool>(a1: u8, a2: u8) -> u8 {
+fn code_2bit_alt<const IS_BED: bool>(a1: u8, a2: u8, alt_idx: usize) -> u8 {
     if a1 == u8::MAX || a2 == u8::MAX {
         if IS_BED { 0b01 } else { 0b11 }
     } else {
-        let idx = usize::from(a1 == 1) + usize::from(a2 == 1);
+        let idx = usize::from(a1 as usize == alt_idx) + usize::from(a2 as usize == alt_idx);
         if IS_BED {
             const BED_CODES: [u8; 3] = [0b11, 0b10, 0b00];
             BED_CODES[idx]
         } else {
             idx as u8
         }
+    }
+}
+
+/// Shared scalar 2-bit genotype encoder starting from `start_sample` for allele `alt_idx`.
+fn encode_2bit_alt_from<const IS_BED: bool>(
+    hap_alleles: &[u8],
+    n_samples: usize,
+    alt_idx: usize,
+    out_row: &mut [u8],
+    start_sample: usize,
+) {
+    let full_end = n_samples & !3;
+    let mut out_idx = start_sample >> 2;
+    let (quads, _) = hap_alleles[start_sample * 2..full_end * 2].as_chunks::<8>();
+    for q in quads {
+        let c0 = code_2bit_alt::<IS_BED>(q[0], q[1], alt_idx);
+        let c1 = code_2bit_alt::<IS_BED>(q[2], q[3], alt_idx);
+        let c2 = code_2bit_alt::<IS_BED>(q[4], q[5], alt_idx);
+        let c3 = code_2bit_alt::<IS_BED>(q[6], q[7], alt_idx);
+        out_row[out_idx] = c0 | (c1 << 2) | (c2 << 4) | (c3 << 6);
+        out_idx += 1;
+    }
+    if full_end < n_samples {
+        let (tail_pairs, _) = hap_alleles[full_end * 2..n_samples * 2].as_chunks::<2>();
+        let mut last_byte = 0u8;
+        for (i, &[a1, a2]) in tail_pairs.iter().enumerate() {
+            last_byte |= code_2bit_alt::<IS_BED>(a1, a2, alt_idx) << (i << 1);
+        }
+        out_row[out_idx] = last_byte;
     }
 }
 
@@ -25,29 +62,7 @@ pub(crate) fn encode_2bit_biallelic_scalar_from<const IS_BED: bool>(
     out_row: &mut [u8],
     start_sample: usize,
 ) {
-    let mut s = start_sample;
-    let mut out_idx = start_sample >> 2;
-    let full_end = n_samples & !3;
-    while s < full_end {
-        let h = s * 2;
-        let c0 = code_2bit_biallelic::<IS_BED>(hap_alleles[h], hap_alleles[h + 1]);
-        let c1 = code_2bit_biallelic::<IS_BED>(hap_alleles[h + 2], hap_alleles[h + 3]);
-        let c2 = code_2bit_biallelic::<IS_BED>(hap_alleles[h + 4], hap_alleles[h + 5]);
-        let c3 = code_2bit_biallelic::<IS_BED>(hap_alleles[h + 6], hap_alleles[h + 7]);
-        out_row[out_idx] = c0 | (c1 << 2) | (c2 << 4) | (c3 << 6);
-        s += 4;
-        out_idx += 1;
-    }
-    let rem_samples = n_samples - full_end;
-    if rem_samples > 0 {
-        let mut last_byte = 0u8;
-        for i in 0..rem_samples {
-            let h = (full_end + i) * 2;
-            let code = code_2bit_biallelic::<IS_BED>(hap_alleles[h], hap_alleles[h + 1]);
-            last_byte |= code << (i << 1);
-        }
-        out_row[out_idx] = last_byte;
-    }
+    encode_2bit_alt_from::<IS_BED>(hap_alleles, n_samples, 1, out_row, start_sample);
 }
 
 /// Scalar 2-bit encoder for multiallelic split ALT allele `alt_idx`, packing 4 samples/byte (LSB-first).
@@ -60,47 +75,251 @@ pub(crate) fn encode_2bit_multiallelic_alt<const IS_BED: bool>(
     alt_idx: usize,
     out_row: &mut [u8],
 ) {
-    #[inline(always)]
-    fn code_for<const IS_BED: bool>(a1: u8, a2: u8, alt_idx: usize) -> u8 {
-        if a1 == u8::MAX || a2 == u8::MAX {
-            if IS_BED { 0b01 } else { 0b11 }
-        } else {
-            let idx = usize::from(a1 as usize == alt_idx) + usize::from(a2 as usize == alt_idx);
-            if IS_BED {
-                const BED_CODES: [u8; 3] = [0b11, 0b10, 0b00];
-                BED_CODES[idx]
-            } else {
-                idx as u8
-            }
-        }
-    }
     let n_bytes = n_samples.div_ceil(4);
     if out_row.len() > n_bytes {
         out_row[n_bytes..].fill(0);
     }
-    let full_end = n_samples & !3;
-    let mut s = 0usize;
-    let mut out_idx = 0usize;
-    while s < full_end {
-        let h = s * 2;
-        let c0 = code_for::<IS_BED>(hap_alleles[h], hap_alleles[h + 1], alt_idx);
-        let c1 = code_for::<IS_BED>(hap_alleles[h + 2], hap_alleles[h + 3], alt_idx);
-        let c2 = code_for::<IS_BED>(hap_alleles[h + 4], hap_alleles[h + 5], alt_idx);
-        let c3 = code_for::<IS_BED>(hap_alleles[h + 6], hap_alleles[h + 7], alt_idx);
-        out_row[out_idx] = c0 | (c1 << 2) | (c2 << 4) | (c3 << 6);
-        s += 4;
-        out_idx += 1;
+    encode_2bit_alt_from::<IS_BED>(hap_alleles, n_samples, alt_idx, out_row, 0);
+}
+
+/// Computes `(2bit_gt_code, optional_dosage_f32)` for a sample and split allele `alt_idx`.
+/// For `IS_BED = true`, dosage calculation is compiled out and `None` is returned.
+#[inline]
+pub(crate) fn sample_2bit_gt_and_dosage<const IS_BED: bool>(
+    site: &ImputedSiteSummary,
+    sample: usize,
+    alt_idx: usize,
+    n_al: usize,
+    hardcall_thresh: f32,
+) -> (u8, Option<f32>) {
+    let h1 = sample << 1;
+    let h2 = h1 | 1;
+
+    let n_alt = n_al.saturating_sub(1);
+    let ds_val = if !IS_BED && n_alt >= 1 && alt_idx >= 1 && alt_idx <= n_alt {
+        site.dosages
+            .as_ref()
+            .map(|v| v[sample * n_alt + (alt_idx - 1)])
+    } else {
+        None
+    };
+
+    if let Some(ref ap) = site.hap_allele_probs {
+        let base1 = h1 * n_al;
+        let base2 = h2 * n_al;
+        let p1 = ap[base1 + alt_idx];
+        let p2 = ap[base2 + alt_idx];
+        let (p00, p01, p11) = if alt_idx == 1 && n_al == 2 {
+            let a1_0 = ap[base1];
+            let a2_0 = ap[base2];
+            (a1_0 * a2_0, a1_0 * p2 + p1 * a2_0, p1 * p2)
+        } else {
+            let q1 = 1.0 - p1;
+            let q2 = 1.0 - p2;
+            (q1 * q2, q1 * p2 + p1 * q2, p1 * p2)
+        };
+        let gt = probs_to_2bit_code::<IS_BED>(p00, p01, p11, hardcall_thresh);
+        let ds = if !IS_BED { ds_val.or(Some(p1 + p2)) } else { None };
+        return (gt, ds);
     }
-    let rem_samples = n_samples - full_end;
-    if rem_samples > 0 {
-        let mut last_byte = 0u8;
-        for i in 0..rem_samples {
-            let h = (full_end + i) * 2;
-            let code = code_for::<IS_BED>(hap_alleles[h], hap_alleles[h + 1], alt_idx);
-            last_byte |= code << (i << 1);
+
+    if let Some(ref gp) = site.genotype_probs
+        && n_al == 2
+        && alt_idx == 1
+    {
+        let base = sample * 3;
+        let p00 = gp[base];
+        let p01 = gp[base + 1];
+        let p11 = gp[base + 2];
+        let gt = probs_to_2bit_code::<IS_BED>(p00, p01, p11, hardcall_thresh);
+        let ds = if !IS_BED {
+            ds_val.or(Some(p01 + 2.0 * p11))
+        } else {
+            None
+        };
+        return (gt, ds);
+    }
+
+    let gt = code_2bit_alt::<IS_BED>(site.hap_alleles[h1], site.hap_alleles[h2], alt_idx);
+    let ds = if !IS_BED {
+        ds_val.or_else(|| {
+            site.dosages
+                .as_ref()
+                .map(|_| if gt == 0b11 { f32::NAN } else { gt as f32 })
+        })
+    } else {
+        None
+    };
+    (gt, ds)
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct PlinkAltOutcome {
+    pub skipped_qc: usize,
+    pub skipped_multiallelic: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PlinkAlts<'a> {
+    Raw { alt_raw: &'a str, n_alleles: usize },
+    Slice(&'a [String]),
+}
+
+/// Evaluates QC (`min_dr2`, `min_maf`) and multiallelic splitting policy across biallelic/multiallelic
+/// sites, invoking `emit(alt_idx, alt_str, af_val, dr2_val)` for each retained split allele.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn for_each_plink_alt<'a>(
+    dr2: f32,
+    min_dr2: f32,
+    min_maf: f32,
+    multiallelic: BedMultiallelic,
+    af: &[f32],
+    allele_dr2: &[f32],
+    alts: PlinkAlts<'a>,
+    mut emit: impl FnMut(usize, &'a str, f32, f32) -> Result<()>,
+) -> Result<PlinkAltOutcome> {
+    if dr2 < min_dr2 {
+        return Ok(PlinkAltOutcome {
+            skipped_qc: 1,
+            skipped_multiallelic: 0,
+        });
+    }
+    let n_alt = match alts {
+        PlinkAlts::Raw { alt_raw, n_alleles } => {
+            if n_alleles <= 1 || alt_raw == "." {
+                0
+            } else {
+                n_alleles - 1
+            }
         }
-        out_row[out_idx] = last_byte;
+        PlinkAlts::Slice(s) => s.len(),
+    };
+    if n_alt == 0 {
+        if min_maf > 0.0 {
+            return Ok(PlinkAltOutcome {
+                skipped_qc: 1,
+                skipped_multiallelic: 0,
+            });
+        }
+        emit(1, ".", 0.0, dr2)?;
+        return Ok(PlinkAltOutcome::default());
     }
+    if n_alt > 1 && multiallelic == BedMultiallelic::Skip {
+        return Ok(PlinkAltOutcome {
+            skipped_qc: 0,
+            skipped_multiallelic: 1,
+        });
+    }
+
+    let mut skipped_qc = 0usize;
+    let mut handle = |k: usize, alt: &'a str| -> Result<()> {
+        let af_val = af.get(k).copied().unwrap_or(0.0);
+        if af_val.min(1.0 - af_val) < min_maf {
+            skipped_qc += 1;
+            return Ok(());
+        }
+        let dr2_val = allele_dr2.get(k).copied().unwrap_or(dr2);
+        emit(k + 1, alt, af_val, dr2_val)
+    };
+
+    match alts {
+        PlinkAlts::Raw { alt_raw, .. } if n_alt == 1 => handle(0, alt_raw)?,
+        PlinkAlts::Raw { alt_raw, .. } => {
+            for (k, alt) in alt_raw.split(',').enumerate() {
+                handle(k, alt)?;
+            }
+        }
+        PlinkAlts::Slice(s) => {
+            for (k, alt) in s.iter().enumerate() {
+                handle(k, alt.as_str())?;
+            }
+        }
+    }
+    Ok(PlinkAltOutcome {
+        skipped_qc,
+        skipped_multiallelic: 0,
+    })
+}
+
+/// Writes `.fam` (`header = None, suffix = "\t0\t-9"`) or `.psam` (`header = Some(...), suffix = "\t0"`).
+pub(crate) fn write_plink_sample_table(
+    path: &Path,
+    samples: &SampleTable,
+    pedigree: Option<&Pedigree>,
+    header: Option<&str>,
+    suffix: &str,
+) -> Result<()> {
+    let mut w = BufWriter::with_capacity(1024 * 1024, File::create(path)?);
+    if let Some(h) = header {
+        writeln!(w, "{h}")?;
+    }
+    for (s, id) in samples.ids().iter().enumerate() {
+        let pat = pedigree
+            .and_then(|p| p.father(s))
+            .map_or("0", |f| samples.id(f));
+        let mat = pedigree
+            .and_then(|p| p.mother(s))
+            .map_or("0", |m| samples.id(m));
+        writeln!(w, "{id}\t{id}\t{pat}\t{mat}{suffix}")?;
+    }
+    w.flush()?;
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn write_bim_record(
+    out: &mut impl Write,
+    chrom: &str,
+    id: &str,
+    cm: f64,
+    pos: u32,
+    ref_allele: &str,
+    alt_str: &str,
+) -> io::Result<()> {
+    let id_str = if id.is_empty() { "." } else { id };
+    writeln!(out, "{chrom}\t{id_str}\t{cm:.6}\t{pos}\t{alt_str}\t{ref_allele}")
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn write_dr2_record(
+    out: &mut impl Write,
+    chrom: &str,
+    pos: u32,
+    id: &str,
+    ref_allele: &str,
+    alt_str: &str,
+    af_val: f32,
+    dr2_val: f32,
+    imputed: bool,
+) -> io::Result<()> {
+    let id_str = if id.is_empty() { "." } else { id };
+    writeln!(
+        out,
+        "{chrom}\t{pos}\t{id_str}\t{ref_allele}\t{alt_str}\t{af_val:.4}\t{dr2_val:.2}\t{}",
+        u8::from(imputed)
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn write_pvar_record(
+    out: &mut impl Write,
+    chrom: &str,
+    pos: u32,
+    id: &str,
+    ref_allele: &str,
+    alt_str: &str,
+    af_val: f32,
+    dr2_val: f32,
+    imputed: bool,
+) -> io::Result<()> {
+    let id_str = if id.is_empty() { "." } else { id };
+    let imp_suffix = if imputed { ";IMP" } else { "" };
+    writeln!(
+        out,
+        "{chrom}\t{pos}\t{id_str}\t{ref_allele}\t{alt_str}\tDR2={dr2_val:.2};AF={af_val:.4}{imp_suffix}"
+    )
 }
 
 /// Encodes hard-call genotype probabilities `(p00, p01, p11)` to PLINK 2-bit code.

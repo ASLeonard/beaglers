@@ -3,7 +3,7 @@
 
 use crate::core::marker::{ChromIds, MarkerTable};
 use anyhow::{Result, bail, ensure};
-use flate2::read::MultiGzDecoder;
+use crate::io::bgzip::MultiGzReader;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -73,7 +73,7 @@ impl PlinkGenMap {
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("gz"));
         if is_gz {
-            let reader = BufReader::new(MultiGzDecoder::new(file));
+            let reader = BufReader::new(MultiGzReader::new(file));
             Self::from_reader(reader, chrom_ids, chrom_filter)
         } else {
             let reader = BufReader::new(file);

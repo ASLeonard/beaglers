@@ -9,21 +9,18 @@ use crate::io::index::{BatchSiteIndex, IndexFormat, IndexedStreamSink, SiteIndex
 use crate::io::{
     ExcludeFilters, GlMarkerRecord, GlRecordIter, ImputedSiteSummary, ImputedWriter, IoOptions,
     MarkerMeta, RefMarkerRecord, RefRecordIter, SharedChromIds, TargetRecord, TargetRecordIter,
-    build_gl_matrix, build_ref_panel, build_target_gt, intern_chrom, new_shared_chrom_ids,
+    build_gl_matrix, build_ref_panel, build_ref_record_from_haps, build_target_gt,
+    filter_included_samples, intern_chrom, load_optional_pedigree, new_shared_chrom_ids,
+    passes_site_qc, IncludedSamples,
 };
 use anyhow::{Context, Result, bail};
 use crate::core::gl::quantize_likelihoods;
-use crate::core::{
-    ChromIds, GlMatrix, Pedigree, RefPanel, RefRecord, SampleTable, TargetGT, profiler,
-};
+use crate::core::{ChromIds, GlMatrix, Pedigree, RefPanel, SampleTable, TargetGT, profiler};
 use memchr::memchr;
 use rayon::prelude::*;
-use std::fs::File;
 use std::io::{BufRead, Cursor, Write};
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
-
-const SEQ_COMPRESS_FREQ_THRESHOLD: f64 = 0.995;
+use std::sync::{Arc, LazyLock};
 
 /// Reads a single line (without trailing `\n` or `\r\n`) into `buf`.
 /// Returns `Ok(false)` at EOF.
@@ -339,21 +336,12 @@ impl VcfLineStream {
 
         let unfiltered_ids = &header_cols[9..];
         let unfiltered_n_samples = unfiltered_ids.len();
-        let mut included_sample_mask = vec![false; unfiltered_n_samples];
-        let mut filtered_ids = Vec::with_capacity(unfiltered_n_samples);
-        let mut included_orig_indices = Vec::with_capacity(unfiltered_n_samples);
-
-        for (i, &id) in unfiltered_ids.iter().enumerate() {
-            if filters.accept_sample(id) {
-                included_sample_mask[i] = true;
-                included_orig_indices.push(i);
-                filtered_ids.push(id.to_owned());
-            }
-        }
-        if filtered_ids.is_empty() {
-            bail!("all samples in VCF file were excluded");
-        }
-        let all_samples_included = filtered_ids.len() == unfiltered_n_samples;
+        let IncludedSamples {
+            mask: included_sample_mask,
+            orig_indices: included_orig_indices,
+            ids: filtered_ids,
+            all_included: all_samples_included,
+        } = filter_included_samples(unfiltered_ids.iter().copied(), &filters, "VCF")?;
 
         // Peek first data line to determine per-sample ploidy if GT is present.
         let mut pending_first_line = None;
@@ -532,17 +520,7 @@ impl VcfTargetReader {
         io_opts: IoOptions,
     ) -> Result<Self> {
         let stream = VcfLineStream::open(path, chrom_ids, filters, true, io_opts)?;
-        let pedigree = match ped_path {
-            Some(p) => {
-                let ped_file = File::open(p)
-                    .with_context(|| format!("failed to open pedigree file: {}", p.display()))?;
-                Some(Pedigree::from_reader(
-                    &stream.samples,
-                    std::io::BufReader::new(ped_file),
-                )?)
-            }
-            None => None,
-        };
+        let pedigree = load_optional_pedigree(ped_path, &stream.samples)?;
         Ok(Self {
             stream,
             pedigree,
@@ -715,7 +693,6 @@ impl RefRecordIter for VcfRefReader {
             .gt
             .ok_or_else(|| anyhow::anyhow!("reference VCF record at pos {} lacks GT field", marker.pos))?;
         let n_out = self.stream.samples.len();
-        let n_haps = n_out * 2;
         let n_alleles = marker.n_alleles as usize;
         self.hap_scratch.clear();
         let mut counts = vec![0usize; n_alleles];
@@ -780,40 +757,7 @@ impl RefRecordIter for VcfRefReader {
             bail!("too many sample columns in reference VCF record at pos {}", marker.pos);
         }
 
-        // Determine major allele (smallest index on tie)
-        let mut major_allele = 0usize;
-        for a in 1..n_alleles {
-            if counts[a] > counts[major_allele] {
-                major_allele = a;
-            }
-        }
-        let major_cnt = counts[major_allele];
-        let use_allele_coded =
-            (major_cnt as f64) > (n_haps as f64) * SEQ_COMPRESS_FREQ_THRESHOLD - 1.0;
-
-        let record = if use_allele_coded {
-            let mut minor_haps: Vec<Vec<u32>> = (0..n_alleles)
-                .map(|a| {
-                    if a == major_allele {
-                        Vec::new()
-                    } else {
-                        Vec::with_capacity(counts[a])
-                    }
-                })
-                .collect();
-            for (h, &al) in self.hap_scratch.iter().enumerate() {
-                let a = al as usize;
-                if a != major_allele {
-                    minor_haps[a].push(h as u32);
-                }
-            }
-            RefRecord::AlleleCoded {
-                major_allele: major_allele as u8,
-                minor_haps: minor_haps.into_iter().map(Vec::into_boxed_slice).collect(),
-            }
-        } else {
-            RefRecord::dense_from_alleles(marker.n_alleles, &self.hap_scratch)
-        };
+        let record = build_ref_record_from_haps(n_alleles, &counts, &self.hap_scratch);
 
         Ok(Some(RefMarkerRecord { marker, record }))
     }
@@ -894,17 +838,7 @@ impl VcfGlReader {
             bail!("VcfGlReader requires at least one of use_gt or use_gl");
         }
         let stream = VcfLineStream::open(path, chrom_ids, filters, use_gt, io_opts)?;
-        let pedigree = match ped_path {
-            Some(p) => {
-                let ped_file = File::open(p)
-                    .with_context(|| format!("failed to open pedigree file: {}", p.display()))?;
-                Some(Pedigree::from_reader(
-                    &stream.samples,
-                    std::io::BufReader::new(ped_file),
-                )?)
-            }
-            None => None,
-        };
+        let pedigree = load_optional_pedigree(ped_path, &stream.samples)?;
         Ok(Self {
             stream,
             pedigree,
@@ -1038,12 +972,14 @@ impl GlRecordIter for VcfGlReader {
 }
 
 #[inline]
-fn parse_gl_tokens(
+fn parse_likelihood_tokens(
+    kind: &str,
     tok: &[u8],
     n_gt: usize,
     maxlr: f32,
     likes_scratch: &mut [f64],
     out_pls: &mut [u8],
+    parse_val: impl Fn(&[u8]) -> Result<f64>,
 ) -> Result<()> {
     if tok.is_empty() || tok == b"." {
         out_pls.fill(0);
@@ -1052,21 +988,15 @@ fn parse_gl_tokens(
     let mut k = 0usize;
     let mut start = 0usize;
     while start <= tok.len() {
-        let end = match memchr(b',', &tok[start..]) {
-            Some(rel) => start + rel,
-            None => tok.len(),
-        };
+        let end = memchr(b',', &tok[start..]).map_or(tok.len(), |rel| start + rel);
         if k >= n_gt {
-            bail!("too many GL subfields (expected {n_gt})");
+            bail!("too many {kind} subfields (expected {n_gt})");
         }
         let sub = &tok[start..end];
         if sub == b"." {
-            bail!("missing subfield inside GL tuple");
+            bail!("missing subfield inside {kind} tuple");
         }
-        let g: f64 = lexical_core::parse(sub).map_err(|_| {
-            anyhow::anyhow!("invalid GL float {:?}", std::str::from_utf8(sub))
-        })?;
-        likes_scratch[k] = 10.0_f64.powf(g);
+        likes_scratch[k] = parse_val(sub)?;
         k += 1;
         if end == tok.len() {
             break;
@@ -1074,10 +1004,25 @@ fn parse_gl_tokens(
         start = end + 1;
     }
     if k != n_gt {
-        bail!("unexpected number of GL subfields: got {k}, expected {n_gt}");
+        bail!("unexpected number of {kind} subfields: got {k}, expected {n_gt}");
     }
     quantize_likelihoods(likes_scratch, maxlr, out_pls);
     Ok(())
+}
+
+#[inline]
+fn parse_gl_tokens(
+    tok: &[u8],
+    n_gt: usize,
+    maxlr: f32,
+    likes_scratch: &mut [f64],
+    out_pls: &mut [u8],
+) -> Result<()> {
+    parse_likelihood_tokens("GL", tok, n_gt, maxlr, likes_scratch, out_pls, |sub| {
+        let g: f64 = lexical_core::parse(sub)
+            .map_err(|_| anyhow::anyhow!("invalid GL float {:?}", std::str::from_utf8(sub)))?;
+        Ok(10.0_f64.powf(g))
+    })
 }
 
 #[inline]
@@ -1088,65 +1033,36 @@ fn parse_pl_tokens(
     likes_scratch: &mut [f64],
     out_pls: &mut [u8],
 ) -> Result<()> {
-    if tok.is_empty() || tok == b"." {
-        out_pls.fill(0);
-        return Ok(());
-    }
-    let mut k = 0usize;
-    let mut start = 0usize;
-    while start <= tok.len() {
-        let end = match memchr(b',', &tok[start..]) {
-            Some(rel) => start + rel,
-            None => tok.len(),
-        };
-        if k >= n_gt {
-            bail!("too many PL subfields (expected {n_gt})");
-        }
-        let sub = &tok[start..end];
-        if sub == b"." {
-            bail!("missing subfield inside PL tuple");
-        }
-        let p: i32 = lexical_core::parse(sub).map_err(|_| {
-            anyhow::anyhow!("invalid PL integer {:?}", std::str::from_utf8(sub))
-        })?;
-        likes_scratch[k] = 10.0_f64.powf(-(p as f64) / 10.0);
-        k += 1;
-        if end == tok.len() {
-            break;
-        }
-        start = end + 1;
-    }
-    if k != n_gt {
-        bail!("unexpected number of PL subfields: got {k}, expected {n_gt}");
-    }
-    quantize_likelihoods(likes_scratch, maxlr, out_pls);
-    Ok(())
+    parse_likelihood_tokens("PL", tok, n_gt, maxlr, likes_scratch, out_pls, |sub| {
+        let p: i32 = lexical_core::parse(sub)
+            .map_err(|_| anyhow::anyhow!("invalid PL integer {:?}", std::str::from_utf8(sub)))?;
+        Ok(10.0_f64.powf(-(p as f64) / 10.0))
+    })
 }
 
 /// Lookup table `0..=200` formatted like Beagle `DecimalFormat("#.##")` (`"0"`, `"0.01"`, `"0.1"`, `"1"`, `"2"`).
 fn ds_lut() -> &'static [String; 201] {
-    static LUT: OnceLock<[String; 201]> = OnceLock::new();
-    LUT.get_or_init(|| {
+    static LUT: LazyLock<[String; 201]> = LazyLock::new(|| {
         std::array::from_fn(|i| {
             let whole = i / 100;
             let frac = i % 100;
             if frac == 0 {
                 format!("{whole}")
-            } else if frac % 10 == 0 {
+            } else if frac.is_multiple_of(10) {
                 format!("{whole}.{}", frac / 10)
             } else {
                 format!("{whole}.{frac:02}")
             }
         })
-    })
+    });
+    &LUT
 }
 
 /// Precomputed 804-entry byte-token LUT for biallelic diploid `\tGT:DS` cells:
 /// `gt_code = (a1 << 1) | a2` in `0..4` (`"\t0|0:"`, `"\t0|1:"`, `"\t1|0:"`, `"\t1|1:"`),
 /// `ds_idx` in `0..=200`, stored as zero-padded `([u8; 16], len)`.
 fn diploid_biallelic_ds_lut() -> &'static [([u8; 16], u8); 804] {
-    static LUT: OnceLock<[([u8; 16], u8); 804]> = OnceLock::new();
-    LUT.get_or_init(|| {
+    static LUT: LazyLock<[([u8; 16], u8); 804]> = LazyLock::new(|| {
         let ds_vals = ds_lut();
         let prefixes: [&[u8; 5]; 4] = [b"\t0|0:", b"\t0|1:", b"\t1|0:", b"\t1|1:"];
         std::array::from_fn(|idx| {
@@ -1158,7 +1074,8 @@ fn diploid_biallelic_ds_lut() -> &'static [([u8; 16], u8); 804] {
             buf[5..5 + ds_bytes.len()].copy_from_slice(ds_bytes);
             (buf, (5 + ds_bytes.len()) as u8)
         })
-    })
+    });
+    &LUT
 }
 
 /// Computes VCF/BCF reference span `rlen` (`>= 1`) from `POS`, optional `END`, and `REF` length.
@@ -1231,22 +1148,7 @@ impl VcfFusedEncoder {
 
     #[inline]
     pub fn passes_raw_qc(&self, has_alt: bool, dr2: f32, af: &[f32]) -> bool {
-        if dr2 < self.min_dr2 {
-            return false;
-        }
-        if self.min_maf > 0.0 {
-            if !has_alt {
-                return false;
-            }
-            let max_maf = af
-                .iter()
-                .map(|&f| f.min(1.0 - f))
-                .fold(0.0f32, f32::max);
-            if max_maf < self.min_maf {
-                return false;
-            }
-        }
-        true
+        passes_site_qc(dr2, self.min_dr2, has_alt, af, self.min_maf)
     }
 
     /// Formats and BGZF-compresses (or appends plain) a raw emitted site from flat worker slabs.
@@ -1397,8 +1299,9 @@ impl VcfFusedEncoder {
 
 /// Lookup table `0..=100` formatted like Beagle `R2_VALS` (`"0.00"`..`"1.00"`).
 fn r2_lut() -> &'static [String; 101] {
-    static LUT: OnceLock<[String; 101]> = OnceLock::new();
-    LUT.get_or_init(|| std::array::from_fn(|i| format!("{:.2}", (i as f64) / 100.0)))
+    static LUT: LazyLock<[String; 101]> =
+        LazyLock::new(|| std::array::from_fn(|i| format!("{:.2}", (i as f64) / 100.0)));
+    &LUT
 }
 
 /// Streaming BGZIP-compressed (or plain `.vcf`) imputed/phased VCF 4.2 writer.
@@ -1605,23 +1508,13 @@ impl VcfImputedWriter {
 
     #[inline]
     fn passes_qc(&self, site: &ImputedSiteSummary) -> bool {
-        if site.dr2 < self.min_dr2 {
-            return false;
-        }
-        if self.min_maf > 0.0 {
-            if site.alt_alleles.is_empty() {
-                return false;
-            }
-            let max_maf = site
-                .af
-                .iter()
-                .map(|&f| f.min(1.0 - f))
-                .fold(0.0f32, f32::max);
-            if max_maf < self.min_maf {
-                return false;
-            }
-        }
-        true
+        passes_site_qc(
+            site.dr2,
+            self.min_dr2,
+            !site.alt_alleles.is_empty(),
+            &site.af,
+            self.min_maf,
+        )
     }
 }
 
@@ -1636,7 +1529,6 @@ impl ImputedWriter for VcfImputedWriter {
         let is_gz = self
             .out_path
             .extension()
-            .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("gz") || e.eq_ignore_ascii_case("bgz"));
         let index_cfg = (is_gz && self.write_index).then_some((
             if self.csi_index {
