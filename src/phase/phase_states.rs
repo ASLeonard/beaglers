@@ -293,6 +293,11 @@ impl<'a> BasicPhaseStates<'a> {
         plane_stride: usize,
     ) {
         let n_plane_words = n_comp_haps.div_ceil(64);
+        let last_word_mask = if (n_comp_haps & 63) == 0 {
+            u64::MAX
+        } else {
+            (1u64 << (n_comp_haps & 63)) - 1
+        };
         let hap1 = sample_phase.hap1();
         let hap2 = sample_phase.hap2();
         let mut miss_index = 0usize;
@@ -355,6 +360,9 @@ impl<'a> BasicPhaseStates<'a> {
                             mm0[w] |= plane[w] ^ mask1;
                         }
                     }
+                    if n_plane_words > 0 {
+                        mm0[n_plane_words - 1] &= last_word_mask;
+                    }
                 } else {
                     mm0.fill(0);
                 }
@@ -383,6 +391,10 @@ impl<'a> BasicPhaseStates<'a> {
                             mm1[w] |= p ^ mask1;
                             mm2[w] |= p ^ mask2;
                         }
+                    }
+                    if n_plane_words > 0 {
+                        mm1[n_plane_words - 1] &= last_word_mask;
+                        mm2[n_plane_words - 1] &= last_word_mask;
                     }
                 } else {
                     mm1.fill(0);

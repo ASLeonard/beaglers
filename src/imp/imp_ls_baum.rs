@@ -15,11 +15,217 @@ use crate::imp::state_probs::{
 use rayon::prelude::*;
 use std::ops::Range;
 
+#[cfg(test)]
 const IMP_CHK_STRIDE: usize = 64;
+const IMP_COLLAPSED_STRIDE: usize = 32;
 
 #[inline(always)]
 fn bit_at(bits: &[u64], j: usize) -> u64 {
     (bits[j >> 6] >> (j & 63)) & 1
+}
+
+/// Reusable per-worker scratch for exact pattern-collapsed `<=32`-cluster HMM blocks.
+#[derive(Default)]
+struct CollapsedBlockScratch {
+    pats: Vec<u32>,
+    ht_keys: Vec<u32>,
+    ht_gen: Vec<u32>,
+    ht_vals: Vec<u16>,
+    cur_gen: u32,
+    state_class: Vec<u16>,
+    class_pats: Vec<u32>,
+    class_counts: Vec<u32>,
+    class_off: Vec<u32>,
+    class_members: Vec<u32>,
+    class_cursor: Vec<u32>,
+    m_cnt: Vec<f32>,
+    s_sum: Vec<f32>,
+    w_sum: Vec<f32>,
+    x_sum: Vec<f32>,
+    n_sum: Vec<f32>,
+    p_tbl: Vec<f32>,
+    q_tbl: Vec<f32>,
+    r_raw_tbl: Vec<f32>,
+    t_raw_tbl: Vec<f32>,
+    gamma_tbl: Vec<f32>,
+    r_work: Vec<f32>,
+    t_work: Vec<f32>,
+    r_end: Vec<f32>,
+    t_end: Vec<f32>,
+    inv_state_sums: [f32; IMP_COLLAPSED_STRIDE],
+    state_sum_pos: [bool; IMP_COLLAPSED_STRIDE],
+    tmp_p1_row: Vec<f32>,
+    tmp_cands: Vec<(u32, f32, f32, f32)>,
+}
+
+impl CollapsedBlockScratch {
+    fn new(max_states: usize) -> Self {
+        let ht_cap = (max_states.saturating_mul(2)).next_power_of_two().max(4096);
+        let init_k = max_states.min(256);
+        Self {
+            pats: Vec::with_capacity(max_states),
+            ht_keys: vec![0; ht_cap],
+            ht_gen: vec![0; ht_cap],
+            ht_vals: vec![0; ht_cap],
+            cur_gen: 1,
+            state_class: Vec::with_capacity(max_states),
+            class_pats: Vec::with_capacity(init_k),
+            class_counts: Vec::with_capacity(init_k),
+            class_off: Vec::with_capacity(init_k + 1),
+            class_members: Vec::with_capacity(max_states),
+            class_cursor: Vec::with_capacity(init_k),
+            m_cnt: Vec::with_capacity(init_k),
+            s_sum: Vec::with_capacity(init_k),
+            w_sum: Vec::with_capacity(init_k),
+            x_sum: Vec::with_capacity(init_k),
+            n_sum: Vec::with_capacity(init_k),
+            p_tbl: Vec::with_capacity(IMP_COLLAPSED_STRIDE * init_k),
+            q_tbl: Vec::with_capacity(IMP_COLLAPSED_STRIDE * init_k),
+            r_raw_tbl: Vec::with_capacity(IMP_COLLAPSED_STRIDE * init_k),
+            t_raw_tbl: Vec::with_capacity(IMP_COLLAPSED_STRIDE * init_k),
+            gamma_tbl: Vec::with_capacity(IMP_COLLAPSED_STRIDE * init_k),
+            r_work: Vec::with_capacity(init_k),
+            t_work: Vec::with_capacity(init_k),
+            r_end: Vec::with_capacity(init_k),
+            t_end: Vec::with_capacity(init_k),
+            inv_state_sums: [0.0; IMP_COLLAPSED_STRIDE],
+            state_sum_pos: [false; IMP_COLLAPSED_STRIDE],
+            tmp_p1_row: Vec::with_capacity(max_states),
+            tmp_cands: Vec::with_capacity(max_states.min(128)),
+        }
+    }
+}
+
+fn build_block_classes(
+    bits_block: &[u64],
+    n_words: usize,
+    n_states: usize,
+    block_len: usize,
+    need_members: bool,
+    cs: &mut CollapsedBlockScratch,
+) -> usize {
+    debug_assert!(block_len <= IMP_COLLAPSED_STRIDE);
+    let max_classes = (n_states * 3) / 4;
+    if max_classes == 0 {
+        return n_states;
+    }
+
+    cs.pats.resize(n_states, 0);
+    cs.pats[..n_states].fill(0);
+
+    let last_rem = n_states & 63;
+    let last_mask = if last_rem == 0 {
+        u64::MAX
+    } else {
+        (1u64 << last_rem) - 1
+    };
+    for t in 0..block_len {
+        let row = &bits_block[t * n_words..(t + 1) * n_words];
+        let bit = 1u32 << t;
+        for (w, &word) in row.iter().enumerate() {
+            let valid = if w + 1 == n_words {
+                last_mask
+            } else {
+                u64::MAX
+            };
+            let mut mm = (!word) & valid;
+            let base = w << 6;
+            while mm != 0 {
+                let tz = mm.trailing_zeros() as usize;
+                cs.pats[base + tz] |= bit;
+                mm &= mm - 1;
+            }
+        }
+    }
+
+    let needed_ht = (max_classes.saturating_mul(2)).next_power_of_two().max(256);
+    if cs.ht_keys.len() < needed_ht {
+        cs.ht_keys.resize(needed_ht, 0);
+        cs.ht_gen.resize(needed_ht, 0);
+        cs.ht_vals.resize(needed_ht, 0);
+    }
+    let ht_mask = cs.ht_keys.len() - 1;
+    cs.cur_gen = cs.cur_gen.wrapping_add(1);
+    if cs.cur_gen == 0 {
+        cs.ht_gen.fill(0);
+        cs.cur_gen = 1;
+    }
+    let stamp = cs.cur_gen;
+
+    cs.state_class.resize(n_states, 0);
+    cs.class_pats.clear();
+    cs.class_counts.clear();
+    let mut zero_class = u16::MAX;
+
+    for j in 0..n_states {
+        let pat = cs.pats[j];
+        if pat == 0 {
+            if zero_class == u16::MAX {
+                let c = cs.class_pats.len();
+                if c >= max_classes {
+                    return max_classes + 1;
+                }
+                zero_class = c as u16;
+                cs.class_pats.push(0);
+                cs.class_counts.push(0);
+            }
+            cs.state_class[j] = zero_class;
+            cs.class_counts[zero_class as usize] += 1;
+        } else {
+            let mut x = pat.wrapping_mul(0x9E37_79B1);
+            x ^= x >> 16;
+            let mut h = (x as usize) & ht_mask;
+            loop {
+                if cs.ht_gen[h] != stamp {
+                    let c = cs.class_pats.len();
+                    if c >= max_classes {
+                        return max_classes + 1;
+                    }
+                    cs.ht_gen[h] = stamp;
+                    cs.ht_keys[h] = pat;
+                    cs.ht_vals[h] = c as u16;
+                    cs.class_pats.push(pat);
+                    cs.class_counts.push(1);
+                    cs.state_class[j] = c as u16;
+                    break;
+                }
+                if cs.ht_keys[h] == pat {
+                    let c = cs.ht_vals[h];
+                    cs.state_class[j] = c;
+                    cs.class_counts[c as usize] += 1;
+                    break;
+                }
+                h = (h + 1) & ht_mask;
+            }
+        }
+    }
+
+    let k = cs.class_pats.len();
+    cs.m_cnt.resize(k, 0.0);
+    for (dst, &cnt) in cs.m_cnt[..k].iter_mut().zip(cs.class_counts[..k].iter()) {
+        *dst = cnt as f32;
+    }
+
+    if need_members {
+        cs.class_off.resize(k + 1, 0);
+        let mut acc = 0u32;
+        for c in 0..k {
+            cs.class_off[c] = acc;
+            acc += cs.class_counts[c];
+        }
+        cs.class_off[k] = acc;
+        cs.class_cursor.resize(k, 0);
+        cs.class_cursor[..k].copy_from_slice(&cs.class_off[..k]);
+        cs.class_members.resize(n_states, 0);
+        for (j, &c_u16) in cs.state_class[..n_states].iter().enumerate() {
+            let c = c_u16 as usize;
+            let dst = cs.class_cursor[c] as usize;
+            cs.class_cursor[c] += 1;
+            cs.class_members[dst] = j as u32;
+        }
+    }
+
+    k
 }
 
 /// Reusable per-thread scratch buffers for `ImpLSBaum` (zero inner-loop heap allocations).
@@ -35,12 +241,13 @@ pub struct ImpWorkerScratch {
     csr_candidates: Vec<(u32, f32)>,
     rev_cand_q16: Vec<(u32, u16, u16)>,
     cluster_spans: Vec<(u32, u32)>,
+    collapsed: CollapsedBlockScratch,
 }
 
 impl ImpWorkerScratch {
     /// Preallocates L2-sized checkpoint/block buffers for `(n_clusters, max_states)`.
     pub fn new(n_clusters: usize, max_states: usize) -> Self {
-        let chk_blocks = n_clusters.div_ceil(IMP_CHK_STRIDE);
+        let chk_blocks = n_clusters.div_ceil(IMP_COLLAPSED_STRIDE);
         let bit_cap = n_clusters.saturating_mul(max_states.div_ceil(64));
         Self {
             states: ImpStates::new(max_states),
@@ -48,12 +255,13 @@ impl ImpWorkerScratch {
             bwd_val: Vec::with_capacity(max_states),
             chk_rows: Vec::with_capacity(chk_blocks.saturating_mul(max_states)),
             chk_sums: Vec::with_capacity(chk_blocks),
-            block_fwd: Vec::with_capacity(IMP_CHK_STRIDE.saturating_mul(max_states)),
+            block_fwd: Vec::with_capacity(IMP_COLLAPSED_STRIDE.saturating_mul(max_states)),
             cur_post: Vec::with_capacity(max_states),
             next_post: Vec::with_capacity(max_states),
             csr_candidates: Vec::with_capacity(max_states.min(128)),
             rev_cand_q16: Vec::with_capacity(n_clusters.saturating_mul(16)),
             cluster_spans: Vec::with_capacity(n_clusters),
+            collapsed: CollapsedBlockScratch::new(max_states),
         }
     }
 }
@@ -91,11 +299,11 @@ impl ImpLSBaum {
         let local_active_start = active_start - hmm_start;
         let local_active_end = active_end - hmm_start;
         let local_need_last = local_active_end.min(hmm_len - 1);
-        let b_last = local_need_last / IMP_CHK_STRIDE;
+        let b_last = local_need_last / IMP_COLLAPSED_STRIDE;
 
         scratch.chk_rows.resize(b_last * n_states, 0.0);
         scratch.chk_sums.resize(b_last, 0.0);
-        scratch.block_fwd.resize(IMP_CHK_STRIDE * n_states, 0.0);
+        scratch.block_fwd.resize(IMP_COLLAPSED_STRIDE * n_states, 0.0);
         scratch.cur_post.resize(n_states, 0.0);
         scratch.next_post.resize(n_states, 0.0);
         scratch.bwd_val.resize(n_states, 0.0);
@@ -104,7 +312,7 @@ impl ImpLSBaum {
         let threshold = CsrStateProbs::threshold(n_states);
         let max_state_probs = imp_data.config().max_state_probs;
 
-        run_checkpointed_q16_raw_bits(
+        run_checkpointed_q16_collapsed_raw_bits(
             hmm_len,
             n_states,
             local_active_start,
@@ -123,6 +331,7 @@ impl ImpLSBaum {
             &mut scratch.csr_candidates,
             &mut scratch.rev_cand_q16,
             &mut scratch.cluster_spans,
+            &mut scratch.collapsed,
         );
         n_states
     }
@@ -199,6 +408,64 @@ impl ImpLSBaum {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_checkpointed_q16_collapsed_raw_bits(
+    hmm_len: usize,
+    n_states: usize,
+    local_active_start: usize,
+    local_active_end: usize,
+    max_state_probs: Option<usize>,
+    threshold: f32,
+    err_prob_at: impl Fn(usize) -> f32,
+    p_recomb_at: impl Fn(usize) -> f32,
+    alleles_match_bits: &[u64],
+    chk_rows: &mut [f32],
+    chk_sums: &mut [f32],
+    block_fwd: &mut [f32],
+    cur_post: &mut [f32],
+    next_post: &mut [f32],
+    bwd_val: &mut [f32],
+    csr_candidates: &mut Vec<(u32, f32)>,
+    rev_cand_q16: &mut Vec<(u32, u16, u16)>,
+    cluster_spans: &mut [(u32, u32)],
+    collapsed: &mut CollapsedBlockScratch,
+) {
+    if hmm_len == 0 || n_states == 0 {
+        return;
+    }
+    let n_words = n_states.div_ceil(64);
+    assert!(alleles_match_bits.len() >= hmm_len * n_words);
+    assert!(
+        cur_post.len() >= n_states && next_post.len() >= n_states && bwd_val.len() >= n_states
+    );
+    dispatch_f32_simd!(
+        has_avx512(),
+        run_checkpointed_q16_collapsed(
+            hmm_len,
+            n_states,
+            n_words,
+            local_active_start,
+            local_active_end,
+            max_state_probs,
+            threshold,
+            &err_prob_at,
+            &p_recomb_at,
+            alleles_match_bits,
+            chk_rows,
+            chk_sums,
+            block_fwd,
+            cur_post,
+            next_post,
+            bwd_val,
+            csr_candidates,
+            rev_cand_q16,
+            cluster_spans,
+            collapsed,
+        )
+    );
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_checkpointed_q16_raw_bits(
     hmm_len: usize,
@@ -324,9 +591,11 @@ macro_rules! impl_imp_baum_isa {
     ($mod_name:ident, $simd_path:path $(, #[$tf:meta])?) => {
         mod $mod_name {
             use super::{
-                bit_at, encode_q16, select_compact_candidates, select_top_k_slots,
-                IMP_CHK_STRIDE, PRIMARY_COMPACT_THRESHOLD,
+                CollapsedBlockScratch, IMP_COLLAPSED_STRIDE, PRIMARY_COMPACT_THRESHOLD, bit_at,
+                build_block_classes, encode_q16, select_compact_candidates, select_top_k_slots,
             };
+            #[cfg(test)]
+            use super::IMP_CHK_STRIDE;
             use $simd_path as S;
 
             $(#[$tf])?
@@ -734,6 +1003,7 @@ macro_rules! impl_imp_baum_isa {
                 }
             }
 
+            #[cfg(test)]
             #[allow(clippy::too_many_arguments)]
             $(#[$tf])?
             pub fn run_checkpointed_q16<'a>(
@@ -967,6 +1237,814 @@ macro_rules! impl_imp_baum_isa {
                             }
                         }
                         std::mem::swap(&mut cur_p, &mut next_p);
+                    }
+                }
+            }
+
+            #[allow(dead_code, clippy::too_many_arguments)]
+            $(#[$tf])?
+            pub fn run_checkpointed_q16_collapsed<'a>(
+                hmm_len: usize,
+                n_states: usize,
+                n_words: usize,
+                local_active_start: usize,
+                local_active_end: usize,
+                max_state_probs: Option<usize>,
+                threshold: f32,
+                err_prob_at: &impl Fn(usize) -> f32,
+                p_recomb_at: &impl Fn(usize) -> f32,
+                alleles_match_bits: &[u64],
+                chk_rows: &mut [f32],
+                chk_sums: &mut [f32],
+                block_fwd: &mut [f32],
+                mut cur_post: &'a mut [f32],
+                mut next_post: &'a mut [f32],
+                bwd_val: &mut [f32],
+                csr_candidates: &mut Vec<(u32, f32)>,
+                rev_cand_q16: &mut Vec<(u32, u16, u16)>,
+                cluster_spans: &mut [(u32, u32)],
+                cs: &mut CollapsedBlockScratch,
+            ) {
+                let inv_n_states = 1.0_f32 / (n_states as f32);
+                let local_need_last = local_active_end.min(hmm_len - 1);
+                let b_first = local_active_start / IMP_COLLAPSED_STRIDE;
+                let b_last = local_need_last / IMP_COLLAPSED_STRIDE;
+
+                // 1. Forward checkpoint pass over 0 .. b_last * 32.
+                if b_last > 0 {
+                    let mut last_sum = 1.0_f32;
+                    for b_idx in 0..b_last {
+                        let b_start = b_idx * IMP_COLLAPSED_STRIDE;
+                        let b_end = b_start + IMP_COLLAPSED_STRIDE;
+                        let bits_block = &alleles_match_bits[b_start * n_words..b_end * n_words];
+                        let k = build_block_classes(
+                            bits_block,
+                            n_words,
+                            n_states,
+                            IMP_COLLAPSED_STRIDE,
+                            false,
+                            cs,
+                        );
+                        let mut collapsed_ok = false;
+                        if k <= (n_states * 3) / 4 {
+                            cs.s_sum.resize(k, 0.0);
+                            cs.s_sum[..k].fill(0.0);
+                            if b_idx > 0 {
+                                for (&c_u16, &f) in
+                                    cs.state_class[..n_states].iter().zip(&cur_post[..n_states])
+                                {
+                                    cs.s_sum[c_u16 as usize] += f;
+                                }
+                            }
+                            cs.p_tbl.resize(k, if b_idx == 0 { 0.0 } else { 1.0 });
+                            cs.q_tbl.resize(k, 0.0);
+                            cs.p_tbl[..k].fill(if b_idx == 0 { 0.0 } else { 1.0 });
+                            cs.q_tbl[..k].fill(0.0);
+                            let mut blk_sum = last_sum;
+                            collapsed_ok = true;
+                            for t in 0..IMP_COLLAPSED_STRIDE {
+                                let m = b_start + t;
+                                let p_err = err_prob_at(m);
+                                let p_no_err = 1.0_f32 - p_err;
+                                let bit = 1u32 << t;
+                                let mut z_t = 0.0_f32;
+                                let mut max_p = 0.0_f32;
+                                if b_idx == 0 && t == 0 {
+                                    for c in 0..k {
+                                        let em = if (cs.class_pats[c] & bit) != 0 {
+                                            p_err
+                                        } else {
+                                            p_no_err
+                                        };
+                                        cs.p_tbl[c] = 0.0;
+                                        cs.q_tbl[c] = em;
+                                        z_t += em * cs.m_cnt[c];
+                                    }
+                                } else {
+                                    let p_rec = p_recomb_at(m);
+                                    let scale = (1.0_f32 - p_rec) / blk_sum;
+                                    let shift = p_rec * inv_n_states;
+                                    for c in 0..k {
+                                        let em = if (cs.class_pats[c] & bit) != 0 {
+                                            p_err
+                                        } else {
+                                            p_no_err
+                                        };
+                                        let p_new = em * scale * cs.p_tbl[c];
+                                        let q_new = em * scale.mul_add(cs.q_tbl[c], shift);
+                                        cs.p_tbl[c] = p_new;
+                                        cs.q_tbl[c] = q_new;
+                                        max_p = max_p.max(p_new.abs());
+                                        z_t += p_new.mul_add(cs.s_sum[c], q_new * cs.m_cnt[c]);
+                                    }
+                                }
+                                if !z_t.is_finite() || z_t <= 0.0 || max_p > 1e15 {
+                                    collapsed_ok = false;
+                                    break;
+                                }
+                                blk_sum = z_t;
+                            }
+                            if collapsed_ok {
+                                if b_idx == 0 {
+                                    for (&c_u16, dst) in cs.state_class[..n_states]
+                                        .iter()
+                                        .zip(&mut next_post[..n_states])
+                                    {
+                                        *dst = cs.q_tbl[c_u16 as usize];
+                                    }
+                                } else {
+                                    for ((&c_u16, &f), dst) in cs.state_class[..n_states]
+                                        .iter()
+                                        .zip(&cur_post[..n_states])
+                                        .zip(&mut next_post[..n_states])
+                                    {
+                                        let c = c_u16 as usize;
+                                        *dst = cs.p_tbl[c].mul_add(f, cs.q_tbl[c]);
+                                    }
+                                }
+                                std::mem::swap(&mut cur_post, &mut next_post);
+                                last_sum = blk_sum;
+                                chk_rows[b_idx * n_states..(b_idx + 1) * n_states]
+                                    .copy_from_slice(&cur_post[..n_states]);
+                                chk_sums[b_idx] = last_sum;
+                            }
+                        }
+
+                        if !collapsed_ok {
+                            for m in b_start..b_end {
+                                let p_err = err_prob_at(m);
+                                let bits_m = &alleles_match_bits[m * n_words..(m + 1) * n_words];
+                                if m == 0 {
+                                    last_sum = fwd_row0(
+                                        bits_m,
+                                        n_states,
+                                        p_err,
+                                        1.0_f32 - p_err,
+                                        &mut cur_post[..n_states],
+                                    );
+                                } else {
+                                    let p_rec = p_recomb_at(m);
+                                    let shift = p_rec * inv_n_states;
+                                    let scale = (1.0_f32 - p_rec) / last_sum;
+                                    last_sum = fwd_row_step(
+                                        bits_m,
+                                        &cur_post[..n_states],
+                                        &mut next_post[..n_states],
+                                        n_states,
+                                        scale,
+                                        shift,
+                                        p_err,
+                                        1.0_f32 - p_err,
+                                        inv_n_states,
+                                    );
+                                    std::mem::swap(&mut cur_post, &mut next_post);
+                                }
+                            }
+                            chk_rows[b_idx * n_states..(b_idx + 1) * n_states]
+                                .copy_from_slice(&cur_post[..n_states]);
+                            chk_sums[b_idx] = last_sum;
+                        }
+                    }
+                }
+
+                // 2. Right-flank backward-only pass in <= 32-cluster collapsed chunks.
+                bwd_val[..n_states].fill(inv_n_states);
+                let mut last_sum = 1.0_f32;
+                let mut rf_end = hmm_len;
+                let rf_start_all = local_need_last + 1;
+                while rf_end > rf_start_all {
+                    let rf_start = rf_end.saturating_sub(IMP_COLLAPSED_STRIDE).max(rf_start_all);
+                    let chunk_len = rf_end - rf_start;
+                    let mut chunk_ok = false;
+                    if chunk_len >= 4 {
+                        let bits_block =
+                            &alleles_match_bits[rf_start * n_words..rf_end * n_words];
+                        let k = build_block_classes(
+                            bits_block,
+                            n_words,
+                            n_states,
+                            chunk_len,
+                            false,
+                            cs,
+                        );
+                        if k <= (n_states * 3) / 4 {
+                            cs.w_sum.resize(k, 0.0);
+                            cs.w_sum[..k].fill(0.0);
+                            for (&c_u16, &b) in
+                                cs.state_class[..n_states].iter().zip(&bwd_val[..n_states])
+                            {
+                                cs.w_sum[c_u16 as usize] += b;
+                            }
+                            cs.r_work.resize(k, 1.0);
+                            cs.t_work.resize(k, 0.0);
+                            cs.r_work[..k].fill(1.0);
+                            cs.t_work[..k].fill(0.0);
+                            let mut blk_bwd_sum = last_sum;
+                            chunk_ok = true;
+                            for t in (0..chunk_len).rev() {
+                                let m = rf_start + t;
+                                let p_rec = if m + 1 < hmm_len {
+                                    p_recomb_at(m + 1)
+                                } else {
+                                    0.0_f32
+                                };
+                                let p_err = err_prob_at(m);
+                                let p_no_err = 1.0_f32 - p_err;
+                                let scale = (1.0_f32 - p_rec) / blk_bwd_sum;
+                                let shift = p_rec * inv_n_states;
+                                let bit = 1u32 << t;
+                                let mut b_sum = 0.0_f32;
+                                let mut max_r = 0.0_f32;
+                                for c in 0..k {
+                                    let em = if (cs.class_pats[c] & bit) != 0 {
+                                        p_err
+                                    } else {
+                                        p_no_err
+                                    };
+                                    let r_new = em * scale * cs.r_work[c];
+                                    let t_new = em * scale.mul_add(cs.t_work[c], shift);
+                                    cs.r_work[c] = r_new;
+                                    cs.t_work[c] = t_new;
+                                    max_r = max_r.max(r_new.abs());
+                                    b_sum += r_new.mul_add(cs.w_sum[c], t_new * cs.m_cnt[c]);
+                                }
+                                if !b_sum.is_finite() || b_sum <= 0.0 || max_r > 1e15 {
+                                    chunk_ok = false;
+                                    break;
+                                }
+                                blk_bwd_sum = b_sum;
+                            }
+                            if chunk_ok {
+                                for (&c_u16, b) in cs.state_class[..n_states]
+                                    .iter()
+                                    .zip(&mut bwd_val[..n_states])
+                                {
+                                    let c = c_u16 as usize;
+                                    *b = cs.r_work[c].mul_add(*b, cs.t_work[c]);
+                                }
+                                last_sum = blk_bwd_sum;
+                            }
+                        }
+                    }
+                    if !chunk_ok {
+                        for m in (rf_start..rf_end).rev() {
+                            let p_rec = if m + 1 < hmm_len {
+                                p_recomb_at(m + 1)
+                            } else {
+                                0.0_f32
+                            };
+                            let p_err = err_prob_at(m);
+                            let scale = (1.0_f32 - p_rec) / last_sum;
+                            let shift = p_rec * inv_n_states;
+                            let bits_m = &alleles_match_bits[m * n_words..(m + 1) * n_words];
+                            last_sum = bwd_step_only(
+                                bits_m,
+                                &mut bwd_val[..n_states],
+                                n_states,
+                                scale,
+                                shift,
+                                p_err,
+                                1.0_f32 - p_err,
+                            );
+                        }
+                    }
+                    rf_end = rf_start;
+                }
+
+                // 3. Block-by-block backward pass + exact pattern-collapsed DP / uncollapsed fallback.
+                let initial_cut = if max_state_probs.is_some() {
+                    PRIMARY_COMPACT_THRESHOLD
+                } else {
+                    threshold
+                };
+                let mut cur_p = cur_post;
+                let mut next_p = next_post;
+
+                for b_idx in (b_first..=b_last).rev() {
+                    let b_start = b_idx * IMP_COLLAPSED_STRIDE;
+                    let b_end = ((b_idx + 1) * IMP_COLLAPSED_STRIDE).min(local_need_last + 1);
+                    let block_len = b_end - b_start;
+                    let m_lo = b_start.max(local_active_start);
+
+                    let mut block_ok = false;
+                    if block_len >= 4 {
+                        let bits_block = &alleles_match_bits[b_start * n_words..b_end * n_words];
+                        let k = build_block_classes(
+                            bits_block,
+                            n_words,
+                            n_states,
+                            block_len,
+                            true,
+                            cs,
+                        );
+                        if k <= (n_states * 3) / 4 {
+                            let need_n_sum = b_idx < b_last
+                                && (b_end - 1) < local_active_end
+                                && b_end < hmm_len;
+                            cs.s_sum.resize(k, 0.0);
+                            cs.w_sum.resize(k, 0.0);
+                            cs.x_sum.resize(k, 0.0);
+                            cs.s_sum[..k].fill(0.0);
+                            cs.w_sum[..k].fill(0.0);
+                            cs.x_sum[..k].fill(0.0);
+                            if need_n_sum {
+                                cs.n_sum.resize(k, 0.0);
+                                cs.n_sum[..k].fill(0.0);
+                            }
+
+                            if b_idx == 0 {
+                                if need_n_sum {
+                                    for ((&c_u16, &b_val), &n_val) in cs.state_class[..n_states]
+                                        .iter()
+                                        .zip(&bwd_val[..n_states])
+                                        .zip(&next_p[..n_states])
+                                    {
+                                        let c = c_u16 as usize;
+                                        cs.w_sum[c] += b_val;
+                                        cs.n_sum[c] += n_val;
+                                    }
+                                } else {
+                                    for (&c_u16, &b_val) in
+                                        cs.state_class[..n_states].iter().zip(&bwd_val[..n_states])
+                                    {
+                                        cs.w_sum[c_u16 as usize] += b_val;
+                                    }
+                                }
+                            } else {
+                                let f_in = &chk_rows[(b_idx - 1) * n_states..b_idx * n_states];
+                                if need_n_sum {
+                                    for (((&c_u16, &f_val), &b_val), &n_val) in
+                                        cs.state_class[..n_states]
+                                            .iter()
+                                            .zip(f_in)
+                                            .zip(&bwd_val[..n_states])
+                                            .zip(&next_p[..n_states])
+                                    {
+                                        let c = c_u16 as usize;
+                                        cs.s_sum[c] += f_val;
+                                        cs.w_sum[c] += b_val;
+                                        cs.x_sum[c] += f_val * b_val;
+                                        cs.n_sum[c] += n_val;
+                                    }
+                                } else {
+                                    for ((&c_u16, &f_val), &b_val) in cs.state_class[..n_states]
+                                        .iter()
+                                        .zip(f_in)
+                                        .zip(&bwd_val[..n_states])
+                                    {
+                                        let c = c_u16 as usize;
+                                        cs.s_sum[c] += f_val;
+                                        cs.w_sum[c] += b_val;
+                                        cs.x_sum[c] += f_val * b_val;
+                                    }
+                                }
+                            }
+
+                            let table_len = block_len * k;
+                            cs.p_tbl.resize(table_len, 0.0);
+                            cs.q_tbl.resize(table_len, 0.0);
+                            cs.r_raw_tbl.resize(table_len, 0.0);
+                            cs.t_raw_tbl.resize(table_len, 0.0);
+                            cs.gamma_tbl.resize(table_len, 0.0);
+
+                            // Collapsed forward over 0..block_len
+                            let mut fwd_sum = if b_idx == 0 { 1.0_f32 } else { chk_sums[b_idx - 1] };
+                            let mut fwd_ok = true;
+                            for t in 0..block_len {
+                                let m = b_start + t;
+                                let p_err = err_prob_at(m);
+                                let p_no_err = 1.0_f32 - p_err;
+                                let bit = 1u32 << t;
+                                let off_t = t * k;
+                                let mut z_t = 0.0_f32;
+                                let mut max_p = 0.0_f32;
+                                if b_idx == 0 && t == 0 {
+                                    for c in 0..k {
+                                        let em = if (cs.class_pats[c] & bit) != 0 {
+                                            p_err
+                                        } else {
+                                            p_no_err
+                                        };
+                                        cs.p_tbl[c] = 0.0;
+                                        cs.q_tbl[c] = em;
+                                        z_t += em * cs.m_cnt[c];
+                                    }
+                                } else {
+                                    let p_rec = p_recomb_at(m);
+                                    let scale = (1.0_f32 - p_rec) / fwd_sum;
+                                    let shift = p_rec * inv_n_states;
+                                    for c in 0..k {
+                                        let em = if (cs.class_pats[c] & bit) != 0 {
+                                            p_err
+                                        } else {
+                                            p_no_err
+                                        };
+                                        let (p_prev, q_prev) = if t == 0 {
+                                            (1.0_f32, 0.0_f32)
+                                        } else {
+                                            let off_prev = (t - 1) * k;
+                                            (cs.p_tbl[off_prev + c], cs.q_tbl[off_prev + c])
+                                        };
+                                        let p_new = em * scale * p_prev;
+                                        let q_new = em * scale.mul_add(q_prev, shift);
+                                        cs.p_tbl[off_t + c] = p_new;
+                                        cs.q_tbl[off_t + c] = q_new;
+                                        max_p = max_p.max(p_new.abs());
+                                        z_t += p_new.mul_add(cs.s_sum[c], q_new * cs.m_cnt[c]);
+                                    }
+                                }
+                                if !z_t.is_finite() || z_t <= 0.0 || max_p > 1e15 {
+                                    fwd_ok = false;
+                                    break;
+                                }
+                                fwd_sum = z_t;
+                            }
+
+                            // Collapsed backward over (0..block_len).rev()
+                            let mut blk_last_sum = last_sum;
+                            if fwd_ok {
+                                cs.r_work.resize(k, 1.0);
+                                cs.t_work.resize(k, 0.0);
+                                cs.r_work[..k].fill(1.0);
+                                cs.t_work[..k].fill(0.0);
+                                block_ok = true;
+                                for t in (0..block_len).rev() {
+                                    let m = b_start + t;
+                                    let p_rec = if m + 1 < hmm_len {
+                                        p_recomb_at(m + 1)
+                                    } else {
+                                        0.0_f32
+                                    };
+                                    let p_err = err_prob_at(m);
+                                    let p_no_err = 1.0_f32 - p_err;
+                                    let scale = (1.0_f32 - p_rec) / blk_last_sum;
+                                    let shift = p_rec * inv_n_states;
+                                    let bit = 1u32 << t;
+                                    let off_t = t * k;
+                                    let mut st_sum = 0.0_f32;
+                                    let mut bwd_sum = 0.0_f32;
+                                    let mut max_r = 0.0_f32;
+                                    for c in 0..k {
+                                        let em = if (cs.class_pats[c] & bit) != 0 {
+                                            p_err
+                                        } else {
+                                            p_no_err
+                                        };
+                                        let r_raw = scale * cs.r_work[c];
+                                        let t_raw = scale.mul_add(cs.t_work[c], shift);
+                                        cs.r_raw_tbl[off_t + c] = r_raw;
+                                        cs.t_raw_tbl[off_t + c] = t_raw;
+                                        let p_tc = cs.p_tbl[off_t + c];
+                                        let q_tc = cs.q_tbl[off_t + c];
+                                        let class_post_sum = p_tc * r_raw * cs.x_sum[c]
+                                            + p_tc * t_raw * cs.s_sum[c]
+                                            + q_tc * r_raw * cs.w_sum[c]
+                                            + q_tc * t_raw * cs.m_cnt[c];
+                                        cs.gamma_tbl[off_t + c] = class_post_sum;
+                                        st_sum += class_post_sum;
+
+                                        let r_after = em * r_raw;
+                                        let t_after = em * t_raw;
+                                        cs.r_work[c] = r_after;
+                                        cs.t_work[c] = t_after;
+                                        max_r = max_r.max(r_after.abs());
+                                        bwd_sum += r_after.mul_add(cs.w_sum[c], t_after * cs.m_cnt[c]);
+                                    }
+                                    if !st_sum.is_finite()
+                                        || st_sum <= 0.0
+                                        || !bwd_sum.is_finite()
+                                        || bwd_sum <= 0.0
+                                        || max_r > 1e15
+                                    {
+                                        block_ok = false;
+                                        break;
+                                    }
+                                    let inv_ss = 1.0_f32 / st_sum;
+                                    cs.inv_state_sums[t] = inv_ss;
+                                    cs.state_sum_pos[t] = true;
+                                    for g in &mut cs.gamma_tbl[off_t..off_t + k] {
+                                        *g *= inv_ss;
+                                    }
+                                    blk_last_sum = bwd_sum;
+                                }
+                            }
+
+                            if block_ok {
+                                cs.r_end.resize(k, 0.0);
+                                cs.t_end.resize(k, 0.0);
+                                cs.r_end[..k].copy_from_slice(&cs.r_work[..k]);
+                                cs.t_end[..k].copy_from_slice(&cs.t_work[..k]);
+
+                                let f_in: Option<&[f32]> = if b_idx == 0 {
+                                    None
+                                } else {
+                                    Some(&chk_rows[(b_idx - 1) * n_states..b_idx * n_states])
+                                };
+
+                                for m in (m_lo..b_end).rev() {
+                                    if m >= local_active_end {
+                                        continue;
+                                    }
+                                    let t = m - b_start;
+                                    let off_t = t * k;
+                                    let same_p1 = m + 1 == hmm_len;
+                                    let is_block_exit = t + 1 == block_len;
+                                    let inv_ss_t = cs.inv_state_sums[t];
+
+                                    cs.tmp_cands.clear();
+                                    for c in 0..k {
+                                        let skip = if same_p1 {
+                                            cs.gamma_tbl[off_t + c] <= initial_cut
+                                        } else if is_block_exit {
+                                            cs.gamma_tbl[off_t + c] <= initial_cut
+                                                && cs.n_sum[c] <= initial_cut
+                                        } else {
+                                            cs.gamma_tbl[off_t + c] <= initial_cut
+                                                && cs.gamma_tbl[off_t + k + c] <= initial_cut
+                                        };
+                                        if skip {
+                                            continue;
+                                        }
+                                        let p_t = cs.p_tbl[off_t + c];
+                                        let q_t = cs.q_tbl[off_t + c];
+                                        let r_t = cs.r_raw_tbl[off_t + c];
+                                        let t_t = cs.t_raw_tbl[off_t + c];
+                                        let (p_n, q_n, r_n, t_n, inv_ss_n) =
+                                            if !same_p1 && !is_block_exit {
+                                                let off_n = off_t + k;
+                                                (
+                                                    cs.p_tbl[off_n + c],
+                                                    cs.q_tbl[off_n + c],
+                                                    cs.r_raw_tbl[off_n + c],
+                                                    cs.t_raw_tbl[off_n + c],
+                                                    cs.inv_state_sums[t + 1],
+                                                )
+                                            } else {
+                                                (0.0, 0.0, 0.0, 0.0, 0.0)
+                                            };
+
+                                        let c0 = cs.class_off[c] as usize;
+                                        let c1 = cs.class_off[c + 1] as usize;
+                                        for &j_u32 in &cs.class_members[c0..c1] {
+                                            let j = j_u32 as usize;
+                                            let fj = f_in.map_or(0.0_f32, |fr| fr[j]);
+                                            let bj = bwd_val[j];
+                                            let p_cur =
+                                                p_t.mul_add(fj, q_t) * r_t.mul_add(bj, t_t) * inv_ss_t;
+                                            let p_nxt = if same_p1 {
+                                                p_cur
+                                            } else if is_block_exit {
+                                                next_p[j]
+                                            } else {
+                                                p_n.mul_add(fj, q_n)
+                                                    * r_n.mul_add(bj, t_n)
+                                                    * inv_ss_n
+                                            };
+                                            let s = p_cur.max(p_nxt);
+                                            if s > initial_cut {
+                                                cs.tmp_cands.push((j_u32, s, p_cur, p_nxt));
+                                            }
+                                        }
+                                    }
+
+                                    let start_idx = rev_cand_q16.len() as u32;
+                                    if !cs.tmp_cands.is_empty() {
+                                        if let Some(cap) = max_state_probs {
+                                            let cap = cap.max(1);
+                                            if cs.tmp_cands.len() > cap {
+                                                cs.tmp_cands.select_nth_unstable_by(cap - 1, |a, b| {
+                                                    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                                                });
+                                                cs.tmp_cands.truncate(cap);
+                                            }
+                                        }
+                                        cs.tmp_cands.sort_unstable_by_key(|x| x.0);
+                                        cluster_spans[m - local_active_start] =
+                                            (start_idx, cs.tmp_cands.len() as u32);
+                                        rev_cand_q16.reserve(cs.tmp_cands.len());
+                                        for &(j_u32, _, p_cur, p_nxt) in &cs.tmp_cands {
+                                            rev_cand_q16.push((
+                                                j_u32,
+                                                encode_q16(p_cur),
+                                                encode_q16(p_nxt),
+                                            ));
+                                        }
+                                    } else {
+                                        for j in 0..n_states {
+                                            let c = cs.state_class[j] as usize;
+                                            let fj = f_in.map_or(0.0_f32, |fr| fr[j]);
+                                            let bj = bwd_val[j];
+                                            cur_p[j] = cs.p_tbl[off_t + c].mul_add(fj, cs.q_tbl[off_t + c])
+                                                * cs.r_raw_tbl[off_t + c].mul_add(bj, cs.t_raw_tbl[off_t + c])
+                                                * inv_ss_t;
+                                        }
+                                        let p1_row: &[f32] = if same_p1 {
+                                            &cur_p[..n_states]
+                                        } else if is_block_exit {
+                                            &next_p[..n_states]
+                                        } else {
+                                            let off_n = off_t + k;
+                                            let inv_ss_n = cs.inv_state_sums[t + 1];
+                                            cs.tmp_p1_row.resize(n_states, 0.0);
+                                            for j in 0..n_states {
+                                                let c = cs.state_class[j] as usize;
+                                                let fj = f_in.map_or(0.0_f32, |fr| fr[j]);
+                                                let bj = bwd_val[j];
+                                                cs.tmp_p1_row[j] =
+                                                    cs.p_tbl[off_n + c].mul_add(fj, cs.q_tbl[off_n + c])
+                                                        * cs.r_raw_tbl[off_n + c]
+                                                            .mul_add(bj, cs.t_raw_tbl[off_n + c])
+                                                        * inv_ss_n;
+                                            }
+                                            &cs.tmp_p1_row[..n_states]
+                                        };
+                                        csr_candidates.clear();
+                                        select_compact_candidates(
+                                            &cur_p[..n_states],
+                                            p1_row,
+                                            threshold,
+                                            max_state_probs,
+                                            csr_candidates,
+                                        );
+                                        cluster_spans[m - local_active_start] =
+                                            (start_idx, csr_candidates.len() as u32);
+                                        rev_cand_q16.reserve(csr_candidates.len());
+                                        for &(j_u32, _) in csr_candidates.iter() {
+                                            let j = j_u32 as usize;
+                                            rev_cand_q16.push((
+                                                j_u32,
+                                                encode_q16(cur_p[j]),
+                                                encode_q16(p1_row[j]),
+                                            ));
+                                        }
+                                    }
+                                }
+
+                                if b_idx > b_first {
+                                    // Materialize next_p = posterior at t=0 BEFORE updating bwd_val.
+                                    let inv_ss_0 = cs.inv_state_sums[0];
+                                    if let Some(fr) = f_in {
+                                        for j in 0..n_states {
+                                            let c = cs.state_class[j] as usize;
+                                            let fj = fr[j];
+                                            let bj = bwd_val[j];
+                                            next_p[j] = cs.p_tbl[c].mul_add(fj, cs.q_tbl[c])
+                                                * cs.r_raw_tbl[c].mul_add(bj, cs.t_raw_tbl[c])
+                                                * inv_ss_0;
+                                            bwd_val[j] = cs.r_end[c].mul_add(bj, cs.t_end[c]);
+                                        }
+                                    } else {
+                                        for j in 0..n_states {
+                                            let c = cs.state_class[j] as usize;
+                                            let bj = bwd_val[j];
+                                            next_p[j] = cs.q_tbl[c]
+                                                * cs.r_raw_tbl[c].mul_add(bj, cs.t_raw_tbl[c])
+                                                * inv_ss_0;
+                                            bwd_val[j] = cs.r_end[c].mul_add(bj, cs.t_end[c]);
+                                        }
+                                    }
+                                    last_sum = blk_last_sum;
+                                }
+                            }
+                        }
+                    }
+
+                    if !block_ok {
+                        let mut fwd_last_sum = if b_idx == 0 {
+                            let p_err = err_prob_at(0);
+                            fwd_row0(
+                                &alleles_match_bits[..n_words],
+                                n_states,
+                                p_err,
+                                1.0_f32 - p_err,
+                                &mut block_fwd[..n_states],
+                            )
+                        } else {
+                            let chk_idx = b_idx - 1;
+                            let p_recomb = p_recomb_at(b_start);
+                            let p_err = err_prob_at(b_start);
+                            let shift = p_recomb * inv_n_states;
+                            let scale = (1.0_f32 - p_recomb) / chk_sums[chk_idx];
+                            let bits_m =
+                                &alleles_match_bits[b_start * n_words..(b_start + 1) * n_words];
+                            fwd_row_step(
+                                bits_m,
+                                &chk_rows[chk_idx * n_states..(chk_idx + 1) * n_states],
+                                &mut block_fwd[..n_states],
+                                n_states,
+                                scale,
+                                shift,
+                                p_err,
+                                1.0_f32 - p_err,
+                                inv_n_states,
+                            )
+                        };
+
+                        for m in (b_start + 1)..b_end {
+                            let lm = m - b_start;
+                            let p_recomb = p_recomb_at(m);
+                            let p_err = err_prob_at(m);
+                            let shift = p_recomb * inv_n_states;
+                            let scale = (1.0_f32 - p_recomb) / fwd_last_sum;
+                            let bits_m = &alleles_match_bits[m * n_words..(m + 1) * n_words];
+                            let (prev_slice, cur_slice) = block_fwd.split_at_mut(lm * n_states);
+                            fwd_last_sum = fwd_row_step(
+                                bits_m,
+                                &prev_slice[(lm - 1) * n_states..lm * n_states],
+                                &mut cur_slice[..n_states],
+                                n_states,
+                                scale,
+                                shift,
+                                p_err,
+                                1.0_f32 - p_err,
+                                inv_n_states,
+                            );
+                        }
+
+                        for m in (m_lo..b_end).rev() {
+                            let lm = m - b_start;
+                            let p_recomb = if m + 1 < hmm_len {
+                                p_recomb_at(m + 1)
+                            } else {
+                                0.0_f32
+                            };
+                            let p_err = err_prob_at(m);
+                            let scale = (1.0_f32 - p_recomb) / last_sum;
+                            let shift = p_recomb * inv_n_states;
+                            let bits_m = &alleles_match_bits[m * n_words..(m + 1) * n_words];
+                            let fwd_row = &block_fwd[lm * n_states..(lm + 1) * n_states];
+
+                            let (state_sum, bwd_val_sum) = bwd_step_with_post(
+                                bits_m,
+                                fwd_row,
+                                &mut bwd_val[..n_states],
+                                &mut cur_p[..n_states],
+                                n_states,
+                                scale,
+                                shift,
+                                p_err,
+                                1.0_f32 - p_err,
+                            );
+                            last_sum = if bwd_val_sum > 0.0 {
+                                bwd_val_sum
+                            } else {
+                                1.0
+                            };
+
+                            let is_active = m < local_active_end;
+                            let same_p1 = m + 1 == hmm_len;
+                            csr_candidates.clear();
+                            if state_sum > 0.0 {
+                                let inv_state_sum = 1.0_f32 / state_sum;
+                                norm_and_scan_post(
+                                    &mut cur_p[..n_states],
+                                    &next_p[..n_states],
+                                    n_states,
+                                    is_active,
+                                    same_p1,
+                                    inv_state_sum,
+                                    initial_cut,
+                                    csr_candidates,
+                                );
+                            } else {
+                                cur_p[..n_states].fill(inv_n_states);
+                            }
+
+                            if is_active {
+                                let p1_row = if same_p1 {
+                                    &cur_p[..n_states]
+                                } else {
+                                    &next_p[..n_states]
+                                };
+                                if state_sum > 0.0 && !csr_candidates.is_empty() {
+                                    if let Some(cap) = max_state_probs {
+                                        select_top_k_slots(csr_candidates, cap.max(1));
+                                    }
+                                } else {
+                                    select_compact_candidates(
+                                        &cur_p[..n_states],
+                                        p1_row,
+                                        threshold,
+                                        max_state_probs,
+                                        csr_candidates,
+                                    );
+                                }
+
+                                let start_idx = rev_cand_q16.len() as u32;
+                                let cnt = csr_candidates.len() as u32;
+                                cluster_spans[m - local_active_start] = (start_idx, cnt);
+                                rev_cand_q16.reserve(csr_candidates.len());
+                                for &(j_u32, _) in csr_candidates.iter() {
+                                    let j = j_u32 as usize;
+                                    rev_cand_q16.push((
+                                        j_u32,
+                                        encode_q16(cur_p[j]),
+                                        encode_q16(p1_row[j]),
+                                    ));
+                                }
+                            }
+                            std::mem::swap(&mut cur_p, &mut next_p);
+                        }
                     }
                 }
             }
@@ -1595,6 +2673,173 @@ mod tests {
                                 );
                             },
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn collapsed_imp_matches_uncollapsed_within_1_q16_ulp() {
+        let n_clusters = 145usize;
+        let err_prob_at = |m: usize| 0.001_f32 + ((m % 5) as f32) * 0.0005_f32;
+        let p_recomb_at = |m: usize| 0.012_f32 + ((m % 7) as f32) * 0.003_f32;
+
+        for &n_states in &[1usize, 7, 53, 96, 400] {
+            let n_words = n_states.div_ceil(64);
+            // Structured haplotypes so blocks naturally have few equivalence classes (<= 8 classes)
+            // plus one high-diversity middle block (32..64) that triggers uncollapsed fallback.
+            let mut alleles_match = vec![0u8; n_clusters * n_states];
+            for m in 0..n_clusters {
+                for j in 0..n_states {
+                    let v = if (32..64).contains(&m) {
+                        u8::from(((m * 37 + j * 13 + 7) % 5) != 0)
+                    } else if (64..96).contains(&m) {
+                        1 // all-match block (K = 1)
+                    } else {
+                        let grp = j % 6;
+                        u8::from(!((grp == 1 && m % 11 == 3) || (grp == 4 && m % 17 == 5)))
+                    };
+                    alleles_match[m * n_states + j] = v;
+                }
+            }
+            let match_bits = pack_match_bits(n_clusters, n_states, &alleles_match);
+            let n_ref_haps = 4096usize;
+            let mut ref_states = ImpStates::new(n_states);
+            for j in 0..n_states {
+                let base_hap = ((j * 97 + 11) % n_ref_haps) as u32;
+                ref_states.comp_hap_hap[j].clear();
+                ref_states.comp_hap_end[j].clear();
+                let switch_c = ((j * 17) % (n_clusters - 20)) + 10;
+                let alt_h = ((j * 131 + 29) % n_ref_haps) as u32;
+                ref_states.comp_hap_hap[j].push(base_hap);
+                ref_states.comp_hap_end[j].push(switch_c);
+                ref_states.comp_hap_hap[j].push(alt_h);
+                ref_states.comp_hap_end[j].push(n_clusters);
+            }
+
+            for (hmm_range, active_clusters) in [
+                (10usize..135usize, 20usize..110usize),
+                (15usize..145usize, 90usize..145usize),
+                (0usize..n_clusters, 0usize..n_clusters),
+            ] {
+                let hmm_start = hmm_range.start;
+                let hmm_len = hmm_range.len();
+                let local_active_start = active_clusters.start - hmm_start;
+                let local_active_end = active_clusters.end - hmm_start;
+                let local_need_last = local_active_end.min(hmm_len - 1);
+                let hmm_bits = &match_bits[hmm_start * n_words..hmm_range.end * n_words];
+                let threshold = CsrStateProbs::threshold(n_states);
+
+                for max_sp in [None, Some(4usize)] {
+                    // Uncollapsed reference
+                    let b_last_ref = local_need_last / IMP_CHK_STRIDE;
+                    let mut cr_ref = vec![0.0_f32; b_last_ref * n_states];
+                    let mut cs_ref = vec![0.0_f32; b_last_ref];
+                    let mut bf_ref = vec![0.0_f32; IMP_CHK_STRIDE * n_states];
+                    let mut cp_ref = vec![0.0_f32; n_states];
+                    let mut np_ref = vec![0.0_f32; n_states];
+                    let mut bv_ref = vec![0.0_f32; n_states];
+                    let mut cc_ref = Vec::new();
+                    let mut rc_ref = Vec::new();
+                    let mut sp_ref = vec![(0u32, 0u32); active_clusters.len()];
+                    run_checkpointed_q16_raw_bits(
+                        hmm_len,
+                        n_states,
+                        local_active_start,
+                        local_active_end,
+                        max_sp,
+                        threshold,
+                        |lm| err_prob_at(hmm_start + lm),
+                        |lm| p_recomb_at(hmm_start + lm),
+                        hmm_bits,
+                        &mut cr_ref,
+                        &mut cs_ref,
+                        &mut bf_ref,
+                        &mut cp_ref,
+                        &mut np_ref,
+                        &mut bv_ref,
+                        &mut cc_ref,
+                        &mut rc_ref,
+                        &mut sp_ref,
+                    );
+
+                    // Collapsed version
+                    let b_last_col = local_need_last / IMP_COLLAPSED_STRIDE;
+                    let mut cr_col = vec![0.0_f32; b_last_col * n_states];
+                    let mut cs_col = vec![0.0_f32; b_last_col];
+                    let mut bf_col = vec![0.0_f32; IMP_COLLAPSED_STRIDE * n_states];
+                    let mut cp_col = vec![0.0_f32; n_states];
+                    let mut np_col = vec![0.0_f32; n_states];
+                    let mut bv_col = vec![0.0_f32; n_states];
+                    let mut cc_col = Vec::new();
+                    let mut rc_col = Vec::new();
+                    let mut sp_col = vec![(0u32, 0u32); active_clusters.len()];
+                    let mut collapsed = CollapsedBlockScratch::new(n_states);
+                    run_checkpointed_q16_collapsed_raw_bits(
+                        hmm_len,
+                        n_states,
+                        local_active_start,
+                        local_active_end,
+                        max_sp,
+                        threshold,
+                        |lm| err_prob_at(hmm_start + lm),
+                        |lm| p_recomb_at(hmm_start + lm),
+                        hmm_bits,
+                        &mut cr_col,
+                        &mut cs_col,
+                        &mut bf_col,
+                        &mut cp_col,
+                        &mut np_col,
+                        &mut bv_col,
+                        &mut cc_col,
+                        &mut rc_col,
+                        &mut sp_col,
+                        &mut collapsed,
+                    );
+
+                    // Compare cluster-by-cluster selected state sets & Q16 probabilities
+                    assert_eq!(sp_col.len(), sp_ref.len());
+                    let inv_q16 = 1.0_f32 / 65535.0_f32;
+                    for (c_off, (&(s0_c, cnt_c), &(s0_r, cnt_r))) in
+                        sp_col.iter().zip(sp_ref.iter()).enumerate()
+                    {
+                        let slice_c = &rc_col[s0_c as usize..(s0_c + cnt_c) as usize];
+                        let slice_r = &rc_ref[s0_r as usize..(s0_r + cnt_r) as usize];
+                        let mut ic = 0usize;
+                        let mut ir = 0usize;
+                        while ic < slice_c.len() || ir < slice_r.len() {
+                            let jc = slice_c.get(ic).map_or(u32::MAX, |x| x.0);
+                            let jr = slice_r.get(ir).map_or(u32::MAX, |x| x.0);
+                            if jc == jr {
+                                let (_, q1_c, q2_c) = slice_c[ic];
+                                let (_, q1_r, q2_r) = slice_r[ir];
+                                let d1 = ((q1_c as i32 - q1_r as i32).abs() as f32) * inv_q16;
+                                let d2 = ((q2_c as i32 - q2_r as i32).abs() as f32) * inv_q16;
+                                assert!(
+                                    d1 <= 2e-5 && d2 <= 2e-5,
+                                    "n={n_states} c_off={c_off} j={jc} q1=({q1_c},{q1_r}) q2=({q2_c},{q2_r})"
+                                );
+                                ic += 1;
+                                ir += 1;
+                            } else if jc < jr {
+                                let (_, q1_c, q2_c) = slice_c[ic];
+                                assert!(
+                                    (q1_c as f32 * inv_q16) <= threshold + 2e-5
+                                        && (q2_c as f32 * inv_q16) <= threshold + 2e-5,
+                                    "extra state {jc} above threshold: ({q1_c}, {q2_c})"
+                                );
+                                ic += 1;
+                            } else {
+                                let (_, q1_r, q2_r) = slice_r[ir];
+                                assert!(
+                                    (q1_r as f32 * inv_q16) <= threshold + 2e-5
+                                        && (q2_r as f32 * inv_q16) <= threshold + 2e-5,
+                                    "missing state {jr} above threshold: ({q1_r}, {q2_r})"
+                                );
+                                ir += 1;
+                            }
+                        }
                     }
                 }
             }

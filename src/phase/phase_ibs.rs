@@ -5,18 +5,27 @@ use crate::phase::fixed_phase_data::FixedPhaseData;
 use crate::phase::pbwt::PbwtDivUpdater;
 use crate::phase::phase_data::PhaseData;
 use anyhow::Result;
-use crate::core::{BeagleRng, HaplotypeMatrix, Steps};
+use crate::core::{HaplotypeMatrix, Steps};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 const BURNIN_CANDIDATES: usize = 100;
 const MAX_PHASE_CANDIDATES: usize = 90;
 const MIN_PHASE_CANDIDATES: usize = 5;
 const STAGE2_CANDIDATES: usize = 10;
 const MAX_BACKOFF_CM: f32 = 0.3;
-const PREFETCH_DEPTH: usize = 16;
+const PREFETCH_DEPTH: usize = 32;
 const PREFETCH_MASK: usize = PREFETCH_DEPTH - 1;
+
+#[inline(always)]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
 
 #[derive(Clone, Copy, Default)]
 struct PendingSelect {
@@ -440,6 +449,7 @@ pub struct PbwtIbsData {
     pub max_backoff_steps: usize,
     pub steps_per_batch: usize,
     pub n_batches: usize,
+    pub select_chunks: usize,
 }
 
 impl PbwtIbsData {
@@ -458,8 +468,12 @@ impl PbwtIbsData {
         let n_steps = coded_steps.n_steps();
         let n_overlap_steps = (cfg.buffer / fpd.ibs_step).round() as usize;
         let max_backoff_steps = (MAX_BACKOFF_CM / fpd.ibs_step).round() as usize;
-        let steps_per_batch = n_steps.div_ceil(n_threads).max(1);
+        let min_steps_per_batch = (2 * n_overlap_steps).max(1);
+        let max_batches = (n_steps / min_steps_per_batch).max(1);
+        let target_batches = n_threads.min(max_batches).max(1);
+        let steps_per_batch = n_steps.div_ceil(target_batches).max(1);
         let n_batches = n_steps.div_ceil(steps_per_batch);
+        let select_chunks = (n_threads / n_batches).clamp(1, 8);
         Self {
             n_haps,
             n_targ_haps,
@@ -469,6 +483,7 @@ impl PbwtIbsData {
             max_backoff_steps,
             steps_per_batch,
             n_batches,
+            select_chunks,
         }
     }
 
@@ -519,6 +534,21 @@ struct BatchProf {
     empty_skips: u64,
 }
 
+impl BatchProf {
+    #[inline]
+    fn merge(&mut self, other: &Self) {
+        self.warmup_ns += other.warmup_ns;
+        self.update_ns += other.update_ns;
+        self.select_ns += other.select_ns;
+        self.targets += other.targets;
+        self.probes += other.probes;
+        self.ibs2_queries += other.ibs2_queries;
+        self.ibs2_rejects += other.ibs2_rejects;
+        self.ref_skips += other.ref_skips;
+        self.empty_skips += other.empty_skips;
+    }
+}
+
 /// PBWT-selected IBS haplotype partner per target haplotype and step
 /// (`beagle5/phase/PbwtPhaseIbs.java`).
 pub struct PbwtPhaseIbs {
@@ -538,6 +568,20 @@ impl PbwtPhaseIbs {
         let it = phase_data.it();
         let all_haps = coded_steps.all_haps_arc().clone();
         let data = PbwtIbsData::new(phase_data, coded_steps);
+        let need_all_for_em = fpd.config.em && it < fpd.config.burnin;
+        let active_sample: Option<Vec<bool>> = if need_all_for_em {
+            None
+        } else {
+            Some(
+                phase_data
+                    .est_phase()
+                    .samples()
+                    .iter()
+                    .map(|sp| sp.n_unphased() > 0 || sp.n_missing() > 0 || sp.n_masked() > 0)
+                    .collect(),
+            )
+        };
+        let active_mask = active_sample.as_deref();
         let prof = crate::core::profiler::is_enabled();
         let wall_t0 = if prof {
             Some(std::time::Instant::now())
@@ -550,9 +594,9 @@ impl PbwtPhaseIbs {
                 .into_par_iter()
                 .map(|b| {
                     if use_bwd {
-                        Self::ibs_haps::<false, true>(&fpd, seed, coded_steps, &data, b)
+                        Self::ibs_haps::<false, true>(&fpd, seed, coded_steps, &data, b, active_mask)
                     } else {
-                        Self::ibs_haps::<true, true>(&fpd, seed, coded_steps, &data, b)
+                        Self::ibs_haps::<true, true>(&fpd, seed, coded_steps, &data, b, active_mask)
                     }
                 })
                 .collect();
@@ -568,9 +612,9 @@ impl PbwtPhaseIbs {
                 .into_par_iter()
                 .map(|b| {
                     let (v, _) = if use_bwd {
-                        Self::ibs_haps::<false, false>(&fpd, seed, coded_steps, &data, b)
+                        Self::ibs_haps::<false, false>(&fpd, seed, coded_steps, &data, b, active_mask)
                     } else {
-                        Self::ibs_haps::<true, false>(&fpd, seed, coded_steps, &data, b)
+                        Self::ibs_haps::<true, false>(&fpd, seed, coded_steps, &data, b, active_mask)
                     };
                     v
                 })
@@ -578,36 +622,23 @@ impl PbwtPhaseIbs {
         };
         if let Some(t0) = wall_t0 {
             let wall_ns = t0.elapsed().as_nanos() as u64;
-            let mut warmup_ns = 0u64;
-            let mut update_ns = 0u64;
-            let mut select_ns = 0u64;
-            let mut targets = 0u64;
-            let mut probes = 0u64;
-            let mut ibs2_queries = 0u64;
-            let mut ibs2_rejects = 0u64;
-            let mut ref_skips = 0u64;
-            let mut empty_skips = 0u64;
-            for bp in batch_profs {
-                warmup_ns += bp.warmup_ns;
-                update_ns += bp.update_ns;
-                select_ns += bp.select_ns;
-                targets += bp.targets;
-                probes += bp.probes;
-                ibs2_queries += bp.ibs2_queries;
-                ibs2_rejects += bp.ibs2_rejects;
-                ref_skips += bp.ref_skips;
-                empty_skips += bp.empty_skips;
+            let mut total_bp = BatchProf::default();
+            for bp in &batch_profs {
+                total_bp.merge(bp);
             }
             crate::core::profiler::record_pbwt_ibs_timings(
-                wall_ns, warmup_ns, update_ns, select_ns,
+                wall_ns,
+                total_bp.warmup_ns,
+                total_bp.update_ns,
+                total_bp.select_ns,
             );
             crate::core::profiler::record_pbwt_select_stats(
-                targets,
-                probes,
-                ibs2_queries,
-                ibs2_rejects,
-                ref_skips,
-                empty_skips,
+                total_bp.targets,
+                total_bp.probes,
+                total_bp.ibs2_queries,
+                total_bp.ibs2_rejects,
+                total_bp.ref_skips,
+                total_bp.empty_skips,
             );
         }
         Self {
@@ -627,6 +658,7 @@ impl PbwtPhaseIbs {
         coded_steps: &CodedSteps,
         data: &PbwtIbsData,
         batch: usize,
+        active_sample: Option<&[bool]>,
     ) -> (Vec<i32>, BatchProf) {
         let start_step = data.start_step(batch);
         let end_step = data.end_step(batch);
@@ -645,6 +677,11 @@ impl PbwtPhaseIbs {
         };
         let mut d: Vec<i32> = vec![d_init; n_haps + 1];
         let mut st = SparseExtrema::default();
+        let step_selected: Vec<AtomicI32> = if data.select_chunks > 1 && n_haps >= 16_384 {
+            (0..n_targ_haps).map(|_| AtomicI32::new(-1)).collect()
+        } else {
+            Vec::new()
+        };
 
         let t_warm = if PROF {
             Some(std::time::Instant::now())
@@ -699,6 +736,8 @@ impl PbwtPhaseIbs {
                 &a,
                 &mut d,
                 &mut st,
+                active_sample,
+                &step_selected,
                 &mut ibs_haps[local_off..local_off + n_targ_haps],
                 &mut bp,
             );
@@ -715,7 +754,8 @@ impl PbwtPhaseIbs {
                 run_step(j);
             }
         }
-        let tiled = Self::transpose_batch_sample_major(&ibs_haps, n_local, n_targ_haps);
+        let tiled =
+            Self::transpose_batch_sample_major(&ibs_haps, n_local, n_targ_haps, active_sample);
         (tiled, bp)
     }
 
@@ -723,6 +763,7 @@ impl PbwtPhaseIbs {
         step_major: &[i32],
         n_local: usize,
         n_targ_haps: usize,
+        active_sample: Option<&[bool]>,
     ) -> Vec<i32> {
         let n_pairs = n_targ_haps.div_ceil(2);
         let mut tiled = vec![-1i32; n_pairs * n_local * 2];
@@ -733,6 +774,9 @@ impl PbwtPhaseIbs {
             for t0 in (0..n_local).step_by(STEP_TILE) {
                 let t1 = (t0 + STEP_TILE).min(n_local);
                 for s in s0..s1 {
+                    if active_sample.is_some_and(|m| !m[s]) {
+                        continue;
+                    }
                     let h1 = s << 1;
                     let h2 = h1 | 1;
                     let dst_base = (s * n_local + t0) * 2;
@@ -755,15 +799,14 @@ impl PbwtPhaseIbs {
     }
 
     #[inline(always)]
-    fn resolve_pending_select<const PROF: bool>(
+    fn find_non_ibs2_cand<const PROF: bool>(
         p: PendingSelect,
         a: &[u32],
         ibs2: &crate::phase::ibs2::Ibs2,
         n_targ_haps: usize,
         step: usize,
-        selected: &mut [i32],
         bp: &mut BatchProf,
-    ) {
+    ) -> i32 {
         let i = p.i as usize;
         let hap = p.hap as usize;
         let s1 = hap >> 1;
@@ -803,54 +846,51 @@ impl PbwtPhaseIbs {
                     rej
                 };
                 if !is_ibs2 {
-                    selected[hap] = cand as i32;
-                    break;
+                    return cand as i32;
                 }
             }
             idx += 1;
         }
+        -1
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn select<const FWD: bool, const PROF: bool>(
+    fn select_range<const FWD: bool, const PROF: bool>(
         fpd: &FixedPhaseData,
-        seed: i64,
+        step_seed: u64,
         data: &PbwtIbsData,
         step: usize,
         a: &[u32],
-        d: &mut [i32],
-        st: &mut SparseExtrema,
-        selected: &mut [i32],
+        d: &[i32],
+        st: &SparseExtrema,
+        active_sample: Option<&[bool]>,
+        range: std::ops::Range<usize>,
+        mut emit: impl FnMut(usize, i32),
         bp: &mut BatchProf,
     ) {
-        let mut rng = BeagleRng::new(seed.wrapping_add(step as i64));
         let n_targ_haps = data.n_targ_haps;
         let ibs2 = &fpd.stage1_ibs2;
         let step_i32 = step as i32;
-        let sentinel = if FWD { step_i32 + 2 } else { step_i32 - 2 };
-        d[0] = sentinel;
-        d[a.len()] = sentinel;
-        let k_max = data.n_candidates.saturating_sub(1);
-        if k_max > 12 && k_max < 128 {
-            st.build::<FWD>(d, k_max);
-        }
-
         let mut ring = [PendingSelect::default(); PREFETCH_DEPTH];
         let mut head = 0usize;
         let mut tail = 0usize;
 
-        for i in 0..a.len() {
+        for i in range {
             let hap = a[i] as usize;
             if hap < n_targ_haps {
                 let s1 = hap >> 1;
-                let s1_has_ibs2 = ibs2.has_segments(s1);
+                if active_sample.is_some_and(|m| !m[s1]) {
+                    continue;
+                }
+                let s1_has_ibs2 = ibs2.has_segments_at_step(s1, step);
                 let (u, v) = expand_window::<FWD>(i, a.len(), data.n_candidates, step_i32, d, st);
                 let n = v - u;
                 if n > 1 {
                     if PROF {
                         bp.targets += 1;
                     }
-                    let first_idx = u + rng.next_usize(n);
+                    let h = splitmix64(step_seed ^ (hap as u64));
+                    let first_idx = u + (((h as u128) * (n as u128)) >> 64) as usize;
                     let p_idx = if first_idx == i {
                         if i + 1 == v { u } else { i + 1 }
                     } else {
@@ -859,21 +899,23 @@ impl PbwtPhaseIbs {
                     if s1_has_ibs2 {
                         let p_cand = a[p_idx] as usize;
                         if p_cand < n_targ_haps && (p_cand >> 1) != s1 {
-                            ibs2.prefetch_pair(s1, p_cand >> 1);
+                            ibs2.prefetch_pair_step(s1, p_cand >> 1, step);
                         }
                     }
                     if head - tail == PREFETCH_DEPTH {
                         let p = ring[tail & PREFETCH_MASK];
                         tail += 1;
-                        Self::resolve_pending_select::<PROF>(
+                        let chosen = Self::find_non_ibs2_cand::<PROF>(
                             p,
                             a,
                             ibs2,
                             n_targ_haps,
                             step,
-                            selected,
                             bp,
                         );
+                        if chosen >= 0 {
+                            emit(p.hap as usize, chosen);
+                        }
                     }
                     ring[head & PREFETCH_MASK] = PendingSelect {
                         i: i as u32,
@@ -890,7 +932,89 @@ impl PbwtPhaseIbs {
         while tail < head {
             let p = ring[tail & PREFETCH_MASK];
             tail += 1;
-            Self::resolve_pending_select::<PROF>(p, a, ibs2, n_targ_haps, step, selected, bp);
+            let chosen = Self::find_non_ibs2_cand::<PROF>(p, a, ibs2, n_targ_haps, step, bp);
+            if chosen >= 0 {
+                emit(p.hap as usize, chosen);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select<const FWD: bool, const PROF: bool>(
+        fpd: &FixedPhaseData,
+        seed: i64,
+        data: &PbwtIbsData,
+        step: usize,
+        a: &[u32],
+        d: &mut [i32],
+        st: &mut SparseExtrema,
+        active_sample: Option<&[bool]>,
+        step_selected: &[AtomicI32],
+        selected: &mut [i32],
+        bp: &mut BatchProf,
+    ) {
+        let step_seed =
+            (seed as u64).wrapping_add((step as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let step_i32 = step as i32;
+        let sentinel = if FWD { step_i32 + 2 } else { step_i32 - 2 };
+        d[0] = sentinel;
+        d[a.len()] = sentinel;
+        let k_max = data.n_candidates.saturating_sub(1);
+        if k_max > 12 && k_max < 128 {
+            st.build::<FWD>(d, k_max);
+        }
+
+        if data.select_chunks > 1 && !step_selected.is_empty() {
+            for slot in step_selected {
+                slot.store(-1, Ordering::Relaxed);
+            }
+            let chunk_len = a.len().div_ceil(data.select_chunks).max(1);
+            let sub_profs: Vec<BatchProf> = (0..data.select_chunks)
+                .into_par_iter()
+                .map(|c| {
+                    let s0 = c * chunk_len;
+                    let s1 = (s0 + chunk_len).min(a.len());
+                    let mut local_bp = BatchProf::default();
+                    if s0 < s1 {
+                        Self::select_range::<FWD, PROF>(
+                            fpd,
+                            step_seed,
+                            data,
+                            step,
+                            a,
+                            d,
+                            st,
+                            active_sample,
+                            s0..s1,
+                            |hap, cand| step_selected[hap].store(cand, Ordering::Relaxed),
+                            &mut local_bp,
+                        );
+                    }
+                    local_bp
+                })
+                .collect();
+            for (dst, src) in selected.iter_mut().zip(step_selected.iter()) {
+                *dst = src.load(Ordering::Relaxed);
+            }
+            if PROF {
+                for lbp in &sub_profs {
+                    bp.merge(lbp);
+                }
+            }
+        } else {
+            Self::select_range::<FWD, PROF>(
+                fpd,
+                step_seed,
+                data,
+                step,
+                a,
+                d,
+                st,
+                active_sample,
+                0..a.len(),
+                |hap, cand| selected[hap] = cand,
+                bp,
+            );
         }
     }
 
@@ -1204,5 +1328,173 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pbwt_phase_ibs_thread_invariant_and_skips_converged_samples() {
+        use crate::core::{
+            BitArray, Config, GeneticMap, MarkerIndices, MarkerTable, Pedigree, SampleTable,
+            TargetGT, Window,
+        };
+
+        let n_markers = 40usize;
+        let n_samples = 24usize;
+        let mut mt = MarkerTable::new();
+        for m in 0..n_markers {
+            mt.push(0, ((m + 1) * 50_000) as u32, -1, &format!("m{m}"), "A", &["G"], None)
+                .unwrap();
+        }
+        let markers = Arc::new(mt);
+        let sample_ids: Vec<String> = (0..n_samples).map(|i| format!("S{i}")).collect();
+        let samples = Arc::new(SampleTable::all_diploid(sample_ids).unwrap());
+
+        let mut rng = BeagleRng::new(4242);
+        let mut alleles = vec![0i16; n_markers * n_samples * 2];
+        let mut phased = BitArray::new(n_markers * n_samples);
+        for m in 0..n_markers {
+            for s in 0..n_samples {
+                let h = s * 2;
+                let a1 = if rng.next_int(5) == 0 { 1 } else { 0 };
+                let a2 = if s >= n_samples / 2 {
+                    a1
+                } else if rng.next_int(5) == 0 {
+                    1
+                } else {
+                    0
+                };
+                alleles[m * n_samples * 2 + h] = a1;
+                alleles[m * n_samples * 2 + h + 1] = a2;
+                if a1 == a2 {
+                    phased.set(m * n_samples + s);
+                }
+            }
+        }
+        let targ_gt = TargetGT::new(markers, samples, alleles, phased).unwrap();
+        let mi = MarkerIndices::new(&vec![true; n_markers], 0, n_markers).unwrap();
+        let window = Window::new(
+            Arc::new(GeneticMap::default()),
+            0,
+            true,
+            mi,
+            Some(targ_gt),
+            None,
+            None,
+        )
+        .unwrap();
+        let ped = Pedigree::unrelated(n_samples);
+
+        let build_for_threads = |nthreads: usize, em: bool, it: usize| {
+            let cfg = Config {
+                nthreads,
+                burnin: 2,
+                iterations: 4,
+                em,
+                buffer: 10.0,
+                step_scale: 1.0,
+                ..Config::default()
+            };
+            let fpd = Arc::new(FixedPhaseData::new(&cfg, &ped, &window, None).unwrap());
+            let mut pd = PhaseData::new(fpd, 777).unwrap();
+            for _ in 0..it {
+                pd.increment_it();
+            }
+            let coded = CodedSteps::new(&pd).unwrap();
+            (
+                PbwtPhaseIbs::new(&pd, &coded, false),
+                PbwtPhaseIbs::new(&pd, &coded, true),
+                coded.n_steps(),
+            )
+        };
+
+        // During burn-in with em=true, all samples get IBS pairs and nthreads=1 vs 16 are identical.
+        let (f1, b1, n_steps) = build_for_threads(1, true, 0);
+        let (f16, b16, _) = build_for_threads(16, true, 0);
+        for step in 0..n_steps {
+            for h in 0..(n_samples * 2) {
+                assert_eq!(f1.ibs_hap(h, step), f16.ibs_hap(h, step), "fwd step={step} h={h}");
+                assert_eq!(b1.ibs_hap(h, step), b16.ibs_hap(h, step), "bwd step={step} h={h}");
+            }
+        }
+
+        // Past burn-in (it=2), converged samples (>= n_samples/2) are skipped (all -1) while active samples match across nthreads.
+        let (pf1, pb1, _) = build_for_threads(1, true, 2);
+        let (pf16, pb16, _) = build_for_threads(16, true, 2);
+        for step in 0..n_steps {
+            for s in 0..n_samples {
+                let h1 = s * 2;
+                let h2 = h1 + 1;
+                if s >= n_samples / 2 {
+                    assert_eq!(pf1.ibs_hap(h1, step), -1);
+                    assert_eq!(pf1.ibs_hap(h2, step), -1);
+                    assert_eq!(pb1.ibs_hap(h1, step), -1);
+                    assert_eq!(pb1.ibs_hap(h2, step), -1);
+                    assert_eq!(pf16.ibs_hap(h1, step), -1);
+                    assert_eq!(pf16.ibs_hap(h2, step), -1);
+                    assert_eq!(pb16.ibs_hap(h1, step), -1);
+                    assert_eq!(pb16.ibs_hap(h2, step), -1);
+                } else {
+                    assert_eq!(pf1.ibs_hap(h1, step), pf16.ibs_hap(h1, step));
+                    assert_eq!(pb1.ibs_hap(h2, step), pb16.ibs_hap(h2, step));
+                }
+            }
+        }
+
+        // Direct test of parallel select (`select_chunks = 4` + `AtomicI32`) vs sequential (`select_chunks = 1`).
+        let cfg = Config {
+            nthreads: 1,
+            burnin: 2,
+            iterations: 4,
+            em: true,
+            buffer: 10.0,
+            step_scale: 1.0,
+            ..Config::default()
+        };
+        let fpd = Arc::new(FixedPhaseData::new(&cfg, &ped, &window, None).unwrap());
+        let pd = PhaseData::new(fpd.clone(), 777).unwrap();
+        let coded = CodedSteps::new(&pd).unwrap();
+        let mut data_seq = PbwtIbsData::new(&pd, &coded);
+        data_seq.select_chunks = 1;
+        let mut data_par = PbwtIbsData::new(&pd, &coded);
+        data_par.select_chunks = 4;
+
+        let n_targ_haps = n_samples * 2;
+        let a: Vec<u32> = (0..n_targ_haps as u32).rev().collect();
+        let mut d_seq = vec![0i32; n_targ_haps + 1];
+        let mut d_par = vec![0i32; n_targ_haps + 1];
+        let mut st_seq = SparseExtrema::default();
+        let mut st_par = SparseExtrema::default();
+        let mut sel_seq = vec![-1i32; n_targ_haps];
+        let mut sel_par = vec![-1i32; n_targ_haps];
+        let step_selected: Vec<AtomicI32> = (0..n_targ_haps).map(|_| AtomicI32::new(-1)).collect();
+        let mut bp_seq = BatchProf::default();
+        let mut bp_par = BatchProf::default();
+
+        PbwtPhaseIbs::select::<true, false>(
+            &fpd,
+            777,
+            &data_seq,
+            n_steps / 2,
+            &a,
+            &mut d_seq,
+            &mut st_seq,
+            None,
+            &[],
+            &mut sel_seq,
+            &mut bp_seq,
+        );
+        PbwtPhaseIbs::select::<true, false>(
+            &fpd,
+            777,
+            &data_par,
+            n_steps / 2,
+            &a,
+            &mut d_par,
+            &mut st_par,
+            None,
+            &step_selected,
+            &mut sel_par,
+            &mut bp_par,
+        );
+        assert_eq!(sel_seq, sel_par);
     }
 }
