@@ -1528,6 +1528,26 @@ impl RefRecord {
         }
     }
 
+    /// Returns `true` when both records are `SeqCoded` and share the same haplotype-to-sequence mapping.
+    #[inline]
+    pub fn same_seq_block(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::SeqCoded {
+                    block_id: b0,
+                    hap_to_seq: h0,
+                    ..
+                },
+                Self::SeqCoded {
+                    block_id: b1,
+                    hap_to_seq: h1,
+                    ..
+                },
+            ) => *b0 == *b1 && (Arc::ptr_eq(h0, h1) || h0.as_ref() == h1.as_ref()),
+            _ => false,
+        }
+    }
+
     /// Returns the allele carried by `hap` at this marker.
     #[inline]
     pub fn allele(&self, hap: usize) -> u8 {

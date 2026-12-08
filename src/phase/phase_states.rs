@@ -35,6 +35,21 @@ impl PartialOrd for CompHapSegment {
     }
 }
 
+/// Refreshes stale min-heap priorities in place via `BinaryHeap::peek_mut()`.
+#[inline]
+pub(crate) fn update_comp_heap_head(
+    q: &mut BinaryHeap<Reverse<CompHapSegment>>,
+    mut lookup_step: impl FnMut(usize) -> usize,
+) {
+    while let Some(mut head) = q.peek_mut() {
+        let last_ibs_step = lookup_step(head.0.hap);
+        if head.0.last_ibs_step == last_ibs_step {
+            break;
+        }
+        head.0.last_ibs_step = last_ibs_step;
+    }
+}
+
 /// Constructs composite reference haplotype states for a target sample
 /// using word-level `&[u64]` comparisons on `BitArray` ranges
 /// (`beagle5/phase/BasicPhaseStates.java`).
@@ -244,16 +259,12 @@ impl<'a> BasicPhaseStates<'a> {
 
     #[inline]
     fn update_head_of_q(&mut self) {
-        while let Some(&Reverse(head)) = self.q.peek() {
-            debug_assert_eq!(self.hap_state[head.hap].0, self.cur_gen);
-            let last_ibs_step = self.hap_state[head.hap].1 as usize;
-            if head.last_ibs_step == last_ibs_step {
-                break;
-            }
-            let mut popped = self.q.pop().unwrap().0;
-            popped.last_ibs_step = last_ibs_step;
-            self.q.push(Reverse(popped));
-        }
+        let hap_state = &self.hap_state;
+        let cur_gen = self.cur_gen;
+        update_comp_heap_head(&mut self.q, |hap| {
+            debug_assert_eq!(hap_state[hap].0, cur_gen);
+            hap_state[hap].1 as usize
+        });
     }
 
     fn copy_final_ref_segs(&mut self) -> usize {

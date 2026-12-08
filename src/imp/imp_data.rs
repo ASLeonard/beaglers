@@ -8,7 +8,6 @@ use crate::core::{
     SampleTable, Window, profiler,
 };
 use rayon::prelude::*;
-use std::sync::Arc;
 
 const MIN_CM_DIST: f64 = 1e-7;
 
@@ -259,11 +258,6 @@ impl<'a> ImpData<'a> {
     }
 
     #[inline]
-    pub fn cluster_gen_pos(&self, cluster: usize) -> f64 {
-        self.pos[cluster]
-    }
-
-    #[inline]
     pub fn positions(&self) -> &[f64] {
         &self.pos
     }
@@ -302,28 +296,16 @@ fn cum_pos(markers: &MarkerTable, map: &GeneticMap) -> Result<Vec<f64>> {
 
 fn targ_block_end(ref_gt: &RefPanel, targ_to_ref: &[usize]) -> Vec<usize> {
     let mut list = Vec::with_capacity((targ_to_ref.len() >> 2).max(1));
-    let mut last_block: Option<(u32, Arc<[u16]>)> = None;
+    let mut prev_ref_idx: Option<usize> = None;
     for (j, &ref_idx) in targ_to_ref.iter().enumerate() {
-        if let RefRecord::SeqCoded {
-            block_id,
-            hap_to_seq,
-            ..
-        } = ref_gt.record(ref_idx)
-        {
-            match &last_block {
-                Some((prev_id, prev_h2s)) => {
-                    if *block_id != *prev_id
-                        || (!Arc::ptr_eq(hap_to_seq, prev_h2s)
-                            && hap_to_seq.as_ref() != prev_h2s.as_ref())
-                    {
-                        list.push(j);
-                        last_block = Some((*block_id, Arc::clone(hap_to_seq)));
-                    }
-                }
-                None => {
-                    last_block = Some((*block_id, Arc::clone(hap_to_seq)));
-                }
+        let rec = ref_gt.record(ref_idx);
+        if matches!(rec, RefRecord::SeqCoded { .. }) {
+            if let Some(prev) = prev_ref_idx
+                && !rec.same_seq_block(ref_gt.record(prev))
+            {
+                list.push(j);
             }
+            prev_ref_idx = Some(ref_idx);
         }
     }
     list.push(targ_to_ref.len());

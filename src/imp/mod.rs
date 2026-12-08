@@ -113,9 +113,9 @@ pub fn plan_imp_subwindows(
         let hmm_start = if emit_range.start == 0 {
             0
         } else {
-            let target_pos = imp_data.cluster_gen_pos(emit_range.start) - flank_cm;
+            let target_pos = imp_data.pos(emit_range.start) - flank_cm;
             let mut st = emit_range.start.saturating_sub(MIN_FLANK_CLUSTERS);
-            while st > 0 && imp_data.cluster_gen_pos(st) > target_pos {
+            while st > 0 && imp_data.pos(st) > target_pos {
                 st -= 1;
             }
             st
@@ -123,9 +123,9 @@ pub fn plan_imp_subwindows(
         let hmm_end = if emit_range.end >= n_clusters {
             n_clusters
         } else {
-            let target_pos = imp_data.cluster_gen_pos(emit_range.end - 1) + flank_cm;
+            let target_pos = imp_data.pos(emit_range.end - 1) + flank_cm;
             let mut end = (emit_range.end + MIN_FLANK_CLUSTERS).min(n_clusters);
-            while end < n_clusters && imp_data.cluster_gen_pos(end - 1) < target_pos {
+            while end < n_clusters && imp_data.pos(end - 1) < target_pos {
                 end += 1;
             }
             end.max((emit_range.end + 1).min(n_clusters))

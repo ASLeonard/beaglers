@@ -92,11 +92,8 @@ impl FixedPhaseData {
 
         let (
             stage1_map,
-            ibs_step,
-            stage1_steps,
             stage1_targ_gt,
             stage1_ref_gt,
-            stage1_xref_gt,
             stage1_overlap,
             stage1_to_2,
             prev_stage1_marker,
@@ -108,50 +105,39 @@ impl FixedPhaseData {
             for row in &mut rare_carriers {
                 row.fill(CarrierList::HighFreq);
             }
-            let s1_map = map.clone();
-            let step = config.step_scale * median_diff(s1_map.gen_pos());
-            let steps = Steps::new(s1_map.clone(), step)?;
-            let s1_targ = targ_gt.clone();
-            let s1_ref = restricted_ref_gt.clone();
-            let s1_xref = s1_ref
-                .as_ref()
-                .map(ref_panel_to_haplotype_matrix)
-                .transpose()?;
-            let prev_mkr: Vec<usize> = (0..n_targ_markers).collect();
-            let prev_wt = vec![1.0f32; n_targ_markers];
             (
-                s1_map, step, steps, s1_targ, s1_ref, s1_xref, overlap, all_ind, prev_mkr, prev_wt,
+                map.clone(),
+                targ_gt.clone(),
+                restricted_ref_gt.clone(),
+                overlap,
+                all_ind,
+                (0..n_targ_markers).collect(),
+                vec![1.0f32; n_targ_markers],
             )
         } else {
             let hi_freq_markers = Arc::new(targ_gt.markers().restrict(&hi_freq_ind)?);
-            let s1_map = map.restrict(&hi_freq_ind)?;
-            let step = config.step_scale * median_diff(s1_map.gen_pos());
-            let steps = Steps::new(s1_map.clone(), step)?;
-            let s1_targ = targ_gt.restrict_markers(hi_freq_markers.clone(), &hi_freq_ind)?;
-            let s1_ref = match &restricted_ref_gt {
-                Some(r) => Some(r.restrict(hi_freq_markers, &hi_freq_ind)?),
-                None => None,
-            };
-            let s1_xref = s1_ref
+            let s1_ref = restricted_ref_gt
                 .as_ref()
-                .map(ref_panel_to_haplotype_matrix)
+                .map(|r| r.restrict(hi_freq_markers.clone(), &hi_freq_ind))
                 .transpose()?;
-            let s1_overlap = stage1_targ_overlap(overlap, &hi_freq_ind);
             let prev_mkr = compute_prev_stage1_marker(n_targ_markers, &hi_freq_ind);
             let prev_wt = compute_prev_wt(map.gen_pos(), &hi_freq_ind);
             (
-                s1_map,
-                step,
-                steps,
-                s1_targ,
+                map.restrict(&hi_freq_ind)?,
+                targ_gt.restrict_markers(hi_freq_markers, &hi_freq_ind)?,
                 s1_ref,
-                s1_xref,
-                s1_overlap,
+                stage1_targ_overlap(overlap, &hi_freq_ind),
                 hi_freq_ind,
                 prev_mkr,
                 prev_wt,
             )
         };
+        let ibs_step = config.step_scale * median_diff(stage1_map.gen_pos());
+        let stage1_steps = Steps::new(stage1_map.clone(), ibs_step)?;
+        let stage1_xref_gt = stage1_ref_gt
+            .as_ref()
+            .map(ref_panel_to_haplotype_matrix)
+            .transpose()?;
 
         let max_maf_haps = 10_000;
         let stage1_maf = compute_maf(

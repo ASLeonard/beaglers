@@ -211,25 +211,23 @@ impl SamplePhase {
         }
     }
 
+    fn transition_cluster(&mut self, cluster: usize, from: ClustType, to: ClustType) {
+        assert_eq!(self.clust_type[cluster], from);
+        self.clust_type[cluster] = to;
+        self.clust_type_cnt[from as usize] -= 1;
+        self.clust_type_cnt[to as usize] += 1;
+    }
+
     pub fn mask_het_cluster(&mut self, cluster: usize) {
-        assert_eq!(self.clust_type[cluster], ClustType::UnphasedHet);
-        self.clust_type[cluster] = ClustType::MaskedHet;
-        self.clust_type_cnt[ClustType::UnphasedHet as usize] -= 1;
-        self.clust_type_cnt[ClustType::MaskedHet as usize] += 1;
+        self.transition_cluster(cluster, ClustType::UnphasedHet, ClustType::MaskedHet);
     }
 
     pub fn mark_unphased_het_cluster_as_phased(&mut self, cluster: usize) {
-        assert_eq!(self.clust_type[cluster], ClustType::UnphasedHet);
-        self.clust_type[cluster] = ClustType::PhasedHet;
-        self.clust_type_cnt[ClustType::UnphasedHet as usize] -= 1;
-        self.clust_type_cnt[ClustType::PhasedHet as usize] += 1;
+        self.transition_cluster(cluster, ClustType::UnphasedHet, ClustType::PhasedHet);
     }
 
     pub fn mark_masked_het_cluster_as_phased(&mut self, cluster: usize) {
-        assert_eq!(self.clust_type[cluster], ClustType::MaskedHet);
-        self.clust_type[cluster] = ClustType::PhasedHet;
-        self.clust_type_cnt[ClustType::MaskedHet as usize] -= 1;
-        self.clust_type_cnt[ClustType::PhasedHet as usize] += 1;
+        self.transition_cluster(cluster, ClustType::MaskedHet, ClustType::PhasedHet);
     }
 
     #[inline]

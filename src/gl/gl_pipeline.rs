@@ -6,13 +6,12 @@ use crate::gl::consensus::{
 use crate::gl::dag::{Dag, ImmutableDag, MergeableDag};
 use crate::gl::gl_view::GlView;
 use crate::gl::recomb_baum::RestrictedDag;
-use crate::gl::sampler::{HapPairSampler, RecombHapPairSampler, compute_recomb_rate};
+use crate::gl::sampler::{
+    DEFAULT_N_INIT_LEVELS, HapPairSampler, IBD_EXTEND, IBD_LENGTH, RecombHapPairSampler,
+    compute_recomb_rate,
+};
 use anyhow::{Result, bail};
 use crate::core::{BeagleRng, Config, HaplotypeMatrix, Pedigree, RefPanel, Window, profiler};
-
-const DEFAULT_N_INIT_LEVELS: usize = 500;
-const IBD_LENGTH: f64 = 0.07;
-const IBD_EXTEND: f64 = 0.13;
 
 /// Runs Beagle 4.1 GL calling & phasing for one sliding `Window`, returning:
 /// 1. Phased, GT-consistent `HaplotypeMatrix` (ready for `ImpLS` or phased output),
@@ -128,7 +127,7 @@ fn run_standard_gl_phasing(
     let mut hap_pairs = HapPairSampler::initial_haps(config, gl_fwd, iter_rng.next_long())?;
 
     for j in 0..config.gl_burnin_its {
-        let use_rev = (j & 1) == 1;
+        let use_rev = !j.is_multiple_of(2);
         hap_pairs = HapPairSampler::sample(
             config,
             ped,
@@ -146,7 +145,7 @@ fn run_standard_gl_phasing(
     let phase_start = config.gl_burnin_its;
     let phase_end = phase_start + config.gl_phase_its;
     for j in phase_start..phase_end {
-        let use_rev = (j & 1) == 1;
+        let use_rev = !j.is_multiple_of(2);
         let gv_opt = if est_phase_gv {
             Some(&mut *gv)
         } else {
@@ -178,7 +177,7 @@ fn run_standard_gl_phasing(
         let recomb_start = phase_end;
         let recomb_end = recomb_start + config.gl_niterations;
         for j in recomb_start..recomb_end {
-            let use_rev = (j & 1) == 1;
+            let use_rev = !j.is_multiple_of(2);
             hap_pairs = RecombHapPairSampler::sample(
                 config,
                 ped,
@@ -295,10 +294,13 @@ fn run_ref_dag_chunked(
     for chunk_start in (0..n_samples).step_by(chunk_size) {
         let chunk_end = (chunk_start + chunk_size).min(n_samples);
 
-        let mut chunk_consensus = if use_full_recomb_init {
+        let run_recomb_iters = |mut cur_consensus: Option<Vec<HapPair>>,
+                                iter_rng: &mut BeagleRng,
+                                gv: &mut GenotypeValues|
+         -> Vec<HapPair> {
             let mut cum_recomb = Vec::new();
             for j in 0..config.gl_niterations {
-                let use_rev = (j & 1) == 1 && model_rev.is_some();
+                let use_rev = !j.is_multiple_of(2) && model_rev.is_some();
                 let (model, gl_view) = if use_rev {
                     (model_rev.as_ref().unwrap(), &gl_fuzzy_rev)
                 } else {
@@ -309,13 +311,17 @@ fn run_ref_dag_chunked(
                         rdag,
                         gl_view,
                         p_recomb,
-                        None,
+                        cur_consensus.as_deref(),
                         config.nsamples,
                         config.lowmem,
                         iter_rng.next_long(),
                         chunk_start..chunk_end,
                         Some(&mut *gv),
                     );
+                    if cur_consensus.is_some() {
+                        let _prof = profiler::guard_gl_baum();
+                        cur_consensus = Some(ConsensusPhaser::run(markers, &sampled));
+                    }
                     cum_recomb.extend(sampled);
                 }
             }
@@ -323,11 +329,15 @@ fn run_ref_dag_chunked(
             let mut final_chunk = ConsensusPhaser::run(markers, &cum_recomb);
             GenotypeCorrection::run(&mut final_chunk, &masked_gl, config.seed);
             final_chunk
+        };
+
+        let mut chunk_consensus = if use_full_recomb_init {
+            run_recomb_iters(None, &mut iter_rng, gv)
         } else {
             let mut chunk_haps = Vec::new();
             let est_gv_in_single = !with_recomb;
             for pass in 0..n_dag_passes {
-                let use_rev = (pass & 1) == 1 && model_rev.is_some();
+                let use_rev = !pass.is_multiple_of(2) && model_rev.is_some();
                 let (dag, gl_view) = if use_rev {
                     (model_rev.as_ref().unwrap().dag(), &gl_rev)
                 } else {
@@ -350,41 +360,11 @@ fn run_ref_dag_chunked(
                 chunk_haps.extend(sampled);
             }
             if with_recomb {
-                let mut cur_consensus = {
+                let cur_consensus = {
                     let _prof = profiler::guard_gl_baum();
                     ConsensusPhaser::run(markers, &chunk_haps)
                 };
-                let mut cum_recomb = Vec::new();
-                for j in 0..config.gl_niterations {
-                    let use_rev = (j & 1) == 1 && model_rev.is_some();
-                    let (model, gl_view) = if use_rev {
-                        (model_rev.as_ref().unwrap(), &gl_fuzzy_rev)
-                    } else {
-                        (&model_fwd, &gl_fuzzy_fwd)
-                    };
-                    if let RefDagModel::Restricted { rdag, p_recomb } = model {
-                        let sampled = RecombHapPairSampler::sample_chunk_with_ref_rdag(
-                            rdag,
-                            gl_view,
-                            p_recomb,
-                            Some(&cur_consensus),
-                            config.nsamples,
-                            config.lowmem,
-                            iter_rng.next_long(),
-                            chunk_start..chunk_end,
-                            Some(&mut *gv),
-                        );
-                        {
-                            let _prof = profiler::guard_gl_baum();
-                            cur_consensus = ConsensusPhaser::run(markers, &sampled);
-                        }
-                        cum_recomb.extend(sampled);
-                    }
-                }
-                let _prof = profiler::guard_gl_baum();
-                let mut final_chunk = ConsensusPhaser::run(markers, &cum_recomb);
-                GenotypeCorrection::run(&mut final_chunk, &masked_gl, config.seed);
-                final_chunk
+                run_recomb_iters(Some(cur_consensus), &mut iter_rng, gv)
             } else {
                 let _prof = profiler::guard_gl_baum();
                 ConsensusPhaser::run(markers, &chunk_haps)

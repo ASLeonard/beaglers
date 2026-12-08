@@ -484,7 +484,6 @@ impl BiallelicGenotypePlanes {
         let fill_block = |(block_idx, (b0_blk, b1_blk)): (usize, (&mut [u64], &mut [u64]))| {
             let s_start = block_idx * SAMPLE_BLOCK;
             let block_samples = b0_blk.len() / words_per_sample;
-            let s_end = s_start + block_samples;
             let mut w_b0 = [0u64; SAMPLE_BLOCK];
             let mut w_b1 = [0u64; SAMPLE_BLOCK];
 
@@ -561,7 +560,6 @@ impl BiallelicGenotypePlanes {
                     }
                 }
 
-                let _ = s_end;
                 for ls in 0..block_samples {
                     let dst = ls * words_per_sample + w;
                     b0_blk[dst] = w_b0[ls];
@@ -776,23 +774,35 @@ pub struct Ibs2 {
     overflow: Vec<u64>,
 }
 
+#[inline]
+fn linear_probe_insert(n_buckets: usize, lo: u32, hi: u32, mut try_claim: impl FnMut(usize) -> bool) {
+    let mut b = fast_range(hash_pair(lo, hi), n_buckets);
+    while !try_claim(b) {
+        b += 1;
+        if b == n_buckets {
+            b = 0;
+        }
+    }
+}
+
 impl Ibs2 {
-    pub fn new(targ_gt: &TargetGT, map: &MarkerMap, maf: &[f32]) -> Self {
-        let _prof = crate::core::profiler::guard_ibs2_build();
+    fn build_upper_segs(targ_gt: &TargetGT, map: &MarkerMap, maf: &[f32]) -> Vec<Vec<SampleSeg>> {
         let ibs2_markers = Ibs2Markers::new(targ_gt, map, maf);
         let ibs2_sets = Ibs2Sets::new(targ_gt, &ibs2_markers);
         let gen_pos = map.gen_pos();
-        let n_markers = targ_gt.n_markers();
         let n_samples = targ_gt.n_samples();
         let planes = BiallelicGenotypePlanes::try_build(targ_gt);
-
-        let upper_segs: Vec<Vec<SampleSeg>> = (0..n_samples)
+        (0..n_samples)
             .into_par_iter()
             .map(|s| Self::ibs2_upper_segments(targ_gt, gen_pos, &ibs2_sets, planes.as_ref(), s))
-            .collect();
+            .collect()
+    }
 
-        drop(ibs2_sets);
-        drop(planes);
+    pub fn new(targ_gt: &TargetGT, map: &MarkerMap, maf: &[f32]) -> Self {
+        let _prof = crate::core::profiler::guard_ibs2_build();
+        let n_markers = targ_gt.n_markers();
+        let n_samples = targ_gt.n_samples();
+        let upper_segs = Self::build_upper_segs(targ_gt, map, maf);
 
         let (ibs2, total_directed_segs) =
             Self::from_upper_segs_impl(n_markers, n_samples, &upper_segs, false);
@@ -804,20 +814,9 @@ impl Ibs2 {
     /// instead of raw marker indices, shrinking coordinate ranges ~3x for `Compact8`.
     pub fn new_for_steps(targ_gt: &TargetGT, map: &MarkerMap, maf: &[f32], steps: &Steps) -> Self {
         let _prof = crate::core::profiler::guard_ibs2_build();
-        let ibs2_markers = Ibs2Markers::new(targ_gt, map, maf);
-        let ibs2_sets = Ibs2Sets::new(targ_gt, &ibs2_markers);
-        let gen_pos = map.gen_pos();
         let n_markers = targ_gt.n_markers();
         let n_samples = targ_gt.n_samples();
-        let planes = BiallelicGenotypePlanes::try_build(targ_gt);
-
-        let mut upper_segs: Vec<Vec<SampleSeg>> = (0..n_samples)
-            .into_par_iter()
-            .map(|s| Self::ibs2_upper_segments(targ_gt, gen_pos, &ibs2_sets, planes.as_ref(), s))
-            .collect();
-
-        drop(ibs2_sets);
-        drop(planes);
+        let mut upper_segs = Self::build_upper_segs(targ_gt, map, maf);
 
         let total_directed_segs = upper_segs.iter().map(|v| v.len()).sum::<usize>() * 2;
         if steps.is_empty() {
@@ -912,15 +911,8 @@ impl Ibs2 {
                 let mut n_pairs = 0usize;
                 let mut max_multi_len = 0usize;
                 let mut ov_len = 0usize;
-                let mut idx = 0usize;
-                while idx < segs.len() {
-                    let hi = segs[idx].sample;
-                    let start = idx;
-                    idx += 1;
-                    while idx < segs.len() && segs[idx].sample == hi {
-                        idx += 1;
-                    }
-                    let run_len = idx - start;
+                for run in segs.chunk_by(|a, b| a.sample == b.sample) {
+                    let run_len = run.len();
                     n_pairs += 1;
                     if run_len >= 2 {
                         max_multi_len = max_multi_len.max(run_len);
@@ -944,16 +936,9 @@ impl Ibs2 {
 
         let mut overflow = Vec::with_capacity(total_ov);
         for segs in upper_segs {
-            let mut idx = 0usize;
-            while idx < segs.len() {
-                let hi = segs[idx].sample;
-                let start = idx;
-                idx += 1;
-                while idx < segs.len() && segs[idx].sample == hi {
-                    idx += 1;
-                }
-                if idx - start >= 2 {
-                    for ss in &segs[start..idx] {
+            for run in segs.chunk_by(|a, b| a.sample == b.sample) {
+                if run.len() >= 2 {
+                    for ss in run {
                         overflow.push(pack_span(ss.start, ss.incl_end));
                     }
                 }
@@ -985,19 +970,13 @@ impl Ibs2 {
                     .for_each(|(lo, segs)| {
                         let lo_u32 = lo as u32;
                         let mut ov_cursor = ov_base[lo];
-                        let mut idx = 0usize;
-                        while idx < segs.len() {
-                            let hi = segs[idx].sample;
-                            let start = idx;
-                            idx += 1;
-                            while idx < segs.len() && segs[idx].sample == hi {
-                                idx += 1;
-                            }
-                            let run_len = idx - start;
+                        for run in segs.chunk_by(|a, b| a.sample == b.sample) {
+                            let hi = run[0].sample;
+                            let run_len = run.len();
                             let pair_key =
                                 ((lo_u32 as u64) << COMPACT_SAMPLE_BITS) | (hi as u64);
                             let slot_val = if run_len == 1 {
-                                let ss = segs[start];
+                                let ss = run[0];
                                 pair_key
                                     | ((ss.start as u64) << (COMPACT_SAMPLE_BITS * 2))
                                     | ((ss.incl_end as u64)
@@ -1011,26 +990,17 @@ impl Ibs2 {
                                     | (((run_len - 2) as u64)
                                         << (COMPACT_SAMPLE_BITS * 2 + COMPACT_OV_OFF_BITS))
                             };
-                            let mut b = fast_range(hash_pair(lo_u32, hi), n_buckets);
-                            'insert_compact: loop {
-                                for slot in &atomic_buckets[b].slots {
-                                    if slot
-                                        .compare_exchange(
-                                            0,
-                                            slot_val,
-                                            AtomicOrdering::Relaxed,
-                                            AtomicOrdering::Relaxed,
-                                        )
-                                        .is_ok()
-                                    {
-                                        break 'insert_compact;
-                                    }
-                                }
-                                b += 1;
-                                if b == n_buckets {
-                                    b = 0;
-                                }
-                            }
+                            linear_probe_insert(n_buckets, lo_u32, hi, |b| {
+                                atomic_buckets[b].slots.iter().any(|slot| {
+                                    slot.compare_exchange(
+                                        0,
+                                        slot_val,
+                                        AtomicOrdering::Relaxed,
+                                        AtomicOrdering::Relaxed,
+                                    )
+                                    .is_ok()
+                                })
+                            });
                         }
                     });
             }
@@ -1063,26 +1033,19 @@ impl Ibs2 {
                     .for_each(|(lo, segs)| {
                         let lo_u32 = lo as u32;
                         let mut ov_cursor = ov_base[lo];
-                        let mut idx = 0usize;
-                        while idx < segs.len() {
-                            let hi = segs[idx].sample;
-                            let start = idx;
-                            idx += 1;
-                            while idx < segs.len() && segs[idx].sample == hi {
-                                idx += 1;
-                            }
-                            let run_len = idx - start;
+                        for run in segs.chunk_by(|a, b| a.sample == b.sample) {
+                            let hi = run[0].sample;
+                            let run_len = run.len();
                             let pair_key = ((lo_u32 as u64) << 32) | (hi as u64);
                             let span_val = if run_len == 1 {
-                                let ss = segs[start];
+                                let ss = run[0];
                                 pack_span(ss.start, ss.incl_end)
                             } else {
                                 let ov_off = ov_cursor;
                                 ov_cursor += run_len;
                                 (ov_off as u64) | WIDE_OV_FLAG | ((run_len as u64) << 32)
                             };
-                            let mut b = fast_range(hash_pair(lo_u32, hi), n_buckets);
-                            'insert_wide: loop {
+                            linear_probe_insert(n_buckets, lo_u32, hi, |b| {
                                 for k in 0..4 {
                                     if atomic_buckets[b].keys[k]
                                         .compare_exchange(
@@ -1095,14 +1058,11 @@ impl Ibs2 {
                                     {
                                         atomic_buckets[b].spans[k]
                                             .store(span_val, AtomicOrdering::Relaxed);
-                                        break 'insert_wide;
+                                        return true;
                                     }
                                 }
-                                b += 1;
-                                if b == n_buckets {
-                                    b = 0;
-                                }
-                            }
+                                false
+                            });
                         }
                     });
             }

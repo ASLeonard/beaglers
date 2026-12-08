@@ -215,30 +215,58 @@ fn partition_ref_count(haps: &[u32], n_ref_haps: usize) -> usize {
     haps.partition_point(|&h| h < nr)
 }
 
-fn init_partition(
+fn partition_by_step(
+    n_targets_and_all: (Option<&[u32]>, usize),
     coded_step: &StepSeqs,
     n_ref_haps: usize,
     seq_to_bucket: &mut Vec<usize>,
 ) -> Vec<Vec<u32>> {
     seq_to_bucket.clear();
     seq_to_bucket.resize(coded_step.n_seqs(), usize::MAX);
-    let n_haps = coded_step.len();
     let mut children: Vec<Vec<u32>> = Vec::new();
-    for h in n_ref_haps..n_haps {
-        let seq = coded_step.get(h);
-        if seq_to_bucket[seq] == usize::MAX {
-            seq_to_bucket[seq] = children.len();
-            children.push(Vec::new());
+    match n_targets_and_all.0 {
+        None => {
+            let n_haps = n_targets_and_all.1;
+            for h in n_ref_haps..n_haps {
+                let seq = coded_step.get(h);
+                if seq_to_bucket[seq] == usize::MAX {
+                    seq_to_bucket[seq] = children.len();
+                    children.push(Vec::new());
+                }
+            }
+            for h in 0..n_haps {
+                let b = seq_to_bucket[coded_step.get(h)];
+                if b != usize::MAX {
+                    children[b].push(h as u32);
+                }
+            }
         }
-    }
-    for h in 0..n_haps {
-        let seq = coded_step.get(h);
-        let b = seq_to_bucket[seq];
-        if b != usize::MAX {
-            children[b].push(h as u32);
+        Some(parent) => {
+            let targ_start = partition_ref_count(parent, n_ref_haps);
+            for &hap in &parent[targ_start..] {
+                let seq = coded_step.get(hap as usize);
+                if seq_to_bucket[seq] == usize::MAX {
+                    seq_to_bucket[seq] = children.len();
+                    children.push(Vec::new());
+                }
+            }
+            for &hap in parent {
+                let b = seq_to_bucket[coded_step.get(hap as usize)];
+                if b != usize::MAX {
+                    children[b].push(hap);
+                }
+            }
         }
     }
     children
+}
+
+fn init_partition(
+    coded_step: &StepSeqs,
+    n_ref_haps: usize,
+    seq_to_bucket: &mut Vec<usize>,
+) -> Vec<Vec<u32>> {
+    partition_by_step((None, coded_step.len()), coded_step, n_ref_haps, seq_to_bucket)
 }
 
 fn partition(
@@ -247,25 +275,7 @@ fn partition(
     n_ref_haps: usize,
     seq_to_bucket: &mut Vec<usize>,
 ) -> Vec<Vec<u32>> {
-    seq_to_bucket.clear();
-    seq_to_bucket.resize(coded_step.n_seqs(), usize::MAX);
-    let mut children: Vec<Vec<u32>> = Vec::new();
-    let targ_start = partition_ref_count(parent, n_ref_haps);
-    for &hap in &parent[targ_start..] {
-        let seq = coded_step.get(hap as usize);
-        if seq_to_bucket[seq] == usize::MAX {
-            seq_to_bucket[seq] = children.len();
-            children.push(Vec::new());
-        }
-    }
-    for &hap in parent {
-        let seq = coded_step.get(hap as usize);
-        let b = seq_to_bucket[seq];
-        if b != usize::MAX {
-            children[b].push(hap);
-        }
-    }
-    children
+    partition_by_step((Some(parent), 0), coded_step, n_ref_haps, seq_to_bucket)
 }
 
 #[allow(clippy::too_many_arguments)]

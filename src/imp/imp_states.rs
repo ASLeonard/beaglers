@@ -199,15 +199,14 @@ impl ImpStates {
 
     #[inline]
     fn update_head_of_q(&mut self) {
-        while let Some(&Reverse(head)) = self.q.peek() {
-            debug_assert_eq!(self.hap_gen[head.hap as usize], self.cur_gen);
-            let last_ibs_step = self.hap_last_step[head.hap as usize] as usize;
-            if head.last_ibs_step == last_ibs_step {
+        while let Some(mut head) = self.q.peek_mut() {
+            let h = head.0.hap as usize;
+            debug_assert_eq!(self.hap_gen[h], self.cur_gen);
+            let last_ibs_step = self.hap_last_step[h] as usize;
+            if head.0.last_ibs_step == last_ibs_step {
                 break;
             }
-            let mut popped = self.q.pop().unwrap().0;
-            popped.last_ibs_step = last_ibs_step;
-            self.q.push(Reverse(popped));
+            head.0.last_ibs_step = last_ibs_step;
         }
     }
 

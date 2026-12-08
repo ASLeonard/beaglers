@@ -132,23 +132,14 @@ impl ConsensusPhaser {
         let mut consensus = Vec::new();
         let mut group: Vec<&HapPair> = Vec::new();
 
-        let mut start = 0usize;
-        while start < order.len() {
-            let s_idx = hap_pairs[order[start]].sample_index;
-            let mut end = start + 1;
-            while end < order.len() && hap_pairs[order[end]].sample_index == s_idx {
-                end += 1;
-            }
-            if end - start == 1 {
-                consensus.push(hap_pairs[order[start]].clone());
+        for grp in order.chunk_by(|&a, &b| hap_pairs[a].sample_index == hap_pairs[b].sample_index) {
+            if grp.len() == 1 {
+                consensus.push(hap_pairs[grp[0]].clone());
             } else {
                 group.clear();
-                for &idx in &order[start..end] {
-                    group.push(&hap_pairs[idx]);
-                }
+                group.extend(grp.iter().map(|&idx| &hap_pairs[idx]));
                 consensus.push(Self::consensus_for_sample(markers, &group, &mut rng));
             }
-            start = end;
         }
         consensus
     }

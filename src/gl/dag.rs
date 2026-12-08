@@ -5,7 +5,7 @@
 use crate::gl::consensus::HapPair;
 use crate::gl::gl_view::GlView;
 use anyhow::{Result, bail};
-use crate::core::{HaplotypeMatrix, MarkerTable, RefPanel};
+use crate::core::{MarkerTable, RefPanel};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -481,10 +481,15 @@ pub struct MergeableDagLevel {
 }
 
 impl MergeableDagLevel {
-    /// Builds level 0 from marker alleles and haplotype weights.
-    pub fn new_first(n_alleles: usize, alleles: &[u8], weights: &[f32]) -> Self {
+    fn build(
+        level_index: usize,
+        n_parent_slots: usize,
+        n_alleles: usize,
+        alleles: &[u8],
+        weights: &[f32],
+        for_each_hap: impl FnOnce(&mut dyn FnMut(usize, usize)),
+    ) -> Self {
         let n_haps = alleles.len();
-        let n_parent_slots = 1usize;
         let mut out_edges = vec![-1i32; n_alleles * n_parent_slots];
         let mut child2_first_in_edge = vec![-1i32; n_haps];
         let mut in_edge2_next_in_edge = vec![-1i32; n_haps];
@@ -495,12 +500,11 @@ impl MergeableDagLevel {
         let mut child2_first_hap = vec![-1i32; n_haps];
         let mut hap2_next_hap = vec![-1i32; n_haps];
 
-        let parent_node = 0usize;
         let mut n_edges = 0usize;
-        for hap in 0..n_haps {
-            let symbol = alleles[hap] as usize;
-            let count = weights[hap];
-            let slot = symbol * n_parent_slots + parent_node;
+        let mut push_hap = |node: usize, h: usize| {
+            let symbol = alleles[h] as usize;
+            let count = weights[h];
+            let slot = symbol * n_parent_slots + node;
             let edge = out_edges[slot];
             if edge == -1 {
                 let e = n_edges;
@@ -508,19 +512,20 @@ impl MergeableDagLevel {
                 let child = e;
                 out_edges[slot] = e as i32;
                 child2_first_in_edge[child] = e as i32;
-                parent_nodes[e] = parent_node as i32;
+                parent_nodes[e] = node as i32;
                 child_nodes[e] = child as i32;
                 symbols[e] = symbol as i32;
                 counts[e] = count;
-                child2_first_hap[child] = hap as i32;
+                child2_first_hap[child] = h as i32;
             } else {
                 let e = edge as usize;
                 let child = child_nodes[e] as usize;
                 counts[e] += count;
-                hap2_next_hap[hap] = child2_first_hap[child];
-                child2_first_hap[child] = hap as i32;
+                hap2_next_hap[h] = child2_first_hap[child];
+                child2_first_hap[child] = h as i32;
             }
-        }
+        };
+        for_each_hap(&mut push_hap);
 
         if n_edges * 4 < 3 * n_haps {
             child2_first_in_edge.truncate(n_edges);
@@ -533,7 +538,7 @@ impl MergeableDagLevel {
         }
 
         Self {
-            level_index: 0,
+            level_index,
             n_alleles,
             n_parent_slots,
             out_edges,
@@ -548,79 +553,39 @@ impl MergeableDagLevel {
         }
     }
 
+    /// Builds level 0 from marker alleles and haplotype weights.
+    pub fn new_first(n_alleles: usize, alleles: &[u8], weights: &[f32]) -> Self {
+        Self::build(0, 1, n_alleles, alleles, weights, |emit| {
+            for h in 0..alleles.len() {
+                emit(0, h);
+            }
+        })
+    }
+
     /// Builds the next level from `prev` and the next marker's alleles, clearing
     /// haplotype lists from `prev`.
     pub fn new_next(prev: &mut Self, n_alleles: usize, alleles: &[u8], weights: &[f32]) -> Self {
-        let n_haps = alleles.len();
         let n_parent_slots = prev.child2_first_hap.len().max(1);
-        let mut out_edges = vec![-1i32; n_alleles * n_parent_slots];
-        let mut child2_first_in_edge = vec![-1i32; n_haps];
-        let mut in_edge2_next_in_edge = vec![-1i32; n_haps];
-        let mut parent_nodes = vec![-1i32; n_haps];
-        let mut child_nodes = vec![-1i32; n_haps];
-        let mut symbols = vec![-1i32; n_haps];
-        let mut counts = vec![0.0f32; n_haps];
-        let mut child2_first_hap = vec![-1i32; n_haps];
-        let mut hap2_next_hap = vec![-1i32; n_haps];
-
-        let mut n_edges = 0usize;
-        for node in 0..prev.child2_first_hap.len() {
-            let mut hap = prev.child2_first_hap[node];
-            while hap != -1 {
-                let h = hap as usize;
-                let symbol = alleles[h] as usize;
-                let count = weights[h];
-                let slot = symbol * n_parent_slots + node;
-                let edge = out_edges[slot];
-                if edge == -1 {
-                    let e = n_edges;
-                    n_edges += 1;
-                    let child = e;
-                    out_edges[slot] = e as i32;
-                    child2_first_in_edge[child] = e as i32;
-                    parent_nodes[e] = node as i32;
-                    child_nodes[e] = child as i32;
-                    symbols[e] = symbol as i32;
-                    counts[e] = count;
-                    child2_first_hap[child] = h as i32;
-                } else {
-                    let e = edge as usize;
-                    let child = child_nodes[e] as usize;
-                    counts[e] += count;
-                    hap2_next_hap[h] = child2_first_hap[child];
-                    child2_first_hap[child] = h as i32;
+        let built = Self::build(
+            prev.level_index + 1,
+            n_parent_slots,
+            n_alleles,
+            alleles,
+            weights,
+            |emit| {
+                for node in 0..prev.child2_first_hap.len() {
+                    let mut hap = prev.child2_first_hap[node];
+                    while hap != -1 {
+                        let h = hap as usize;
+                        emit(node, h);
+                        hap = prev.hap2_next_hap[h];
+                    }
                 }
-                hap = prev.hap2_next_hap[h];
-            }
-        }
-
-        if n_edges * 4 < 3 * n_haps {
-            child2_first_in_edge.truncate(n_edges);
-            in_edge2_next_in_edge.truncate(n_edges);
-            parent_nodes.truncate(n_edges);
-            child_nodes.truncate(n_edges);
-            symbols.truncate(n_edges);
-            counts.truncate(n_edges);
-            child2_first_hap.truncate(n_edges);
-        }
-
+            },
+        );
         prev.child2_first_hap = Vec::new();
         prev.hap2_next_hap = Vec::new();
-
-        Self {
-            level_index: prev.level_index + 1,
-            n_alleles,
-            n_parent_slots,
-            out_edges,
-            child2_first_in_edge,
-            in_edge2_next_in_edge,
-            parent_nodes,
-            child_nodes,
-            symbols,
-            counts,
-            child2_first_hap,
-            hap2_next_hap,
-        }
+        built
     }
 
     #[inline]
@@ -797,30 +762,6 @@ impl MergeableDag {
             |phys_m, out| {
                 for (h, dst) in out.iter_mut().enumerate() {
                     *dst = ref_panel.allele(phys_m, h);
-                }
-            },
-        )
-    }
-
-    /// Builds an `ImmutableDag` from a `HaplotypeMatrix` and per-haplotype `weights`.
-    pub fn from_haplotype_matrix(
-        haps: &HaplotypeMatrix,
-        weights: &[f32],
-        scale: f32,
-        n_init_levels: usize,
-        reversed: bool,
-    ) -> Result<ImmutableDag> {
-        let n_haps = haps.n_haps();
-        Self::build(
-            haps.markers_arc().clone(),
-            n_haps,
-            weights,
-            scale,
-            n_init_levels,
-            reversed,
-            |phys_m, out| {
-                for (h, dst) in out.iter_mut().enumerate() {
-                    *dst = haps.allele(phys_m, h);
                 }
             },
         )
@@ -1017,25 +958,21 @@ fn merge_parent_nodes(
         merge_parent_nodes_recursive(window, 1, retained, removed);
 
         let mut next_min = Score::MAX;
-        let mut write = 0usize;
-        for read in 0..scores.len() {
-            let mut s = scores[read];
+        scores.retain_mut(|s| {
             if s.node_a == removed || s.node_b == removed {
-                continue;
+                return false;
             }
             if s.node_a == retained || s.node_b == retained {
                 match score_pair(window, 1, s.node_a, s.node_b, scale, n_unmerged_at_leaf) {
-                    Some(updated) => s = updated,
-                    None => continue,
+                    Some(updated) => *s = updated,
+                    None => return false,
                 }
             }
             if s.is_mergeable && s.score < next_min.score {
-                next_min = s;
+                next_min = *s;
             }
-            scores[write] = s;
-            write += 1;
-        }
-        scores.truncate(write);
+            true
+        });
         min = next_min;
     }
 }
@@ -1124,8 +1061,8 @@ fn score_pair(
     let max_diff = similar(
         window,
         level_pos,
-        node_a as i32,
-        node_b as i32,
+        Some(node_a),
+        Some(node_b),
         cnt_a,
         cnt_b,
         cnt_a,
@@ -1150,8 +1087,8 @@ fn score_pair(
 fn similar(
     window: &VecDeque<MergeableDagLevel>,
     level_pos: usize,
-    node_a: i32,
-    node_b: i32,
+    node_a: Option<usize>,
+    node_b: Option<usize>,
     node_cnt_a: f32,
     node_cnt_b: f32,
     n_a: f32,
@@ -1171,35 +1108,26 @@ fn similar(
         max_diff = diff;
     }
 
-    if (node_a == -1) ^ (node_b == -1) {
+    let (Some(na_usize), Some(nb_usize)) = (node_a, node_b) else {
         return max_diff;
-    } else if level_pos >= window.len() {
+    };
+    if level_pos >= window.len() {
         *n_unmerged_at_leaf += node_cnt_a + node_cnt_b;
         return max_diff;
     }
 
     let lvl = &window[level_pos];
-    let na_usize = node_a as usize;
-    let nb_usize = node_b as usize;
     for j in 0..lvl.n_alleles() {
         let edge_a = lvl.out_edge(na_usize, j);
         let edge_b = lvl.out_edge(nb_usize, j);
-        let child_a = if edge_a != -1 {
-            lvl.child_node(edge_a as usize)
-        } else {
-            -1
-        };
-        let child_b = if edge_b != -1 {
-            lvl.child_node(edge_b as usize)
-        } else {
-            -1
-        };
-        let cnt_a = if edge_a != -1 {
+        let child_a = (edge_a >= 0).then(|| lvl.child_node(edge_a as usize) as usize);
+        let child_b = (edge_b >= 0).then(|| lvl.child_node(edge_b as usize) as usize);
+        let cnt_a = if edge_a >= 0 {
             lvl.edge_count(edge_a as usize)
         } else {
             0.0f32
         };
-        let cnt_b = if edge_b != -1 {
+        let cnt_b = if edge_b >= 0 {
             lvl.edge_count(edge_b as usize)
         } else {
             0.0f32

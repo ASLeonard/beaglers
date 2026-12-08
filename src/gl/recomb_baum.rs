@@ -7,12 +7,13 @@
 use crate::gl::consensus::HapPair;
 use crate::gl::dag::{Dag, ImmutableDag};
 use crate::gl::gl_view::GlView;
-use crate::gl::single_baum::{SingleNodes, build_hap_list, compute_marker_gt_offsets};
+use crate::gl::single_baum::{
+    BaumLevelBuf, CheckpointLevels, EmCache, SingleNodes, build_hap_list, compute_marker_gt_offsets,
+};
 use crate::core::{BeagleRng, RefPanel, genotype_index};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
-const INITIAL_LEVEL_CAPACITY: usize = 400;
 const MIN_VALUE: f32 = 100.0 * f32::MIN_POSITIVE;
 const END_FILTER: usize = 1;
 const EMPTY_IBS_FALLBACK_CAP: usize = 32;
@@ -899,38 +900,14 @@ impl PermittedStates {
 /// Forward/backward HMM state buffer with recombination (`beagle4/sample/RecombSingleBaumLevel.java`).
 #[derive(Debug, Clone)]
 pub struct RecombSingleBaumLevel {
-    marker: usize,
-    sample: usize,
-    size: usize,
-    edges1: Vec<u32>,
-    edges2: Vec<u32>,
-    fwd_values: Vec<f32>,
-    bwd_values: Vec<f32>,
-    fwd_value_sum: f32,
-    bwd_value_sum: f32,
-    n_genotypes: usize,
-    gt_probs: Vec<f32>,
+    buf: BaumLevelBuf,
 }
 
 impl RecombSingleBaumLevel {
     pub fn new() -> Self {
         Self {
-            marker: 0,
-            sample: 0,
-            size: 0,
-            edges1: Vec::with_capacity(INITIAL_LEVEL_CAPACITY),
-            edges2: Vec::with_capacity(INITIAL_LEVEL_CAPACITY),
-            fwd_values: Vec::with_capacity(INITIAL_LEVEL_CAPACITY),
-            bwd_values: Vec::with_capacity(INITIAL_LEVEL_CAPACITY),
-            fwd_value_sum: 0.0,
-            bwd_value_sum: 0.0,
-            n_genotypes: 0,
-            gt_probs: vec![0.0; 3],
+            buf: BaumLevelBuf::new(),
         }
-    }
-
-    pub fn capacity(&self) -> usize {
-        self.edges1.capacity()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -944,36 +921,13 @@ impl RecombSingleBaumLevel {
         marker: usize,
         sample: usize,
     ) {
-        self.marker = marker;
-        self.sample = sample;
-        self.n_genotypes = gl.n_genotypes(marker);
-        self.size = 0;
-        self.fwd_value_sum = 0.0;
-        self.bwd_value_sum = 0.0;
-        self.edges1.clear();
-        self.edges2.clear();
-        self.fwd_values.clear();
-
-        if self.gt_probs.len() < self.n_genotypes {
-            self.gt_probs.resize(self.n_genotypes, 0.0);
-        }
-        self.gt_probs[..self.n_genotypes].fill(0.0);
+        self.buf.begin_forward(gl, marker, sample);
 
         let p_rec = p_recomb[marker];
         let rec0 = (1.0 - p_rec) * (1.0 - p_rec);
         let rec1 = p_rec * (1.0 - p_rec);
         let rec2 = p_rec * p_rec;
-
-        let n_al = gl.n_alleles(marker);
-        let use_em_cache = n_al <= 4;
-        let mut em_cache = [0.0f32; 16];
-        if use_em_cache {
-            for a1 in 0..n_al {
-                for a2 in 0..n_al {
-                    em_cache[(a1 << 2) | a2] = gl.gl(marker, sample, a1, a2);
-                }
-            }
-        }
+        let em_cache = EmCache::new(gl, marker, sample);
 
         let symbols = dag.edge_symbol_slice(marker);
         let cond_ep = dag.cond_edge_prob_slice(marker);
@@ -982,47 +936,25 @@ impl RecombSingleBaumLevel {
         let sum_val = nodes.sum_value();
 
         let mut value_sum = 0.0f32;
-        for &(e1_u32, e2_u32) in permitted_pairs {
-            let e1 = e1_u32 as usize;
-            let e2 = e2_u32 as usize;
-            let sym1 = symbols[e1] as usize;
-            let sym2 = symbols[e2] as usize;
-            let em_prob = if use_em_cache {
-                em_cache[(sym1 << 2) | sym2]
-            } else {
-                gl.gl(marker, sample, sym1, sym2)
-            };
-            if em_prob > 0.0 {
-                let ep = cond_ep[e1] * cond_ep[e2];
-                let pn1 = p_nodes[e1] as usize;
-                let pn2 = p_nodes[e2] as usize;
-                let pnp1 = p_probs[pn1];
-                let pnp2 = p_probs[pn2];
-
-                let mut fwd_val = rec0 * em_prob * ep * nodes.value(pn1, pn2)
-                    + rec1 * em_prob * ep * pnp2 * nodes.sum_node1_value(pn1)
-                    + rec1 * em_prob * ep * pnp1 * nodes.sum_node2_value(pn2)
-                    + rec2 * em_prob * ep * pnp1 * pnp2 * sum_val;
-                if fwd_val < MIN_VALUE {
-                    fwd_val = MIN_VALUE;
-                }
-                self.edges1.push(e1_u32);
-                self.edges2.push(e2_u32);
-                self.fwd_values.push(fwd_val);
-                value_sum += fwd_val;
-            }
-        }
-
-        // Guard if all permitted pairs had em_prob == 0.0
-        if self.edges1.is_empty() {
+        for check_ep in [true, false] {
             for &(e1_u32, e2_u32) in permitted_pairs {
                 let e1 = e1_u32 as usize;
                 let e2 = e2_u32 as usize;
-                let ep = cond_ep[e1] * cond_ep[e2];
+                let em_prob = if check_ep {
+                    let em = em_cache.get(gl, marker, sample, symbols[e1] as usize, symbols[e2] as usize);
+                    if em <= 0.0 {
+                        continue;
+                    }
+                    em
+                } else {
+                    1.0
+                };
+                let ep = cond_ep[e1] * cond_ep[e2] * em_prob;
                 let pn1 = p_nodes[e1] as usize;
                 let pn2 = p_nodes[e2] as usize;
                 let pnp1 = p_probs[pn1];
                 let pnp2 = p_probs[pn2];
+
                 let mut fwd_val = rec0 * ep * nodes.value(pn1, pn2)
                     + rec1 * ep * pnp2 * nodes.sum_node1_value(pn1)
                     + rec1 * ep * pnp1 * nodes.sum_node2_value(pn2)
@@ -1030,33 +962,70 @@ impl RecombSingleBaumLevel {
                 if fwd_val < MIN_VALUE {
                     fwd_val = MIN_VALUE;
                 }
-                self.edges1.push(e1_u32);
-                self.edges2.push(e2_u32);
-                self.fwd_values.push(fwd_val);
+                self.buf.push_fwd_state(e1_u32, e2_u32, fwd_val);
                 value_sum += fwd_val;
+            }
+            if !self.buf.edges1.is_empty() {
+                break;
             }
         }
 
-        self.size = self.edges1.len();
-        self.bwd_values.resize(self.size, 0.0);
-        if value_sum > 0.0 {
-            let inv = 1.0 / value_sum;
-            for v in &mut self.fwd_values[..self.size] {
-                *v *= inv;
-            }
-        }
-        self.fwd_value_sum = value_sum;
+        self.buf.finish_forward(value_sum);
         self.set_child_nodes(dag, nodes);
     }
 
     pub fn set_child_nodes(&self, dag: &ImmutableDag, nodes: &mut RecombSingleNodes) {
-        nodes.clear_for_level(dag.n_child_nodes(self.marker));
-        let c_nodes = dag.edge_child_node_slice(self.marker);
-        for k in 0..self.size {
-            let cn1 = c_nodes[self.edges1[k] as usize] as usize;
-            let cn2 = c_nodes[self.edges2[k] as usize] as usize;
-            nodes.sum_update(cn1, cn2, self.fwd_values[k]);
+        nodes.clear_for_level(dag.n_child_nodes(self.buf.marker));
+        let c_nodes = dag.edge_child_node_slice(self.buf.marker);
+        for k in 0..self.buf.size {
+            let cn1 = c_nodes[self.buf.edges1[k] as usize] as usize;
+            let cn2 = c_nodes[self.buf.edges2[k] as usize] as usize;
+            nodes.sum_update(cn1, cn2, self.buf.fwd_values[k]);
         }
+    }
+
+    fn update_backward_parents(
+        &mut self,
+        dag: &ImmutableDag,
+        gl: &GlView<'_>,
+        nodes: &mut RecombSingleNodes,
+        inv_bwd: f32,
+        uniform_bwd: Option<f32>,
+    ) -> f32 {
+        let marker = self.buf.marker;
+        let sample = self.buf.sample;
+        let em_cache = EmCache::new(gl, marker, sample);
+        let symbols = dag.edge_symbol_slice(marker);
+        let e_probs = dag.edge_prob_slice(marker);
+        let p_nodes = dag.edge_parent_node_slice(marker);
+
+        let mut gt_probs_sum = 0.0f32;
+        for j in 0..self.buf.size {
+            let bv_norm = uniform_bwd.unwrap_or_else(|| self.buf.bwd_values[j] * inv_bwd);
+            self.buf.bwd_values[j] = bv_norm;
+            let e1 = self.buf.edges1[j] as usize;
+            let e2 = self.buf.edges2[j] as usize;
+            let s1 = symbols[e1] as usize;
+            let s2 = symbols[e2] as usize;
+            let gt_idx = genotype_index(s1, s2);
+            let state_prob = if uniform_bwd.is_some() {
+                self.buf.fwd_values[j]
+            } else {
+                self.buf.fwd_values[j] * bv_norm
+            };
+            self.buf.gt_probs[gt_idx] += state_prob;
+            gt_probs_sum += state_prob;
+
+            let em_prob = em_cache.get(gl, marker, sample, s1, s2);
+            let mut next_base = em_prob * bv_norm * e_probs[e1] * e_probs[e2];
+            if next_base < MIN_VALUE && bv_norm > 0.0 {
+                next_base = MIN_VALUE;
+            }
+            if uniform_bwd.is_some() || next_base > 0.0 {
+                nodes.sum_update(p_nodes[e1] as usize, p_nodes[e2] as usize, next_base);
+            }
+        }
+        gt_probs_sum
     }
 
     pub fn set_initial_backward_values(
@@ -1065,44 +1034,10 @@ impl RecombSingleBaumLevel {
         gl: &GlView<'_>,
         nodes: &mut RecombSingleNodes,
     ) {
-        let bwd_val = 1.0 / (self.size as f32);
-        self.bwd_value_sum = self.size as f32;
-        nodes.clear_for_level(dag.n_parent_nodes(self.marker));
-        let n_al = gl.n_alleles(self.marker);
-        let use_em_cache = n_al <= 4;
-        let mut em_cache = [0.0f32; 16];
-        if use_em_cache {
-            for a1 in 0..n_al {
-                for a2 in 0..n_al {
-                    em_cache[(a1 << 2) | a2] = gl.gl(self.marker, self.sample, a1, a2);
-                }
-            }
-        }
-        let symbols = dag.edge_symbol_slice(self.marker);
-        let e_probs = dag.edge_prob_slice(self.marker);
-        let p_nodes = dag.edge_parent_node_slice(self.marker);
-        for j in 0..self.size {
-            self.bwd_values[j] = bwd_val;
-            let e1 = self.edges1[j] as usize;
-            let e2 = self.edges2[j] as usize;
-            let s1 = symbols[e1] as usize;
-            let s2 = symbols[e2] as usize;
-            let gt_idx = genotype_index(s1, s2);
-            self.gt_probs[gt_idx] += self.fwd_values[j];
-
-            let em_prob = if use_em_cache {
-                em_cache[(s1 << 2) | s2]
-            } else {
-                gl.gl(self.marker, self.sample, s1, s2)
-            };
-            let mut next_base = em_prob * bwd_val * e_probs[e1] * e_probs[e2];
-            if next_base < MIN_VALUE && bwd_val > 0.0 {
-                next_base = MIN_VALUE;
-            }
-            let pn1 = p_nodes[e1] as usize;
-            let pn2 = p_nodes[e2] as usize;
-            nodes.sum_update(pn1, pn2, next_base);
-        }
+        let bwd_val = 1.0 / (self.buf.size as f32);
+        self.buf.bwd_value_sum = self.buf.size as f32;
+        nodes.clear_for_level(dag.n_parent_nodes(self.buf.marker));
+        let _ = self.update_backward_parents(dag, gl, nodes, 1.0, Some(bwd_val));
     }
 
     pub fn set_backward_values(
@@ -1112,19 +1047,20 @@ impl RecombSingleBaumLevel {
         p_recomb: &[f32],
         nodes: &mut RecombSingleNodes,
     ) {
-        let p_rec = p_recomb[self.marker + 1];
+        let marker = self.buf.marker;
+        let p_rec = p_recomb[marker + 1];
         let rec0 = (1.0 - p_rec) * (1.0 - p_rec);
         let rec1 = p_rec * (1.0 - p_rec);
         let rec2 = p_rec * p_rec;
 
-        let c_nodes = dag.edge_child_node_slice(self.marker);
-        let inv_cp = dag.inv_parent_prob_slice(self.marker + 1);
+        let c_nodes = dag.edge_child_node_slice(marker);
+        let inv_cp = dag.inv_parent_prob_slice(marker + 1);
         let rec2_sum = rec2 * nodes.sum_value();
 
         let mut bwd_sum = 0.0f32;
-        for j in 0..self.size {
-            let e1 = self.edges1[j] as usize;
-            let e2 = self.edges2[j] as usize;
+        for j in 0..self.buf.size {
+            let e1 = self.buf.edges1[j] as usize;
+            let e2 = self.buf.edges2[j] as usize;
             let child1 = c_nodes[e1] as usize;
             let child2 = c_nodes[e2] as usize;
             let inv_cp1 = inv_cp[child1];
@@ -1134,106 +1070,54 @@ impl RecombSingleBaumLevel {
                 + rec1 * nodes.sum_node1_value(child1) * inv_cp1
                 + rec1 * nodes.sum_node2_value(child2) * inv_cp2
                 + rec2_sum;
-            self.bwd_values[j] = bv;
+            self.buf.bwd_values[j] = bv;
             bwd_sum += bv;
         }
-        self.bwd_value_sum = bwd_sum;
-        nodes.clear_for_level(dag.n_parent_nodes(self.marker));
+        self.buf.bwd_value_sum = bwd_sum;
+        nodes.clear_for_level(dag.n_parent_nodes(marker));
 
         if bwd_sum <= 0.0 {
-            let u = 1.0 / (self.n_genotypes.max(1) as f32);
-            self.gt_probs[..self.n_genotypes].fill(u);
+            self.buf.fill_uniform_gt_probs();
             return;
         }
 
-        let n_al = gl.n_alleles(self.marker);
-        let use_em_cache = n_al <= 4;
-        let mut em_cache = [0.0f32; 16];
-        if use_em_cache {
-            for a1 in 0..n_al {
-                for a2 in 0..n_al {
-                    em_cache[(a1 << 2) | a2] = gl.gl(self.marker, self.sample, a1, a2);
-                }
-            }
-        }
-        let symbols = dag.edge_symbol_slice(self.marker);
-        let e_probs = dag.edge_prob_slice(self.marker);
-        let p_nodes = dag.edge_parent_node_slice(self.marker);
-
-        let inv_bwd = 1.0 / bwd_sum;
-        let mut gt_probs_sum = 0.0f32;
-        for j in 0..self.size {
-            let bv_norm = self.bwd_values[j] * inv_bwd;
-            self.bwd_values[j] = bv_norm;
-            let e1 = self.edges1[j] as usize;
-            let e2 = self.edges2[j] as usize;
-            let s1 = symbols[e1] as usize;
-            let s2 = symbols[e2] as usize;
-            let state_prob = self.fwd_values[j] * bv_norm;
-            let gt_idx = genotype_index(s1, s2);
-            self.gt_probs[gt_idx] += state_prob;
-            gt_probs_sum += state_prob;
-
-            let em_prob = if use_em_cache {
-                em_cache[(s1 << 2) | s2]
-            } else {
-                gl.gl(self.marker, self.sample, s1, s2)
-            };
-            let mut next_base = em_prob * bv_norm * e_probs[e1] * e_probs[e2];
-            if next_base < MIN_VALUE && bv_norm > 0.0 {
-                next_base = MIN_VALUE;
-            }
-            if next_base > 0.0 {
-                let pn1 = p_nodes[e1] as usize;
-                let pn2 = p_nodes[e2] as usize;
-                nodes.sum_update(pn1, pn2, next_base);
-            }
-        }
-
-        if gt_probs_sum > 0.0 {
-            let inv_gt = 1.0 / gt_probs_sum;
-            for p in &mut self.gt_probs[..self.n_genotypes] {
-                *p *= inv_gt;
-            }
-        } else {
-            let u = 1.0 / (self.n_genotypes.max(1) as f32);
-            self.gt_probs[..self.n_genotypes].fill(u);
-        }
+        let gt_probs_sum = self.update_backward_parents(dag, gl, nodes, 1.0 / bwd_sum, None);
+        self.buf.finalize_gt_probs(gt_probs_sum);
     }
 
     #[inline]
     pub fn marker(&self) -> usize {
-        self.marker
+        self.buf.marker
     }
 
     #[inline]
     pub fn size(&self) -> usize {
-        self.size
+        self.buf.size
     }
 
     #[inline]
     pub fn edge1(&self, state: usize) -> usize {
-        self.edges1[state] as usize
+        self.buf.edges1[state] as usize
     }
 
     #[inline]
     pub fn edge2(&self, state: usize) -> usize {
-        self.edges2[state] as usize
+        self.buf.edges2[state] as usize
     }
 
     #[inline]
     pub fn forward_value(&self, state: usize) -> f32 {
-        self.fwd_values[state]
+        self.buf.fwd_values[state]
     }
 
     #[inline]
     pub fn forward_values_sum(&self) -> f32 {
-        self.fwd_value_sum
+        self.buf.fwd_value_sum
     }
 
     #[inline]
     pub fn gt_prob(&self, gt: usize) -> f32 {
-        self.gt_probs[gt]
+        self.buf.gt_probs[gt]
     }
 }
 
@@ -1259,11 +1143,9 @@ pub struct RecombSingleBaum<'a> {
     max_sum: Vec<f32>,
     alleles1: Vec<Vec<u8>>,
     alleles2: Vec<Vec<u8>>,
-    levels: Vec<RecombSingleBaumLevel>,
+    levels: CheckpointLevels<RecombSingleBaumLevel>,
     fwd_nodes: RecombSingleNodes,
     bwd_nodes: RecombSingleNodes,
-    window_index: isize,
-    array_index: usize,
 }
 
 impl<'a> RecombSingleBaum<'a> {
@@ -1282,13 +1164,6 @@ impl<'a> RecombSingleBaum<'a> {
 
         let n_markers = dag.n_levels();
         let marker_gt_offsets = compute_marker_gt_offsets(gl);
-
-        let size = if low_mem {
-            (((1.0 + 8.0 * (n_markers as f64)).sqrt() / 2.0).ceil() as usize) + 1
-        } else {
-            n_markers.max(1)
-        };
-        let levels = (0..size).map(|_| RecombSingleBaumLevel::new()).collect();
         let max_nodes = dag.max_nodes().max(1);
 
         Self {
@@ -1305,11 +1180,9 @@ impl<'a> RecombSingleBaum<'a> {
             max_sum: vec![0.0; n_samples_per_individual],
             alleles1: vec![vec![0u8; n_markers]; n_samples_per_individual],
             alleles2: vec![vec![0u8; n_markers]; n_samples_per_individual],
-            levels,
+            levels: CheckpointLevels::new(n_markers, low_mem, RecombSingleBaumLevel::new),
             fwd_nodes: RecombSingleNodes::new(max_nodes),
             bwd_nodes: RecombSingleNodes::new(max_nodes),
-            window_index: -1,
-            array_index: size - 1,
         }
     }
 
@@ -1333,8 +1206,8 @@ impl<'a> RecombSingleBaum<'a> {
         self.forward_algorithm(sample, permitted);
         self.init_sample_alleles(sample);
         if let Some(ref mut gp) = gt_probs {
-            let idx = self.array_index;
-            self.levels[idx].set_initial_backward_values(
+            let idx = self.levels.current_index();
+            self.levels.get_mut(idx).set_initial_backward_values(
                 self.rdag.dag(),
                 self.gl,
                 &mut self.bwd_nodes,
@@ -1345,7 +1218,7 @@ impl<'a> RecombSingleBaum<'a> {
             let lvl_idx = self.previous_level(sample, permitted);
             self.sample_alleles(lvl_idx, sample);
             if let Some(ref mut gp) = gt_probs {
-                self.levels[lvl_idx].set_backward_values(
+                self.levels.get_mut(lvl_idx).set_backward_values(
                     self.rdag.dag(),
                     self.gl,
                     self.p_recomb,
@@ -1358,7 +1231,7 @@ impl<'a> RecombSingleBaum<'a> {
     }
 
     fn write_gt_probs(&self, level_idx: usize, gt_probs: &mut [f64]) {
-        let lvl = &self.levels[level_idx];
+        let lvl = self.levels.get(level_idx);
         let m = lvl.marker();
         let n_gt = self.gl.n_genotypes(m);
         let base = self.marker_gt_offsets[m];
@@ -1372,7 +1245,7 @@ impl<'a> RecombSingleBaum<'a> {
     }
 
     fn init_sample_alleles(&mut self, sample: usize) {
-        let idx = self.array_index;
+        let idx = self.levels.current_index();
         for copy in 0..self.n_samples_per_individual {
             let state = self.initial_random_state(idx);
             self.save_current_data(idx, sample, copy, state);
@@ -1380,7 +1253,7 @@ impl<'a> RecombSingleBaum<'a> {
     }
 
     fn initial_random_state(&mut self, level_idx: usize) -> usize {
-        let lvl = &self.levels[level_idx];
+        let lvl = self.levels.get(level_idx);
         let d = self.rng.next_float();
         let mut sum = 0.0f32;
         for j in 0..lvl.size() {
@@ -1394,7 +1267,7 @@ impl<'a> RecombSingleBaum<'a> {
 
     fn save_current_data(&mut self, level_idx: usize, sample: usize, copy: usize, state_idx: usize) {
         let dag = self.rdag.dag();
-        let lvl = &self.levels[level_idx];
+        let lvl = self.levels.get(level_idx);
         let m = lvl.marker();
         let e1 = lvl.edge1(state_idx);
         let e2 = lvl.edge2(state_idx);
@@ -1421,7 +1294,7 @@ impl<'a> RecombSingleBaum<'a> {
 
     fn random_previous_state(&mut self, level_idx: usize, copy: usize) -> usize {
         let dag = self.rdag.dag();
-        let lvl = &self.levels[level_idx];
+        let lvl = self.levels.get(level_idx);
         let m = lvl.marker();
         let n1 = self.node1[copy];
         let n2 = self.node2[copy];
@@ -1459,54 +1332,34 @@ impl<'a> RecombSingleBaum<'a> {
         lvl.size() - 1
     }
 
-    fn next_level(&mut self) -> usize {
-        self.array_index += 1;
-        if self.array_index == self.levels.len() {
-            self.window_index += 1;
-            self.array_index = self.window_index as usize;
-        }
-        self.array_index
-    }
-
     fn previous_level(&mut self, sample: usize, permitted: &mut PermittedStates) -> usize {
-        if (self.array_index as isize) == self.window_index {
-            self.window_index -= 1;
-            self.array_index = self.window_index as usize;
-            let dag = self.rdag.dag();
-            self.levels[self.array_index].set_child_nodes(dag, &mut self.fwd_nodes);
-            let start_level = self.levels[self.window_index as usize].marker() + 1;
-            let end_level =
-                start_level + (self.levels.len() - ((self.window_index + 1) as usize));
-            for marker in start_level..end_level {
-                let idx = self.next_level();
-                let pairs = permitted.set_marker(self.rdag, marker);
-                self.levels[idx].set_forward_values(
-                    dag,
-                    self.gl,
-                    self.p_recomb,
-                    &mut self.fwd_nodes,
-                    pairs,
-                    marker,
-                    sample,
-                );
-            }
-            self.array_index
-        } else {
-            self.array_index -= 1;
-            self.array_index
-        }
+        let rdag = self.rdag;
+        let dag = rdag.dag();
+        let gl = self.gl;
+        let p_recomb = self.p_recomb;
+        let mut ctx = (&mut self.fwd_nodes, permitted);
+        self.levels.previous_level(
+            &mut ctx,
+            RecombSingleBaumLevel::marker,
+            |ckpt, (fwd_nodes, _): &mut (&mut RecombSingleNodes, &mut PermittedStates)| {
+                ckpt.set_child_nodes(dag, fwd_nodes);
+            },
+            |marker, lvl, (fwd_nodes, perm): &mut (&mut RecombSingleNodes, &mut PermittedStates)| {
+                let pairs = perm.set_marker(rdag, marker);
+                lvl.set_forward_values(dag, gl, p_recomb, fwd_nodes, pairs, marker, sample);
+            },
+        )
     }
 
     fn forward_algorithm(&mut self, sample: usize, permitted: &mut PermittedStates) {
         let dag = self.rdag.dag();
         self.fwd_nodes.clear_for_level(dag.n_parent_nodes(0));
         self.fwd_nodes.sum_update(0, 0, 1.0);
-        self.window_index = -1;
-        self.array_index = self.levels.len() - 1;
+        self.levels.reset();
         for marker in 0..self.n_markers {
-            let idx = self.next_level();
+            let idx = self.levels.next_level();
             let pairs = permitted.set_marker(self.rdag, marker);
-            self.levels[idx].set_forward_values(
+            self.levels.get_mut(idx).set_forward_values(
                 dag,
                 self.gl,
                 self.p_recomb,

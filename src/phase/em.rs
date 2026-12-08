@@ -263,7 +263,7 @@ impl PhaseLS {
         let phase_ibs = {
             let _prof = profiler::guard_phase_pbwt_ibs();
             let coded_steps = CodedSteps::new(pd)?;
-            let use_bwd = (it & 1) == 0;
+            let use_bwd = it.is_multiple_of(2);
             PbwtPhaseIbs::new(pd, &coded_steps, use_bwd)
         };
 

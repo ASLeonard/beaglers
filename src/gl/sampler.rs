@@ -11,11 +11,11 @@ use anyhow::Result;
 use crate::core::{BeagleRng, Config, GeneticMap, MarkerTable, Pedigree, RefPanel, profiler};
 use rayon::prelude::*;
 
-const DEFAULT_N_INIT_LEVELS: usize = 500;
+pub(crate) const DEFAULT_N_INIT_LEVELS: usize = 500;
 const LINKAGE_EQ_MIN_FREQ: f32 = 0.0001;
 const MIN_CM_DIST: f64 = 1e-7;
-const IBD_LENGTH: f64 = 0.07;
-const IBD_EXTEND: f64 = 0.13;
+pub(crate) const IBD_LENGTH: f64 = 0.07;
+pub(crate) const IBD_EXTEND: f64 = 0.13;
 
 /// Computes per-haplotype DAG weights matching `beagle4/haplotype/Weights.java`.
 pub fn compute_weights(ped: &Pedigree, hap_pairs: &[HapPair], n_ref_haps: usize) -> Vec<f32> {
@@ -94,6 +94,54 @@ fn per_sample_seeds(seed: i64, n_samples: usize) -> Vec<i64> {
     (0..n_samples).map(|_| rng.next_long()).collect()
 }
 
+fn run_parallel_sampling<B>(
+    gl: &GlView<'_>,
+    sample_range: std::ops::Range<usize>,
+    gv: Option<&mut GenotypeValues>,
+    make_baum: impl Fn() -> B + Sync + Send,
+    sample_one: impl Fn(&mut B, usize, usize, Option<&mut [f64]>) -> Vec<HapPair> + Sync,
+) -> Vec<HapPair> {
+    let reversed = gl.is_reversed();
+    let total_gt = gl.total_genotypes();
+    let markers = gl.base().markers();
+    let sample_start = sample_range.start;
+    let sample_end = sample_range.end;
+
+    let finalize_hps = |mut hps: Vec<HapPair>| {
+        if reversed {
+            for hp in &mut hps {
+                hp.reverse_in_place();
+            }
+        }
+        hps
+    };
+
+    let per_sample: Vec<Vec<HapPair>> = match gv {
+        Some(gv_ref) => {
+            let mut chunks: Vec<&mut [f32]> = gv_ref.sample_chunks_mut().collect();
+            chunks[sample_start..sample_end]
+                .par_iter_mut()
+                .enumerate()
+                .map_init(
+                    || (make_baum(), vec![0.0f64; total_gt]),
+                    |(baum, gprobs), (offset, dst_slice)| {
+                        let hps = sample_one(baum, sample_start + offset, offset, Some(gprobs));
+                        add_into_sample_slice(markers, dst_slice, gprobs, reversed);
+                        finalize_hps(hps)
+                    },
+                )
+                .collect()
+        }
+        None => (0..(sample_end - sample_start))
+            .into_par_iter()
+            .map_init(make_baum, |baum, offset| {
+                finalize_hps(sample_one(baum, sample_start + offset, offset, None))
+            })
+            .collect(),
+    };
+    per_sample.into_iter().flatten().collect()
+}
+
 /// Samples haplotype pairs using a haplotype-cluster DAG without recombination
 /// (`beagle4/main/HapPairSampler.java`).
 pub struct HapPairSampler;
@@ -166,61 +214,17 @@ impl HapPairSampler {
         gv: Option<&mut GenotypeValues>,
     ) -> Vec<HapPair> {
         let _prof = profiler::guard_gl_baum();
-        let n_total_samples = gl.n_samples();
-        let seeds = per_sample_seeds(iter_seed, n_total_samples);
-        let reversed = gl.is_reversed();
-        let total_gt = gl.total_genotypes();
-        let markers = gl.base().markers();
-
-        let per_sample: Vec<Vec<HapPair>> = match gv {
-            Some(gv_ref) => {
-                let start = sample_range.start;
-                let end = sample_range.end;
-                let mut chunks: Vec<&mut [f32]> = gv_ref.sample_chunks_mut().collect();
-                chunks[start..end]
-                    .par_iter_mut()
-                    .enumerate()
-                    .map_init(
-                        || {
-                            (
-                                SingleBaum::new(dag, gl, iter_seed, n_copies, low_mem),
-                                vec![0.0f64; total_gt],
-                            )
-                        },
-                        |(baum, gprobs), (offset, dst_slice)| {
-                            let sample = start + offset;
-                            baum.reseed(seeds[sample]);
-                            let mut hps = baum.random_sample(sample, Some(gprobs));
-                            add_into_sample_slice(markers, dst_slice, gprobs, reversed);
-                            if reversed {
-                                for hp in &mut hps {
-                                    hp.reverse_in_place();
-                                }
-                            }
-                            hps
-                        },
-                    )
-                    .collect()
-            }
-            None => sample_range
-                .into_par_iter()
-                .map_init(
-                    || SingleBaum::new(dag, gl, iter_seed, n_copies, low_mem),
-                    |baum, sample| {
-                        baum.reseed(seeds[sample]);
-                        let mut hps = baum.random_sample(sample, None);
-                        if reversed {
-                            for hp in &mut hps {
-                                hp.reverse_in_place();
-                            }
-                        }
-                        hps
-                    },
-                )
-                .collect(),
-        };
-
-        per_sample.into_iter().flatten().collect()
+        let seeds = per_sample_seeds(iter_seed, gl.n_samples());
+        run_parallel_sampling(
+            gl,
+            sample_range,
+            gv,
+            || SingleBaum::new(dag, gl, iter_seed, n_copies, low_mem),
+            |baum, sample, _offset, gprobs| {
+                baum.reseed(seeds[sample]);
+                baum.random_sample(sample, gprobs)
+            },
+        )
     }
 }
 
@@ -274,64 +278,18 @@ impl RecombHapPairSampler {
         let seeds = per_sample_seeds(iter_seed, n_samples);
         let n_copies = config.nsamples;
         let low_mem = config.lowmem;
-        let total_gt = gl.total_genotypes();
 
-        let per_sample: Vec<Vec<HapPair>> = match gv {
-            Some(gv_ref) => {
-                let mut chunks: Vec<&mut [f32]> = gv_ref.sample_chunks_mut().collect();
-                chunks
-                    .par_iter_mut()
-                    .enumerate()
-                    .map_init(
-                        || {
-                            (
-                                RecombSingleBaum::new(
-                                    &rdag,
-                                    &gl,
-                                    &p_recomb,
-                                    iter_seed,
-                                    n_copies,
-                                    low_mem,
-                                ),
-                                vec![0.0f64; total_gt],
-                            )
-                        },
-                        |(baum, gprobs), (sample, dst_slice)| {
-                            baum.reseed(seeds[sample]);
-                            let mut permitted = rdag.single_states(sample);
-                            let mut hps =
-                                baum.random_sample(sample, &mut permitted, Some(gprobs));
-                            add_into_sample_slice(markers, dst_slice, gprobs, use_rev_dag);
-                            if use_rev_dag {
-                                for hp in &mut hps {
-                                    hp.reverse_in_place();
-                                }
-                            }
-                            hps
-                        },
-                    )
-                    .collect()
-            }
-            None => (0..n_samples)
-                .into_par_iter()
-                .map_init(
-                    || RecombSingleBaum::new(&rdag, &gl, &p_recomb, iter_seed, n_copies, low_mem),
-                    |baum, sample| {
-                        baum.reseed(seeds[sample]);
-                        let mut permitted = rdag.single_states(sample);
-                        let mut hps = baum.random_sample(sample, &mut permitted, None);
-                        if use_rev_dag {
-                            for hp in &mut hps {
-                                hp.reverse_in_place();
-                            }
-                        }
-                        hps
-                    },
-                )
-                .collect(),
-        };
-
-        Ok(per_sample.into_iter().flatten().collect())
+        Ok(run_parallel_sampling(
+            &gl,
+            0..n_samples,
+            gv,
+            || RecombSingleBaum::new(&rdag, &gl, &p_recomb, iter_seed, n_copies, low_mem),
+            |baum, sample, _offset, gprobs| {
+                baum.reseed(seeds[sample]);
+                let mut permitted = rdag.single_states(sample);
+                baum.random_sample(sample, &mut permitted, gprobs)
+            },
+        ))
     }
 
     /// Evaluates a chunk of external target samples against a pre-built reference
@@ -352,87 +310,31 @@ impl RecombHapPairSampler {
         let _prof = profiler::guard_gl_baum();
         let reversed = gl.is_reversed();
         let n_markers = gl.n_markers();
-        let n_total_samples = gl.n_samples();
-        let seeds = per_sample_seeds(iter_seed, n_total_samples);
-        let total_gt = gl.total_genotypes();
-        let markers = gl.base().markers();
-        let sample_start = sample_range.start;
-        let chunk_end = sample_range.end;
+        let seeds = per_sample_seeds(iter_seed, gl.n_samples());
 
-        let make_permitted = |offset: usize| -> crate::gl::recomb_baum::PermittedStates {
-            match chunk_consensus {
-                None => crate::gl::recomb_baum::PermittedStates::all_dag_edges(),
-                Some(consensus) => {
-                    let hp = &consensus[offset];
-                    let mut a1 = hp.alleles1.clone();
-                    let mut a2 = hp.alleles2.clone();
-                    if reversed {
-                        a1.reverse();
-                        a2.reverse();
-                    }
-                    debug_assert_eq!(a1.len(), n_markers);
-                    rdag.external_states(&a1, &a2)
-                }
-            }
-        };
-
-        let per_sample: Vec<Vec<HapPair>> = match gv {
-            Some(gv_ref) => {
-                let mut chunks: Vec<&mut [f32]> = gv_ref.sample_chunks_mut().collect();
-                chunks[sample_start..chunk_end]
-                    .par_iter_mut()
-                    .enumerate()
-                    .map_init(
-                        || {
-                            (
-                                RecombSingleBaum::new(
-                                    rdag,
-                                    gl,
-                                    p_recomb,
-                                    iter_seed,
-                                    n_copies,
-                                    low_mem,
-                                ),
-                                vec![0.0f64; total_gt],
-                            )
-                        },
-                        |(baum, gprobs), (offset, dst_slice)| {
-                            let sample = sample_start + offset;
-                            baum.reseed(seeds[sample]);
-                            let mut permitted = make_permitted(offset);
-                            let mut hps =
-                                baum.random_sample(sample, &mut permitted, Some(gprobs));
-                            add_into_sample_slice(markers, dst_slice, gprobs, reversed);
-                            if reversed {
-                                for hp in &mut hps {
-                                    hp.reverse_in_place();
-                                }
-                            }
-                            hps
-                        },
-                    )
-                    .collect()
-            }
-            None => (0..(chunk_end - sample_start))
-                .into_par_iter()
-                .map_init(
-                    || RecombSingleBaum::new(rdag, gl, p_recomb, iter_seed, n_copies, low_mem),
-                    |baum, offset| {
-                        let sample = sample_start + offset;
-                        baum.reseed(seeds[sample]);
-                        let mut permitted = make_permitted(offset);
-                        let mut hps = baum.random_sample(sample, &mut permitted, None);
+        run_parallel_sampling(
+            gl,
+            sample_range,
+            gv,
+            || RecombSingleBaum::new(rdag, gl, p_recomb, iter_seed, n_copies, low_mem),
+            |baum, sample, offset, gprobs| {
+                baum.reseed(seeds[sample]);
+                let mut permitted = match chunk_consensus {
+                    None => crate::gl::recomb_baum::PermittedStates::all_dag_edges(),
+                    Some(consensus) => {
+                        let hp = &consensus[offset];
+                        let mut a1 = hp.alleles1.clone();
+                        let mut a2 = hp.alleles2.clone();
                         if reversed {
-                            for hp in &mut hps {
-                                hp.reverse_in_place();
-                            }
+                            a1.reverse();
+                            a2.reverse();
                         }
-                        hps
-                    },
-                )
-                .collect(),
-        };
-
-        per_sample.into_iter().flatten().collect()
+                        debug_assert_eq!(a1.len(), n_markers);
+                        rdag.external_states(&a1, &a2)
+                    }
+                };
+                baum.random_sample(sample, &mut permitted, gprobs)
+            },
+        )
     }
 }

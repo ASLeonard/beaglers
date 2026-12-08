@@ -197,61 +197,54 @@ impl<'a> PhaseBaum2<'a> {
     }
 
     fn bwd_alg(&mut self, mc: &MarkerCluster, sample_phase: &SamplePhase) {
-        let n_states = self.n_states;
         let mut miss_idx = sample_phase.n_missing() + sample_phase.n_masked();
         let mut unph_idx = sample_phase.n_unphased();
         self.initialize_bwd_fields();
         let last_cluster = mc.n_clusters() - 1;
         let last_ctype = sample_phase.clust_type(last_cluster);
         if last_ctype == ClustType::MissingGt || last_ctype == ClustType::MaskedHet {
-            miss_idx -= 1;
-            let off = miss_idx * n_states;
-            store_bwd_pair(
-                self.use_avx512,
-                self.bwd12_equal_0,
-                &self.bwd,
-                self.bwd_scales,
-                self.bwd_shifts,
-                n_states,
-                &mut self.bwd_miss1[off..off + n_states],
-                &mut self.bwd_miss2[off..off + n_states],
-            );
+            self.store_bwd_slot(&mut miss_idx, false);
         }
         for c in (0..last_cluster).rev() {
             self.bwd_step(mc, c);
             let ctype = sample_phase.clust_type(c);
             if ctype == ClustType::MissingGt || ctype == ClustType::MaskedHet {
-                miss_idx -= 1;
-                let off = miss_idx * n_states;
-                store_bwd_pair(
-                    self.use_avx512,
-                    self.bwd12_equal_0,
-                    &self.bwd,
-                    self.bwd_scales,
-                    self.bwd_shifts,
-                    n_states,
-                    &mut self.bwd_miss1[off..off + n_states],
-                    &mut self.bwd_miss2[off..off + n_states],
-                );
+                self.store_bwd_slot(&mut miss_idx, false);
             }
             if sample_phase.clust_type(c + 1) == ClustType::UnphasedHet {
-                unph_idx -= 1;
-                let off = unph_idx * n_states;
-                store_bwd_pair(
-                    self.use_avx512,
-                    self.bwd12_equal_0,
-                    &self.bwd,
-                    self.bwd_scales,
-                    self.bwd_shifts,
-                    n_states,
-                    &mut self.bwd_het1[off..off + n_states],
-                    &mut self.bwd_het2[off..off + n_states],
-                );
+                self.store_bwd_slot(&mut unph_idx, true);
                 self.bwd12_equal_0 = true;
             }
         }
         debug_assert_eq!(miss_idx, 0);
         debug_assert_eq!(unph_idx, 0);
+    }
+
+    fn store_bwd_slot(&mut self, slot_idx: &mut usize, to_het: bool) {
+        *slot_idx -= 1;
+        let off = *slot_idx * self.n_states;
+        let (dst1, dst2) = if to_het {
+            (&mut self.bwd_het1, &mut self.bwd_het2)
+        } else {
+            (&mut self.bwd_miss1, &mut self.bwd_miss2)
+        };
+        store_bwd_pair(
+            self.use_avx512,
+            self.bwd12_equal_0,
+            &self.bwd,
+            self.bwd_scales,
+            self.bwd_shifts,
+            self.n_states,
+            &mut dst1[off..off + self.n_states],
+            &mut dst2[off..off + self.n_states],
+        );
+    }
+
+    fn set_cluster_em_probs(&mut self, mc: &MarkerCluster, cluster: usize) {
+        let clust_len = (mc.cluster_end(cluster) - mc.cluster_start(cluster)) as f32;
+        let clust_em = (clust_len * self.p_mismatch).min(0.5f32);
+        self.em_probs[1] = clust_em;
+        self.em_probs[0] = 1.0f32 - clust_em;
     }
 
     fn initialize_bwd_fields(&mut self) {
@@ -265,10 +258,7 @@ impl<'a> PhaseBaum2<'a> {
     fn bwd_step(&mut self, mc: &MarkerCluster, cluster: usize) {
         let c_p1 = cluster + 1;
         let p_rec = mc.p_recomb()[c_p1];
-        let clust_len = (mc.cluster_end(c_p1) - mc.cluster_start(c_p1)) as f32;
-        let clust_em = (clust_len * self.p_mismatch).min(0.5f32);
-        self.em_probs[1] = clust_em;
-        self.em_probs[0] = 1.0f32 - clust_em;
+        self.set_cluster_em_probs(mc, c_p1);
         let off = c_p1 * self.plane_stride;
 
         if self.bwd12_equal_0 && self.chains_equal[c_p1] {
@@ -359,10 +349,7 @@ impl<'a> PhaseBaum2<'a> {
 
     fn fwd_step(&mut self, mc: &MarkerCluster, cluster: usize) {
         let p_rec = mc.p_recomb()[cluster];
-        let clust_len = (mc.cluster_end(cluster) - mc.cluster_start(cluster)) as f32;
-        let clust_em = (clust_len * self.p_mismatch).min(0.5f32);
-        self.em_probs[1] = clust_em;
-        self.em_probs[0] = 1.0f32 - clust_em;
+        self.set_cluster_em_probs(mc, cluster);
         let off = cluster * self.plane_stride;
 
         if self.fwd12_equal_0 && self.chains_equal[cluster] {

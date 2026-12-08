@@ -196,6 +196,21 @@ impl CodedSteps {
         bit_len: usize,
         scratch: &mut CodeStepScratch,
     ) -> CodedStep {
+        let (cur_gen, mask) = Self::prepare_lut(scratch, bit_len);
+        let mut hap_to_seq = Vec::with_capacity(scratch.word_buf.len());
+        let mut next_id = 0u16;
+        for h in 0..scratch.word_buf.len() {
+            let w = scratch.word_buf[h];
+            let idx = ((w >> shift) as usize) & mask;
+            hap_to_seq.push(Self::intern_lut(scratch, cur_gen, idx, &mut next_id));
+        }
+        CodedStep {
+            hap_to_seq: HapToSeq::U16(hap_to_seq),
+            n_seqs: next_id as usize,
+        }
+    }
+
+    fn prepare_lut(scratch: &mut CodeStepScratch, bit_len: usize) -> (u32, usize) {
         let table_len = 1usize << bit_len;
         if scratch.lut_gen.len() < table_len {
             scratch.lut_gen.resize(4096, 0);
@@ -206,26 +221,40 @@ impl CodedSteps {
             scratch.lut_gen.fill(0);
             scratch.cur_gen = 1;
         }
-        let cur_gen = scratch.cur_gen;
-        let mask = table_len - 1;
-        let mut hap_to_seq = Vec::with_capacity(scratch.word_buf.len());
-        let mut next_id = 0u16;
-        for &w in &scratch.word_buf {
-            let idx = ((w >> shift) as usize) & mask;
-            let seq = if scratch.lut_gen[idx] == cur_gen {
-                scratch.lut_val[idx]
-            } else {
-                scratch.lut_gen[idx] = cur_gen;
-                let id = next_id;
-                next_id += 1;
-                scratch.lut_val[idx] = id;
-                id
-            };
-            hap_to_seq.push(seq);
+        (scratch.cur_gen, table_len - 1)
+    }
+
+    #[inline(always)]
+    fn intern_lut(
+        scratch: &mut CodeStepScratch,
+        cur_gen: u32,
+        idx: usize,
+        next_id: &mut u16,
+    ) -> u16 {
+        if scratch.lut_gen[idx] == cur_gen {
+            scratch.lut_val[idx]
+        } else {
+            scratch.lut_gen[idx] = cur_gen;
+            let id = *next_id;
+            *next_id += 1;
+            scratch.lut_val[idx] = id;
+            id
         }
-        CodedStep {
-            hap_to_seq: HapToSeq::U16(hap_to_seq),
-            n_seqs: next_id as usize,
+    }
+
+    #[inline(always)]
+    fn intern_map<K: Eq + std::hash::Hash>(
+        map: &mut FxHashMap<K, u32>,
+        next_id: &mut u32,
+        key: K,
+    ) -> u32 {
+        match map.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let id = *next_id;
+                *next_id += 1;
+                *e.insert(id)
+            }
         }
     }
 
@@ -248,36 +277,16 @@ impl CodedSteps {
 
         let bit_len = to - from;
         if bit_len <= 12 {
-            let table_len = 1usize << bit_len;
-            if scratch.lut_gen.len() < table_len {
-                scratch.lut_gen.resize(4096, 0);
-                scratch.lut_val.resize(4096, 0);
-            }
-            scratch.cur_gen = scratch.cur_gen.wrapping_add(1);
-            if scratch.cur_gen == 0 {
-                scratch.lut_gen.fill(0);
-                scratch.cur_gen = 1;
-            }
-            let cur_gen = scratch.cur_gen;
+            let (cur_gen, mask) = Self::prepare_lut(scratch, bit_len);
             let word = from >> 6;
             let shift = from & 63;
-            let mask = table_len - 1;
 
             let mut hap_to_seq = Vec::with_capacity(n_haps);
             let mut next_id = 0u16;
             if shift + bit_len <= 64 {
                 for h in 0..n_haps {
                     let idx = ((gt.hap_bits(h).words()[word] >> shift) as usize) & mask;
-                    let seq = if scratch.lut_gen[idx] == cur_gen {
-                        scratch.lut_val[idx]
-                    } else {
-                        scratch.lut_gen[idx] = cur_gen;
-                        let id = next_id;
-                        next_id += 1;
-                        scratch.lut_val[idx] = id;
-                        id
-                    };
-                    hap_to_seq.push(seq);
+                    hap_to_seq.push(Self::intern_lut(scratch, cur_gen, idx, &mut next_id));
                 }
             } else {
                 let rshift = shift;
@@ -286,16 +295,7 @@ impl CodedSteps {
                     let words = gt.hap_bits(h).words();
                     let raw = (words[word] >> rshift) | (words[word + 1] << lshift);
                     let idx = (raw as usize) & mask;
-                    let seq = if scratch.lut_gen[idx] == cur_gen {
-                        scratch.lut_val[idx]
-                    } else {
-                        scratch.lut_gen[idx] = cur_gen;
-                        let id = next_id;
-                        next_id += 1;
-                        scratch.lut_val[idx] = id;
-                        id
-                    };
-                    hap_to_seq.push(seq);
+                    hap_to_seq.push(Self::intern_lut(scratch, cur_gen, idx, &mut next_id));
                 }
             }
             return CodedStep {
@@ -321,15 +321,7 @@ impl CodedSteps {
             let mut next_id = 0u32;
             for h in 0..n_haps {
                 let key = gt.hap_bits(h).words()[start_word] & mask;
-                let id = match scratch.map_u64.entry(key) {
-                    std::collections::hash_map::Entry::Occupied(e) => *e.get(),
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        let id = next_id;
-                        next_id += 1;
-                        *e.insert(id)
-                    }
-                };
-                hap_to_seq.push(id);
+                hap_to_seq.push(Self::intern_map(&mut scratch.map_u64, &mut next_id, key));
             }
             next_id as usize
         } else if end_word == start_word + 1 {
@@ -340,15 +332,7 @@ impl CodedSteps {
                 let w0 = words[start_word] & start_mask;
                 let w1 = words[end_word] & end_mask;
                 let key = (w0 as u128) | ((w1 as u128) << 64);
-                let id = match scratch.map_u128.entry(key) {
-                    std::collections::hash_map::Entry::Occupied(e) => *e.get(),
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        let id = next_id;
-                        next_id += 1;
-                        *e.insert(id)
-                    }
-                };
-                hap_to_seq.push(id);
+                hap_to_seq.push(Self::intern_map(&mut scratch.map_u128, &mut next_id, key));
             }
             next_id as usize
         } else {
@@ -770,7 +754,6 @@ impl PbwtPhaseIbs {
         tiled
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn resolve_pending_select<const PROF: bool>(
         p: PendingSelect,
@@ -779,11 +762,7 @@ impl PbwtPhaseIbs {
         n_targ_haps: usize,
         step: usize,
         selected: &mut [i32],
-        probes: &mut u64,
-        ibs2_queries: &mut u64,
-        ibs2_rejects: &mut u64,
-        ref_skips: &mut u64,
-        empty_skips: &mut u64,
+        bp: &mut BatchProf,
     ) {
         let i = p.i as usize;
         let hap = p.hap as usize;
@@ -797,7 +776,7 @@ impl PbwtPhaseIbs {
             }
             if idx != i {
                 if PROF {
-                    *probes += 1;
+                    bp.probes += 1;
                 }
                 let cand = a[idx] as usize;
                 let cand_s = cand >> 1;
@@ -805,20 +784,20 @@ impl PbwtPhaseIbs {
                     true
                 } else if cand >= n_targ_haps {
                     if PROF {
-                        *ref_skips += 1;
+                        bp.ref_skips += 1;
                     }
                     false
                 } else if !p.s1_has_ibs2 {
                     if PROF {
-                        *empty_skips += 1;
+                        bp.empty_skips += 1;
                     }
                     false
                 } else {
                     let rej = ibs2.are_ibs2_step(s1, cand_s, step);
                     if PROF {
-                        *ibs2_queries += 1;
+                        bp.ibs2_queries += 1;
                         if rej {
-                            *ibs2_rejects += 1;
+                            bp.ibs2_rejects += 1;
                         }
                     }
                     rej
@@ -856,12 +835,6 @@ impl PbwtPhaseIbs {
             st.build::<FWD>(d, k_max);
         }
 
-        let mut targets = 0u64;
-        let mut probes = 0u64;
-        let mut ibs2_queries = 0u64;
-        let mut ibs2_rejects = 0u64;
-        let mut ref_skips = 0u64;
-        let mut empty_skips = 0u64;
         let mut ring = [PendingSelect::default(); PREFETCH_DEPTH];
         let mut head = 0usize;
         let mut tail = 0usize;
@@ -875,7 +848,7 @@ impl PbwtPhaseIbs {
                 let n = v - u;
                 if n > 1 {
                     if PROF {
-                        targets += 1;
+                        bp.targets += 1;
                     }
                     let first_idx = u + rng.next_usize(n);
                     let p_idx = if first_idx == i {
@@ -899,11 +872,7 @@ impl PbwtPhaseIbs {
                             n_targ_haps,
                             step,
                             selected,
-                            &mut probes,
-                            &mut ibs2_queries,
-                            &mut ibs2_rejects,
-                            &mut ref_skips,
-                            &mut empty_skips,
+                            bp,
                         );
                     }
                     ring[head & PREFETCH_MASK] = PendingSelect {
@@ -921,27 +890,7 @@ impl PbwtPhaseIbs {
         while tail < head {
             let p = ring[tail & PREFETCH_MASK];
             tail += 1;
-            Self::resolve_pending_select::<PROF>(
-                p,
-                a,
-                ibs2,
-                n_targ_haps,
-                step,
-                selected,
-                &mut probes,
-                &mut ibs2_queries,
-                &mut ibs2_rejects,
-                &mut ref_skips,
-                &mut empty_skips,
-            );
-        }
-        if PROF {
-            bp.targets += targets;
-            bp.probes += probes;
-            bp.ibs2_queries += ibs2_queries;
-            bp.ibs2_rejects += ibs2_rejects;
-            bp.ref_skips += ref_skips;
-            bp.empty_skips += empty_skips;
+            Self::resolve_pending_select::<PROF>(p, a, ibs2, n_targ_haps, step, selected, bp);
         }
     }
 
