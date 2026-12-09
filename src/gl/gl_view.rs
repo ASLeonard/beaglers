@@ -240,7 +240,7 @@ impl<'a> GlView<'a> {
         {
             return Some([1.0; 4]);
         }
-        if self.fuzzy_err.is_some() || self.overlap.is_some_and(|ov| pm < ov.n_markers()) {
+        if self.overlap.is_some_and(|ov| pm < ov.n_markers()) {
             return None;
         }
         self.base.biallelic_gl_4(pm, sample)

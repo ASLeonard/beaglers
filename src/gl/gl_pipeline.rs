@@ -267,6 +267,7 @@ fn run_standard_gl_phasing(
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum RefDagModel {
     Plain(ImmutableDag),
     Restricted {

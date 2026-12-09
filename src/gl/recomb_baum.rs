@@ -7,8 +7,8 @@ use crate::gl::consensus::HapPair;
 use crate::gl::dag::{Dag, ImmutableDag};
 use crate::gl::gl_view::GlView;
 use crate::gl::single_baum::{
-    BackwardScratch, EmCache, ForwardTraceArena, GtProbSink, SingleNodes, build_hap_list,
-    compute_marker_gt_offsets,
+    BackwardScratch, EmCache, FlatCell, ForwardTraceArena, GtProbSink, SingleNodes, TraceElem,
+    build_hap_list, compute_marker_gt_offsets,
 };
 use crate::core::{BeagleRng, RefPanel, genotype_index};
 use rayon::prelude::*;
@@ -51,7 +51,98 @@ impl RecombSingleNodes {
         self.sum_node1_value[node1] += value;
         self.sum_node2_value[node2] += value;
         self.sum_value += value;
-        self.inner.sum_update(node1, node2, value);
+        if self.inner.use_flat {
+            let idx = node1 * self.inner.stride + node2;
+            let cur_gen = self.inner.cur_gen;
+            let cell = &mut self.inner.flat_cells[idx];
+            if cell.stamp != cur_gen {
+                cell.stamp = cur_gen;
+                cell.value = value;
+                self.inner.size += 1;
+            } else {
+                cell.value += value;
+            }
+        } else {
+            self.inner.sum_update(node1, node2, value);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_flat(&self) -> bool {
+        self.inner.use_flat
+    }
+
+    #[inline]
+    pub(crate) fn normalize_and_sum_update_trace<T: TraceElem>(
+        &mut self,
+        states: &mut [T],
+        value_sum: f32,
+        c_nodes: &[u32],
+    ) {
+        let do_norm = value_sum > 0.0;
+        let inv = if do_norm { 1.0 / value_sum } else { 1.0 };
+        if self.inner.use_flat {
+            let n_nodes = self.n_nodes;
+            let stride = self.inner.stride;
+            let cur_gen = self.inner.cur_gen;
+            let len = self.inner.level_n_nodes * stride;
+            let flat_cells = &mut self.inner.flat_cells[..len];
+            let s1 = &mut self.sum_node1_value[..n_nodes];
+            let s2 = &mut self.sum_node2_value[..n_nodes];
+            let mut sum_val = self.sum_value;
+            let mut size = self.inner.size;
+            if do_norm {
+                for ts in states.iter_mut() {
+                    let v = ts.val() * inv;
+                    ts.set_val(v);
+                    let cn1 = c_nodes[ts.e1()] as usize;
+                    let cn2 = c_nodes[ts.e2()] as usize;
+                    s1[cn1] += v;
+                    s2[cn2] += v;
+                    sum_val += v;
+                    let cell = &mut flat_cells[cn1 * stride + cn2];
+                    if cell.stamp != cur_gen {
+                        cell.stamp = cur_gen;
+                        cell.value = v;
+                        size += 1;
+                    } else {
+                        cell.value += v;
+                    }
+                }
+            } else {
+                for &ts in states.iter() {
+                    let v = ts.val();
+                    let cn1 = c_nodes[ts.e1()] as usize;
+                    let cn2 = c_nodes[ts.e2()] as usize;
+                    s1[cn1] += v;
+                    s2[cn2] += v;
+                    sum_val += v;
+                    let cell = &mut flat_cells[cn1 * stride + cn2];
+                    if cell.stamp != cur_gen {
+                        cell.stamp = cur_gen;
+                        cell.value = v;
+                        size += 1;
+                    } else {
+                        cell.value += v;
+                    }
+                }
+            }
+            self.sum_value = sum_val;
+            self.inner.size = size;
+        } else {
+            for ts in states.iter_mut() {
+                let v = if do_norm {
+                    let nv = ts.val() * inv;
+                    ts.set_val(nv);
+                    nv
+                } else {
+                    ts.val()
+                };
+                let cn1 = c_nodes[ts.e1()] as usize;
+                let cn2 = c_nodes[ts.e2()] as usize;
+                self.sum_update(cn1, cn2, v);
+            }
+        }
     }
 
     #[inline]
@@ -81,7 +172,7 @@ impl RecombSingleNodes {
             self.used_via_inner = false;
             return;
         }
-        if self.inner.size() * 2 < self.n_nodes {
+        if !self.inner.use_flat && self.inner.size() * 2 < self.n_nodes {
             let s1 = &mut self.sum_node1_value;
             let s2 = &mut self.sum_node2_value;
             self.inner.for_each_active_pair(|n1, n2| {
@@ -137,6 +228,7 @@ struct HapSweepCursor {
     starts: Vec<HapSegment>,
     next_idx: usize,
     active: Vec<(u32, u32)>, // (end, hap)
+    min_active_end: u32,
     last_marker: Option<usize>,
 }
 
@@ -146,6 +238,7 @@ impl HapSweepCursor {
             starts: Vec::new(),
             next_idx: 0,
             active: Vec::new(),
+            min_active_end: u32::MAX,
             last_marker: None,
         };
         cursor.reset_from(segments);
@@ -158,6 +251,7 @@ impl HapSweepCursor {
         self.starts.sort_unstable_by_key(|s| (s.start, s.end, s.hap));
         self.next_idx = 0;
         self.active.clear();
+        self.min_active_end = u32::MAX;
         self.last_marker = None;
     }
 
@@ -166,15 +260,29 @@ impl HapSweepCursor {
         if self.last_marker.is_some_and(|prev| marker < prev) {
             self.next_idx = 0;
             self.active.clear();
+            self.min_active_end = u32::MAX;
         }
         self.last_marker = Some(marker);
         let m32 = marker as u32;
-        self.active.retain(|&(end, _)| end >= m32);
+        if m32 > self.min_active_end {
+            let mut new_min = u32::MAX;
+            self.active.retain(|&(end, _)| {
+                if end >= m32 {
+                    new_min = new_min.min(end);
+                    true
+                } else {
+                    false
+                }
+            });
+            self.min_active_end = new_min;
+        }
         while self.next_idx < self.starts.len() && self.starts[self.next_idx].start <= marker {
             let seg = self.starts[self.next_idx];
             self.next_idx += 1;
             if seg.end >= marker {
-                self.active.push((seg.end as u32, seg.hap as u32));
+                let end32 = seg.end as u32;
+                self.active.push((end32, seg.hap as u32));
+                self.min_active_end = self.min_active_end.min(end32);
             }
         }
     }
@@ -193,6 +301,11 @@ struct IbsWindow {
     hash_to_groups: FxHashMap<u64, Vec<u32>>,
 }
 
+enum HapStates {
+    U16(Vec<u16>),
+    U32(Vec<u32>),
+}
+
 /// Restricted DAG storing IBS haplotype segments (`beagle4/sample/RestrictedDag.java`).
 pub struct RestrictedDag {
     dag: ImmutableDag,
@@ -201,7 +314,7 @@ pub struct RestrictedDag {
     /// Haplotype-major alleles `[hap * n_markers + m]` for haplotypes in `dag`.
     hap_alleles: Vec<u8>,
     /// Marker-major DAG edge indices `[m * n_dag_haps + hap]`.
-    hap_states: Vec<u32>,
+    hap_states: HapStates,
     /// CSR offsets into `top_fallback_edges` (`len = n_markers + 1`).
     top_fallback_offsets: Vec<u32>,
     /// Top `<= 32` DAG edges per marker ordered ascending by edge index (selected by `edge_prob`).
@@ -325,55 +438,109 @@ impl RestrictedDag {
             *p *= 0.2;
         }
 
-        let mut hap_states = vec![0u32; n_markers * n_dag_haps];
-        if n_markers > 0 && n_dag_haps > 0 {
-            let h_block = (n_dag_haps / 128).clamp(4, 32);
-            let strip_markers = ((16 * 1024 * 1024) / (n_dag_haps.max(1) * 4))
-                .clamp(16, 4096)
-                .min(n_markers);
-            let mut cur_nodes = vec![0u32; n_dag_haps];
-            let mut strip_buf = vec![0u32; strip_markers * n_dag_haps];
-            for m0 in (0..n_markers).step_by(strip_markers) {
-                let m1 = (m0 + strip_markers).min(n_markers);
-                let strip_len = m1 - m0;
-                let active_strip = &mut strip_buf[..strip_len * n_dag_haps];
-                active_strip
-                    .par_chunks_mut(h_block * strip_len)
-                    .zip(cur_nodes.par_chunks_mut(h_block))
-                    .enumerate()
-                    .for_each(|(blk_idx, (local, nodes_chunk))| {
-                        let h0 = blk_idx * h_block;
-                        let h_len = nodes_chunk.len();
-                        for (lh, node_ref) in nodes_chunk.iter_mut().enumerate() {
-                            let h = h0 + lh;
-                            let h_off = h * n_markers;
-                            let mut node = *node_ref as usize;
-                            for (off, m) in (m0..m1).enumerate() {
-                                let sym = hap_alleles[h_off + m] as usize;
-                                let edge = dag
-                                    .out_edge_by_symbol(m, node, sym)
-                                    .expect("DAG haplotype allele missing from DAG");
-                                local[off * h_len + lh] = edge as u32;
-                                node = dag.child_node(m, edge);
+        let hap_states = if dag.max_edges() <= u16::MAX as usize {
+            let mut hs16 = vec![0u16; n_markers * n_dag_haps];
+            if n_markers > 0 && n_dag_haps > 0 {
+                let h_block = (n_dag_haps / 128).clamp(4, 32);
+                let strip_markers = ((16 * 1024 * 1024) / (n_dag_haps.max(1) * 2))
+                    .clamp(16, 4096)
+                    .min(n_markers);
+                let mut cur_nodes = vec![0u32; n_dag_haps];
+                let mut strip_buf = vec![0u16; strip_markers * n_dag_haps];
+                for m0 in (0..n_markers).step_by(strip_markers) {
+                    let m1 = (m0 + strip_markers).min(n_markers);
+                    let strip_len = m1 - m0;
+                    let active_strip = &mut strip_buf[..strip_len * n_dag_haps];
+                    active_strip
+                        .par_chunks_mut(h_block * strip_len)
+                        .zip(cur_nodes.par_chunks_mut(h_block))
+                        .enumerate()
+                        .for_each(|(blk_idx, (local, nodes_chunk))| {
+                            let h0 = blk_idx * h_block;
+                            let h_len = nodes_chunk.len();
+                            for (lh, node_ref) in nodes_chunk.iter_mut().enumerate() {
+                                let h = h0 + lh;
+                                let h_off = h * n_markers;
+                                let mut node = *node_ref as usize;
+                                for (off, m) in (m0..m1).enumerate() {
+                                    let sym = hap_alleles[h_off + m] as usize;
+                                    let edge = dag
+                                        .out_edge_by_symbol(m, node, sym)
+                                        .expect("DAG haplotype allele missing from DAG");
+                                    local[off * h_len + lh] = edge as u16;
+                                    node = dag.child_node(m, edge);
+                                }
+                                *node_ref = node as u32;
                             }
-                            *node_ref = node as u32;
-                        }
-                    });
+                        });
 
-                hap_states[m0 * n_dag_haps..m1 * n_dag_haps]
-                    .par_chunks_mut(n_dag_haps)
-                    .enumerate()
-                    .for_each(|(off, row)| {
-                        let mut h0 = 0usize;
-                        for blk in active_strip.chunks(h_block * strip_len) {
-                            let h_len = (n_dag_haps - h0).min(h_block);
-                            row[h0..h0 + h_len]
-                                .copy_from_slice(&blk[off * h_len..(off + 1) * h_len]);
-                            h0 += h_len;
-                        }
-                    });
+                    hs16[m0 * n_dag_haps..m1 * n_dag_haps]
+                        .par_chunks_mut(n_dag_haps)
+                        .enumerate()
+                        .for_each(|(off, row)| {
+                            let mut h0 = 0usize;
+                            for blk in active_strip.chunks(h_block * strip_len) {
+                                let h_len = (n_dag_haps - h0).min(h_block);
+                                row[h0..h0 + h_len]
+                                    .copy_from_slice(&blk[off * h_len..(off + 1) * h_len]);
+                                h0 += h_len;
+                            }
+                        });
+                }
             }
-        }
+            HapStates::U16(hs16)
+        } else {
+            let mut hs32 = vec![0u32; n_markers * n_dag_haps];
+            if n_markers > 0 && n_dag_haps > 0 {
+                let h_block = (n_dag_haps / 128).clamp(4, 32);
+                let strip_markers = ((16 * 1024 * 1024) / (n_dag_haps.max(1) * 4))
+                    .clamp(16, 4096)
+                    .min(n_markers);
+                let mut cur_nodes = vec![0u32; n_dag_haps];
+                let mut strip_buf = vec![0u32; strip_markers * n_dag_haps];
+                for m0 in (0..n_markers).step_by(strip_markers) {
+                    let m1 = (m0 + strip_markers).min(n_markers);
+                    let strip_len = m1 - m0;
+                    let active_strip = &mut strip_buf[..strip_len * n_dag_haps];
+                    active_strip
+                        .par_chunks_mut(h_block * strip_len)
+                        .zip(cur_nodes.par_chunks_mut(h_block))
+                        .enumerate()
+                        .for_each(|(blk_idx, (local, nodes_chunk))| {
+                            let h0 = blk_idx * h_block;
+                            let h_len = nodes_chunk.len();
+                            for (lh, node_ref) in nodes_chunk.iter_mut().enumerate() {
+                                let h = h0 + lh;
+                                let h_off = h * n_markers;
+                                let mut node = *node_ref as usize;
+                                for (off, m) in (m0..m1).enumerate() {
+                                    let sym = hap_alleles[h_off + m] as usize;
+                                    let edge = dag
+                                        .out_edge_by_symbol(m, node, sym)
+                                        .expect("DAG haplotype allele missing from DAG");
+                                    local[off * h_len + lh] = edge as u32;
+                                    node = dag.child_node(m, edge);
+                                }
+                                *node_ref = node as u32;
+                            }
+                        });
+
+                    hs32[m0 * n_dag_haps..m1 * n_dag_haps]
+                        .par_chunks_mut(n_dag_haps)
+                        .enumerate()
+                        .for_each(|(off, row)| {
+                            let mut h0 = 0usize;
+                            for blk in active_strip.chunks(h_block * strip_len) {
+                                let h_len = (n_dag_haps - h0).min(h_block);
+                                row[h0..h0 + h_len]
+                                    .copy_from_slice(&blk[off * h_len..(off + 1) * h_len]);
+                                h0 += h_len;
+                            }
+                        });
+                }
+            }
+            HapStates::U32(hs32)
+        };
 
         let per_marker_fallbacks: Vec<([u32; EMPTY_IBS_FALLBACK_CAP], u8)> = (0..n_markers)
             .into_par_iter()
@@ -555,11 +722,14 @@ impl RestrictedDag {
         self.filtered_find_with_alleles_into(
             Some(hap),
             &self.hap_alleles[hap * self.n_markers..(hap + 1) * self.n_markers],
-            &mut scratch.prev,
-            &mut scratch.next,
-            &mut scratch.raw_segs,
+            scratch,
         );
-        Self::containment_filter_into(&mut scratch.raw_segs, &mut scratch.active, out_segs, END_FILTER);
+        Self::containment_filter_into(
+            &mut scratch.raw_segs,
+            &mut scratch.active,
+            out_segs,
+            END_FILTER,
+        );
     }
 
     /// Finds filtered & containment-pruned IBS segments for an external target haplotype
@@ -570,76 +740,144 @@ impl RestrictedDag {
         scratch: &mut IbsQueryScratch,
         out_segs: &mut Vec<HapSegment>,
     ) {
-        self.filtered_find_with_alleles_into(
-            None,
-            query_alleles,
-            &mut scratch.prev,
-            &mut scratch.next,
+        self.filtered_find_with_alleles_into(None, query_alleles, scratch);
+        Self::containment_filter_into(
             &mut scratch.raw_segs,
+            &mut scratch.active,
+            out_segs,
+            END_FILTER,
         );
-        Self::containment_filter_into(&mut scratch.raw_segs, &mut scratch.active, out_segs, END_FILTER);
     }
 
     fn filtered_find_with_alleles_into(
         &self,
         self_hap: Option<usize>,
         query_alleles: &[u8],
-        prev: &mut FxHashMap<u32, usize>,
-        next: &mut FxHashMap<u32, usize>,
-        segments: &mut Vec<HapSegment>,
+        scratch: &mut IbsQueryScratch,
     ) {
+        let segments = &mut scratch.raw_segs;
         segments.clear();
         if self.windows.is_empty() {
             return;
         }
-        prev.clear();
-        next.clear();
+        let n_haps = self.n_dag_haps;
+        if scratch.prev_stamp.len() < n_haps {
+            scratch.prev_stamp.resize(n_haps, 0);
+            scratch.prev_start_w.resize(n_haps, 0);
+            scratch.next_stamp.resize(n_haps, 0);
+            scratch.next_start_w.resize(n_haps, 0);
+        }
 
-        self.window_matches(0, self_hap, query_alleles, prev);
+        let mut prev_gen = scratch.prev_gen.wrapping_add(1);
+        if prev_gen == 0 {
+            scratch.prev_stamp[..n_haps].fill(0);
+            prev_gen = 1;
+        }
+        let mut next_gen = scratch.next_gen.wrapping_add(1);
+        if next_gen == 0 {
+            scratch.next_stamp[..n_haps].fill(0);
+            next_gen = 1;
+        }
+
+        let mut prev_stamp = std::mem::take(&mut scratch.prev_stamp);
+        let mut prev_start_w = std::mem::take(&mut scratch.prev_start_w);
+        let mut prev_haps = std::mem::take(&mut scratch.prev_haps);
+        let mut next_stamp = std::mem::take(&mut scratch.next_stamp);
+        let mut next_start_w = std::mem::take(&mut scratch.next_start_w);
+        let mut next_haps = std::mem::take(&mut scratch.next_haps);
+
+        self.window_matches_dense(
+            0,
+            self_hap,
+            query_alleles,
+            prev_gen,
+            &mut prev_stamp,
+            &mut prev_start_w,
+            &mut prev_haps,
+        );
         for w in 1..self.windows.len() {
-            self.window_matches(w, self_hap, query_alleles, next);
+            self.window_matches_dense(
+                w,
+                self_hap,
+                query_alleles,
+                next_gen,
+                &mut next_stamp,
+                &mut next_start_w,
+                &mut next_haps,
+            );
             let mut min_ext_start = usize::MAX;
-            for (&h, start_w) in next.iter_mut() {
-                if let Some(prev_start) = prev.remove(&h) {
-                    *start_w = prev_start;
+            for &h in &next_haps {
+                let hi = h as usize;
+                if prev_stamp[hi] == prev_gen {
+                    let prev_start = prev_start_w[hi];
+                    prev_stamp[hi] = 0;
+                    next_start_w[hi] = prev_start;
                     if prev_start < min_ext_start {
                         min_ext_start = prev_start;
                     }
                 }
             }
-            for (&h, &start_w) in prev.iter() {
-                if start_w <= min_ext_start {
-                    self.maybe_save_segment(
-                        query_alleles,
-                        h as usize,
-                        self.windows[start_w].start,
-                        self.windows[w].start,
-                        segments,
-                    );
+            for &h in &prev_haps {
+                let hi = h as usize;
+                if prev_stamp[hi] == prev_gen {
+                    let start_w = prev_start_w[hi];
+                    if start_w <= min_ext_start {
+                        self.maybe_save_segment(
+                            query_alleles,
+                            hi,
+                            self.windows[start_w].start,
+                            self.windows[w].start,
+                            segments,
+                        );
+                    }
                 }
             }
-            prev.clear();
-            std::mem::swap(prev, next);
+            std::mem::swap(&mut prev_stamp, &mut next_stamp);
+            std::mem::swap(&mut prev_start_w, &mut next_start_w);
+            std::mem::swap(&mut prev_haps, &mut next_haps);
+            std::mem::swap(&mut prev_gen, &mut next_gen);
+            next_gen = next_gen.wrapping_add(1);
+            if next_gen == 0 {
+                next_stamp[..n_haps].fill(0);
+                next_gen = 1;
+            }
         }
-        for (&h, &start_w) in prev.iter() {
-            self.maybe_save_segment(
-                query_alleles,
-                h as usize,
-                self.windows[start_w].start,
-                self.n_markers,
-                segments,
-            );
+        for &h in &prev_haps {
+            let hi = h as usize;
+            if prev_stamp[hi] == prev_gen {
+                let start_w = prev_start_w[hi];
+                self.maybe_save_segment(
+                    query_alleles,
+                    hi,
+                    self.windows[start_w].start,
+                    self.n_markers,
+                    segments,
+                );
+            }
         }
+
+        scratch.prev_stamp = prev_stamp;
+        scratch.prev_start_w = prev_start_w;
+        scratch.prev_haps = prev_haps;
+        scratch.prev_gen = prev_gen;
+        scratch.next_stamp = next_stamp;
+        scratch.next_start_w = next_start_w;
+        scratch.next_haps = next_haps;
+        scratch.next_gen = next_gen;
     }
 
-    fn window_matches(
+    #[allow(clippy::too_many_arguments)]
+    fn window_matches_dense(
         &self,
         w_idx: usize,
         self_hap: Option<usize>,
         query_alleles: &[u8],
-        out: &mut FxHashMap<u32, usize>,
+        cur_gen: u32,
+        out_stamp: &mut [u32],
+        out_start_w: &mut [usize],
+        out_haps: &mut Vec<u32>,
     ) {
-        out.clear();
+        out_haps.clear();
         let win = &self.windows[w_idx];
         if let Some(sh) = self_hap {
             let gid = win.group_of_hap[sh];
@@ -647,8 +885,11 @@ impl RestrictedDag {
                 let s = win.group_offsets[gid as usize] as usize;
                 let e = win.group_offsets[gid as usize + 1] as usize;
                 for &h in &win.group_members[s..e] {
-                    if h as usize != sh {
-                        out.insert(h, w_idx);
+                    let hi = h as usize;
+                    if hi != sh && out_stamp[hi] != cur_gen {
+                        out_stamp[hi] = cur_gen;
+                        out_start_w[hi] = w_idx;
+                        out_haps.push(h);
                     }
                 }
             }
@@ -664,7 +905,12 @@ impl RestrictedDag {
                         &self.hap_alleles[rep * self.n_markers + win.start..rep * self.n_markers + win.end];
                     if rep_slice == q_slice {
                         for &h in &win.group_members[s..e] {
-                            out.insert(h, w_idx);
+                            let hi = h as usize;
+                            if out_stamp[hi] != cur_gen {
+                                out_stamp[hi] = cur_gen;
+                                out_start_w[hi] = w_idx;
+                                out_haps.push(h);
+                            }
                         }
                         break;
                     }
@@ -673,6 +919,7 @@ impl RestrictedDag {
         }
     }
 
+    #[inline]
     fn maybe_save_segment(
         &self,
         query_alleles: &[u8],
@@ -682,10 +929,28 @@ impl RestrictedDag {
         out: &mut Vec<HapSegment>,
     ) {
         let other_off = other_hap * self.n_markers;
-        while start > 0 && query_alleles[start - 1] == self.hap_alleles[other_off + start - 1] {
+        let q = &query_alleles[..self.n_markers];
+        let o = &self.hap_alleles[other_off..other_off + self.n_markers];
+        while start >= 8 {
+            let qb = u64::from_ne_bytes(q[start - 8..start].try_into().unwrap());
+            let ob = u64::from_ne_bytes(o[start - 8..start].try_into().unwrap());
+            if qb != ob {
+                break;
+            }
+            start -= 8;
+        }
+        while start > 0 && q[start - 1] == o[start - 1] {
             start -= 1;
         }
-        while end < self.n_markers && query_alleles[end] == self.hap_alleles[other_off + end] {
+        while end + 8 <= self.n_markers {
+            let qb = u64::from_ne_bytes(q[end..end + 8].try_into().unwrap());
+            let ob = u64::from_ne_bytes(o[end..end + 8].try_into().unwrap());
+            if qb != ob {
+                break;
+            }
+            end += 8;
+        }
+        while end < self.n_markers && q[end] == o[end] {
             end += 1;
         }
         let incl_end = end - 1;
@@ -740,6 +1005,7 @@ impl RestrictedDag {
         &self,
         self_hap: Option<usize>,
         ibd_segs: &[HapSegment],
+        prefix_max_end: &mut Vec<usize>,
         extended: &mut Vec<HapSegment>,
     ) {
         extended.clear();
@@ -751,21 +1017,28 @@ impl RestrictedDag {
                 end: last_marker,
             });
         }
+        if ibd_segs.is_empty() {
+            return;
+        }
+        prefix_max_end.clear();
+        prefix_max_end.reserve(ibd_segs.len());
+        let mut run_max = 0usize;
+        for s in ibd_segs {
+            run_max = run_max.max(s.end);
+            prefix_max_end.push(run_max);
+        }
         for &hs in ibd_segs {
             let max_start = self.ext_start_index(hs.start);
             let min_end = self.ext_end_index(hs.end);
 
-            let has_cover = |a: usize, b: usize| -> bool {
-                let limit = ibd_segs.partition_point(|s| s.start <= a);
-                ibd_segs[..limit].iter().any(|s| s.end >= b)
-            };
-
-            let start = if has_cover(max_start, hs.end) {
+            let lim1 = ibd_segs.partition_point(|s| s.start <= max_start);
+            let start = if lim1 > 0 && prefix_max_end[lim1 - 1] >= hs.end {
                 hs.start
             } else {
                 max_start
             };
-            let end = if has_cover(hs.start, min_end) {
+            let lim2 = ibd_segs.partition_point(|s| s.start <= hs.start);
+            let end = if lim2 > 0 && prefix_max_end[lim2 - 1] >= min_end {
                 hs.end
             } else {
                 min_end
@@ -798,8 +1071,18 @@ impl RestrictedDag {
             let mut segs2 = std::mem::take(&mut out.query.segs2);
             self.ibs_segs_for_dag_hap_into(hap1, &mut out.query, &mut segs1);
             self.ibs_segs_for_dag_hap_into(hap2, &mut out.query, &mut segs2);
-            self.extend_segments_into(Some(hap1), &segs1, &mut out.query.ext1);
-            self.extend_segments_into(Some(hap2), &segs2, &mut out.query.ext2);
+            self.extend_segments_into(
+                Some(hap1),
+                &segs1,
+                &mut out.query.prefix_max_end,
+                &mut out.query.ext1,
+            );
+            self.extend_segments_into(
+                Some(hap2),
+                &segs2,
+                &mut out.query.prefix_max_end,
+                &mut out.query.ext2,
+            );
             out.query.segs1 = segs1;
             out.query.segs2 = segs2;
         }
@@ -821,8 +1104,18 @@ impl RestrictedDag {
             let mut segs2 = std::mem::take(&mut out.query.segs2);
             self.ibs_segs_for_external_hap_into(q_alleles1, &mut out.query, &mut segs1);
             self.ibs_segs_for_external_hap_into(q_alleles2, &mut out.query, &mut segs2);
-            self.extend_segments_into(None, &segs1, &mut out.query.ext1);
-            self.extend_segments_into(None, &segs2, &mut out.query.ext2);
+            self.extend_segments_into(
+                None,
+                &segs1,
+                &mut out.query.prefix_max_end,
+                &mut out.query.ext1,
+            );
+            self.extend_segments_into(
+                None,
+                &segs2,
+                &mut out.query.prefix_max_end,
+                &mut out.query.ext2,
+            );
             out.query.segs1 = segs1;
             out.query.segs2 = segs2;
         }
@@ -869,12 +1162,29 @@ impl RestrictedDag {
     }
 }
 
+#[derive(Clone, Copy)]
+struct EdgePrep {
+    edge: u32,
+    sym: u16,
+    pn: u32,
+    cond_ep: f32,
+    pnp: f32,
+    sn2: f32,
+}
+
 #[derive(Default)]
 struct IbsQueryScratch {
-    prev: FxHashMap<u32, usize>,
-    next: FxHashMap<u32, usize>,
+    prev_stamp: Vec<u32>,
+    prev_start_w: Vec<usize>,
+    prev_haps: Vec<u32>,
+    prev_gen: u32,
+    next_stamp: Vec<u32>,
+    next_start_w: Vec<usize>,
+    next_haps: Vec<u32>,
+    next_gen: u32,
     raw_segs: Vec<HapSegment>,
     active: Vec<HapSegment>,
+    prefix_max_end: Vec<usize>,
     segs1: Vec<HapSegment>,
     segs2: Vec<HapSegment>,
     ext1: Vec<HapSegment>,
@@ -890,6 +1200,14 @@ pub struct PermittedStates {
     sweep2: HapSweepCursor,
     edges1: Vec<u32>,
     edges2: Vec<u32>,
+    pub(crate) edges1_only: Vec<u32>,
+    pub(crate) edges_both: Vec<u32>,
+    pub(crate) edges2_only: Vec<u32>,
+    pub(crate) edges_union: Vec<u32>,
+    prep1_only: Vec<EdgePrep>,
+    prep_both: Vec<EdgePrep>,
+    prep2_only: Vec<EdgePrep>,
+    prep_all: Vec<EdgePrep>,
     stamp1: Vec<u32>,
     stamp2: Vec<u32>,
     cur_gen: u32,
@@ -906,6 +1224,14 @@ impl PermittedStates {
             sweep2: HapSweepCursor::new(&[]),
             edges1: Vec::new(),
             edges2: Vec::new(),
+            edges1_only: Vec::new(),
+            edges_both: Vec::new(),
+            edges2_only: Vec::new(),
+            edges_union: Vec::new(),
+            prep1_only: Vec::new(),
+            prep_both: Vec::new(),
+            prep2_only: Vec::new(),
+            prep_all: Vec::new(),
             stamp1: Vec::new(),
             stamp2: Vec::new(),
             cur_gen: 0,
@@ -919,19 +1245,8 @@ impl PermittedStates {
         self.all_edges = true;
     }
 
-    /// Populates `self.pairs` with deduplicated symmetric `(edge1, edge2)` pairs for `marker`.
-    pub fn set_marker(&mut self, rdag: &RestrictedDag, marker: usize) -> &[(u32, u32)] {
-        if self.all_edges {
-            let n_e = rdag.dag.n_edges_at(marker) as u32;
-            self.pairs.clear();
-            self.pairs.reserve((n_e as usize) * (n_e as usize));
-            for e1 in 0..n_e {
-                for e2 in 0..n_e {
-                    self.pairs.push((e1, e2));
-                }
-            }
-            return &self.pairs;
-        }
+    #[inline]
+    fn populate_edge_lists(&mut self, rdag: &RestrictedDag, marker: usize) -> u32 {
         self.sweep1.advance_to(marker);
         self.sweep2.advance_to(marker);
         let n_e = rdag.dag.n_edges_at(marker);
@@ -950,11 +1265,41 @@ impl PermittedStates {
         let base = marker * rdag.n_dag_haps;
 
         self.edges1.clear();
-        for &(_, h) in &self.sweep1.active {
-            let e = rdag.hap_states[base + h as usize];
-            if self.stamp1[e as usize] != stamp_gen {
-                self.stamp1[e as usize] = stamp_gen;
-                self.edges1.push(e);
+        self.edges2.clear();
+        match &rdag.hap_states {
+            HapStates::U16(hs) => {
+                let row = &hs[base..base + rdag.n_dag_haps];
+                for &(_, h) in &self.sweep1.active {
+                    let e = row[h as usize] as usize;
+                    if self.stamp1[e] != stamp_gen {
+                        self.stamp1[e] = stamp_gen;
+                        self.edges1.push(e as u32);
+                    }
+                }
+                for &(_, h) in &self.sweep2.active {
+                    let e = row[h as usize] as usize;
+                    if self.stamp2[e] != stamp_gen {
+                        self.stamp2[e] = stamp_gen;
+                        self.edges2.push(e as u32);
+                    }
+                }
+            }
+            HapStates::U32(hs) => {
+                let row = &hs[base..base + rdag.n_dag_haps];
+                for &(_, h) in &self.sweep1.active {
+                    let e = row[h as usize];
+                    if self.stamp1[e as usize] != stamp_gen {
+                        self.stamp1[e as usize] = stamp_gen;
+                        self.edges1.push(e);
+                    }
+                }
+                for &(_, h) in &self.sweep2.active {
+                    let e = row[h as usize];
+                    if self.stamp2[e as usize] != stamp_gen {
+                        self.stamp2[e as usize] = stamp_gen;
+                        self.edges2.push(e);
+                    }
+                }
             }
         }
         if self.edges1.is_empty() {
@@ -965,15 +1310,6 @@ impl PermittedStates {
         } else if self.edges1.len() > 1 {
             self.edges1.sort_unstable();
         }
-
-        self.edges2.clear();
-        for &(_, h) in &self.sweep2.active {
-            let e = rdag.hap_states[base + h as usize];
-            if self.stamp2[e as usize] != stamp_gen {
-                self.stamp2[e as usize] = stamp_gen;
-                self.edges2.push(e);
-            }
-        }
         if self.edges2.is_empty() {
             for &e in rdag.top_fallback_edges(marker) {
                 self.edges2.push(e);
@@ -982,6 +1318,66 @@ impl PermittedStates {
         } else if self.edges2.len() > 1 {
             self.edges2.sort_unstable();
         }
+        stamp_gen
+    }
+
+    /// Populates disjoint edge partitions `(edges1_only, edges_both, edges2_only)` (or `edges_union`
+    /// when `all_edges`) for `marker` without materializing `(e1, e2)` pairs.
+    #[inline]
+    pub(crate) fn set_marker_edges(&mut self, rdag: &RestrictedDag, marker: usize) {
+        self.edges1_only.clear();
+        self.edges_both.clear();
+        self.edges2_only.clear();
+        if self.all_edges {
+            self.edges_union.clear();
+            let n_e = rdag.dag.n_edges_at(marker) as u32;
+            self.edges_union.extend(0..n_e);
+            return;
+        }
+        self.populate_edge_lists(rdag, marker);
+        let e1s = &self.edges1;
+        let e2s = &self.edges2;
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while i < e1s.len() && j < e2s.len() {
+            let a = e1s[i];
+            let b = e2s[j];
+            if a < b {
+                self.edges1_only.push(a);
+                i += 1;
+            } else if b < a {
+                self.edges2_only.push(b);
+                j += 1;
+            } else {
+                self.edges_both.push(a);
+                i += 1;
+                j += 1;
+            }
+        }
+        while i < e1s.len() {
+            self.edges1_only.push(e1s[i]);
+            i += 1;
+        }
+        while j < e2s.len() {
+            self.edges2_only.push(e2s[j]);
+            j += 1;
+        }
+    }
+
+    /// Populates `self.pairs` with deduplicated symmetric `(edge1, edge2)` pairs for `marker`.
+    pub fn set_marker(&mut self, rdag: &RestrictedDag, marker: usize) -> &[(u32, u32)] {
+        if self.all_edges {
+            let n_e = rdag.dag.n_edges_at(marker) as u32;
+            self.pairs.clear();
+            self.pairs.reserve((n_e as usize) * (n_e as usize));
+            for e1 in 0..n_e {
+                for e2 in 0..n_e {
+                    self.pairs.push((e1, e2));
+                }
+            }
+            return &self.pairs;
+        }
+        let stamp_gen = self.populate_edge_lists(rdag, marker);
 
         self.pairs.clear();
         for &e1 in &self.edges1 {
@@ -1162,13 +1558,14 @@ impl<'a> RecombSingleBaum<'a> {
                 );
             }
             _ => {
-                Self::run_backward_sample(rdag, gl, p_recomb, sample, n_copies, trace, sample_state);
-                Self::run_backward_gp(
+                Self::run_backward_sample_and_gp(
                     rdag,
                     gl,
                     p_recomb,
                     sample,
+                    n_copies,
                     trace,
+                    sample_state,
                     bwd_nodes,
                     bwd_scratch,
                     &mut gt_sink,
@@ -1176,6 +1573,383 @@ impl<'a> RecombSingleBaum<'a> {
             }
         }
         visited
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn backward_sample_level<T: TraceElem>(
+        rdag: &RestrictedDag,
+        gl: &GlView<'_>,
+        p_recomb: &[f32],
+        em_cache: &EmCache,
+        fwd_sum_m: f32,
+        level_offsets: &[u32],
+        states_buf: &[T],
+        st: &mut RecombSamplingState,
+        m: usize,
+        sample: usize,
+        n_copies: usize,
+    ) {
+        let dag = rdag.dag();
+        let symbols = dag.edge_symbol_slice(m);
+        let p_nodes = dag.edge_parent_node_slice(m);
+        let e_probs = dag.edge_prob_slice(m);
+        let range = (level_offsets[m] as usize)..(level_offsets[m + 1] as usize);
+        let level_states = &states_buf[range.clone()];
+
+        if n_copies == 4 {
+            let last_idx = range.end - 1;
+            let c_nodes = dag.edge_child_node_slice(m);
+            let inv_cp = dag.inv_parent_prob_slice(m + 1);
+            let p_rec = p_recomb[m + 1];
+            let one_m = 1.0 - p_rec;
+            let f00 = one_m * one_m;
+            let f01_a = one_m * p_rec;
+            let f01_b = p_rec * one_m;
+            let f11 = p_rec * p_rec;
+
+            let mut make_lut = |copy: usize| -> (u32, u32, [f32; 4], f32) {
+                let n1 = st.node1[copy];
+                let n2 = st.node2[copy];
+                let inv_np1 = inv_cp[n1];
+                let inv_np2 = inv_cp[n2];
+                let base_tp = st.base_tr_prob[copy];
+                let r0 = f00 * base_tp * (inv_np1 * inv_np2);
+                let r1a = f01_a * base_tp * inv_np1;
+                let r1b = f01_b * base_tp * inv_np2;
+                let r2 = f11 * base_tp;
+                (
+                    n1 as u32,
+                    n2 as u32,
+                    [r2, r2 + r1b, r2 + r1a, ((r2 + r0) + r1a) + r1b],
+                    st.rng.next_float() * st.max_sum[copy],
+                )
+            };
+            let (n1_0, n2_0, lut0, d0) = make_lut(0);
+            let (n1_1, n2_1, lut1, d1) = make_lut(1);
+            let (n1_2, n2_2, lut2, d2) = make_lut(2);
+            let (n1_3, n2_3, lut3, d3) = make_lut(3);
+
+            let mut st0 = last_idx;
+            let mut st1 = last_idx;
+            let mut st2 = last_idx;
+            let mut st3 = last_idx;
+            let mut sum0 = 0.0f32;
+            let mut sum1 = 0.0f32;
+            let mut sum2 = 0.0f32;
+            let mut sum3 = 0.0f32;
+            let mut done = 0u8;
+
+            let mut last_e1 = u32::MAX;
+            let mut miss0 = 0.0f32;
+            let mut hit0 = 0.0f32;
+            let mut miss1 = 0.0f32;
+            let mut hit1 = 0.0f32;
+            let mut miss2 = 0.0f32;
+            let mut hit2 = 0.0f32;
+            let mut miss3 = 0.0f32;
+            let mut hit3 = 0.0f32;
+
+            for (off, &ts) in level_states.iter().enumerate() {
+                let e1_u32 = ts.e1_u32();
+                if e1_u32 != last_e1 {
+                    last_e1 = e1_u32;
+                    let cn1 = c_nodes[e1_u32 as usize];
+                    (miss0, hit0) = if cn1 == n1_0 { (lut0[2], lut0[3]) } else { (lut0[0], lut0[1]) };
+                    (miss1, hit1) = if cn1 == n1_1 { (lut1[2], lut1[3]) } else { (lut1[0], lut1[1]) };
+                    (miss2, hit2) = if cn1 == n1_2 { (lut2[2], lut2[3]) } else { (lut2[0], lut2[1]) };
+                    (miss3, hit3) = if cn1 == n1_3 { (lut3[2], lut3[3]) } else { (lut3[0], lut3[1]) };
+                }
+                let cn2 = c_nodes[ts.e2()];
+                let val = ts.val();
+                let abs_idx = range.start + off;
+                if (done & 1) == 0 {
+                    let s = sum0 + val * if cn2 == n2_0 { hit0 } else { miss0 };
+                    sum0 = s;
+                    if d0 <= s {
+                        st0 = abs_idx;
+                        done |= 1;
+                    }
+                }
+                if (done & 2) == 0 {
+                    let s = sum1 + val * if cn2 == n2_1 { hit1 } else { miss1 };
+                    sum1 = s;
+                    if d1 <= s {
+                        st1 = abs_idx;
+                        done |= 2;
+                    }
+                }
+                if (done & 4) == 0 {
+                    let s = sum2 + val * if cn2 == n2_2 { hit2 } else { miss2 };
+                    sum2 = s;
+                    if d2 <= s {
+                        st2 = abs_idx;
+                        done |= 4;
+                    }
+                }
+                if (done & 8) == 0 {
+                    let s = sum3 + val * if cn2 == n2_3 { hit3 } else { miss3 };
+                    sum3 = s;
+                    if d3 <= s {
+                        st3 = abs_idx;
+                        done |= 8;
+                    }
+                }
+                if done == 0x0F {
+                    break;
+                }
+            }
+
+            let chosen = [st0, st1, st2, st3];
+            for (copy, &state) in chosen.iter().enumerate() {
+                Self::save_current_data_slices(
+                    symbols,
+                    p_nodes,
+                    e_probs,
+                    fwd_sum_m,
+                    gl,
+                    em_cache,
+                    states_buf[state],
+                    st,
+                    m,
+                    sample,
+                    copy,
+                );
+            }
+        } else if n_copies > 1 && n_copies <= 8 {
+            let last_idx = range.end - 1;
+            let c_nodes = dag.edge_child_node_slice(m);
+            let inv_cp = dag.inv_parent_prob_slice(m + 1);
+            let p_rec = p_recomb[m + 1];
+            let one_m = 1.0 - p_rec;
+            let f00 = one_m * one_m;
+            let f01_a = one_m * p_rec;
+            let f01_b = p_rec * one_m;
+            let f11 = p_rec * p_rec;
+
+            let mut n1s = [0u32; 8];
+            let mut n2s = [0u32; 8];
+            let mut tp_lut = [[0.0f32; 4]; 8];
+            let mut d = [0.0f32; 8];
+            for copy in 0..n_copies {
+                let n1 = st.node1[copy];
+                let n2 = st.node2[copy];
+                let inv_np1 = inv_cp[n1];
+                let inv_np2 = inv_cp[n2];
+                let base_tp = st.base_tr_prob[copy];
+                n1s[copy] = n1 as u32;
+                n2s[copy] = n2 as u32;
+                let r0 = f00 * base_tp * (inv_np1 * inv_np2);
+                let r1a = f01_a * base_tp * inv_np1;
+                let r1b = f01_b * base_tp * inv_np2;
+                let r2 = f11 * base_tp;
+                tp_lut[copy] = [r2, r2 + r1b, r2 + r1a, ((r2 + r0) + r1a) + r1b];
+                d[copy] = st.rng.next_float() * st.max_sum[copy];
+            }
+
+            let mut states = [last_idx; 8];
+            let mut sums = [0.0f32; 8];
+            let mut active = [0usize, 1, 2, 3, 4, 5, 6, 7];
+            let mut rem = n_copies;
+
+            for (off, &ts) in level_states.iter().enumerate() {
+                let cn1 = c_nodes[ts.e1()];
+                let cn2 = c_nodes[ts.e2()];
+                let val = ts.val();
+                let abs_idx = range.start + off;
+                let mut i = 0usize;
+                while i < rem {
+                    let c = active[i];
+                    let lut_idx = (usize::from(cn1 == n1s[c]) << 1) | usize::from(cn2 == n2s[c]);
+                    let s = sums[c] + val * tp_lut[c][lut_idx];
+                    sums[c] = s;
+                    if d[c] <= s {
+                        states[c] = abs_idx;
+                        rem -= 1;
+                        active[i] = active[rem];
+                    } else {
+                        i += 1;
+                    }
+                }
+                if rem == 0 {
+                    break;
+                }
+            }
+
+            for (copy, &state) in states.iter().enumerate().take(n_copies) {
+                Self::save_current_data_slices(
+                    symbols,
+                    p_nodes,
+                    e_probs,
+                    fwd_sum_m,
+                    gl,
+                    em_cache,
+                    states_buf[state],
+                    st,
+                    m,
+                    sample,
+                    copy,
+                );
+            }
+        } else {
+            for copy in 0..n_copies {
+                let state = Self::random_previous_state(
+                    rdag,
+                    p_recomb,
+                    level_states,
+                    range.start,
+                    range.end,
+                    st,
+                    m,
+                    copy,
+                );
+                Self::save_current_data_slices(
+                    symbols,
+                    p_nodes,
+                    e_probs,
+                    fwd_sum_m,
+                    gl,
+                    em_cache,
+                    states_buf[state],
+                    st,
+                    m,
+                    sample,
+                    copy,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_backward_sample_and_gp(
+        rdag: &RestrictedDag,
+        gl: &GlView<'_>,
+        p_recomb: &[f32],
+        sample: usize,
+        n_copies: usize,
+        trace: &ForwardTraceArena,
+        st: &mut RecombSamplingState,
+        bwd_nodes: &mut RecombSingleNodes,
+        bwd_scratch: &mut BackwardScratch,
+        gt_sink: &mut GtProbSink<'_>,
+    ) {
+        if trace.is_u16() {
+            Self::run_backward_sample_and_gp_typed(
+                rdag,
+                gl,
+                p_recomb,
+                sample,
+                n_copies,
+                &trace.fwd_value_sums,
+                &trace.level_offsets,
+                &trace.states16,
+                st,
+                bwd_nodes,
+                bwd_scratch,
+                gt_sink,
+            );
+        } else {
+            Self::run_backward_sample_and_gp_typed(
+                rdag,
+                gl,
+                p_recomb,
+                sample,
+                n_copies,
+                &trace.fwd_value_sums,
+                &trace.level_offsets,
+                &trace.states32,
+                st,
+                bwd_nodes,
+                bwd_scratch,
+                gt_sink,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_backward_sample_and_gp_typed<T: TraceElem>(
+        rdag: &RestrictedDag,
+        gl: &GlView<'_>,
+        p_recomb: &[f32],
+        sample: usize,
+        n_copies: usize,
+        fwd_value_sums: &[f32],
+        level_offsets: &[u32],
+        states_buf: &[T],
+        st: &mut RecombSamplingState,
+        bwd_nodes: &mut RecombSingleNodes,
+        bwd_scratch: &mut BackwardScratch,
+        gt_sink: &mut GtProbSink<'_>,
+    ) {
+        let dag = rdag.dag();
+        let n_markers = dag.n_levels();
+        let last_m = n_markers - 1;
+        {
+            let em_cache = EmCache::new(gl, last_m, sample);
+            let symbols = dag.edge_symbol_slice(last_m);
+            let p_nodes = dag.edge_parent_node_slice(last_m);
+            let e_probs = dag.edge_prob_slice(last_m);
+            let fwd_sum = fwd_value_sums[last_m];
+            let last_range = (level_offsets[last_m] as usize)..(level_offsets[last_m + 1] as usize);
+            let last_states = &states_buf[last_range.clone()];
+            for copy in 0..n_copies {
+                let state =
+                    Self::initial_random_state(last_states, last_range.start, last_range.end, &mut st.rng);
+                Self::save_current_data_slices(
+                    symbols,
+                    p_nodes,
+                    e_probs,
+                    fwd_sum,
+                    gl,
+                    &em_cache,
+                    states_buf[state],
+                    st,
+                    last_m,
+                    sample,
+                    copy,
+                );
+            }
+            Self::set_initial_backward_values_with_em(
+                rdag,
+                gl,
+                &em_cache,
+                last_states,
+                bwd_nodes,
+                bwd_scratch,
+                last_m,
+                sample,
+                gt_sink,
+            );
+        }
+        for m in (0..last_m).rev() {
+            let em_cache = EmCache::new(gl, m, sample);
+            Self::backward_sample_level(
+                rdag,
+                gl,
+                p_recomb,
+                &em_cache,
+                fwd_value_sums[m],
+                level_offsets,
+                states_buf,
+                st,
+                m,
+                sample,
+                n_copies,
+            );
+            let range = (level_offsets[m] as usize)..(level_offsets[m + 1] as usize);
+            Self::set_backward_values_with_em(
+                rdag,
+                gl,
+                p_recomb,
+                &em_cache,
+                &states_buf[range],
+                bwd_nodes,
+                bwd_scratch,
+                m,
+                sample,
+                gt_sink,
+            );
+        }
     }
 
     fn run_backward_sample(
@@ -1187,110 +1961,89 @@ impl<'a> RecombSingleBaum<'a> {
         trace: &ForwardTraceArena,
         st: &mut RecombSamplingState,
     ) {
-        let n_markers = rdag.dag().n_levels();
+        if trace.is_u16() {
+            Self::run_backward_sample_typed(
+                rdag,
+                gl,
+                p_recomb,
+                sample,
+                n_copies,
+                &trace.fwd_value_sums,
+                &trace.level_offsets,
+                &trace.states16,
+                st,
+            );
+        } else {
+            Self::run_backward_sample_typed(
+                rdag,
+                gl,
+                p_recomb,
+                sample,
+                n_copies,
+                &trace.fwd_value_sums,
+                &trace.level_offsets,
+                &trace.states32,
+                st,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_backward_sample_typed<T: TraceElem>(
+        rdag: &RestrictedDag,
+        gl: &GlView<'_>,
+        p_recomb: &[f32],
+        sample: usize,
+        n_copies: usize,
+        fwd_value_sums: &[f32],
+        level_offsets: &[u32],
+        states_buf: &[T],
+        st: &mut RecombSamplingState,
+    ) {
+        let dag = rdag.dag();
+        let n_markers = dag.n_levels();
         let last_m = n_markers - 1;
-        let em_cache = EmCache::new(gl, last_m, sample);
-        for copy in 0..n_copies {
-            let state = Self::initial_random_state(trace, last_m, &mut st.rng);
-            Self::save_current_data(rdag, gl, &em_cache, trace, st, last_m, sample, copy, state);
+        {
+            let em_cache = EmCache::new(gl, last_m, sample);
+            let symbols = dag.edge_symbol_slice(last_m);
+            let p_nodes = dag.edge_parent_node_slice(last_m);
+            let e_probs = dag.edge_prob_slice(last_m);
+            let fwd_sum = fwd_value_sums[last_m];
+            let last_range = (level_offsets[last_m] as usize)..(level_offsets[last_m + 1] as usize);
+            let last_states = &states_buf[last_range.clone()];
+            for copy in 0..n_copies {
+                let state =
+                    Self::initial_random_state(last_states, last_range.start, last_range.end, &mut st.rng);
+                Self::save_current_data_slices(
+                    symbols,
+                    p_nodes,
+                    e_probs,
+                    fwd_sum,
+                    gl,
+                    &em_cache,
+                    states_buf[state],
+                    st,
+                    last_m,
+                    sample,
+                    copy,
+                );
+            }
         }
         for m in (0..last_m).rev() {
             let em_cache = EmCache::new(gl, m, sample);
-            if n_copies > 1 && n_copies <= 8 {
-                let dag = rdag.dag();
-                let range = trace.level_range(m);
-                let last_idx = range.end - 1;
-                let c_nodes = dag.edge_child_node_slice(m);
-                let p_rec = p_recomb[m + 1];
-                let one_m = 1.0 - p_rec;
-                let f00 = one_m * one_m;
-                let f01_a = one_m * p_rec;
-                let f01_b = p_rec * one_m;
-                let f11 = p_rec * p_rec;
-
-                let mut n1s = [0u32; 8];
-                let mut n2s = [0u32; 8];
-                let mut rec0 = [0.0f32; 8];
-                let mut rec1_a = [0.0f32; 8];
-                let mut rec1_b = [0.0f32; 8];
-                let mut rec2 = [0.0f32; 8];
-                let mut d = [0.0f32; 8];
-                for copy in 0..n_copies {
-                    let n1 = st.node1[copy];
-                    let n2 = st.node2[copy];
-                    let inv_np1 = dag.inv_parent_prob(m + 1, n1);
-                    let inv_np2 = dag.inv_parent_prob(m + 1, n2);
-                    let base_tp = st.base_tr_prob[copy];
-                    n1s[copy] = n1 as u32;
-                    n2s[copy] = n2 as u32;
-                    rec0[copy] = f00 * base_tp * (inv_np1 * inv_np2);
-                    rec1_a[copy] = f01_a * base_tp * inv_np1;
-                    rec1_b[copy] = f01_b * base_tp * inv_np2;
-                    rec2[copy] = f11 * base_tp;
-                    d[copy] = st.rng.next_float() * st.max_sum[copy];
-                }
-
-                let mut states = [last_idx; 8];
-                let mut sums = [0.0f32; 8];
-                let mut done_mask = 0u8;
-                let all_done_mask = if n_copies == 8 {
-                    u8::MAX
-                } else {
-                    (1u8 << n_copies) - 1
-                };
-
-                for (off, &ts) in trace.states[range.clone()].iter().enumerate() {
-                    let cn1 = c_nodes[ts.e1 as usize];
-                    let cn2 = c_nodes[ts.e2 as usize];
-                    let val = ts.val;
-                    let abs_idx = range.start + off;
-                    for c in 0..n_copies {
-                        let bit = 1u8 << c;
-                        if (done_mask & bit) != 0 {
-                            continue;
-                        }
-                        let no_jump1 = cn1 == n1s[c];
-                        let no_jump2 = cn2 == n2s[c];
-                        let mut tp = rec2[c];
-                        if no_jump1 && no_jump2 {
-                            tp += rec0[c];
-                        }
-                        if no_jump1 {
-                            tp += rec1_a[c];
-                        }
-                        if no_jump2 {
-                            tp += rec1_b[c];
-                        }
-                        sums[c] += val * tp;
-                        if d[c] <= sums[c] {
-                            states[c] = abs_idx;
-                            done_mask |= bit;
-                        }
-                    }
-                    if done_mask == all_done_mask {
-                        break;
-                    }
-                }
-
-                for (copy, &state) in states.iter().enumerate().take(n_copies) {
-                    Self::save_current_data(
-                        rdag,
-                        gl,
-                        &em_cache,
-                        trace,
-                        st,
-                        m,
-                        sample,
-                        copy,
-                        state,
-                    );
-                }
-            } else {
-                for copy in 0..n_copies {
-                    let state = Self::random_previous_state(rdag, p_recomb, trace, st, m, copy);
-                    Self::save_current_data(rdag, gl, &em_cache, trace, st, m, sample, copy, state);
-                }
-            }
+            Self::backward_sample_level(
+                rdag,
+                gl,
+                p_recomb,
+                &em_cache,
+                fwd_value_sums[m],
+                level_offsets,
+                states_buf,
+                st,
+                m,
+                sample,
+                n_copies,
+            );
         }
     }
 
@@ -1305,12 +2058,54 @@ impl<'a> RecombSingleBaum<'a> {
         bwd_scratch: &mut BackwardScratch,
         gt_sink: &mut GtProbSink<'_>,
     ) {
+        if trace.is_u16() {
+            Self::run_backward_gp_typed(
+                rdag,
+                gl,
+                p_recomb,
+                sample,
+                &trace.level_offsets,
+                &trace.states16,
+                bwd_nodes,
+                bwd_scratch,
+                gt_sink,
+            );
+        } else {
+            Self::run_backward_gp_typed(
+                rdag,
+                gl,
+                p_recomb,
+                sample,
+                &trace.level_offsets,
+                &trace.states32,
+                bwd_nodes,
+                bwd_scratch,
+                gt_sink,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_backward_gp_typed<T: TraceElem>(
+        rdag: &RestrictedDag,
+        gl: &GlView<'_>,
+        p_recomb: &[f32],
+        sample: usize,
+        level_offsets: &[u32],
+        states_buf: &[T],
+        bwd_nodes: &mut RecombSingleNodes,
+        bwd_scratch: &mut BackwardScratch,
+        gt_sink: &mut GtProbSink<'_>,
+    ) {
         let n_markers = rdag.dag().n_levels();
         let last_m = n_markers - 1;
-        Self::set_initial_backward_values(
+        let em_last = EmCache::new(gl, last_m, sample);
+        let last_range = (level_offsets[last_m] as usize)..(level_offsets[last_m + 1] as usize);
+        Self::set_initial_backward_values_with_em(
             rdag,
             gl,
-            trace,
+            &em_last,
+            &states_buf[last_range],
             bwd_nodes,
             bwd_scratch,
             last_m,
@@ -1318,11 +2113,14 @@ impl<'a> RecombSingleBaum<'a> {
             gt_sink,
         );
         for m in (0..last_m).rev() {
-            Self::set_backward_values(
+            let em_cache = EmCache::new(gl, m, sample);
+            let range = (level_offsets[m] as usize)..(level_offsets[m + 1] as usize);
+            Self::set_backward_values_with_em(
                 rdag,
                 gl,
                 p_recomb,
-                trace,
+                &em_cache,
+                &states_buf[range],
                 bwd_nodes,
                 bwd_scratch,
                 m,
@@ -1332,59 +2130,64 @@ impl<'a> RecombSingleBaum<'a> {
         }
     }
 
-    fn initial_random_state(trace: &ForwardTraceArena, marker: usize, rng: &mut BeagleRng) -> usize {
-        let range = trace.level_range(marker);
+    fn initial_random_state<T: TraceElem>(
+        level_states: &[T],
+        start: usize,
+        end: usize,
+        rng: &mut BeagleRng,
+    ) -> usize {
         let d = rng.next_float();
         let mut sum = 0.0f32;
-        for (off, ts) in trace.states[range.clone()].iter().enumerate() {
-            sum += ts.val;
+        for (off, &ts) in level_states.iter().enumerate() {
+            sum += ts.val();
             if d <= sum {
-                return range.start + off;
+                return start + off;
             }
         }
-        range.end - 1
+        end - 1
     }
 
+    #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn save_current_data(
-        rdag: &RestrictedDag,
+    fn save_current_data_slices<T: TraceElem>(
+        symbols: &[u16],
+        p_nodes: &[u32],
+        e_probs: &[f32],
+        fwd_sum: f32,
         gl: &GlView<'_>,
         em_cache: &EmCache,
-        trace: &ForwardTraceArena,
+        ts: T,
         st: &mut RecombSamplingState,
         marker: usize,
         sample: usize,
         copy: usize,
-        state_idx: usize,
     ) {
-        let dag = rdag.dag();
-        let ts = trace.states[state_idx];
-        let e1 = ts.e1 as usize;
-        let e2 = ts.e2 as usize;
-        let s1 = dag.symbol(marker, e1);
-        let s2 = dag.symbol(marker, e2);
-        st.node1[copy] = dag.parent_node(marker, e1);
-        st.node2[copy] = dag.parent_node(marker, e2);
-        let p1 = dag.edge_prob(marker, e1);
-        let p2 = dag.edge_prob(marker, e2);
-        st.base_tr_prob[copy] = p1 * p2;
+        let e1 = ts.e1();
+        let e2 = ts.e2();
+        let s1 = symbols[e1] as usize;
+        let s2 = symbols[e2] as usize;
+        st.node1[copy] = p_nodes[e1] as usize;
+        st.node2[copy] = p_nodes[e2] as usize;
+        st.base_tr_prob[copy] = e_probs[e1] * e_probs[e2];
         let em = em_cache.get(gl, marker, sample, s1, s2);
-        let num = ts.val * trace.fwd_value_sums[marker];
+        let num = ts.val() * fwd_sum;
         st.max_sum[copy] = if em > 0.0 { num / em } else { num };
         st.alleles1[copy][marker] = s1 as u8;
         st.alleles2[copy][marker] = s2 as u8;
     }
 
-    fn random_previous_state(
+    #[allow(clippy::too_many_arguments)]
+    fn random_previous_state<T: TraceElem>(
         rdag: &RestrictedDag,
         p_recomb_arr: &[f32],
-        trace: &ForwardTraceArena,
+        level_states: &[T],
+        start: usize,
+        end: usize,
         st: &mut RecombSamplingState,
         marker: usize,
         copy: usize,
     ) -> usize {
         let dag = rdag.dag();
-        let range = trace.level_range(marker);
         let n1 = st.node1[copy];
         let n2 = st.node2[copy];
         let inv_np1 = dag.inv_parent_prob(marker + 1, n1);
@@ -1401,9 +2204,9 @@ impl<'a> RecombSingleBaum<'a> {
         let n2_u32 = n2 as u32;
         let d = st.rng.next_float() * st.max_sum[copy];
         let mut sum = 0.0f32;
-        for (off, ts) in trace.states[range.clone()].iter().enumerate() {
-            let no_jump1 = c_nodes[ts.e1 as usize] == n1_u32;
-            let no_jump2 = c_nodes[ts.e2 as usize] == n2_u32;
+        for (off, &ts) in level_states.iter().enumerate() {
+            let no_jump1 = c_nodes[ts.e1()] == n1_u32;
+            let no_jump2 = c_nodes[ts.e2()] == n2_u32;
             let mut tp = rec2;
             if no_jump1 && no_jump2 {
                 tp += rec0;
@@ -1414,12 +2217,277 @@ impl<'a> RecombSingleBaum<'a> {
             if no_jump2 {
                 tp += rec1_b;
             }
-            sum += ts.val * tp;
+            sum += ts.val() * tp;
             if d <= sum {
-                return range.start + off;
+                return start + off;
             }
         }
-        range.end - 1
+        end - 1
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn build_edge_prep(
+        edges: &[u32],
+        valid_mask: u8,
+        filter_mask: bool,
+        symbols: &[u16],
+        cond_ep: &[f32],
+        p_nodes: &[u32],
+        p_probs: &[f32],
+        sn2: &[f32],
+        out: &mut Vec<EdgePrep>,
+    ) {
+        out.clear();
+        for &edge in edges {
+            let e = edge as usize;
+            let sym = symbols[e];
+            if filter_mask && (sym >= 4 || (valid_mask & (1u8 << sym)) == 0) {
+                continue;
+            }
+            let pn = p_nodes[e];
+            let pni = pn as usize;
+            out.push(EdgePrep {
+                edge,
+                sym,
+                pn,
+                cond_ep: cond_ep[e],
+                pnp: p_probs[pni],
+                sn2: sn2[pni],
+            });
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_rect_flat_cached_n<T: TraceElem, const N: usize>(
+        outer_edges: &[u32],
+        inner_groups: [&[EdgePrep]; N],
+        valid_s1: u8,
+        symbols: &[u16],
+        cond_ep: &[f32],
+        p_nodes: &[u32],
+        p_probs: &[f32],
+        sn1: &[f32],
+        em_table: &[f32; 16],
+        stride: usize,
+        cur_gen: u32,
+        flat_cells: &[FlatCell],
+        rec0: f32,
+        rec1: f32,
+        rec2_sum: f32,
+        out_states: &mut Vec<T>,
+        value_sum: &mut f32,
+    ) {
+        if outer_edges.is_empty() || inner_groups.iter().all(|g| g.is_empty()) {
+            return;
+        }
+        for &e1_u32 in outer_edges {
+            let e1 = e1_u32 as usize;
+            let s1 = symbols[e1] as usize;
+            if s1 >= 4 || (valid_s1 & (1u8 << s1)) == 0 {
+                continue;
+            }
+            let c1 = cond_ep[e1];
+            let pn1 = p_nodes[e1] as usize;
+            let pnp1 = p_probs[pn1];
+            let a1 = rec1 * sn1[pn1] + rec2_sum * pnp1;
+            let b1 = rec1 * pnp1;
+            let em_base = s1 << 2;
+            let em_row = &em_table[em_base..em_base + 4];
+            let row_off = pn1 * stride;
+            let row_cells = &flat_cells[row_off..row_off + stride];
+
+            for inner_prep in inner_groups {
+                for p2 in inner_prep {
+                    let em = em_row[(p2.sym as usize) & 3];
+                    if em <= 0.0 {
+                        continue;
+                    }
+                    let cell = row_cells[p2.pn as usize];
+                    let v = if cell.stamp == cur_gen { cell.value } else { 0.0 };
+                    let ep = c1 * p2.cond_ep * em;
+                    let mut fwd_val = ep * (rec0 * v + a1 * p2.pnp + b1 * p2.sn2);
+                    if fwd_val < MIN_VALUE {
+                        fwd_val = MIN_VALUE;
+                    }
+                    out_states.push(T::make(e1_u32, p2.edge, fwd_val));
+                    *value_sum += fwd_val;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_flat_cached_all<T: TraceElem>(
+        all_edges: bool,
+        edges_union: &[u32],
+        edges1_only: &[u32],
+        edges_both: &[u32],
+        edges2_only: &[u32],
+        prep_all: &[EdgePrep],
+        prep1_only: &[EdgePrep],
+        prep_both: &[EdgePrep],
+        prep2_only: &[EdgePrep],
+        valid_s1: u8,
+        symbols: &[u16],
+        cond_ep: &[f32],
+        p_nodes: &[u32],
+        p_probs: &[f32],
+        sn1: &[f32],
+        em_table: &[f32; 16],
+        stride: usize,
+        cur_gen: u32,
+        flat_cells: &[FlatCell],
+        rec0: f32,
+        rec1: f32,
+        rec2_sum: f32,
+        out_states: &mut Vec<T>,
+    ) -> f32 {
+        let mut value_sum = 0.0f32;
+        if all_edges {
+            Self::emit_rect_flat_cached_n(
+                edges_union,
+                [prep_all],
+                valid_s1,
+                symbols,
+                cond_ep,
+                p_nodes,
+                p_probs,
+                sn1,
+                em_table,
+                stride,
+                cur_gen,
+                flat_cells,
+                rec0,
+                rec1,
+                rec2_sum,
+                out_states,
+                &mut value_sum,
+            );
+        } else {
+            Self::emit_rect_flat_cached_n(
+                edges1_only,
+                [prep_both, prep2_only],
+                valid_s1,
+                symbols,
+                cond_ep,
+                p_nodes,
+                p_probs,
+                sn1,
+                em_table,
+                stride,
+                cur_gen,
+                flat_cells,
+                rec0,
+                rec1,
+                rec2_sum,
+                out_states,
+                &mut value_sum,
+            );
+            Self::emit_rect_flat_cached_n(
+                edges_both,
+                [prep1_only, prep_both, prep2_only],
+                valid_s1,
+                symbols,
+                cond_ep,
+                p_nodes,
+                p_probs,
+                sn1,
+                em_table,
+                stride,
+                cur_gen,
+                flat_cells,
+                rec0,
+                rec1,
+                rec2_sum,
+                out_states,
+                &mut value_sum,
+            );
+            Self::emit_rect_flat_cached_n(
+                edges2_only,
+                [prep1_only, prep_both],
+                valid_s1,
+                symbols,
+                cond_ep,
+                p_nodes,
+                p_probs,
+                sn1,
+                em_table,
+                stride,
+                cur_gen,
+                flat_cells,
+                rec0,
+                rec1,
+                rec2_sum,
+                out_states,
+                &mut value_sum,
+            );
+        }
+        value_sum
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_rect_general_n<const N: usize>(
+        outer_edges: &[u32],
+        inner_groups: [&[EdgePrep]; N],
+        check_ep: bool,
+        valid_s1: u8,
+        filter_s1: bool,
+        symbols: &[u16],
+        cond_ep: &[f32],
+        p_nodes: &[u32],
+        p_probs: &[f32],
+        fwd_nodes: &RecombSingleNodes,
+        gl: &GlView<'_>,
+        marker: usize,
+        sample: usize,
+        em_cache: &EmCache,
+        rec0: f32,
+        rec1: f32,
+        rec2_sum: f32,
+        trace: &mut ForwardTraceArena,
+        value_sum: &mut f32,
+    ) {
+        if outer_edges.is_empty() || inner_groups.iter().all(|g| g.is_empty()) {
+            return;
+        }
+        for &e1_u32 in outer_edges {
+            let e1 = e1_u32 as usize;
+            let s1 = symbols[e1] as usize;
+            if filter_s1 && (s1 >= 4 || (valid_s1 & (1u8 << s1)) == 0) {
+                continue;
+            }
+            let c1 = cond_ep[e1];
+            let pn1 = p_nodes[e1] as usize;
+            let pnp1 = p_probs[pn1];
+            let a1 = rec1 * fwd_nodes.sum_node1_value(pn1) + rec2_sum * pnp1;
+            let b1 = rec1 * pnp1;
+
+            for inner_prep in inner_groups {
+                for p2 in inner_prep {
+                    let em = if check_ep {
+                        let e = em_cache.get(gl, marker, sample, s1, p2.sym as usize);
+                        if e <= 0.0 {
+                            continue;
+                        }
+                        e
+                    } else {
+                        1.0
+                    };
+                    let ep = c1 * p2.cond_ep * em;
+                    let pn2 = p2.pn as usize;
+                    let v = fwd_nodes.value(pn1, pn2);
+                    let mut fwd_val = ep * (rec0 * v + a1 * p2.pnp + b1 * p2.sn2);
+                    if fwd_val < MIN_VALUE {
+                        fwd_val = MIN_VALUE;
+                    }
+                    trace.push_state(e1_u32, p2.edge, fwd_val);
+                    *value_sum += fwd_val;
+                }
+            }
+        }
     }
 
     fn forward_algorithm(
@@ -1433,12 +2501,12 @@ impl<'a> RecombSingleBaum<'a> {
     ) {
         let dag = rdag.dag();
         let n_markers = dag.n_levels();
-        trace.reset(n_markers);
+        trace.reset(n_markers, dag.max_edges());
         fwd_nodes.clear_for_level(dag.n_parent_nodes(0));
         fwd_nodes.sum_update(0, 0, 1.0);
 
         for (marker, &p_rec) in p_recomb.iter().enumerate().take(n_markers) {
-            let permitted_pairs = permitted.set_marker(rdag, marker);
+            permitted.set_marker_edges(rdag, marker);
             let start = trace.cur_offset();
 
             let rec0 = (1.0 - p_rec) * (1.0 - p_rec);
@@ -1451,76 +2519,503 @@ impl<'a> RecombSingleBaum<'a> {
             let p_nodes = dag.edge_parent_node_slice(marker);
             let p_probs = dag.parent_prob_slice(marker);
             let sum_val = fwd_nodes.sum_value();
+            let rec2_sum = rec2 * sum_val;
+
+            let PermittedStates {
+                all_edges,
+                edges1,
+                edges2,
+                edges1_only,
+                edges_both,
+                edges2_only,
+                edges_union,
+                prep1_only,
+                prep_both,
+                prep2_only,
+                prep_all,
+                ..
+            } = permitted;
+
+            let max_pairs = if *all_edges {
+                edges_union.len() * edges_union.len()
+            } else {
+                edges1_only.len() * edges2.len()
+                    + edges_both.len() * (edges1.len() + edges2_only.len())
+                    + edges2_only.len() * edges1.len()
+            };
+            trace.reserve_states(max_pairs);
 
             let mut value_sum = 0.0f32;
-            for check_ep in [true, false] {
-                for &(e1_u32, e2_u32) in permitted_pairs {
-                    let e1 = e1_u32 as usize;
-                    let e2 = e2_u32 as usize;
-                    let em_prob = if check_ep {
-                        let em = em_cache.get(
-                            gl,
-                            marker,
-                            sample,
-                            symbols[e1] as usize,
-                            symbols[e2] as usize,
-                        );
-                        if em <= 0.0 {
-                            continue;
+            let (valid_s1, valid_s2) = if em_cache.use_cache {
+                let n_al = gl.n_alleles(marker);
+                let mut m1 = 0u8;
+                let mut m2 = 0u8;
+                for a1 in 0..n_al {
+                    let base = a1 << 2;
+                    for a2 in 0..n_al {
+                        if em_cache.table[base | a2] > 0.0 {
+                            m1 |= 1u8 << a1;
+                            m2 |= 1u8 << a2;
                         }
-                        em
-                    } else {
-                        1.0
-                    };
-                    let ep = cond_ep[e1] * cond_ep[e2] * em_prob;
-                    let pn1 = p_nodes[e1] as usize;
-                    let pn2 = p_nodes[e2] as usize;
-                    let pnp1 = p_probs[pn1];
-                    let pnp2 = p_probs[pn2];
-
-                    let mut fwd_val = rec0 * ep * fwd_nodes.value(pn1, pn2)
-                        + rec1 * ep * pnp2 * fwd_nodes.sum_node1_value(pn1)
-                        + rec1 * ep * pnp1 * fwd_nodes.sum_node2_value(pn2)
-                        + rec2 * ep * pnp1 * pnp2 * sum_val;
-                    if fwd_val < MIN_VALUE {
-                        fwd_val = MIN_VALUE;
                     }
-                    trace.push_state(e1_u32, e2_u32, fwd_val);
-                    value_sum += fwd_val;
                 }
-                if trace.cur_offset() > start {
-                    break;
+                (m1, m2)
+            } else {
+                (0, 0)
+            };
+
+            let sn2_full = &fwd_nodes.sum_node2_value[..fwd_nodes.n_nodes];
+            let need_p1_only = !edges_both.is_empty() || !edges2_only.is_empty();
+            let need_p_both =
+                !edges1_only.is_empty() || !edges_both.is_empty() || !edges2_only.is_empty();
+            let need_p2_only = !edges1_only.is_empty() || !edges_both.is_empty();
+
+            if em_cache.use_cache && valid_s1 != 0 && valid_s2 != 0 && fwd_nodes.is_flat() {
+                if *all_edges {
+                    Self::build_edge_prep(
+                        edges_union,
+                        valid_s2,
+                        true,
+                        symbols,
+                        cond_ep,
+                        p_nodes,
+                        p_probs,
+                        sn2_full,
+                        prep_all,
+                    );
+                } else {
+                    if need_p1_only {
+                        Self::build_edge_prep(
+                            edges1_only,
+                            valid_s2,
+                            true,
+                            symbols,
+                            cond_ep,
+                            p_nodes,
+                            p_probs,
+                            sn2_full,
+                            prep1_only,
+                        );
+                    } else {
+                        prep1_only.clear();
+                    }
+                    if need_p_both {
+                        Self::build_edge_prep(
+                            edges_both,
+                            valid_s2,
+                            true,
+                            symbols,
+                            cond_ep,
+                            p_nodes,
+                            p_probs,
+                            sn2_full,
+                            prep_both,
+                        );
+                    } else {
+                        prep_both.clear();
+                    }
+                    if need_p2_only {
+                        Self::build_edge_prep(
+                            edges2_only,
+                            valid_s2,
+                            true,
+                            symbols,
+                            cond_ep,
+                            p_nodes,
+                            p_probs,
+                            sn2_full,
+                            prep2_only,
+                        );
+                    } else {
+                        prep2_only.clear();
+                    }
+                }
+                let stride = fwd_nodes.inner.stride;
+                let cur_gen = fwd_nodes.inner.cur_gen;
+                let flat_len = fwd_nodes.inner.level_n_nodes * stride;
+                let flat_cells = &fwd_nodes.inner.flat_cells[..flat_len];
+                let sn1 = &fwd_nodes.sum_node1_value[..fwd_nodes.n_nodes];
+                value_sum = if trace.is_u16() {
+                    Self::emit_flat_cached_all(
+                        *all_edges,
+                        edges_union,
+                        edges1_only,
+                        edges_both,
+                        edges2_only,
+                        prep_all,
+                        prep1_only,
+                        prep_both,
+                        prep2_only,
+                        valid_s1,
+                        symbols,
+                        cond_ep,
+                        p_nodes,
+                        p_probs,
+                        sn1,
+                        &em_cache.table,
+                        stride,
+                        cur_gen,
+                        flat_cells,
+                        rec0,
+                        rec1,
+                        rec2_sum,
+                        &mut trace.states16,
+                    )
+                } else {
+                    Self::emit_flat_cached_all(
+                        *all_edges,
+                        edges_union,
+                        edges1_only,
+                        edges_both,
+                        edges2_only,
+                        prep_all,
+                        prep1_only,
+                        prep_both,
+                        prep2_only,
+                        valid_s1,
+                        symbols,
+                        cond_ep,
+                        p_nodes,
+                        p_probs,
+                        sn1,
+                        &em_cache.table,
+                        stride,
+                        cur_gen,
+                        flat_cells,
+                        rec0,
+                        rec1,
+                        rec2_sum,
+                        &mut trace.states32,
+                    )
+                };
+            } else if !em_cache.use_cache || (valid_s1 != 0 && valid_s2 != 0) {
+                let filter = em_cache.use_cache;
+                if *all_edges {
+                    Self::build_edge_prep(
+                        edges_union,
+                        valid_s2,
+                        filter,
+                        symbols,
+                        cond_ep,
+                        p_nodes,
+                        p_probs,
+                        sn2_full,
+                        prep_all,
+                    );
+                    Self::emit_rect_general_n(
+                        edges_union,
+                        [prep_all],
+                        true,
+                        valid_s1,
+                        filter,
+                        symbols,
+                        cond_ep,
+                        p_nodes,
+                        p_probs,
+                        fwd_nodes,
+                        gl,
+                        marker,
+                        sample,
+                        &em_cache,
+                        rec0,
+                        rec1,
+                        rec2_sum,
+                        trace,
+                        &mut value_sum,
+                    );
+                } else {
+                    if need_p1_only {
+                        Self::build_edge_prep(
+                            edges1_only,
+                            valid_s2,
+                            filter,
+                            symbols,
+                            cond_ep,
+                            p_nodes,
+                            p_probs,
+                            sn2_full,
+                            prep1_only,
+                        );
+                    } else {
+                        prep1_only.clear();
+                    }
+                    if need_p_both {
+                        Self::build_edge_prep(
+                            edges_both,
+                            valid_s2,
+                            filter,
+                            symbols,
+                            cond_ep,
+                            p_nodes,
+                            p_probs,
+                            sn2_full,
+                            prep_both,
+                        );
+                    } else {
+                        prep_both.clear();
+                    }
+                    if need_p2_only {
+                        Self::build_edge_prep(
+                            edges2_only,
+                            valid_s2,
+                            filter,
+                            symbols,
+                            cond_ep,
+                            p_nodes,
+                            p_probs,
+                            sn2_full,
+                            prep2_only,
+                        );
+                    } else {
+                        prep2_only.clear();
+                    }
+                    Self::emit_rect_general_n(
+                        edges1_only,
+                        [prep_both, prep2_only],
+                        true,
+                        valid_s1,
+                        filter,
+                        symbols,
+                        cond_ep,
+                        p_nodes,
+                        p_probs,
+                        fwd_nodes,
+                        gl,
+                        marker,
+                        sample,
+                        &em_cache,
+                        rec0,
+                        rec1,
+                        rec2_sum,
+                        trace,
+                        &mut value_sum,
+                    );
+                    Self::emit_rect_general_n(
+                        edges_both,
+                        [prep1_only, prep_both, prep2_only],
+                        true,
+                        valid_s1,
+                        filter,
+                        symbols,
+                        cond_ep,
+                        p_nodes,
+                        p_probs,
+                        fwd_nodes,
+                        gl,
+                        marker,
+                        sample,
+                        &em_cache,
+                        rec0,
+                        rec1,
+                        rec2_sum,
+                        trace,
+                        &mut value_sum,
+                    );
+                    Self::emit_rect_general_n(
+                        edges2_only,
+                        [prep1_only, prep_both],
+                        true,
+                        valid_s1,
+                        filter,
+                        symbols,
+                        cond_ep,
+                        p_nodes,
+                        p_probs,
+                        fwd_nodes,
+                        gl,
+                        marker,
+                        sample,
+                        &em_cache,
+                        rec0,
+                        rec1,
+                        rec2_sum,
+                        trace,
+                        &mut value_sum,
+                    );
                 }
             }
 
-            let range = trace.finish_level(start, value_sum);
+            if trace.cur_offset() == start {
+                // Unmasked fallback (em_prob = 1.0) using unfiltered edges when all em_prob <= 0.0.
+                if *all_edges {
+                    Self::build_edge_prep(
+                        edges_union,
+                        0,
+                        false,
+                        symbols,
+                        cond_ep,
+                        p_nodes,
+                        p_probs,
+                        sn2_full,
+                        prep_all,
+                    );
+                    Self::emit_rect_general_n(
+                        edges_union,
+                        [prep_all],
+                        false,
+                        0,
+                        false,
+                        symbols,
+                        cond_ep,
+                        p_nodes,
+                        p_probs,
+                        fwd_nodes,
+                        gl,
+                        marker,
+                        sample,
+                        &em_cache,
+                        rec0,
+                        rec1,
+                        rec2_sum,
+                        trace,
+                        &mut value_sum,
+                    );
+                } else {
+                    if need_p1_only {
+                        Self::build_edge_prep(
+                            edges1_only,
+                            0,
+                            false,
+                            symbols,
+                            cond_ep,
+                            p_nodes,
+                            p_probs,
+                            sn2_full,
+                            prep1_only,
+                        );
+                    } else {
+                        prep1_only.clear();
+                    }
+                    if need_p_both {
+                        Self::build_edge_prep(
+                            edges_both,
+                            0,
+                            false,
+                            symbols,
+                            cond_ep,
+                            p_nodes,
+                            p_probs,
+                            sn2_full,
+                            prep_both,
+                        );
+                    } else {
+                        prep_both.clear();
+                    }
+                    if need_p2_only {
+                        Self::build_edge_prep(
+                            edges2_only,
+                            0,
+                            false,
+                            symbols,
+                            cond_ep,
+                            p_nodes,
+                            p_probs,
+                            sn2_full,
+                            prep2_only,
+                        );
+                    } else {
+                        prep2_only.clear();
+                    }
+                    Self::emit_rect_general_n(
+                        edges1_only,
+                        [prep_both, prep2_only],
+                        false,
+                        0,
+                        false,
+                        symbols,
+                        cond_ep,
+                        p_nodes,
+                        p_probs,
+                        fwd_nodes,
+                        gl,
+                        marker,
+                        sample,
+                        &em_cache,
+                        rec0,
+                        rec1,
+                        rec2_sum,
+                        trace,
+                        &mut value_sum,
+                    );
+                    Self::emit_rect_general_n(
+                        edges_both,
+                        [prep1_only, prep_both, prep2_only],
+                        false,
+                        0,
+                        false,
+                        symbols,
+                        cond_ep,
+                        p_nodes,
+                        p_probs,
+                        fwd_nodes,
+                        gl,
+                        marker,
+                        sample,
+                        &em_cache,
+                        rec0,
+                        rec1,
+                        rec2_sum,
+                        trace,
+                        &mut value_sum,
+                    );
+                    Self::emit_rect_general_n(
+                        edges2_only,
+                        [prep1_only, prep_both],
+                        false,
+                        0,
+                        false,
+                        symbols,
+                        cond_ep,
+                        p_nodes,
+                        p_probs,
+                        fwd_nodes,
+                        gl,
+                        marker,
+                        sample,
+                        &em_cache,
+                        rec0,
+                        rec1,
+                        rec2_sum,
+                        trace,
+                        &mut value_sum,
+                    );
+                }
+            }
+
+            let end = trace.cur_offset();
+            trace.finish_level_unnormalized(value_sum);
             fwd_nodes.clear_for_level(dag.n_child_nodes(marker));
             let c_nodes = dag.edge_child_node_slice(marker);
-            for k in range {
-                let ts = trace.states[k];
-                let cn1 = c_nodes[ts.e1 as usize] as usize;
-                let cn2 = c_nodes[ts.e2 as usize] as usize;
-                fwd_nodes.sum_update(cn1, cn2, ts.val);
+            if trace.is_u16() {
+                fwd_nodes.normalize_and_sum_update_trace(
+                    &mut trace.states16[start..end],
+                    value_sum,
+                    c_nodes,
+                );
+            } else {
+                fwd_nodes.normalize_and_sum_update_trace(
+                    &mut trace.states32[start..end],
+                    value_sum,
+                    c_nodes,
+                );
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn update_backward_parents(
+    fn update_backward_parents<T: TraceElem>(
         rdag: &RestrictedDag,
         gl: &GlView<'_>,
-        trace: &ForwardTraceArena,
+        em_cache: &EmCache,
+        level_states: &[T],
         bwd_nodes: &mut RecombSingleNodes,
         scratch: &mut BackwardScratch,
         marker: usize,
         sample: usize,
         inv_bwd: f32,
-        uniform_bwd: Option<f32>,
         gt_sink: &mut GtProbSink<'_>,
     ) {
         let dag = rdag.dag();
-        let range = trace.level_range(marker);
-        let em_cache = EmCache::new(gl, marker, sample);
         let symbols = dag.edge_symbol_slice(marker);
         let e_probs = dag.edge_prob_slice(marker);
         let p_nodes = dag.edge_parent_node_slice(marker);
@@ -1532,29 +3027,168 @@ impl<'a> RecombSingleBaum<'a> {
         scratch.gt_scratch[..n_gt].fill(0.0);
 
         let mut gt_probs_sum = 0.0f32;
-        for (local_j, j) in range.enumerate() {
-            let ts = trace.states[j];
-            let bv_norm = uniform_bwd.unwrap_or_else(|| scratch.bwd_scratch[local_j] * inv_bwd);
-            let e1 = ts.e1 as usize;
-            let e2 = ts.e2 as usize;
-            let s1 = symbols[e1] as usize;
-            let s2 = symbols[e2] as usize;
-            let gt_idx = genotype_index(s1, s2);
-            let state_prob = if uniform_bwd.is_some() {
-                ts.val
+        if marker == 0 {
+            if n_gt == 3 {
+                let mut gt0 = 0.0f32;
+                let mut gt1 = 0.0f32;
+                let mut gt2 = 0.0f32;
+                for (&ts, &bwd_raw) in level_states.iter().zip(scratch.bwd_scratch.iter()) {
+                    let bv_norm = bwd_raw * inv_bwd;
+                    let state_prob = ts.val() * bv_norm;
+                    let idx = symbols[ts.e1()] as usize + symbols[ts.e2()] as usize;
+                    match idx {
+                        0 => gt0 += state_prob,
+                        1 => gt1 += state_prob,
+                        _ => gt2 += state_prob,
+                    }
+                    gt_probs_sum += state_prob;
+                }
+                scratch.gt_scratch[0] = gt0;
+                scratch.gt_scratch[1] = gt1;
+                scratch.gt_scratch[2] = gt2;
             } else {
-                ts.val * bv_norm
-            };
-            scratch.gt_scratch[gt_idx] += state_prob;
-            gt_probs_sum += state_prob;
-
-            let em_prob = em_cache.get(gl, marker, sample, s1, s2);
-            let mut next_base = em_prob * bv_norm * e_probs[e1] * e_probs[e2];
-            if next_base < MIN_VALUE && bv_norm > 0.0 {
-                next_base = MIN_VALUE;
+                for (&ts, &bwd_raw) in level_states.iter().zip(scratch.bwd_scratch.iter()) {
+                    let bv_norm = bwd_raw * inv_bwd;
+                    let s1 = symbols[ts.e1()] as usize;
+                    let s2 = symbols[ts.e2()] as usize;
+                    let state_prob = ts.val() * bv_norm;
+                    scratch.gt_scratch[genotype_index(s1, s2)] += state_prob;
+                    gt_probs_sum += state_prob;
+                }
             }
-            if uniform_bwd.is_some() || next_base > 0.0 {
-                bwd_nodes.sum_update(p_nodes[e1] as usize, p_nodes[e2] as usize, next_base);
+            gt_sink.write_marker(gl, marker, gt_probs_sum, n_gt, &scratch.gt_scratch);
+            return;
+        }
+
+        if bwd_nodes.is_flat() && em_cache.use_cache {
+            let n_nodes = bwd_nodes.n_nodes;
+            let stride = bwd_nodes.inner.stride;
+            let cur_gen = bwd_nodes.inner.cur_gen;
+            let len = bwd_nodes.inner.level_n_nodes * stride;
+            let flat_cells = &mut bwd_nodes.inner.flat_cells[..len];
+            let s1_sum = &mut bwd_nodes.sum_node1_value[..n_nodes];
+            let s2_sum = &mut bwd_nodes.sum_node2_value[..n_nodes];
+            let mut sum_val = bwd_nodes.sum_value;
+            let mut size = bwd_nodes.inner.size;
+
+            let mut last_e1 = u32::MAX;
+            let mut pn1 = 0usize;
+            let mut sym1 = 0usize;
+            let mut ep1 = 0.0f32;
+            let mut row_off = 0usize;
+            let mut em_base = 0usize;
+
+            if n_gt == 3 {
+                let mut gt0 = 0.0f32;
+                let mut gt1 = 0.0f32;
+                let mut gt2 = 0.0f32;
+                for (&ts, &bwd_raw) in level_states.iter().zip(scratch.bwd_scratch.iter()) {
+                    let e1_u32 = ts.e1_u32();
+                    if e1_u32 != last_e1 {
+                        last_e1 = e1_u32;
+                        let e1 = e1_u32 as usize;
+                        pn1 = p_nodes[e1] as usize;
+                        sym1 = symbols[e1] as usize;
+                        ep1 = e_probs[e1];
+                        row_off = pn1 * stride;
+                        em_base = (sym1 & 3) << 2;
+                    }
+                    let e2 = ts.e2();
+                    let sym2 = symbols[e2] as usize;
+                    let bv_norm = bwd_raw * inv_bwd;
+                    let state_prob = ts.val() * bv_norm;
+                    match sym1 + sym2 {
+                        0 => gt0 += state_prob,
+                        1 => gt1 += state_prob,
+                        _ => gt2 += state_prob,
+                    }
+                    gt_probs_sum += state_prob;
+
+                    let em_prob = em_cache.table[em_base | (sym2 & 3)];
+                    let mut next_base = em_prob * bv_norm * ep1 * e_probs[e2];
+                    if next_base < MIN_VALUE && bv_norm > 0.0 {
+                        next_base = MIN_VALUE;
+                    }
+                    if next_base > 0.0 {
+                        let pn2 = p_nodes[e2] as usize;
+                        s1_sum[pn1] += next_base;
+                        s2_sum[pn2] += next_base;
+                        sum_val += next_base;
+                        let cell = &mut flat_cells[row_off + pn2];
+                        if cell.stamp != cur_gen {
+                            cell.stamp = cur_gen;
+                            cell.value = next_base;
+                            size += 1;
+                        } else {
+                            cell.value += next_base;
+                        }
+                    }
+                }
+                scratch.gt_scratch[0] = gt0;
+                scratch.gt_scratch[1] = gt1;
+                scratch.gt_scratch[2] = gt2;
+            } else {
+                for (&ts, &bwd_raw) in level_states.iter().zip(scratch.bwd_scratch.iter()) {
+                    let e1_u32 = ts.e1_u32();
+                    if e1_u32 != last_e1 {
+                        last_e1 = e1_u32;
+                        let e1 = e1_u32 as usize;
+                        pn1 = p_nodes[e1] as usize;
+                        sym1 = symbols[e1] as usize;
+                        ep1 = e_probs[e1];
+                        row_off = pn1 * stride;
+                        em_base = (sym1 & 3) << 2;
+                    }
+                    let e2 = ts.e2();
+                    let sym2 = symbols[e2] as usize;
+                    let bv_norm = bwd_raw * inv_bwd;
+                    let state_prob = ts.val() * bv_norm;
+                    scratch.gt_scratch[genotype_index(sym1, sym2)] += state_prob;
+                    gt_probs_sum += state_prob;
+
+                    let em_prob = em_cache.table[em_base | (sym2 & 3)];
+                    let mut next_base = em_prob * bv_norm * ep1 * e_probs[e2];
+                    if next_base < MIN_VALUE && bv_norm > 0.0 {
+                        next_base = MIN_VALUE;
+                    }
+                    if next_base > 0.0 {
+                        let pn2 = p_nodes[e2] as usize;
+                        s1_sum[pn1] += next_base;
+                        s2_sum[pn2] += next_base;
+                        sum_val += next_base;
+                        let cell = &mut flat_cells[row_off + pn2];
+                        if cell.stamp != cur_gen {
+                            cell.stamp = cur_gen;
+                            cell.value = next_base;
+                            size += 1;
+                        } else {
+                            cell.value += next_base;
+                        }
+                    }
+                }
+            }
+            bwd_nodes.sum_value = sum_val;
+            bwd_nodes.inner.size = size;
+        } else {
+            for (&ts, &bwd_raw) in level_states.iter().zip(scratch.bwd_scratch.iter()) {
+                let bv_norm = bwd_raw * inv_bwd;
+                let e1 = ts.e1();
+                let e2 = ts.e2();
+                let s1 = symbols[e1] as usize;
+                let s2 = symbols[e2] as usize;
+                let gt_idx = genotype_index(s1, s2);
+                let state_prob = ts.val() * bv_norm;
+                scratch.gt_scratch[gt_idx] += state_prob;
+                gt_probs_sum += state_prob;
+
+                let em_prob = em_cache.get(gl, marker, sample, s1, s2);
+                let mut next_base = em_prob * bv_norm * e_probs[e1] * e_probs[e2];
+                if next_base < MIN_VALUE && bv_norm > 0.0 {
+                    next_base = MIN_VALUE;
+                }
+                if next_base > 0.0 {
+                    bwd_nodes.sum_update(p_nodes[e1] as usize, p_nodes[e2] as usize, next_base);
+                }
             }
         }
 
@@ -1562,39 +3196,63 @@ impl<'a> RecombSingleBaum<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn set_initial_backward_values(
+    fn set_initial_backward_values_with_em<T: TraceElem>(
         rdag: &RestrictedDag,
         gl: &GlView<'_>,
-        trace: &ForwardTraceArena,
+        em_cache: &EmCache,
+        level_states: &[T],
         bwd_nodes: &mut RecombSingleNodes,
         scratch: &mut BackwardScratch,
         last_marker: usize,
         sample: usize,
         gt_sink: &mut GtProbSink<'_>,
     ) {
-        let size = trace.level_range(last_marker).len();
+        let dag = rdag.dag();
+        let size = level_states.len();
         let bwd_val = 1.0 / (size as f32);
-        bwd_nodes.clear_for_level(rdag.dag().n_parent_nodes(last_marker));
-        Self::update_backward_parents(
-            rdag,
-            gl,
-            trace,
-            bwd_nodes,
-            scratch,
-            last_marker,
-            sample,
-            1.0,
-            Some(bwd_val),
-            gt_sink,
-        );
+        bwd_nodes.clear_for_level(dag.n_parent_nodes(last_marker));
+
+        let symbols = dag.edge_symbol_slice(last_marker);
+        let e_probs = dag.edge_prob_slice(last_marker);
+        let p_nodes = dag.edge_parent_node_slice(last_marker);
+
+        let n_gt = gl.n_genotypes(last_marker);
+        if scratch.gt_scratch.len() < n_gt {
+            scratch.gt_scratch.resize(n_gt, 0.0);
+        }
+        scratch.gt_scratch[..n_gt].fill(0.0);
+
+        let mut gt_probs_sum = 0.0f32;
+        for &ts in level_states {
+            let e1 = ts.e1();
+            let e2 = ts.e2();
+            let s1 = symbols[e1] as usize;
+            let s2 = symbols[e2] as usize;
+            let gt_idx = genotype_index(s1, s2);
+            let state_prob = ts.val();
+            scratch.gt_scratch[gt_idx] += state_prob;
+            gt_probs_sum += state_prob;
+
+            if last_marker > 0 {
+                let em_prob = em_cache.get(gl, last_marker, sample, s1, s2);
+                let mut next_base = em_prob * bwd_val * e_probs[e1] * e_probs[e2];
+                if next_base < MIN_VALUE {
+                    next_base = MIN_VALUE;
+                }
+                bwd_nodes.sum_update(p_nodes[e1] as usize, p_nodes[e2] as usize, next_base);
+            }
+        }
+
+        gt_sink.write_marker(gl, last_marker, gt_probs_sum, n_gt, &scratch.gt_scratch);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn set_backward_values(
+    fn set_backward_values_with_em<T: TraceElem>(
         rdag: &RestrictedDag,
         gl: &GlView<'_>,
         p_recomb: &[f32],
-        trace: &ForwardTraceArena,
+        em_cache: &EmCache,
+        level_states: &[T],
         bwd_nodes: &mut RecombSingleNodes,
         scratch: &mut BackwardScratch,
         marker: usize,
@@ -1602,8 +3260,7 @@ impl<'a> RecombSingleBaum<'a> {
         gt_sink: &mut GtProbSink<'_>,
     ) {
         let dag = rdag.dag();
-        let range = trace.level_range(marker);
-        let size = range.len();
+        let size = level_states.len();
         scratch.bwd_scratch.resize(size, 0.0);
 
         let p_rec = p_recomb[marker + 1];
@@ -1614,23 +3271,71 @@ impl<'a> RecombSingleBaum<'a> {
         let c_nodes = dag.edge_child_node_slice(marker);
         let inv_cp = dag.inv_parent_prob_slice(marker + 1);
         let rec2_sum = rec2 * bwd_nodes.sum_value();
+        let n_child = inv_cp.len();
+        scratch.bwd_scaled_s2.resize(n_child, 0.0);
+        for (dst, (&s2_val, &inv2)) in scratch.bwd_scaled_s2[..n_child]
+            .iter_mut()
+            .zip(bwd_nodes.sum_node2_value[..n_child].iter().zip(inv_cp.iter()))
+        {
+            *dst = rec1 * s2_val * inv2;
+        }
 
         let mut bwd_sum = 0.0f32;
-        for (local_j, j) in range.enumerate() {
-            let ts = trace.states[j];
-            let e1 = ts.e1 as usize;
-            let e2 = ts.e2 as usize;
-            let child1 = c_nodes[e1] as usize;
-            let child2 = c_nodes[e2] as usize;
-            let inv_cp1 = inv_cp[child1];
-            let inv_cp2 = inv_cp[child2];
+        if bwd_nodes.is_flat() {
+            let stride = bwd_nodes.inner.stride;
+            let cur_gen = bwd_nodes.inner.cur_gen;
+            let flat_len = bwd_nodes.inner.level_n_nodes * stride;
+            let flat_cells = &bwd_nodes.inner.flat_cells[..flat_len];
+            let bwd_s1 = &bwd_nodes.sum_node1_value[..n_child];
+            let scaled_s2 = &scratch.bwd_scaled_s2[..n_child];
 
-            let bv = rec0 * bwd_nodes.value(child1, child2) * (inv_cp1 * inv_cp2)
-                + rec1 * bwd_nodes.sum_node1_value(child1) * inv_cp1
-                + rec1 * bwd_nodes.sum_node2_value(child2) * inv_cp2
-                + rec2_sum;
-            scratch.bwd_scratch[local_j] = bv;
-            bwd_sum += bv;
+            let mut last_e1 = u32::MAX;
+            let mut row_off = 0usize;
+            let mut rec0_inv1 = 0.0f32;
+            let mut base1 = 0.0f32;
+            for (dst, &ts) in scratch.bwd_scratch[..size]
+                .iter_mut()
+                .zip(level_states.iter())
+            {
+                let e1_u32 = ts.e1_u32();
+                if e1_u32 != last_e1 {
+                    last_e1 = e1_u32;
+                    let c1 = c_nodes[e1_u32 as usize] as usize;
+                    let inv1 = inv_cp[c1];
+                    row_off = c1 * stride;
+                    rec0_inv1 = rec0 * inv1;
+                    base1 = rec1 * bwd_s1[c1] * inv1 + rec2_sum;
+                }
+                let c2 = c_nodes[ts.e2()] as usize;
+                let cell = flat_cells[row_off + c2];
+                let cell_val = if cell.stamp == cur_gen { cell.value } else { 0.0 };
+                let bv = rec0_inv1 * inv_cp[c2] * cell_val + base1 + scaled_s2[c2];
+                *dst = bv;
+                bwd_sum += bv;
+            }
+        } else {
+            let scaled_s2 = &scratch.bwd_scaled_s2[..n_child];
+            let mut last_e1 = u32::MAX;
+            let mut c1 = 0usize;
+            let mut rec0_inv1 = 0.0f32;
+            let mut base1 = 0.0f32;
+            for (dst, &ts) in scratch.bwd_scratch[..size]
+                .iter_mut()
+                .zip(level_states.iter())
+            {
+                let e1_u32 = ts.e1_u32();
+                if e1_u32 != last_e1 {
+                    last_e1 = e1_u32;
+                    c1 = c_nodes[e1_u32 as usize] as usize;
+                    let inv1 = inv_cp[c1];
+                    rec0_inv1 = rec0 * inv1;
+                    base1 = rec1 * bwd_nodes.sum_node1_value(c1) * inv1 + rec2_sum;
+                }
+                let c2 = c_nodes[ts.e2()] as usize;
+                let bv = rec0_inv1 * inv_cp[c2] * bwd_nodes.value(c1, c2) + base1 + scaled_s2[c2];
+                *dst = bv;
+                bwd_sum += bv;
+            }
         }
         bwd_nodes.clear_for_level(dag.n_parent_nodes(marker));
 
@@ -1646,14 +3351,193 @@ impl<'a> RecombSingleBaum<'a> {
         Self::update_backward_parents(
             rdag,
             gl,
-            trace,
+            em_cache,
+            level_states,
             bwd_nodes,
             scratch,
             marker,
             sample,
             1.0 / bwd_sum,
-            None,
             gt_sink,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{GlMatrix, MarkerTable, SampleTable};
+    use crate::gl::dag::MergeableDag;
+    use crate::gl::single_baum::TraceState;
+    use std::sync::Arc;
+
+    #[test]
+    fn permitted_states_partition_matches_materialized_set_marker_pairs() {
+        let n_markers = 60;
+        let mut mt = MarkerTable::new();
+        for m in 0..n_markers {
+            mt.push(0, ((m + 1) * 1000) as u32, -1, &format!("m{m}"), "A", &["G"], None)
+                .unwrap();
+        }
+        let markers = Arc::new(mt);
+        let n_samples = 10;
+        let mut rng = BeagleRng::new(13579);
+        let mut hap_pairs = Vec::with_capacity(n_samples);
+        for s in 0..n_samples {
+            let a1: Vec<u8> = (0..n_markers).map(|_| rng.next_int(2) as u8).collect();
+            let a2: Vec<u8> = (0..n_markers).map(|_| rng.next_int(2) as u8).collect();
+            hap_pairs.push(HapPair::new(s, a1, a2));
+        }
+        let weights = vec![1.0f32; 2 * n_samples];
+        let dag = MergeableDag::from_hap_pairs(markers, &hap_pairs, None, &weights, 0.8, 500, false)
+            .unwrap();
+        let rdag = RestrictedDag::new(dag, &hap_pairs, None, false, 0.07, 0.13);
+
+        for sample in 0..n_samples {
+            let mut p_mat = rdag.single_states(sample);
+            let mut p_part = rdag.single_states(sample);
+            for m in 0..n_markers {
+                let mut expected = p_mat.set_marker(&rdag, m).to_vec();
+                p_part.set_marker_edges(&rdag, m);
+                let mut actual = Vec::with_capacity(expected.len());
+                for &e1 in &p_part.edges1_only {
+                    for &e2 in &p_part.edges_both {
+                        actual.push((e1, e2));
+                    }
+                    for &e2 in &p_part.edges2_only {
+                        actual.push((e1, e2));
+                    }
+                }
+                for &e1 in &p_part.edges_both {
+                    for &e2 in &p_part.edges1_only {
+                        actual.push((e1, e2));
+                    }
+                    for &e2 in &p_part.edges_both {
+                        actual.push((e1, e2));
+                    }
+                    for &e2 in &p_part.edges2_only {
+                        actual.push((e1, e2));
+                    }
+                }
+                for &e1 in &p_part.edges2_only {
+                    for &e2 in &p_part.edges1_only {
+                        actual.push((e1, e2));
+                    }
+                    for &e2 in &p_part.edges_both {
+                        actual.push((e1, e2));
+                    }
+                }
+                assert_eq!(actual.len(), expected.len(), "sample={sample} marker={m} count mismatch");
+                expected.sort_unstable();
+                actual.sort_unstable();
+                actual.dedup();
+                assert_eq!(actual, expected, "sample={sample} marker={m} pair set mismatch");
+            }
+        }
+    }
+
+    #[test]
+    fn forward_trace_arena_u16_matches_u32_in_single_and_recomb_baum() {
+        let n_markers = 32;
+        let n_samples = 8;
+        let mut mt = MarkerTable::new();
+        for m in 0..n_markers {
+            mt.push(0, ((m + 1) * 1000) as u32, -1, &format!("m{m}"), "A", &["G"], None)
+                .unwrap();
+        }
+        let markers = Arc::new(mt);
+        let samples = Arc::new(
+            SampleTable::all_diploid((0..n_samples).map(|i| format!("T{i}")).collect()).unwrap(),
+        );
+        let mut rng = BeagleRng::new(424242);
+        let mut gl_builder = GlMatrix::builder(markers.clone(), samples.clone(), false);
+        let mut hap_pairs = Vec::with_capacity(n_samples);
+        for _ in 0..n_markers {
+            let mut pls = vec![0u8; n_samples * 3];
+            for s in 0..n_samples {
+                let g = rng.next_int(3) as usize;
+                for gt in 0..3 {
+                    pls[s * 3 + gt] = if gt == g { 0 } else { 20 };
+                }
+            }
+            gl_builder.push_marker_pls(Some(&pls)).unwrap();
+        }
+        for s in 0..n_samples {
+            let a1: Vec<u8> = (0..n_markers).map(|_| rng.next_int(2) as u8).collect();
+            let a2: Vec<u8> = (0..n_markers).map(|_| rng.next_int(2) as u8).collect();
+            hap_pairs.push(HapPair::new(s, a1, a2));
+        }
+        let gl = gl_builder.build().unwrap();
+        let gl_view = GlView::new(&gl);
+        let weights = vec![1.0f32; 2 * n_samples];
+        let dag = MergeableDag::from_hap_pairs(markers, &hap_pairs, None, &weights, 0.8, 500, false)
+            .unwrap();
+        let p_recomb = vec![0.02f32; n_markers];
+        let rdag = RestrictedDag::new(dag, &hap_pairs, None, false, 0.07, 0.13);
+
+        let mut permitted = rdag.single_states(0);
+        let mut state16 = RecombSamplingState::new(9876, 4, n_markers);
+        let mut state32 = RecombSamplingState::new(9876, 4, n_markers);
+        let mut trace16 = ForwardTraceArena::new(n_markers);
+        let mut trace32 = ForwardTraceArena::new(n_markers);
+        let mut fwd_nodes = RecombSingleNodes::new(rdag.dag().max_nodes());
+        let mut bwd_nodes = RecombSingleNodes::new(rdag.dag().max_nodes());
+        let mut bwd_scratch = BackwardScratch::default();
+        let total_gt = gl_view.total_genotypes();
+        let offsets: Vec<usize> = (0..=n_markers).map(|m| m * 3).collect();
+        let mut gp16 = vec![0.0f64; total_gt];
+        let mut gp32 = vec![0.0f64; total_gt];
+
+        RecombSingleBaum::run_with_buffers(
+            &rdag,
+            &gl_view,
+            &p_recomb,
+            0,
+            4,
+            &mut permitted,
+            &mut state16,
+            &mut trace16,
+            &mut fwd_nodes,
+            &mut bwd_nodes,
+            &mut bwd_scratch,
+            GtProbSink::WriteF64 {
+                dst: &mut gp16,
+                offsets: &offsets,
+            },
+        );
+        assert!(trace16.is_u16());
+
+        // Compare by verifying TraceElem round-trip & identical u32-forced backward pass from trace32
+        trace32.reset(n_markers, (u16::MAX as usize) + 1);
+        assert!(!trace32.is_u16());
+        trace32.level_offsets.clone_from(&trace16.level_offsets);
+        trace32.fwd_value_sums.clone_from(&trace16.fwd_value_sums);
+        trace32.states32 = trace16
+            .states16
+            .iter()
+            .map(|&s| TraceState {
+                e1: s.e1 as u32,
+                e2: s.e2 as u32,
+                val: s.val,
+            })
+            .collect();
+        RecombSingleBaum::run_backward_sample_and_gp(
+            &rdag,
+            &gl_view,
+            &p_recomb,
+            0,
+            4,
+            &trace32,
+            &mut state32,
+            &mut bwd_nodes,
+            &mut bwd_scratch,
+            &mut GtProbSink::WriteF64 {
+                dst: &mut gp32,
+                offsets: &offsets,
+            },
+        );
+        assert_eq!(state16.alleles1, state32.alleles1);
+        assert_eq!(state16.alleles2, state32.alleles2);
+        assert_eq!(gp16, gp32);
     }
 }

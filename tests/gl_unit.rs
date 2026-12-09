@@ -828,3 +828,56 @@ fn fused_multicopy_baum_and_recomb_deterministic_across_threads() {
     assert_eq!(al_1, al_4);
     assert_eq!(pr_1, pr_4);
 }
+
+#[test]
+fn gl_view_biallelic_gl_4_respects_fuzzy_err_and_overlap() {
+    let markers = make_markers(4, None);
+    let samples = Arc::new(SampleTable::all_diploid(vec!["S0".into()]).unwrap());
+
+    // 1. Pure-PL matrix: biallelic_gl_4 returns Some even with fuzzy_err and matches gl()
+    let mut builder = GlMatrix::builder(markers.clone(), samples.clone(), false);
+    builder.push_marker_pls(Some(&[0, 15, 60])).unwrap();
+    builder.push_marker_pls(Some(&[30, 0, 20])).unwrap();
+    builder.push_marker_pls(Some(&[10, 5, 0])).unwrap();
+    builder.push_marker_pls(Some(&[0, 255, 255])).unwrap();
+    let gl_pure = builder.build().unwrap();
+    let ov = HaplotypeMatrix::from_phased_alleles(
+        make_markers(1, None),
+        samples.clone(),
+        &[0, 1],
+    )
+    .unwrap();
+    let view = GlView::new(&gl_pure)
+        .with_overlap(Some(&ov))
+        .with_fuzzy_err(0.0001)
+        .with_reversed(true);
+    for m in 0..4 {
+        let pm = view.phys_marker(m);
+        if pm < ov.n_markers() {
+            assert!(view.biallelic_gl_4(m, 0).is_none());
+        } else {
+            let fast = view.biallelic_gl_4(m, 0).expect("pure-PL marker should use fast path");
+            assert_eq!(
+                fast,
+                [
+                    view.gl(m, 0, 0, 0),
+                    view.gl(m, 0, 0, 1),
+                    view.gl(m, 0, 1, 0),
+                    view.gl(m, 0, 1, 1),
+                ]
+            );
+        }
+    }
+
+    // 2. gtgl matrix (gt_alleles = Some): biallelic_gl_4 must still return None
+    let mut gt_builder = GlMatrix::builder(markers, samples, true);
+    for _ in 0..4 {
+        gt_builder.push_marker_pls(Some(&[0, 10, 40])).unwrap();
+    }
+    gt_builder.set_gt(0, 0, 0, 1, false);
+    let gl_gtgl = gt_builder.build().unwrap();
+    let gt_view = GlView::new(&gl_gtgl).with_fuzzy_err(0.0001);
+    for m in 0..4 {
+        assert!(gt_view.biallelic_gl_4(m, 0).is_none());
+    }
+}
