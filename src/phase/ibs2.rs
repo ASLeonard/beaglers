@@ -709,6 +709,67 @@ enum Ibs2Table {
     Wide16(Vec<WideBucket>),
 }
 
+static EMPTY_TABLE: Ibs2Table = Ibs2Table::Empty;
+
+/// Hoisted per-step view of `Ibs2` that resolves the epoch slice once per PBWT step,
+/// eliminating integer divisions from the inner haplotype query loop.
+#[derive(Clone, Copy)]
+pub struct Ibs2StepView<'a> {
+    seg_counts: &'a [u32],
+    epoch_has_segs: Option<&'a [u64]>,
+    table: &'a Ibs2Table,
+    overflow: &'a [u64],
+    local_step: u32,
+    n_targ: usize,
+}
+
+impl<'a> Ibs2StepView<'a> {
+    #[inline(always)]
+    pub fn has_segments(&self, targ_sample: usize) -> bool {
+        if let Some(bits) = self.epoch_has_segs {
+            !bits.is_empty() && ((bits[targ_sample >> 6] >> (targ_sample & 63)) & 1) != 0
+        } else {
+            self.seg_counts[targ_sample] > 0
+        }
+    }
+
+    #[inline(always)]
+    pub fn prefetch_pair(&self, s1: usize, s2: usize) {
+        if s1 == s2 || s1 >= self.n_targ || s2 >= self.n_targ {
+            return;
+        }
+        let (lo, hi) = if s1 < s2 {
+            (s1 as u32, s2 as u32)
+        } else {
+            (s2 as u32, s1 as u32)
+        };
+        prefetch_table(self.table, lo, hi);
+    }
+
+    #[inline(always)]
+    pub fn are_ibs2(&self, s1: usize, s2: usize) -> bool {
+        if s1 == s2 {
+            return true;
+        }
+        if s2 >= self.n_targ {
+            return false;
+        }
+        let (lo, hi) = if s1 < s2 {
+            (s1 as u32, s2 as u32)
+        } else {
+            (s2 as u32, s1 as u32)
+        };
+        query_table_range(
+            self.table,
+            self.overflow,
+            lo,
+            hi,
+            self.local_step,
+            self.local_step,
+        )
+    }
+}
+
 #[inline(always)]
 fn hash_pair(lo: u32, hi: u32) -> u64 {
     let mut x = ((lo as u64) << 32) | (hi as u64);
@@ -1040,7 +1101,7 @@ impl Ibs2 {
             && total_ov < COMPACT_MAX_OV_LEN;
 
         let table = if use_compact {
-            let n_buckets = (n_unique_pairs * 10) / 56 + 1;
+            let n_buckets = (n_unique_pairs / 4) + 1;
             let mut buckets = vec![CompactBucket::ZERO; n_buckets];
             {
                 // SAFETY: `buckets` is uniquely borrowed here, `CompactBucket` and
@@ -1492,6 +1553,62 @@ impl Ibs2 {
     #[inline]
     pub fn has_segments(&self, targ_sample: usize) -> bool {
         self.seg_counts[targ_sample] > 0
+    }
+
+    #[inline]
+    pub fn step_view(&self, step: usize) -> Ibs2StepView<'_> {
+        let n_targ = self.seg_counts.len();
+        let Ok(step_u32) = u32::try_from(step) else {
+            return Ibs2StepView {
+                seg_counts: &self.seg_counts,
+                epoch_has_segs: Some(&[]),
+                table: &EMPTY_TABLE,
+                overflow: &[],
+                local_step: 0,
+                n_targ,
+            };
+        };
+        match &self.storage {
+            Ibs2Storage::Empty => Ibs2StepView {
+                seg_counts: &self.seg_counts,
+                epoch_has_segs: Some(&[]),
+                table: &EMPTY_TABLE,
+                overflow: &[],
+                local_step: 0,
+                n_targ,
+            },
+            Ibs2Storage::Single { table, overflow } => Ibs2StepView {
+                seg_counts: &self.seg_counts,
+                epoch_has_segs: None,
+                table,
+                overflow,
+                local_step: step_u32,
+                n_targ,
+            },
+            Ibs2Storage::Epoched { epoch_len, epochs } => {
+                if step >= self.n_markers {
+                    return Ibs2StepView {
+                        seg_counts: &self.seg_counts,
+                        epoch_has_segs: Some(&[]),
+                        table: &EMPTY_TABLE,
+                        overflow: &[],
+                        local_step: 0,
+                        n_targ,
+                    };
+                }
+                let e = step / epoch_len;
+                let ep = &epochs[e];
+                let local_step = (step - e * epoch_len) as u32;
+                Ibs2StepView {
+                    seg_counts: &self.seg_counts,
+                    epoch_has_segs: Some(&ep.has_segs),
+                    table: &ep.table,
+                    overflow: &ep.overflow,
+                    local_step,
+                    n_targ,
+                }
+            }
+        }
     }
 
     #[inline]
@@ -2113,9 +2230,34 @@ mod tests {
             ));
             // Sample 4 only has a segment overlapping step 250..=290.
             assert!(epoched.has_segments_at_step(4, 260));
+            assert!(epoched.step_view(260).has_segments(4));
             if e >= 4 {
                 assert!(!epoched.has_segments_at_step(4, 0));
+                assert!(!epoched.step_view(0).has_segments(4));
                 assert!(!epoched.has_segments_at_step(4, 590));
+                assert!(!epoched.step_view(590).has_segments(4));
+            }
+            for step in (0..n_markers).step_by(17) {
+                let view_e = epoched.step_view(step);
+                let view_s = single.step_view(step);
+                for s1 in 0..10 {
+                    assert_eq!(view_e.has_segments(s1), epoched.has_segments_at_step(s1, step));
+                    assert_eq!(view_s.has_segments(s1), single.has_segments(s1));
+                    for s2 in 0..10 {
+                        view_e.prefetch_pair(s1, s2);
+                        view_s.prefetch_pair(s1, s2);
+                        assert_eq!(
+                            view_e.are_ibs2(s1, s2),
+                            wide.are_ibs2_step(s1, s2, step),
+                            "step_view epoch={e} s1={s1} s2={s2} step={step}"
+                        );
+                        assert_eq!(
+                            view_s.are_ibs2(s1, s2),
+                            wide.are_ibs2_step(s1, s2, step),
+                            "step_view single s1={s1} s2={s2} step={step}"
+                        );
+                    }
+                }
             }
             for s1 in 0..10 {
                 for s2 in 0..10 {
@@ -2141,5 +2283,11 @@ mod tests {
                 }
             }
         }
+        let empty = Ibs2::from_upper_segs(100, 12, &vec![Vec::new(); 12]);
+        let ev = empty.step_view(10);
+        assert!(!ev.has_segments(0));
+        ev.prefetch_pair(0, 1);
+        assert!(ev.are_ibs2(0, 0));
+        assert!(!ev.are_ibs2(0, 1));
     }
 }

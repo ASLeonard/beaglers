@@ -9,7 +9,6 @@ use crate::core::{HaplotypeMatrix, Steps};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering};
 
 const BURNIN_CANDIDATES: usize = 100;
 const MAX_PHASE_CANDIDATES: usize = 90;
@@ -449,7 +448,6 @@ pub struct PbwtIbsData {
     pub max_backoff_steps: usize,
     pub steps_per_batch: usize,
     pub n_batches: usize,
-    pub select_chunks: usize,
 }
 
 impl PbwtIbsData {
@@ -468,12 +466,8 @@ impl PbwtIbsData {
         let n_steps = coded_steps.n_steps();
         let n_overlap_steps = (cfg.buffer / fpd.ibs_step).round() as usize;
         let max_backoff_steps = (MAX_BACKOFF_CM / fpd.ibs_step).round() as usize;
-        let min_steps_per_batch = (2 * n_overlap_steps).max(1);
-        let max_batches = (n_steps / min_steps_per_batch).max(1);
-        let target_batches = n_threads.min(max_batches).max(1);
-        let steps_per_batch = n_steps.div_ceil(target_batches).max(1);
+        let steps_per_batch = n_steps.div_ceil(n_threads).max(1);
         let n_batches = n_steps.div_ceil(steps_per_batch);
-        let select_chunks = (n_threads / n_batches).clamp(1, 8);
         Self {
             n_haps,
             n_targ_haps,
@@ -483,7 +477,6 @@ impl PbwtIbsData {
             max_backoff_steps,
             steps_per_batch,
             n_batches,
-            select_chunks,
         }
     }
 
@@ -677,11 +670,6 @@ impl PbwtPhaseIbs {
         };
         let mut d: Vec<i32> = vec![d_init; n_haps + 1];
         let mut st = SparseExtrema::default();
-        let step_selected: Vec<AtomicI32> = if data.select_chunks > 1 && n_haps >= 16_384 {
-            (0..n_targ_haps).map(|_| AtomicI32::new(-1)).collect()
-        } else {
-            Vec::new()
-        };
 
         let t_warm = if PROF {
             Some(std::time::Instant::now())
@@ -737,7 +725,6 @@ impl PbwtPhaseIbs {
                 &mut d,
                 &mut st,
                 active_sample,
-                &step_selected,
                 &mut ibs_haps[local_off..local_off + n_targ_haps],
                 &mut bp,
             );
@@ -802,9 +789,8 @@ impl PbwtPhaseIbs {
     fn find_non_ibs2_cand<const PROF: bool>(
         p: PendingSelect,
         a: &[u32],
-        ibs2: &crate::phase::ibs2::Ibs2,
+        ibs2_step: crate::phase::ibs2::Ibs2StepView<'_>,
         n_targ_haps: usize,
-        step: usize,
         bp: &mut BatchProf,
     ) -> i32 {
         let i = p.i as usize;
@@ -836,7 +822,7 @@ impl PbwtPhaseIbs {
                     }
                     false
                 } else {
-                    let rej = ibs2.are_ibs2_step(s1, cand_s, step);
+                    let rej = ibs2_step.are_ibs2(s1, cand_s);
                     if PROF {
                         bp.ibs2_queries += 1;
                         if rej {
@@ -855,34 +841,43 @@ impl PbwtPhaseIbs {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn select_range<const FWD: bool, const PROF: bool>(
+    fn select<const FWD: bool, const PROF: bool>(
         fpd: &FixedPhaseData,
-        step_seed: u64,
+        seed: i64,
         data: &PbwtIbsData,
         step: usize,
         a: &[u32],
-        d: &[i32],
-        st: &SparseExtrema,
+        d: &mut [i32],
+        st: &mut SparseExtrema,
         active_sample: Option<&[bool]>,
-        range: std::ops::Range<usize>,
-        mut emit: impl FnMut(usize, i32),
+        selected: &mut [i32],
         bp: &mut BatchProf,
     ) {
-        let n_targ_haps = data.n_targ_haps;
-        let ibs2 = &fpd.stage1_ibs2;
+        let step_seed =
+            (seed as u64).wrapping_add((step as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let step_i32 = step as i32;
+        let sentinel = if FWD { step_i32 + 2 } else { step_i32 - 2 };
+        d[0] = sentinel;
+        d[a.len()] = sentinel;
+        let k_max = data.n_candidates.saturating_sub(1);
+        if k_max > 12 && k_max < 128 {
+            st.build::<FWD>(d, k_max);
+        }
+
+        let n_targ_haps = data.n_targ_haps;
+        let ibs2_step = fpd.stage1_ibs2.step_view(step);
         let mut ring = [PendingSelect::default(); PREFETCH_DEPTH];
         let mut head = 0usize;
         let mut tail = 0usize;
 
-        for i in range {
-            let hap = a[i] as usize;
+        for (i, &hap_u32) in a.iter().enumerate() {
+            let hap = hap_u32 as usize;
             if hap < n_targ_haps {
                 let s1 = hap >> 1;
                 if active_sample.is_some_and(|m| !m[s1]) {
                     continue;
                 }
-                let s1_has_ibs2 = ibs2.has_segments_at_step(s1, step);
+                let s1_has_ibs2 = ibs2_step.has_segments(s1);
                 let (u, v) = expand_window::<FWD>(i, a.len(), data.n_candidates, step_i32, d, st);
                 let n = v - u;
                 if n > 1 {
@@ -899,7 +894,7 @@ impl PbwtPhaseIbs {
                     if s1_has_ibs2 {
                         let p_cand = a[p_idx] as usize;
                         if p_cand < n_targ_haps && (p_cand >> 1) != s1 {
-                            ibs2.prefetch_pair_step(s1, p_cand >> 1, step);
+                            ibs2_step.prefetch_pair(s1, p_cand >> 1);
                         }
                     }
                     if head - tail == PREFETCH_DEPTH {
@@ -908,13 +903,12 @@ impl PbwtPhaseIbs {
                         let chosen = Self::find_non_ibs2_cand::<PROF>(
                             p,
                             a,
-                            ibs2,
+                            ibs2_step,
                             n_targ_haps,
-                            step,
                             bp,
                         );
                         if chosen >= 0 {
-                            emit(p.hap as usize, chosen);
+                            selected[p.hap as usize] = chosen;
                         }
                     }
                     ring[head & PREFETCH_MASK] = PendingSelect {
@@ -932,89 +926,10 @@ impl PbwtPhaseIbs {
         while tail < head {
             let p = ring[tail & PREFETCH_MASK];
             tail += 1;
-            let chosen = Self::find_non_ibs2_cand::<PROF>(p, a, ibs2, n_targ_haps, step, bp);
+            let chosen = Self::find_non_ibs2_cand::<PROF>(p, a, ibs2_step, n_targ_haps, bp);
             if chosen >= 0 {
-                emit(p.hap as usize, chosen);
+                selected[p.hap as usize] = chosen;
             }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn select<const FWD: bool, const PROF: bool>(
-        fpd: &FixedPhaseData,
-        seed: i64,
-        data: &PbwtIbsData,
-        step: usize,
-        a: &[u32],
-        d: &mut [i32],
-        st: &mut SparseExtrema,
-        active_sample: Option<&[bool]>,
-        step_selected: &[AtomicI32],
-        selected: &mut [i32],
-        bp: &mut BatchProf,
-    ) {
-        let step_seed =
-            (seed as u64).wrapping_add((step as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        let step_i32 = step as i32;
-        let sentinel = if FWD { step_i32 + 2 } else { step_i32 - 2 };
-        d[0] = sentinel;
-        d[a.len()] = sentinel;
-        let k_max = data.n_candidates.saturating_sub(1);
-        if k_max > 12 && k_max < 128 {
-            st.build::<FWD>(d, k_max);
-        }
-
-        if data.select_chunks > 1 && !step_selected.is_empty() {
-            for slot in step_selected {
-                slot.store(-1, Ordering::Relaxed);
-            }
-            let chunk_len = a.len().div_ceil(data.select_chunks).max(1);
-            let sub_profs: Vec<BatchProf> = (0..data.select_chunks)
-                .into_par_iter()
-                .map(|c| {
-                    let s0 = c * chunk_len;
-                    let s1 = (s0 + chunk_len).min(a.len());
-                    let mut local_bp = BatchProf::default();
-                    if s0 < s1 {
-                        Self::select_range::<FWD, PROF>(
-                            fpd,
-                            step_seed,
-                            data,
-                            step,
-                            a,
-                            d,
-                            st,
-                            active_sample,
-                            s0..s1,
-                            |hap, cand| step_selected[hap].store(cand, Ordering::Relaxed),
-                            &mut local_bp,
-                        );
-                    }
-                    local_bp
-                })
-                .collect();
-            for (dst, src) in selected.iter_mut().zip(step_selected.iter()) {
-                *dst = src.load(Ordering::Relaxed);
-            }
-            if PROF {
-                for lbp in &sub_profs {
-                    bp.merge(lbp);
-                }
-            }
-        } else {
-            Self::select_range::<FWD, PROF>(
-                fpd,
-                step_seed,
-                data,
-                step,
-                a,
-                d,
-                st,
-                active_sample,
-                0..a.len(),
-                |hap, cand| selected[hap] = cand,
-                bp,
-            );
         }
     }
 
@@ -1438,63 +1353,5 @@ mod tests {
                 }
             }
         }
-
-        // Direct test of parallel select (`select_chunks = 4` + `AtomicI32`) vs sequential (`select_chunks = 1`).
-        let cfg = Config {
-            nthreads: 1,
-            burnin: 2,
-            iterations: 4,
-            em: true,
-            buffer: 10.0,
-            step_scale: 1.0,
-            ..Config::default()
-        };
-        let fpd = Arc::new(FixedPhaseData::new(&cfg, &ped, &window, None).unwrap());
-        let pd = PhaseData::new(fpd.clone(), 777).unwrap();
-        let coded = CodedSteps::new(&pd).unwrap();
-        let mut data_seq = PbwtIbsData::new(&pd, &coded);
-        data_seq.select_chunks = 1;
-        let mut data_par = PbwtIbsData::new(&pd, &coded);
-        data_par.select_chunks = 4;
-
-        let n_targ_haps = n_samples * 2;
-        let a: Vec<u32> = (0..n_targ_haps as u32).rev().collect();
-        let mut d_seq = vec![0i32; n_targ_haps + 1];
-        let mut d_par = vec![0i32; n_targ_haps + 1];
-        let mut st_seq = SparseExtrema::default();
-        let mut st_par = SparseExtrema::default();
-        let mut sel_seq = vec![-1i32; n_targ_haps];
-        let mut sel_par = vec![-1i32; n_targ_haps];
-        let step_selected: Vec<AtomicI32> = (0..n_targ_haps).map(|_| AtomicI32::new(-1)).collect();
-        let mut bp_seq = BatchProf::default();
-        let mut bp_par = BatchProf::default();
-
-        PbwtPhaseIbs::select::<true, false>(
-            &fpd,
-            777,
-            &data_seq,
-            n_steps / 2,
-            &a,
-            &mut d_seq,
-            &mut st_seq,
-            None,
-            &[],
-            &mut sel_seq,
-            &mut bp_seq,
-        );
-        PbwtPhaseIbs::select::<true, false>(
-            &fpd,
-            777,
-            &data_par,
-            n_steps / 2,
-            &a,
-            &mut d_par,
-            &mut st_par,
-            None,
-            &step_selected,
-            &mut sel_par,
-            &mut bp_par,
-        );
-        assert_eq!(sel_seq, sel_par);
     }
 }
