@@ -1807,8 +1807,11 @@ pub fn stream_imputed_window<S: StateProbsAccess + ?Sized>(
     let n_clusters = imp_data.n_clusters();
     let task_counts = vec![1usize; n_clusters];
     state_probs.prepare_task_refcounts(&task_counts);
+    let n_threads = rayon::current_num_threads()
+        .min(imp_data.config().nthreads.max(1))
+        .max(1);
     let batch_size = compute_emit_batch_size(
-        imp_data.config().nthreads,
+        n_threads,
         n_clusters,
         imp_data.targ_gt().n_samples(),
         win_ref_end.saturating_sub(win_ref_start),
