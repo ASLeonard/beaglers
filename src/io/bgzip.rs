@@ -594,7 +594,7 @@ pub fn decompress_bgzf_batch(
     let mut out = vec![0u8; prefix.len() + total_uncomp];
     out[..prefix.len()].copy_from_slice(prefix);
 
-    let chunk_size = (spans.len() / rayon::current_num_threads().max(1)).clamp(4, 32);
+    let chunk_size = BGZF_DECOMP_BLOCKS_PER_TASK;
     let mut slices: Vec<(usize, &mut [u8])> = Vec::new();
     let mut rest = &mut out[prefix.len()..];
     for (idx, span_chunk) in spans.chunks(chunk_size).enumerate() {
