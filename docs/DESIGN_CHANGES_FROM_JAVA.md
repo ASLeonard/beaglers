@@ -23,7 +23,7 @@ While the statistical models match the upstream Beagle papers and Java implement
 ## 2. RNG & Monte Carlo Reproducibility
 
 - **Native PRNG (`BeagleRng`):** `src/core/rng.rs` wraps `fastrand::Rng` (`WyRand`) instead of reimplementing `java.util.Random`'s 48-bit LCG (`JavaRng`).
-- **Thread-Count Invariance:** Per-sample/per-window sub-seeds are derived deterministically from `--seed`, and reusable worker buffers (e.g., `SingleBaum::reseed` and `RecombSingleBaum::reseed` in [src/gl/sampler.rs](src/gl/sampler.rs)) reseed deterministically before every sample. Output is invariant to `--nthreads` (`--nthreads 1` vs `--nthreads 10` tested at 1.000000 concordance and `0.000000` `DR2` MAE).
+- **Thread-Count Invariance:** Per-sample/per-window sub-seeds are derived deterministically from `--seed`, and persistent worker workspaces (`GlBaumPool` hosting `SingleSamplingState` / `RecombSamplingState` in [src/gl/sampler.rs](src/gl/sampler.rs)) reseed deterministically before every sample under LPT-sorted work scheduling. Output is invariant to `--nthreads` (`--nthreads 1` vs `--nthreads N` produces byte-identical `.bcf` and `0.000000` `DR2` MAE).
 - **Expected Behavioral Effect:** Because `fastrand` draws a different pseudorandom sequence from `java.util.Random`, stochastic steps (PBWT EM sample selection, GL haplotype-cluster sampling, consensus tie-breaking) yield an independent realization from the same posterior distribution rather than bit-identical ties to Java Beagle.
 
 ---
@@ -47,7 +47,8 @@ While the statistical models match the upstream Beagle papers and Java implement
 - **Work-Stealing Pool (`rayon`):** Replaces Java's manual `ExecutorService` + `AtomicInteger` work loops across all stages with persistent `rayon` parallel iterators:
   - **Stage 1 Phasing (`src/phase/em.rs`):** Lock-free `par_iter_mut().with_min_len(64).fold(...).reduce(...)` reusing per-worker `PhaseBaum2` and `BasicPhaseStates` scratch.
   - **Stage 2 Rare-Variant Phasing (`src/phase/stage2.rs`):** Lock-free `par_iter_mut().map_init(...)` reusing `Stage2Baum` buffers.
-  - **GL Calling & Phasing (`src/gl/sampler.rs`):** `par_iter_mut().map_init(...)` reusing `SingleBaum` / `RecombSingleBaum` + `gprobs` scratch across samples, accumulating directly into pre-sliced `GenotypeValues` chunks without `Mutex` contention.
+  - **GL Calling & Phasing (`src/gl/dag.rs`, `src/gl/sampler.rs`, `src/gl/gl_pipeline.rs`):** Parallel chunked `MergeableDag` construction with LPT chunk scheduling and speculative two-pass parallel boundary stitching (plus concurrent forward/reverse `--gl-ref-dag` builds via `rayon::join`), feeding persistent `GlBaumPool` / `GlPipelineContext` workspaces with LPT-sorted `with_max_len(1)` sampling and lock-free `GtProbSink` accumulation into pre-sliced `GenotypeValues` chunks without `Mutex` contention.
+  - **Bounded Async Output Flushing (`src/io/bgzip.rs`):** `AsyncStreamWriter` enforces a `128`-batch / `512 MiB` queued-byte budget so multi-window GL bursts overlap behind compute while bounding writer queue memory on biobank `ImpLS` runs.
 - **Barrier-Free Fused Imputation Output (`src/imp/emitter.rs`):**
   - Instead of separate synchronized emit → format → compress barriers, worker threads run fused L2-tiled pipelines (HMM state emission → VCF/BCF/BED/PGEN record formatting → BGZF compression) and stream pre-compressed/encoded blocks to a bounded `AsyncStreamWriter`.
 
@@ -74,13 +75,12 @@ While the statistical models match the upstream Beagle papers and Java implement
 - **Rounding Mode:** Output formatting (`DS`, `AP1`/`AP2`, `GP`, `DR2` at 2 decimal places) uses IEEE 754 `.round_ties_even()` matching Java `Math.rint` / `BigDecimal` half-even semantics without decimal string round-trips.
 
 ### GL Calling & Phasing (`src/gl/`)
-- **Arena-Flattened DAG (`src/gl/dag.rs`):** Replaces pointer-heavy Java DAG object graphs with contiguous `ImmutableDag` CSR arenas and precomputed `edge_prob`, `parent_prob`, and `inv_parent_prob` arrays.
-- **Generation-Stamped `SingleNodes` / `RecombSingleNodes` (`src/gl/single_baum.rs`, `src/gl/recomb_baum.rs`):** Uses a `u32`-stamped flat lookup table when level `n_nodes <= 512` and falls back to open-addressed double hashing above `512` (zero per-level clearing allocation).
-- **Bounded Pruning & Underflow Guards:**
-  - `SingleBaumLevel` applies relative beam pruning (`BEAM_REL_CUTOFF = 1e-6 * max_val`) when `nodes.size() > 1`.
-  - `RestrictedDag` caps empty-IBS fallback edges to the top `EMPTY_IBS_FALLBACK_CAP = 32` by edge probability.
-  - `SingleBaumLevel` guards against zero reachable emissions (`self.edges1.is_empty()` unmasked fallback) and `bwd_sum <= 0.0` / `gt_probs_sum <= 0.0` uniform genotype fallbacks instead of dividing by zero.
-- **Reference-Guided DAG (`--gl-ref-dag`, `src/gl/gl_pipeline.rs`):** Builds `MergeableDag` / `RestrictedDag` purely from `--ref` haplotypes and streams target GL chunks directly through `HapPairSampler` / `RecombHapPairSampler`.
+- **Parallel Chunked, Arena-Flattened DAG (`src/gl/dag.rs`):** Slot-direct `MergeableDagLevel` (`OutSlot`) construction runs in parallel across marker chunks with LPT cost scheduling, speculative two-pass parallel boundary stitching, and reciprocal-multiplied `similar()` scoring, then flattens into contiguous `ImmutableDag` CSR arenas with precomputed `edge_prob`, `parent_prob`, and `inv_parent_prob`.
+- **Flat `ForwardTraceArena` & Generation-Stamped Node Tables (`src/gl/single_baum.rs`, `src/gl/recomb_baum.rs`):** Replaces Java's `lowmem` checkpointing (`--no-lowmem` removed; default `--gl-window` raised from `50_000` to `100_000`) with a contiguous per-worker trace arena (`8 B` `TraceState16` when `max_edges <= 65535`, `12 B` `TraceState` fallback) and `u32`-stamped `SingleNodes` / `RecombSingleNodes` (`FLAT_NODE_LIMIT = 256` with interleaved `8 B` `FlatCell` and linear-probing hash fallback above `256`).
+- **Fused & Register-Unrolled HMM Kernels (`src/gl/single_baum.rs`, `src/gl/recomb_baum.rs`):** Single-pass fused normalization + child accumulation (`normalize_and_sum_update_trace`), zero-materialization 3-rectangle `PermittedStates` + sweep-line `HapSweepCursor` + factored forward transitions, level-fused backward sampling + GP pass, `n_copies == 4` register-unrolled backward sampling, and a dense `GlView::biallelic_gl_4` fast path.
+- **Bounded Pruning & Underflow Guards:** `SingleBaum::forward_algorithm` applies relative beam pruning (`BEAM_REL_CUTOFF = 1e-6 * max_val`) when `nodes.size() > 1`; `RestrictedDag` caps empty-IBS fallback edges at `EMPTY_IBS_FALLBACK_CAP = 32` by edge probability; both kernels guard against zero reachable emissions (unmasked transition fallback) and `bwd_sum <= 0.0` / `gt_probs_sum <= 0.0` (uniform genotype fallback).
+- **Reference-Guided DAG (`--gl-ref-dag`, `src/gl/gl_pipeline.rs`):** Builds forward/reverse `MergeableDag` / `RestrictedDag` structures concurrently purely from `--ref` haplotypes and streams target GL chunks through `HapPairSampler` / `RecombHapPairSampler`.
+- **Stage Telemetry (`--profile`):** Emits `[PROFILE_GL]` breaking down DAG (`flat`, `chunks`, `stitch`, `arena`, `rdag`) and Baum (`single`, `recomb`, `post`, `sample_max`) wall/CPU timings.
 
 ---
 

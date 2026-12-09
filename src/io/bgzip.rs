@@ -12,6 +12,7 @@ use sirocco::{
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Chain, Cursor, Read, Write};
 use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -736,20 +737,65 @@ pub fn flush_stage_as_bgzf(
     Ok(())
 }
 
-/// Dedicated background disk-I/O writer thread backed by a bounded queue over [`DirectBufWriter`].
+const ASYNC_WRITER_MAX_SLOTS: usize = 128;
+const ASYNC_WRITER_MAX_QUEUED_BYTES: usize = 512 * 1024 * 1024;
+
+struct QueueBudget {
+    queued_bytes: usize,
+    closed: bool,
+}
+
+struct CloseOnExit(Arc<(Mutex<QueueBudget>, Condvar)>);
+
+impl Drop for CloseOnExit {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+        cvar.notify_all();
+    }
+}
+
+/// Dedicated background disk-I/O writer thread backed by a slot- and byte-bounded queue
+/// over [`DirectBufWriter`].
 pub struct AsyncStreamWriter {
-    tx: Option<Sender<Vec<Vec<u8>>>>,
+    tx: Option<Sender<(Vec<Vec<u8>>, usize)>>,
+    budget: Arc<(Mutex<QueueBudget>, Condvar)>,
+    max_queued_bytes: usize,
     handle: Option<JoinHandle<Result<File>>>,
 }
 
 impl AsyncStreamWriter {
     /// Spawns a dedicated writer thread that owns `inner` and flushes queued byte chunks sequentially.
-    pub fn create(mut inner: DirectBufWriter, write_bgzf_eof: bool) -> Result<Self> {
-        let (tx, rx) = bounded::<Vec<Vec<u8>>>(32);
+    pub fn create(inner: DirectBufWriter, write_bgzf_eof: bool) -> Result<Self> {
+        Self::create_with_budget(
+            inner,
+            write_bgzf_eof,
+            ASYNC_WRITER_MAX_SLOTS,
+            ASYNC_WRITER_MAX_QUEUED_BYTES,
+        )
+    }
+
+    fn create_with_budget(
+        mut inner: DirectBufWriter,
+        write_bgzf_eof: bool,
+        max_slots: usize,
+        max_queued_bytes: usize,
+    ) -> Result<Self> {
+        let (tx, rx) = bounded::<(Vec<Vec<u8>>, usize)>(max_slots.max(1));
+        let budget = Arc::new((
+            Mutex::new(QueueBudget {
+                queued_bytes: 0,
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let budget_rx = Arc::clone(&budget);
         let handle = std::thread::Builder::new()
             .name("beaglers-io-wr".into())
             .spawn(move || -> Result<File> {
-                while let Ok(chunks) = rx.recv() {
+                let _close_guard = CloseOnExit(Arc::clone(&budget_rx));
+                while let Ok((chunks, batch_bytes)) = rx.recv() {
                     let prof = profiler::is_enabled();
                     let t0 = prof.then(Instant::now);
                     let mut written = 0u64;
@@ -760,6 +806,12 @@ impl AsyncStreamWriter {
                         }
                     }
                     drop(chunks);
+                    {
+                        let (lock, cvar) = &*budget_rx;
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        st.queued_bytes = st.queued_bytes.saturating_sub(batch_bytes);
+                        cvar.notify_one();
+                    }
                     if let Some(t) = t0 {
                         profiler::add_io_thread_write_ns(t.elapsed().as_nanos() as u64);
                     }
@@ -780,6 +832,8 @@ impl AsyncStreamWriter {
             })?;
         Ok(Self {
             tx: Some(tx),
+            budget,
+            max_queued_bytes: max_queued_bytes.max(1),
             handle: Some(handle),
         })
     }
@@ -790,10 +844,33 @@ impl AsyncStreamWriter {
             return Ok(());
         }
         let _wait = profiler::guard_io_wait();
-        let Some(ref tx) = self.tx else {
+        if self.tx.is_none() {
             bail!("AsyncStreamWriter already finished");
-        };
-        if tx.send(chunks).is_err() {
+        }
+        let batch_bytes: usize = chunks.iter().map(Vec::len).sum();
+        {
+            let (lock, cvar) = &*self.budget;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !st.closed
+                && st.queued_bytes > 0
+                && st.queued_bytes.saturating_add(batch_bytes) > self.max_queued_bytes
+            {
+                st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            st.queued_bytes = st.queued_bytes.saturating_add(batch_bytes);
+        }
+        let send_res = self
+            .tx
+            .as_ref()
+            .expect("checked tx.is_some()")
+            .send((chunks, batch_bytes));
+        if send_res.is_err() {
+            {
+                let (lock, cvar) = &*self.budget;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                st.queued_bytes = st.queued_bytes.saturating_sub(batch_bytes);
+                cvar.notify_all();
+            }
             drop(self.tx.take());
             if let Some(handle) = self.handle.take() {
                 match handle.join() {
@@ -1186,5 +1263,40 @@ mod tests {
         let truncated = &single_gz[..single_gz.len() / 2];
         out.clear();
         assert!(MultiGzReader::new(truncated).read_to_end(&mut out).is_err());
+    }
+
+    #[test]
+    fn async_stream_writer_byte_budget_roundtrips_and_allows_oversized_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("async_budget.bin");
+        let bw = DirectBufWriter::create(&path, IoOptions::default()).unwrap();
+        let mut writer = AsyncStreamWriter::create_with_budget(bw, false, 16, 1024).unwrap();
+        let budget = Arc::clone(&writer.budget);
+
+        let mut expected = Vec::new();
+        for i in 0..8u8 {
+            let b1 = vec![i.wrapping_add(1); 300];
+            let b2 = vec![i.wrapping_add(17); 300];
+            expected.extend_from_slice(&b1);
+            expected.extend_from_slice(&b2);
+            writer.send_chunks(vec![b1, b2]).unwrap();
+        }
+        // Single batch larger than max_queued_bytes (4096 > 1024) must still proceed without deadlock.
+        let big = vec![0xA5u8; 4096];
+        expected.extend_from_slice(&big);
+        writer.send_chunks(vec![big]).unwrap();
+
+        let tail = b"final-tail-chunk".to_vec();
+        expected.extend_from_slice(&tail);
+        writer.send_chunks(vec![tail]).unwrap();
+
+        writer.finish().unwrap();
+        {
+            let st = budget.0.lock().unwrap();
+            assert_eq!(st.queued_bytes, 0);
+            assert!(st.closed);
+        }
+        let actual = std::fs::read(&path).unwrap();
+        assert_eq!(actual, expected);
     }
 }

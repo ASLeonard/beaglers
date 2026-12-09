@@ -580,18 +580,14 @@ impl MergeableDagLevel {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn build_into(
+    fn prepare_build(
         &mut self,
         level_index: usize,
         n_parent_slots: usize,
         n_alleles: usize,
-        alleles: &[u8],
-        weights: &[f32],
+        n_haps: usize,
         hap_next_pool: &mut Vec<Vec<i32>>,
-        for_each_hap: impl FnOnce(&mut dyn FnMut(usize, usize)),
     ) {
-        let n_haps = alleles.len();
         self.level_index = level_index;
         self.n_alleles = n_alleles;
         self.n_parent_slots = n_parent_slots;
@@ -613,32 +609,30 @@ impl MergeableDagLevel {
         if self.hap2_next_hap.len() < n_haps {
             self.hap2_next_hap.resize(n_haps, -1);
         }
+    }
 
-        let out_slots = &mut self.out_slots;
-        let child_haps = &mut self.child_haps;
-        let hap2_next_hap = &mut self.hap2_next_hap;
-
-        let mut push_hap = |node: usize, h: usize| {
-            let symbol = alleles[h] as usize;
-            let count = weights[h];
-            let slot = &mut out_slots[node * n_alleles + symbol];
-            if slot.child < 0 {
-                let child = child_haps.len();
-                *slot = OutSlot {
-                    count,
-                    child: child as i32,
-                };
-                child_haps.push((h as i32, h as i32));
-                hap2_next_hap[h] = -1;
-            } else {
-                let child = slot.child as usize;
-                slot.count += count;
-                hap2_next_hap[h] = child_haps[child].0;
-                child_haps[child].0 = h as i32;
-            }
-        };
-        for_each_hap(&mut push_hap);
-        self.n_child_slots = self.child_haps.len();
+    #[inline(always)]
+    fn push_hap_slot(
+        slot: &mut OutSlot,
+        h: usize,
+        count: f32,
+        child_haps: &mut Vec<(i32, i32)>,
+        hap2_next_hap: &mut [i32],
+    ) {
+        if slot.child < 0 {
+            let child = child_haps.len();
+            *slot = OutSlot {
+                count,
+                child: child as i32,
+            };
+            child_haps.push((h as i32, h as i32));
+            hap2_next_hap[h] = -1;
+        } else {
+            let child = slot.child as usize;
+            slot.count += count;
+            hap2_next_hap[h] = child_haps[child].0;
+            child_haps[child].0 = h as i32;
+        }
     }
 
     fn new_first_into(
@@ -648,11 +642,20 @@ impl MergeableDagLevel {
         weights: &[f32],
         hap_next_pool: &mut Vec<Vec<i32>>,
     ) {
-        dst.build_into(0, 1, n_alleles, alleles, weights, hap_next_pool, |emit| {
-            for h in 0..alleles.len() {
-                emit(0, h);
-            }
-        });
+        dst.prepare_build(0, 1, n_alleles, alleles.len(), hap_next_pool);
+        let out_slots = &mut dst.out_slots;
+        let child_haps = &mut dst.child_haps;
+        let hap2_next_hap = &mut dst.hap2_next_hap;
+        for (h, (&al, &w)) in alleles.iter().zip(weights.iter()).enumerate() {
+            Self::push_hap_slot(
+                &mut out_slots[al as usize],
+                h,
+                w,
+                child_haps,
+                hap2_next_hap,
+            );
+        }
+        dst.n_child_slots = dst.child_haps.len();
     }
 
     fn new_next_into(
@@ -664,23 +667,28 @@ impl MergeableDagLevel {
         hap_next_pool: &mut Vec<Vec<i32>>,
     ) {
         let n_parent_slots = prev.n_child_slots.max(1);
-        dst.build_into(
+        dst.prepare_build(
             prev.level_index + 1,
             n_parent_slots,
             n_alleles,
-            alleles,
-            weights,
+            alleles.len(),
             hap_next_pool,
-            |emit| {
-                for (node, &(mut hap, _)) in prev.child_haps.iter().enumerate() {
-                    while hap != -1 {
-                        let h = hap as usize;
-                        emit(node, h);
-                        hap = prev.hap2_next_hap[h];
-                    }
-                }
-            },
         );
+        let out_slots = &mut dst.out_slots;
+        let child_haps = &mut dst.child_haps;
+        let hap2_next_hap = &mut dst.hap2_next_hap;
+        let prev_next = &prev.hap2_next_hap;
+        for (node, &(mut hap, _)) in prev.child_haps.iter().enumerate() {
+            let row_base = node * n_alleles;
+            let row = &mut out_slots[row_base..row_base + n_alleles];
+            while hap != -1 {
+                let h = hap as usize;
+                let symbol = alleles[h] as usize;
+                Self::push_hap_slot(&mut row[symbol], h, weights[h], child_haps, hap2_next_hap);
+                hap = prev_next[h];
+            }
+        }
+        dst.n_child_slots = dst.child_haps.len();
         prev.child_haps.clear();
         let prev_hap_next = std::mem::take(&mut prev.hap2_next_hap);
         if !prev_hap_next.is_empty() {
@@ -2092,10 +2100,10 @@ fn merge_parent_nodes_subtrees(
             let lvl = &mut levels[level_pos];
             let n_al = lvl.n_alleles;
             let is_leaf = level_pos + 1 >= n_levels;
-            let ret_base = retained_node * n_al;
-            let rem_base = removed_node * n_al;
 
             if n_al == 2 {
+                let ret_base = retained_node << 1;
+                let rem_base = removed_node << 1;
                 let mut next: Option<(usize, usize)> = None;
                 let rem0 = lvl.out_slots[rem_base];
                 if rem0.child >= 0 {
@@ -2147,6 +2155,8 @@ fn merge_parent_nodes_subtrees(
                     continue;
                 }
             } else {
+                let ret_base = retained_node * n_al;
+                let rem_base = removed_node * n_al;
                 let push_base = stack.len();
                 for allele in 0..n_al {
                     let rem_slot = lvl.out_slots[rem_base + allele];
@@ -2246,8 +2256,11 @@ fn score_pair(
     cnt_b: f32,
     scale: f32,
 ) -> (Option<Score>, f32) {
-    let threshold =
-        ((scale as f64) * ((1.0 / (cnt_a as f64)) + (1.0 / (cnt_b as f64))).sqrt()) as f32;
+    let inv_a_f64 = 1.0 / (cnt_a as f64);
+    let inv_b_f64 = 1.0 / (cnt_b as f64);
+    let threshold = ((scale as f64) * (inv_a_f64 + inv_b_f64).sqrt()) as f32;
+    let inv_a = inv_a_f64 as f32;
+    let inv_b = inv_b_f64 as f32;
     let mut unmerged = 0.0f32;
     let max_diff = similar(
         levels,
@@ -2256,8 +2269,8 @@ fn score_pair(
         node_b,
         cnt_a,
         cnt_b,
-        cnt_a,
-        cnt_b,
+        inv_a,
+        inv_b,
         0.0f32,
         threshold,
         &mut unmerged,
@@ -2283,15 +2296,15 @@ fn similar(
     mut nb_usize: usize,
     mut node_cnt_a: f32,
     mut node_cnt_b: f32,
-    n_a: f32,
-    n_b: f32,
+    inv_a: f32,
+    inv_b: f32,
     mut max_diff: f32,
     threshold: f32,
     n_unmerged_at_leaf: &mut f32,
 ) -> f32 {
     'outer: loop {
-        let prop_a = node_cnt_a / n_a;
-        let prop_b = node_cnt_b / n_b;
+        let prop_a = node_cnt_a * inv_a;
+        let prop_b = node_cnt_b * inv_b;
         let diff = (prop_a - prop_b).abs();
         if diff >= threshold {
             return diff;
@@ -2308,17 +2321,19 @@ fn similar(
 
         let lvl = &levels[level_pos];
         let n_al = lvl.n_alleles;
-        let row_a = &lvl.out_slots[na_usize * n_al..(na_usize + 1) * n_al];
-        let row_b = &lvl.out_slots[nb_usize * n_al..(nb_usize + 1) * n_al];
 
         if n_al == 2 {
+            let a_base = na_usize << 1;
+            let b_base = nb_usize << 1;
+            let row_a = &lvl.out_slots[a_base..a_base + 2];
+            let row_b = &lvl.out_slots[b_base..b_base + 2];
             let a0 = row_a[0];
             let b0 = row_b[0];
             let a1 = row_a[1];
             let b1 = row_b[1];
             if a0.child < 0 {
                 if b0.child >= 0 {
-                    let prop_b_leaf = b0.count / n_b;
+                    let prop_b_leaf = b0.count * inv_b;
                     if prop_b_leaf >= threshold {
                         return prop_b_leaf;
                     }
@@ -2327,7 +2342,7 @@ fn similar(
                     }
                 }
             } else if b0.child < 0 {
-                let prop_a_leaf = a0.count / n_a;
+                let prop_a_leaf = a0.count * inv_a;
                 if prop_a_leaf >= threshold {
                     return prop_a_leaf;
                 }
@@ -2349,8 +2364,8 @@ fn similar(
                     b0.child as usize,
                     a0.count,
                     b0.count,
-                    n_a,
-                    n_b,
+                    inv_a,
+                    inv_b,
                     max_diff,
                     threshold,
                     n_unmerged_at_leaf,
@@ -2365,7 +2380,7 @@ fn similar(
 
             if a1.child < 0 {
                 if b1.child >= 0 {
-                    let prop_b_leaf = b1.count / n_b;
+                    let prop_b_leaf = b1.count * inv_b;
                     if prop_b_leaf >= threshold {
                         return prop_b_leaf;
                     }
@@ -2375,7 +2390,7 @@ fn similar(
                 }
                 return max_diff;
             } else if b1.child < 0 {
-                let prop_a_leaf = a1.count / n_a;
+                let prop_a_leaf = a1.count * inv_a;
                 if prop_a_leaf >= threshold {
                     return prop_a_leaf;
                 }
@@ -2393,6 +2408,9 @@ fn similar(
             }
         }
 
+        let row_a = &lvl.out_slots[na_usize * n_al..(na_usize + 1) * n_al];
+        let row_b = &lvl.out_slots[nb_usize * n_al..(nb_usize + 1) * n_al];
+
         let mut last_active = 0usize;
         for j in (0..n_al).rev() {
             if row_a[j].child >= 0 || row_b[j].child >= 0 {
@@ -2406,7 +2424,7 @@ fn similar(
             let sb = row_b[j];
             if sa.child < 0 {
                 if sb.child >= 0 {
-                    let prop_b_leaf = sb.count / n_b;
+                    let prop_b_leaf = sb.count * inv_b;
                     if prop_b_leaf >= threshold {
                         return prop_b_leaf;
                     }
@@ -2417,7 +2435,7 @@ fn similar(
                 continue;
             }
             if sb.child < 0 {
-                let prop_a_leaf = sa.count / n_a;
+                let prop_a_leaf = sa.count * inv_a;
                 if prop_a_leaf >= threshold {
                     return prop_a_leaf;
                 }
@@ -2441,8 +2459,8 @@ fn similar(
                 sb.child as usize,
                 sa.count,
                 sb.count,
-                n_a,
-                n_b,
+                inv_a,
+                inv_b,
                 max_diff,
                 threshold,
                 n_unmerged_at_leaf,
