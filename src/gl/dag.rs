@@ -19,11 +19,48 @@ const CHUNK_INIT_DEPTH: usize = 24;
 const PAR_CHUNK_THRESHOLD: usize = 512;
 const CHUNK_LARGE_THRESHOLD: usize = 16_384;
 const CHUNK_LEN_SMALL: usize = 256;
-const CHUNK_LEN_LARGE: usize = 1024;
+const CHUNK_LEN_LARGE: usize = 768;
 const MIN_CHUNK_RUNT: usize = 128;
 const BURNIN_LEN_SMALL: usize = 96;
-const BURNIN_LEN_LARGE: usize = 160;
-const MAX_FLAT_ALLELE_BYTES: usize = 128 * 1024 * 1024;
+const BURNIN_LEN_LARGE: usize = 144;
+const MAX_FLAT_ALLELE_BYTES: usize = 1024 * 1024 * 1024;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct OutSlot {
+    count: f32,
+    child: i32,
+}
+
+impl OutSlot {
+    const EMPTY: Self = Self {
+        count: 0.0,
+        child: -1,
+    };
+}
+
+/// Direct per-level slice handle for `ImmutableDag` so HMM loops hoist bounds
+/// checks out of inner edge/node loops.
+#[derive(Clone, Copy)]
+pub struct ImmutableLevelSlices<'a> {
+    pub n_parent_nodes: usize,
+    pub n_child_nodes: usize,
+    pub edge_parent_node: &'a [u32],
+    pub edge_child_node: &'a [u32],
+    pub edge_symbol: &'a [u16],
+    pub cond_edge_prob: &'a [f32],
+    pub parent_csr_offsets: &'a [u32],
+    pub parent_csr_edges: &'a [u32],
+}
+
+impl<'a> ImmutableLevelSlices<'a> {
+    #[inline]
+    pub fn out_edges(&self, parent_node: usize) -> &'a [u32] {
+        let s = self.parent_csr_offsets[parent_node] as usize;
+        let e = self.parent_csr_offsets[parent_node + 1] as usize;
+        &self.parent_csr_edges[s..e]
+    }
+}
 
 /// Leveled directed acyclic graph (DAG) interface matching `beagle4/dag/Dag.java`.
 pub trait Dag: Sync {
@@ -45,6 +82,10 @@ pub trait Dag: Sync {
     fn out_edge(&self, level: usize, parent_node: usize, out_edge: usize) -> usize;
     fn out_edge_by_symbol(&self, level: usize, parent_node: usize, symbol: usize) -> Option<usize>;
     fn pos_array(&self) -> Vec<f64>;
+    #[inline]
+    fn immutable_level_slices(&self, _level: usize) -> Option<ImmutableLevelSlices<'_>> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -284,6 +325,25 @@ impl Dag for ImmutableDag {
     fn pos_array(&self) -> Vec<f64> {
         self.pos_array.clone()
     }
+
+    #[inline]
+    fn immutable_level_slices(&self, level: usize) -> Option<ImmutableLevelSlices<'_>> {
+        let meta = &self.levels[level];
+        let e0 = meta.edge_offset as usize;
+        let e1 = e0 + meta.n_edges as usize;
+        let c0 = meta.parent_csr_offset as usize;
+        let c1 = c0 + meta.n_parent_nodes as usize + 1;
+        Some(ImmutableLevelSlices {
+            n_parent_nodes: meta.n_parent_nodes as usize,
+            n_child_nodes: meta.n_child_nodes as usize,
+            edge_parent_node: &self.edge_parent_node[e0..e1],
+            edge_child_node: &self.edge_child_node[e0..e1],
+            edge_symbol: &self.edge_symbol[e0..e1],
+            cond_edge_prob: &self.cond_edge_prob[e0..e1],
+            parent_csr_offsets: &self.parent_csr_offsets[c0..c1],
+            parent_csr_edges: &self.parent_csr_edges,
+        })
+    }
 }
 
 /// Linkage-equilibrium single-node-per-level DAG (`beagle4/dag/LinkageEquilibriumDag.java`).
@@ -492,16 +552,15 @@ pub struct MergeableDagLevel {
     level_index: usize,
     n_alleles: usize,
     n_parent_slots: usize,
-    /// `[symbol * n_parent_slots + parent_node] -> edge` or `-1`
-    out_edges: Vec<i32>,
-    child2_first_in_edge: Vec<i32>,
-    in_edge2_next_in_edge: Vec<i32>,
-    parent_nodes: Vec<i32>,
-    child_nodes: Vec<i32>,
-    symbols: Vec<i32>,
-    counts: Vec<f32>,
-    /// Only populated while this level is the leaf level.
-    child2_first_hap: Vec<i32>,
+    n_child_slots: usize,
+    /// `[parent_node * n_alleles + symbol]` (parent-major for single-cache-line scans).
+    out_slots: Vec<OutSlot>,
+    /// Lazy incoming child edge links, only populated on `levels[0]` before merging.
+    in_links_ready: bool,
+    child2_first_in_slot: Vec<i32>,
+    in_slot2_next_in_slot: Vec<i32>,
+    /// `(first_hap, last_hap)` per child node while this level is the leaf level.
+    child_haps: Vec<(i32, i32)>,
     hap2_next_hap: Vec<i32>,
 }
 
@@ -511,14 +570,12 @@ impl MergeableDagLevel {
             level_index: 0,
             n_alleles: 0,
             n_parent_slots: 0,
-            out_edges: Vec::new(),
-            child2_first_in_edge: Vec::new(),
-            in_edge2_next_in_edge: Vec::new(),
-            parent_nodes: Vec::new(),
-            child_nodes: Vec::new(),
-            symbols: Vec::new(),
-            counts: Vec::new(),
-            child2_first_hap: Vec::new(),
+            n_child_slots: 0,
+            out_slots: Vec::new(),
+            in_links_ready: false,
+            child2_first_in_slot: Vec::new(),
+            in_slot2_next_in_slot: Vec::new(),
+            child_haps: Vec::new(),
             hap2_next_hap: Vec::new(),
         }
     }
@@ -538,26 +595,15 @@ impl MergeableDagLevel {
         self.level_index = level_index;
         self.n_alleles = n_alleles;
         self.n_parent_slots = n_parent_slots;
+        self.in_links_ready = false;
 
         let out_len = n_alleles * n_parent_slots;
-        self.out_edges.clear();
-        self.out_edges.resize(out_len, -1);
+        self.out_slots.clear();
+        self.out_slots.resize(out_len, OutSlot::EMPTY);
 
         let est_edges = out_len.min(n_haps.max(1));
-        self.child2_first_in_edge.clear();
-        self.child2_first_in_edge.reserve(est_edges);
-        self.in_edge2_next_in_edge.clear();
-        self.in_edge2_next_in_edge.reserve(est_edges);
-        self.parent_nodes.clear();
-        self.parent_nodes.reserve(est_edges);
-        self.child_nodes.clear();
-        self.child_nodes.reserve(est_edges);
-        self.symbols.clear();
-        self.symbols.reserve(est_edges);
-        self.counts.clear();
-        self.counts.reserve(est_edges);
-        self.child2_first_hap.clear();
-        self.child2_first_hap.reserve(est_edges);
+        self.child_haps.clear();
+        self.child_haps.reserve(est_edges);
 
         if self.hap2_next_hap.is_empty()
             && let Some(reused) = hap_next_pool.pop()
@@ -568,42 +614,31 @@ impl MergeableDagLevel {
             self.hap2_next_hap.resize(n_haps, -1);
         }
 
-        let out_edges = &mut self.out_edges;
-        let child2_first_in_edge = &mut self.child2_first_in_edge;
-        let in_edge2_next_in_edge = &mut self.in_edge2_next_in_edge;
-        let parent_nodes = &mut self.parent_nodes;
-        let child_nodes = &mut self.child_nodes;
-        let symbols = &mut self.symbols;
-        let counts = &mut self.counts;
-        let child2_first_hap = &mut self.child2_first_hap;
+        let out_slots = &mut self.out_slots;
+        let child_haps = &mut self.child_haps;
         let hap2_next_hap = &mut self.hap2_next_hap;
 
         let mut push_hap = |node: usize, h: usize| {
             let symbol = alleles[h] as usize;
             let count = weights[h];
-            let slot = symbol * n_parent_slots + node;
-            let edge = out_edges[slot];
-            if edge == -1 {
-                let e = parent_nodes.len();
-                let child = e;
-                out_edges[slot] = e as i32;
-                child2_first_in_edge.push(e as i32);
-                in_edge2_next_in_edge.push(-1);
-                parent_nodes.push(node as i32);
-                child_nodes.push(child as i32);
-                symbols.push(symbol as i32);
-                counts.push(count);
-                child2_first_hap.push(h as i32);
+            let slot = &mut out_slots[node * n_alleles + symbol];
+            if slot.child < 0 {
+                let child = child_haps.len();
+                *slot = OutSlot {
+                    count,
+                    child: child as i32,
+                };
+                child_haps.push((h as i32, h as i32));
                 hap2_next_hap[h] = -1;
             } else {
-                let e = edge as usize;
-                let child = child_nodes[e] as usize;
-                counts[e] += count;
-                hap2_next_hap[h] = child2_first_hap[child];
-                child2_first_hap[child] = h as i32;
+                let child = slot.child as usize;
+                slot.count += count;
+                hap2_next_hap[h] = child_haps[child].0;
+                child_haps[child].0 = h as i32;
             }
         };
         for_each_hap(&mut push_hap);
+        self.n_child_slots = self.child_haps.len();
     }
 
     fn new_first_into(
@@ -628,7 +663,7 @@ impl MergeableDagLevel {
         weights: &[f32],
         hap_next_pool: &mut Vec<Vec<i32>>,
     ) {
-        let n_parent_slots = prev.child2_first_hap.len().max(1);
+        let n_parent_slots = prev.n_child_slots.max(1);
         dst.build_into(
             prev.level_index + 1,
             n_parent_slots,
@@ -637,8 +672,7 @@ impl MergeableDagLevel {
             weights,
             hap_next_pool,
             |emit| {
-                for node in 0..prev.child2_first_hap.len() {
-                    let mut hap = prev.child2_first_hap[node];
+                for (node, &(mut hap, _)) in prev.child_haps.iter().enumerate() {
                     while hap != -1 {
                         let h = hap as usize;
                         emit(node, h);
@@ -647,7 +681,7 @@ impl MergeableDagLevel {
                 }
             },
         );
-        prev.child2_first_hap.clear();
+        prev.child_haps.clear();
         let prev_hap_next = std::mem::take(&mut prev.hap2_next_hap);
         if !prev_hap_next.is_empty() {
             hap_next_pool.push(prev_hap_next);
@@ -682,124 +716,127 @@ impl MergeableDagLevel {
     }
 
     #[inline]
-    pub fn edge_count(&self, edge: usize) -> f32 {
-        self.counts[edge]
-    }
-
-    #[inline]
-    pub fn child_node(&self, edge: usize) -> i32 {
-        self.child_nodes[edge]
-    }
-
-    #[inline]
-    pub fn out_edge(&self, parent_node: usize, symbol: usize) -> i32 {
-        self.out_edges[symbol * self.n_parent_slots + parent_node]
+    pub fn out_child(&self, parent_node: usize, symbol: usize) -> i32 {
+        self.out_slots[parent_node * self.n_alleles + symbol].child
     }
 
     #[inline]
     pub fn node_count(&self, parent_node: usize) -> f32 {
+        let base = parent_node * self.n_alleles;
+        let row = &self.out_slots[base..base + self.n_alleles];
+        if self.n_alleles == 2 {
+            let mut sum = 0.0f32;
+            if row[0].child >= 0 {
+                sum += row[0].count;
+            }
+            if row[1].child >= 0 {
+                sum += row[1].count;
+            }
+            return sum;
+        }
         let mut sum = 0.0f32;
-        for symbol in 0..self.n_alleles {
-            let e = self.out_edge(parent_node, symbol);
-            if e >= 0 {
-                sum += self.counts[e as usize];
+        for s in row {
+            if s.child >= 0 {
+                sum += s.count;
             }
         }
         sum
     }
 
+    fn ensure_in_links(&mut self) {
+        if self.in_links_ready {
+            return;
+        }
+        self.child2_first_in_slot.clear();
+        self.child2_first_in_slot.resize(self.n_child_slots, -1);
+        self.in_slot2_next_in_slot.clear();
+        self.in_slot2_next_in_slot.resize(self.out_slots.len(), -1);
+        for (slot_idx, s) in self.out_slots.iter().enumerate() {
+            if s.child >= 0 {
+                let c = s.child as usize;
+                self.in_slot2_next_in_slot[slot_idx] = self.child2_first_in_slot[c];
+                self.child2_first_in_slot[c] = slot_idx as i32;
+            }
+        }
+        self.in_links_ready = true;
+    }
+
     /// Returns `true` if `parent_node` has a sibling via `prev_level`.
     pub fn has_sibling(&self, prev_level: &Self, parent_node: usize) -> bool {
-        let mut edge = prev_level.child2_first_in_edge[parent_node];
-        while edge >= 0 {
-            let pn = prev_level.parent_nodes[edge as usize] as usize;
+        debug_assert!(prev_level.in_links_ready);
+        if parent_node >= prev_level.child2_first_in_slot.len() {
+            return false;
+        }
+        let mut slot = prev_level.child2_first_in_slot[parent_node];
+        let n_al = prev_level.n_alleles;
+        if n_al == 2 {
+            while slot >= 0 {
+                let su = slot as usize;
+                if prev_level.out_slots[su ^ 1].child >= 0 {
+                    return true;
+                }
+                slot = prev_level.in_slot2_next_in_slot[su];
+            }
+            return false;
+        }
+        while slot >= 0 {
+            let su = slot as usize;
+            let pn = su / n_al;
+            let row = &prev_level.out_slots[pn * n_al..(pn + 1) * n_al];
             let mut cnt = 0usize;
-            for allele in 0..prev_level.n_alleles {
-                if prev_level.out_edge(pn, allele) >= 0 {
+            for s in row {
+                if s.child >= 0 {
                     cnt += 1;
                     if cnt > 1 {
                         return true;
                     }
                 }
             }
-            edge = prev_level.in_edge2_next_in_edge[edge as usize];
+            slot = prev_level.in_slot2_next_in_slot[su];
         }
         false
     }
 
     fn fill_parent_nodes(&self, out: &mut Vec<usize>) {
         out.clear();
-        for &p in &self.parent_nodes {
-            if p != -1 {
-                out.push(p as usize);
+        let n_al = self.n_alleles;
+        for (p, row) in self.out_slots.chunks_exact(n_al).enumerate() {
+            if row.iter().any(|s| s.child >= 0) {
+                out.push(p);
             }
         }
-        out.sort_unstable();
-        out.dedup();
     }
 
     fn merge_child_nodes(&mut self, retained_node: usize, removed_node: usize) {
-        let mut last_edge = -1i32;
-        let mut edge = self.child2_first_in_edge[removed_node];
-        while edge != -1 {
-            let e = edge as usize;
-            debug_assert_eq!(self.child_nodes[e], removed_node as i32);
-            self.child_nodes[e] = retained_node as i32;
-            last_edge = edge;
-            edge = self.in_edge2_next_in_edge[e];
+        debug_assert!(self.in_links_ready);
+        let mut last_slot = -1i32;
+        let mut slot = self.child2_first_in_slot[removed_node];
+        while slot != -1 {
+            let su = slot as usize;
+            debug_assert_eq!(self.out_slots[su].child, removed_node as i32);
+            self.out_slots[su].child = retained_node as i32;
+            last_slot = slot;
+            slot = self.in_slot2_next_in_slot[su];
         }
-        if last_edge != -1 {
-            self.in_edge2_next_in_edge[last_edge as usize] =
-                self.child2_first_in_edge[retained_node];
-            self.child2_first_in_edge[retained_node] = self.child2_first_in_edge[removed_node];
-            self.child2_first_in_edge[removed_node] = -1;
+        if last_slot != -1 {
+            self.in_slot2_next_in_slot[last_slot as usize] =
+                self.child2_first_in_slot[retained_node];
+            self.child2_first_in_slot[retained_node] = self.child2_first_in_slot[removed_node];
+            self.child2_first_in_slot[removed_node] = -1;
         }
-    }
-
-    fn change_parent(&mut self, edge: usize, new_parent: usize) {
-        let old_parent = self.parent_nodes[edge] as usize;
-        let symbol = self.symbols[edge] as usize;
-        debug_assert_eq!(
-            self.out_edges[symbol * self.n_parent_slots + old_parent],
-            edge as i32
-        );
-        debug_assert_eq!(
-            self.out_edges[symbol * self.n_parent_slots + new_parent],
-            -1
-        );
-        self.out_edges[symbol * self.n_parent_slots + old_parent] = -1;
-        self.out_edges[symbol * self.n_parent_slots + new_parent] = edge as i32;
-        self.parent_nodes[edge] = new_parent as i32;
     }
 
     fn merge_haplotypes(&mut self, retained_child: usize, removed_child: usize) {
-        let mut hap = self.child2_first_hap[removed_child];
-        while self.hap2_next_hap[hap as usize] != -1 {
-            hap = self.hap2_next_hap[hap as usize];
+        let (rem_first, rem_last) = self.child_haps[removed_child];
+        if rem_first != -1 {
+            let ret_first = self.child_haps[retained_child].0;
+            self.hap2_next_hap[rem_last as usize] = ret_first;
+            if ret_first == -1 {
+                self.child_haps[retained_child].1 = rem_last;
+            }
+            self.child_haps[retained_child].0 = rem_first;
+            self.child_haps[removed_child] = (-1, -1);
         }
-        self.hap2_next_hap[hap as usize] = self.child2_first_hap[retained_child];
-        self.child2_first_hap[retained_child] = self.child2_first_hap[removed_child];
-        self.child2_first_hap[removed_child] = -1;
-    }
-
-    fn merge_edges(&mut self, retained_edge: usize, removed_edge: usize, is_leaf: bool) {
-        debug_assert_eq!(self.symbols[retained_edge], self.symbols[removed_edge]);
-        debug_assert!(self.counts[removed_edge] > 0.0);
-        self.counts[retained_edge] += self.counts[removed_edge];
-        if is_leaf {
-            let rc = self.child_nodes[retained_edge] as usize;
-            let dc = self.child_nodes[removed_edge] as usize;
-            self.merge_haplotypes(rc, dc);
-        }
-        let parent_node = self.parent_nodes[removed_edge] as usize;
-        let child_node = self.child_nodes[removed_edge] as usize;
-        let symbol = self.symbols[removed_edge] as usize;
-        self.out_edges[symbol * self.n_parent_slots + parent_node] = -1;
-        self.child2_first_in_edge[child_node] = -1;
-        self.counts[removed_edge] = 0.0;
-        self.parent_nodes[removed_edge] = -1;
-        self.child_nodes[removed_edge] = -1;
-        self.symbols[removed_edge] = -1;
     }
 }
 
@@ -828,8 +865,10 @@ struct DagMergeScratch {
     scores: Vec<Score>,
     parents: Vec<usize>,
     node_counts: Vec<f32>,
+    merge_stack: Vec<(u32, u32, u32)>,
 }
 
+#[derive(Clone)]
 struct RawDagLevel {
     level_index: usize,
     n_parent_nodes: usize,
@@ -843,47 +882,59 @@ impl RawDagLevel {
         parent_rank: &mut Vec<i32>,
         child_rank: &mut Vec<i32>,
     ) -> Result<Self> {
+        let n_al = level.n_alleles;
+        parent_rank.clear();
+        parent_rank.resize(level.n_parent_slots, -1);
+        child_rank.clear();
+        child_rank.resize(level.n_child_slots, -1);
+
         let mut n_edges = 0usize;
-        let mut max_p = 0i32;
-        let mut max_c = 0i32;
-        for (idx, &c) in level.counts.iter().enumerate() {
-            if c != 0.0 {
-                max_p = max_p.max(level.parent_nodes[idx]);
-                max_c = max_c.max(level.child_nodes[idx]);
-                n_edges += 1;
+        let mut n_parent_nodes = 0i32;
+        for (p_orig, row) in level.out_slots.chunks_exact(n_al).enumerate() {
+            let mut has_edge = false;
+            for s in row {
+                if s.child >= 0 {
+                    has_edge = true;
+                    child_rank[s.child as usize] = 0;
+                    n_edges += 1;
+                }
+            }
+            if has_edge {
+                parent_rank[p_orig] = n_parent_nodes;
+                n_parent_nodes += 1;
             }
         }
         if n_edges == 0 {
             bail!("DAG level {} has 0 active edges", level.level_index);
         }
 
-        let n_parent_nodes = ArenaDagBuilder::rank_nodes_into(
-            parent_rank,
-            &level.parent_nodes,
-            &level.counts,
-            max_p as usize,
-        );
-        let n_child_nodes = ArenaDagBuilder::rank_nodes_into(
-            child_rank,
-            &level.child_nodes,
-            &level.counts,
-            max_c as usize,
-        );
+        let mut n_child_nodes = 0i32;
+        for slot in child_rank.iter_mut() {
+            if *slot == 0 {
+                *slot = n_child_nodes;
+                n_child_nodes += 1;
+            }
+        }
 
         let mut edges = Vec::with_capacity(n_edges);
-        for (idx, &w) in level.counts.iter().enumerate() {
-            if w != 0.0 {
-                let p = parent_rank[level.parent_nodes[idx] as usize] as u32;
-                let c = child_rank[level.child_nodes[idx] as usize] as u32;
-                let sym = level.symbols[idx] as u16;
-                edges.push((p, c, sym, w));
+        for (p_orig, row) in level.out_slots.chunks_exact(n_al).enumerate() {
+            let rp = parent_rank[p_orig];
+            if rp < 0 {
+                continue;
+            }
+            let p = rp as u32;
+            for (sym, s) in row.iter().enumerate() {
+                if s.child >= 0 {
+                    let c = child_rank[s.child as usize] as u32;
+                    edges.push((p, c, sym as u16, s.count));
+                }
             }
         }
 
         Ok(Self {
             level_index: level.level_index,
-            n_parent_nodes,
-            n_child_nodes,
+            n_parent_nodes: n_parent_nodes as usize,
+            n_child_nodes: n_child_nodes as usize,
             edges,
         })
     }
@@ -1063,6 +1114,7 @@ impl MergeableDag {
         let mut chunk_dags: Vec<ChunkDag> = chunks
             .into_par_iter()
             .enumerate()
+            .with_max_len(1)
             .map(|(chunk_idx, (s_k, e_k))| -> Result<ChunkDag> {
                 let chunk_init = if chunk_idx == 0 {
                     CHUNK_ZERO_INIT_DEPTH.min(max_chunk_depth)
@@ -1165,9 +1217,9 @@ impl MergeableDag {
                             }
                         }
                         for (h, node) in cur_hap_node.iter_mut().enumerate() {
-                            let e = lvl.out_edge(*node as usize, step_allele_buf[h] as usize);
-                            debug_assert!(e >= 0);
-                            *node = lvl.child_node(e as usize) as u32;
+                            let c = lvl.out_child(*node as usize, step_allele_buf[h] as usize);
+                            debug_assert!(c >= 0);
+                            *node = c as u32;
                         }
                         if chunk_idx + 1 < n_chunks && g_lvl + 1 == e_k {
                             for (h, dst) in exit_hap_child.iter_mut().enumerate() {
@@ -1177,9 +1229,9 @@ impl MergeableDag {
                         raw_levels.push(raw);
                     } else {
                         for (h, node) in cur_hap_node.iter_mut().enumerate() {
-                            let e = lvl.out_edge(*node as usize, step_allele_buf[h] as usize);
-                            debug_assert!(e >= 0);
-                            *node = lvl.child_node(e as usize) as u32;
+                            let c = lvl.out_child(*node as usize, step_allele_buf[h] as usize);
+                            debug_assert!(c >= 0);
+                            *node = c as u32;
                         }
                     }
                     Ok(())
@@ -1250,6 +1302,7 @@ impl MergeableDag {
 
         let chunk_arenas: Vec<ArenaDagBuilder> = chunk_dags
             .par_iter()
+            .with_max_len(1)
             .map(|chunk| {
                 let mut local = ArenaDagBuilder::new(markers.clone(), reversed, chunk.levels.len());
                 for raw in &chunk.levels {
@@ -1439,6 +1492,233 @@ fn build_dense_map(map: &mut Vec<u32>, active: &[u32], len: usize) -> usize {
     next_id as usize
 }
 
+#[derive(Default)]
+struct StitchScratch {
+    allele_buf: Vec<u8>,
+    orig_node: Vec<u32>,
+    routed_node: Vec<u32>,
+    pairs_buf: Vec<(u32, u32, f32)>,
+    c_to_p: Vec<u32>,
+    p_dense_map: Vec<u32>,
+    c_dense_map: Vec<u32>,
+    orig_child: Vec<u32>,
+    rout_child: Vec<u32>,
+    rout_weight: Vec<f32>,
+}
+
+impl StitchScratch {
+    fn with_haps(n_haps: usize) -> Self {
+        Self {
+            allele_buf: vec![0u8; n_haps],
+            orig_node: vec![0u32; n_haps],
+            routed_node: vec![0u32; n_haps],
+            pairs_buf: Vec::with_capacity(n_haps),
+            ..Self::default()
+        }
+    }
+
+    fn ensure_haps(&mut self, n_haps: usize) {
+        if self.allele_buf.len() < n_haps {
+            self.allele_buf.resize(n_haps, 0);
+            self.orig_node.resize(n_haps, 0);
+            self.routed_node.resize(n_haps, 0);
+        }
+    }
+}
+
+struct StitchCtx<'a, F> {
+    markers: &'a MarkerTable,
+    n_haps: usize,
+    weights: &'a [f32],
+    reversed: bool,
+    fill_marker_alleles: &'a F,
+}
+
+fn stitch_boundary_at<F>(
+    chunks: &mut [ChunkDag],
+    k: usize,
+    ctx: &StitchCtx<'_, F>,
+    scratch: &mut StitchScratch,
+) -> bool
+where
+    F: Fn(usize, &mut [u8]),
+{
+    let n_haps = ctx.n_haps;
+    let n_markers = ctx.markers.len();
+    scratch.ensure_haps(n_haps);
+
+    let (left_slice, right_slice) = chunks.split_at_mut(k + 1);
+    let left = &mut left_slice[k];
+    let right = &mut right_slice[0];
+    let left_last = left.levels.last_mut().unwrap();
+    let n_c = left_last.n_child_nodes;
+    let n_p_orig = right.levels[0].n_parent_nodes;
+
+    scratch.pairs_buf.clear();
+    for h in 0..n_haps {
+        scratch.pairs_buf.push((
+            left.exit_hap_child[h],
+            right.entry_hap_parent[h],
+            ctx.weights[h],
+        ));
+    }
+    scratch.pairs_buf.sort_unstable_by_key(|&(c, p, _)| (c, p));
+
+    scratch.c_to_p.clear();
+    scratch.c_to_p.resize(n_c, 0);
+    let mut idx = 0usize;
+    while idx < scratch.pairs_buf.len() {
+        let c = scratch.pairs_buf[idx].0;
+        let mut best_p = scratch.pairs_buf[idx].1;
+        let mut best_w = -1.0f32;
+        while idx < scratch.pairs_buf.len() && scratch.pairs_buf[idx].0 == c {
+            let p = scratch.pairs_buf[idx].1;
+            let mut w_sum = 0.0f32;
+            while idx < scratch.pairs_buf.len()
+                && scratch.pairs_buf[idx].0 == c
+                && scratch.pairs_buf[idx].1 == p
+            {
+                w_sum += scratch.pairs_buf[idx].2;
+                idx += 1;
+            }
+            if w_sum > best_w {
+                best_w = w_sum;
+                best_p = p;
+            }
+        }
+        scratch.c_to_p[c as usize] = best_p;
+    }
+
+    scratch.orig_node[..n_haps].copy_from_slice(&right.entry_hap_parent);
+    for (dst, &c) in scratch.routed_node[..n_haps]
+        .iter_mut()
+        .zip(left.exit_hap_child.iter())
+    {
+        *dst = scratch.c_to_p[c as usize];
+    }
+
+    if scratch.orig_node[..n_haps] == scratch.routed_node[..n_haps] {
+        left_last.n_child_nodes = n_p_orig;
+        for edge in &mut left_last.edges {
+            edge.1 = scratch.c_to_p[edge.1 as usize];
+        }
+        return false;
+    }
+
+    let n_right_lvls = right.levels.len();
+    for t in 0..n_right_lvls {
+        let orig_n_p = right.levels[t].n_parent_nodes;
+        let dense_n_p =
+            build_dense_map(&mut scratch.p_dense_map, &scratch.routed_node[..n_haps], orig_n_p);
+
+        if t == 0 {
+            left_last.n_child_nodes = dense_n_p;
+            for edge in &mut left_last.edges {
+                edge.1 = scratch.p_dense_map[scratch.c_to_p[edge.1 as usize] as usize];
+            }
+            for h in 0..n_haps {
+                right.entry_hap_parent[h] = scratch.p_dense_map[scratch.routed_node[h] as usize];
+            }
+        } else {
+            let prev_lvl = &mut right.levels[t - 1];
+            prev_lvl.n_child_nodes = dense_n_p;
+            for edge in &mut prev_lvl.edges {
+                edge.1 = scratch.p_dense_map[edge.1 as usize];
+            }
+        }
+
+        let g_lvl = right.levels[t].level_index;
+        let phys_m = if ctx.reversed { n_markers - 1 - g_lvl } else { g_lvl };
+        let n_al = ctx.markers.n_alleles(phys_m) as usize;
+        (ctx.fill_marker_alleles)(phys_m, &mut scratch.allele_buf[..n_haps]);
+
+        scratch.orig_child.clear();
+        scratch.orig_child.resize(orig_n_p * n_al, u32::MAX);
+        for &(p, c, sym, _) in &right.levels[t].edges {
+            scratch.orig_child[p as usize * n_al + sym as usize] = c;
+        }
+
+        scratch.rout_child.clear();
+        scratch.rout_child.resize(dense_n_p * n_al, u32::MAX);
+        scratch.rout_weight.clear();
+        scratch.rout_weight.resize(dense_n_p * n_al, 0.0);
+        for (p_u, &dp) in scratch.p_dense_map.iter().enumerate() {
+            if dp != u32::MAX {
+                let src = &scratch.orig_child[p_u * n_al..(p_u + 1) * n_al];
+                let dst = &mut scratch.rout_child[dp as usize * n_al..(dp as usize + 1) * n_al];
+                dst.copy_from_slice(src);
+            }
+        }
+
+        let mut all_converged = true;
+        for h in 0..n_haps {
+            let sym = scratch.allele_buf[h] as usize;
+            let c_orig = scratch.orig_child[scratch.orig_node[h] as usize * n_al + sym];
+            debug_assert!(c_orig != u32::MAX);
+            let dp = scratch.p_dense_map[scratch.routed_node[h] as usize] as usize;
+            let slot = dp * n_al + sym;
+            let c_rout = if scratch.rout_child[slot] != u32::MAX {
+                scratch.rout_child[slot]
+            } else {
+                scratch.rout_child[slot] = c_orig;
+                c_orig
+            };
+            scratch.rout_weight[slot] += ctx.weights[h];
+            scratch.orig_node[h] = c_orig;
+            scratch.routed_node[h] = c_rout;
+            if c_rout != c_orig {
+                all_converged = false;
+            }
+        }
+
+        let lvl = &mut right.levels[t];
+        lvl.n_parent_nodes = dense_n_p;
+        lvl.edges.clear();
+        for dp in 0..dense_n_p {
+            let base = dp * n_al;
+            for sym in 0..n_al {
+                let w = scratch.rout_weight[base + sym];
+                if w > 0.0 {
+                    lvl.edges
+                        .push((dp as u32, scratch.rout_child[base + sym], sym as u16, w));
+                }
+            }
+        }
+
+        if t + 1 == n_right_lvls {
+            let orig_n_c = right.levels[t].n_child_nodes;
+            let dense_n_c =
+                build_dense_map(&mut scratch.c_dense_map, &scratch.routed_node[..n_haps], orig_n_c);
+            let last_lvl = &mut right.levels[t];
+            last_lvl.n_child_nodes = dense_n_c;
+            for edge in &mut last_lvl.edges {
+                edge.1 = scratch.c_dense_map[edge.1 as usize];
+            }
+            let mut exit_changed = false;
+            if !right.exit_hap_child.is_empty() {
+                for (dst, &rc) in right
+                    .exit_hap_child
+                    .iter_mut()
+                    .zip(scratch.routed_node[..n_haps].iter())
+                {
+                    let next_c = scratch.c_dense_map[rc as usize];
+                    if *dst != next_c {
+                        exit_changed = true;
+                        *dst = next_c;
+                    }
+                }
+            }
+            return exit_changed;
+        } else if all_converged {
+            let next_n_p = right.levels[t + 1].n_parent_nodes;
+            right.levels[t].n_child_nodes = next_n_p;
+            return false;
+        }
+    }
+
+    false
+}
+
 fn stitch_chunk_boundaries<F>(
     chunk_dags: &mut [ChunkDag],
     markers: &MarkerTable,
@@ -1447,168 +1727,23 @@ fn stitch_chunk_boundaries<F>(
     reversed: bool,
     fill_marker_alleles: &F,
 ) where
-    F: Fn(usize, &mut [u8]),
+    F: Fn(usize, &mut [u8]) + Sync,
 {
-    if chunk_dags.len() <= 1 || n_haps == 0 {
+    let n_chunks = chunk_dags.len();
+    if n_chunks <= 1 || n_haps == 0 {
         return;
     }
-    let n_markers = markers.len();
-    let mut allele_buf = vec![0u8; n_haps];
-    let mut orig_node = vec![0u32; n_haps];
-    let mut routed_node = vec![0u32; n_haps];
-    let mut pairs_buf: Vec<(u32, u32, f32)> = Vec::with_capacity(n_haps);
-    let mut c_to_p: Vec<u32> = Vec::new();
-    let mut p_dense_map: Vec<u32> = Vec::new();
-    let mut c_dense_map: Vec<u32> = Vec::new();
-    let mut orig_child: Vec<u32> = Vec::new();
-    let mut rout_child: Vec<u32> = Vec::new();
-    let mut rout_weight: Vec<f32> = Vec::new();
+    let ctx = StitchCtx {
+        markers,
+        n_haps,
+        weights,
+        reversed,
+        fill_marker_alleles,
+    };
 
-    for k in 0..(chunk_dags.len() - 1) {
-        let (left_slice, right_slice) = chunk_dags.split_at_mut(k + 1);
-        let left = &mut left_slice[k];
-        let right = &mut right_slice[0];
-        let left_last = left.levels.last_mut().unwrap();
-        let n_c = left_last.n_child_nodes;
-        let n_p_orig = right.levels[0].n_parent_nodes;
-
-        pairs_buf.clear();
-        for h in 0..n_haps {
-            pairs_buf.push((left.exit_hap_child[h], right.entry_hap_parent[h], weights[h]));
-        }
-        pairs_buf.sort_unstable_by_key(|&(c, p, _)| (c, p));
-
-        c_to_p.clear();
-        c_to_p.resize(n_c, 0);
-        let mut idx = 0usize;
-        while idx < pairs_buf.len() {
-            let c = pairs_buf[idx].0;
-            let mut best_p = pairs_buf[idx].1;
-            let mut best_w = -1.0f32;
-            while idx < pairs_buf.len() && pairs_buf[idx].0 == c {
-                let p = pairs_buf[idx].1;
-                let mut w_sum = 0.0f32;
-                while idx < pairs_buf.len() && pairs_buf[idx].0 == c && pairs_buf[idx].1 == p {
-                    w_sum += pairs_buf[idx].2;
-                    idx += 1;
-                }
-                if w_sum > best_w {
-                    best_w = w_sum;
-                    best_p = p;
-                }
-            }
-            c_to_p[c as usize] = best_p;
-        }
-
-        orig_node.copy_from_slice(&right.entry_hap_parent);
-        for (dst, &c) in routed_node.iter_mut().zip(left.exit_hap_child.iter()) {
-            *dst = c_to_p[c as usize];
-        }
-
-        if orig_node == routed_node {
-            left_last.n_child_nodes = n_p_orig;
-            for edge in &mut left_last.edges {
-                edge.1 = c_to_p[edge.1 as usize];
-            }
-            continue;
-        }
-
-        let n_right_lvls = right.levels.len();
-        for t in 0..n_right_lvls {
-            let orig_n_p = right.levels[t].n_parent_nodes;
-            let dense_n_p = build_dense_map(&mut p_dense_map, &routed_node, orig_n_p);
-
-            if t == 0 {
-                left_last.n_child_nodes = dense_n_p;
-                for edge in &mut left_last.edges {
-                    edge.1 = p_dense_map[c_to_p[edge.1 as usize] as usize];
-                }
-            } else {
-                let prev_lvl = &mut right.levels[t - 1];
-                prev_lvl.n_child_nodes = dense_n_p;
-                for edge in &mut prev_lvl.edges {
-                    edge.1 = p_dense_map[edge.1 as usize];
-                }
-            }
-
-            let g_lvl = right.levels[t].level_index;
-            let phys_m = if reversed { n_markers - 1 - g_lvl } else { g_lvl };
-            let n_al = markers.n_alleles(phys_m) as usize;
-            fill_marker_alleles(phys_m, &mut allele_buf);
-
-            orig_child.clear();
-            orig_child.resize(orig_n_p * n_al, u32::MAX);
-            for &(p, c, sym, _) in &right.levels[t].edges {
-                orig_child[p as usize * n_al + sym as usize] = c;
-            }
-
-            rout_child.clear();
-            rout_child.resize(dense_n_p * n_al, u32::MAX);
-            rout_weight.clear();
-            rout_weight.resize(dense_n_p * n_al, 0.0);
-            for (p_u, &dp) in p_dense_map.iter().enumerate() {
-                if dp != u32::MAX {
-                    let src = &orig_child[p_u * n_al..(p_u + 1) * n_al];
-                    let dst = &mut rout_child[dp as usize * n_al..(dp as usize + 1) * n_al];
-                    dst.copy_from_slice(src);
-                }
-            }
-
-            let mut all_converged = true;
-            for h in 0..n_haps {
-                let sym = allele_buf[h] as usize;
-                let c_orig = orig_child[orig_node[h] as usize * n_al + sym];
-                debug_assert!(c_orig != u32::MAX);
-                let dp = p_dense_map[routed_node[h] as usize] as usize;
-                let slot = dp * n_al + sym;
-                let c_rout = if rout_child[slot] != u32::MAX {
-                    rout_child[slot]
-                } else {
-                    rout_child[slot] = c_orig;
-                    c_orig
-                };
-                rout_weight[slot] += weights[h];
-                orig_node[h] = c_orig;
-                routed_node[h] = c_rout;
-                if c_rout != c_orig {
-                    all_converged = false;
-                }
-            }
-
-            let lvl = &mut right.levels[t];
-            lvl.n_parent_nodes = dense_n_p;
-            lvl.edges.clear();
-            for dp in 0..dense_n_p {
-                let base = dp * n_al;
-                for sym in 0..n_al {
-                    let w = rout_weight[base + sym];
-                    if w > 0.0 {
-                        lvl.edges
-                            .push((dp as u32, rout_child[base + sym], sym as u16, w));
-                    }
-                }
-            }
-
-            if t + 1 == n_right_lvls {
-                let orig_n_c = right.levels[t].n_child_nodes;
-                let dense_n_c = build_dense_map(&mut c_dense_map, &routed_node, orig_n_c);
-                let last_lvl = &mut right.levels[t];
-                last_lvl.n_child_nodes = dense_n_c;
-                for edge in &mut last_lvl.edges {
-                    edge.1 = c_dense_map[edge.1 as usize];
-                }
-                if !right.exit_hap_child.is_empty() {
-                    for (dst, &rc) in right.exit_hap_child.iter_mut().zip(routed_node.iter()) {
-                        *dst = c_dense_map[rc as usize];
-                    }
-                }
-                break;
-            } else if all_converged {
-                let next_n_p = right.levels[t + 1].n_parent_nodes;
-                right.levels[t].n_child_nodes = next_n_p;
-                break;
-            }
-        }
+    let mut scratch = StitchScratch::with_haps(n_haps);
+    for k in 0..(n_chunks - 1) {
+        stitch_boundary_at(chunk_dags, k, &ctx, &mut scratch);
     }
 }
 
@@ -1637,27 +1772,28 @@ fn merge_parent_nodes(
     n_unmerged_at_leaf: &mut f32,
     scratch: &mut DagMergeScratch,
 ) {
-    // window[0] = prevLevel, window[1] = currentLevel
-    let mut min = get_pairwise_scores(window, scale, n_unmerged_at_leaf, scratch);
+    // levels[0] = prevLevel, levels[1] = currentLevel
+    let levels = window.make_contiguous();
+    levels[0].ensure_in_links();
+    let mut min = get_pairwise_scores(levels, scale, n_unmerged_at_leaf, scratch);
 
     while min.is_mergeable {
         let mut retained = min.node_a;
         let mut removed = min.node_b;
-        if !window[1].has_sibling(&window[0], retained) {
-            if window[1].has_sibling(&window[0], removed) {
+        if !levels[1].has_sibling(&levels[0], retained) {
+            if levels[1].has_sibling(&levels[0], removed) {
                 std::mem::swap(&mut retained, &mut removed);
             }
-        } else if window[1].has_sibling(&window[0], removed)
+        } else if levels[1].has_sibling(&levels[0], removed)
             && scratch.node_counts[min.node_a] < scratch.node_counts[min.node_b]
         {
             std::mem::swap(&mut retained, &mut removed);
         }
 
-        window[0].merge_child_nodes(retained, removed);
-        merge_parent_nodes_recursive(window, 1, retained, removed);
-        scratch.node_counts[retained] = window[1].node_count(retained);
+        levels[0].merge_child_nodes(retained, removed);
+        merge_parent_nodes_subtrees(levels, retained, removed, &mut scratch.merge_stack);
+        scratch.node_counts[retained] = levels[1].node_count(retained);
 
-        let levels = window.make_contiguous();
         let node_counts = &scratch.node_counts;
         let mut next_min = Score::MAX;
         let mut write = 0usize;
@@ -1693,46 +1829,123 @@ fn merge_parent_nodes(
     }
 }
 
-fn merge_parent_nodes_recursive(
-    window: &mut VecDeque<MergeableDagLevel>,
-    level_pos: usize,
-    retained_node: usize,
-    removed_node: usize,
+fn merge_parent_nodes_subtrees(
+    levels: &mut [MergeableDagLevel],
+    retained_root: usize,
+    removed_root: usize,
+    stack: &mut Vec<(u32, u32, u32)>,
 ) {
-    let n_alleles = window[level_pos].n_alleles();
-    let is_leaf = level_pos + 1 >= window.len();
-    for allele in 0..n_alleles {
-        let retained_edge = window[level_pos].out_edge(retained_node, allele);
-        let removed_edge = window[level_pos].out_edge(removed_node, allele);
-        if removed_edge >= 0 {
-            let rem_e = removed_edge as usize;
-            if retained_edge == -1 {
-                window[level_pos].change_parent(rem_e, retained_node);
+    stack.clear();
+    let n_levels = levels.len();
+    let mut level_pos = 1usize;
+    let mut retained_node = retained_root;
+    let mut removed_node = removed_root;
+
+    loop {
+        if level_pos < n_levels {
+            let lvl = &mut levels[level_pos];
+            let n_al = lvl.n_alleles;
+            let is_leaf = level_pos + 1 >= n_levels;
+            let ret_base = retained_node * n_al;
+            let rem_base = removed_node * n_al;
+
+            if n_al == 2 {
+                let mut next: Option<(usize, usize)> = None;
+                let rem0 = lvl.out_slots[rem_base];
+                if rem0.child >= 0 {
+                    let ret0 = lvl.out_slots[ret_base];
+                    if ret0.child < 0 {
+                        lvl.out_slots[ret_base] = rem0;
+                        lvl.out_slots[rem_base] = OutSlot::EMPTY;
+                    } else {
+                        let rc = ret0.child as usize;
+                        let dc = rem0.child as usize;
+                        lvl.out_slots[ret_base].count = ret0.count + rem0.count;
+                        lvl.out_slots[rem_base] = OutSlot::EMPTY;
+                        if is_leaf {
+                            if rc != dc {
+                                lvl.merge_haplotypes(rc, dc);
+                            }
+                        } else {
+                            next = Some((rc, dc));
+                        }
+                    }
+                }
+                let rem1 = lvl.out_slots[rem_base + 1];
+                if rem1.child >= 0 {
+                    let ret1 = lvl.out_slots[ret_base + 1];
+                    if ret1.child < 0 {
+                        lvl.out_slots[ret_base + 1] = rem1;
+                        lvl.out_slots[rem_base + 1] = OutSlot::EMPTY;
+                    } else {
+                        let rc = ret1.child as usize;
+                        let dc = rem1.child as usize;
+                        lvl.out_slots[ret_base + 1].count = ret1.count + rem1.count;
+                        lvl.out_slots[rem_base + 1] = OutSlot::EMPTY;
+                        if is_leaf {
+                            if rc != dc {
+                                lvl.merge_haplotypes(rc, dc);
+                            }
+                        } else if let Some((rc0, dc0)) = next {
+                            stack.push(((level_pos + 1) as u32, rc as u32, dc as u32));
+                            next = Some((rc0, dc0));
+                        } else {
+                            next = Some((rc, dc));
+                        }
+                    }
+                }
+                if let Some((rc, dc)) = next {
+                    level_pos += 1;
+                    retained_node = rc;
+                    removed_node = dc;
+                    continue;
+                }
             } else {
-                let ret_e = retained_edge as usize;
-                let retained_child = window[level_pos].child_node(ret_e) as usize;
-                let removed_child = window[level_pos].child_node(rem_e) as usize;
-                window[level_pos].merge_edges(ret_e, rem_e, is_leaf);
-                if !is_leaf {
-                    merge_parent_nodes_recursive(
-                        window,
-                        level_pos + 1,
-                        retained_child,
-                        removed_child,
-                    );
+                let push_base = stack.len();
+                for allele in 0..n_al {
+                    let rem_slot = lvl.out_slots[rem_base + allele];
+                    if rem_slot.child < 0 {
+                        continue;
+                    }
+                    let ret_slot = lvl.out_slots[ret_base + allele];
+                    if ret_slot.child < 0 {
+                        lvl.out_slots[ret_base + allele] = rem_slot;
+                        lvl.out_slots[rem_base + allele] = OutSlot::EMPTY;
+                    } else {
+                        let rc = ret_slot.child as usize;
+                        let dc = rem_slot.child as usize;
+                        lvl.out_slots[ret_base + allele].count = ret_slot.count + rem_slot.count;
+                        lvl.out_slots[rem_base + allele] = OutSlot::EMPTY;
+                        if is_leaf {
+                            if rc != dc {
+                                lvl.merge_haplotypes(rc, dc);
+                            }
+                        } else {
+                            stack.push(((level_pos + 1) as u32, rc as u32, dc as u32));
+                        }
+                    }
+                }
+                if stack.len() > push_base {
+                    stack[push_base..].reverse();
                 }
             }
         }
+
+        let Some((next_lp, next_ret, next_rem)) = stack.pop() else {
+            break;
+        };
+        level_pos = next_lp as usize;
+        retained_node = next_ret as usize;
+        removed_node = next_rem as usize;
     }
 }
 
 fn get_pairwise_scores(
-    window: &mut VecDeque<MergeableDagLevel>,
+    levels: &[MergeableDagLevel],
     scale: f32,
     n_unmerged_at_leaf: &mut f32,
     scratch: &mut DagMergeScratch,
 ) -> Score {
-    let levels = window.make_contiguous();
     levels[1].fill_parent_nodes(&mut scratch.parents);
     let parents = &mut scratch.parents;
 
@@ -1793,8 +2006,8 @@ fn score_pair(
     let max_diff = similar(
         levels,
         level_pos,
-        Some(node_a),
-        Some(node_b),
+        node_a,
+        node_b,
         cnt_a,
         cnt_b,
         cnt_a,
@@ -1819,76 +2032,184 @@ fn score_pair(
 #[allow(clippy::too_many_arguments)]
 fn similar(
     levels: &[MergeableDagLevel],
-    level_pos: usize,
-    node_a: Option<usize>,
-    node_b: Option<usize>,
-    node_cnt_a: f32,
-    node_cnt_b: f32,
+    mut level_pos: usize,
+    mut na_usize: usize,
+    mut nb_usize: usize,
+    mut node_cnt_a: f32,
+    mut node_cnt_b: f32,
     n_a: f32,
     n_b: f32,
     mut max_diff: f32,
     threshold: f32,
     n_unmerged_at_leaf: &mut f32,
 ) -> f32 {
-    let prop_a = node_cnt_a / n_a;
-    let prop_b = node_cnt_b / n_b;
-    let diff = (prop_a - prop_b).abs();
-    if diff >= threshold {
-        return diff;
-    } else if prop_a <= max_diff && prop_b <= max_diff {
-        return max_diff;
-    } else if diff > max_diff {
-        max_diff = diff;
-    }
-
-    let (Some(na_usize), Some(nb_usize)) = (node_a, node_b) else {
-        return max_diff;
-    };
-    if level_pos >= levels.len() {
-        *n_unmerged_at_leaf += node_cnt_a + node_cnt_b;
-        return max_diff;
-    }
-
-    let lvl = &levels[level_pos];
-    for j in 0..lvl.n_alleles() {
-        let edge_a = lvl.out_edge(na_usize, j);
-        let edge_b = lvl.out_edge(nb_usize, j);
-        if edge_a < 0 && edge_b < 0 {
-            continue;
+    'outer: loop {
+        let prop_a = node_cnt_a / n_a;
+        let prop_b = node_cnt_b / n_b;
+        let diff = (prop_a - prop_b).abs();
+        if diff >= threshold {
+            return diff;
+        } else if prop_a <= max_diff && prop_b <= max_diff {
+            return max_diff;
+        } else if diff > max_diff {
+            max_diff = diff;
         }
-        let child_a = (edge_a >= 0).then(|| lvl.child_node(edge_a as usize) as usize);
-        let child_b = (edge_b >= 0).then(|| lvl.child_node(edge_b as usize) as usize);
-        let cnt_a = if edge_a >= 0 {
-            lvl.edge_count(edge_a as usize)
-        } else {
-            0.0f32
-        };
-        let cnt_b = if edge_b >= 0 {
-            lvl.edge_count(edge_b as usize)
-        } else {
-            0.0f32
-        };
-        let child_max_diff = similar(
-            levels,
-            level_pos + 1,
-            child_a,
-            child_b,
-            cnt_a,
-            cnt_b,
-            n_a,
-            n_b,
-            max_diff,
-            threshold,
-            n_unmerged_at_leaf,
-        );
-        if child_max_diff > max_diff {
-            if child_max_diff >= threshold {
-                return child_max_diff;
+
+        if level_pos >= levels.len() {
+            *n_unmerged_at_leaf += node_cnt_a + node_cnt_b;
+            return max_diff;
+        }
+
+        let lvl = &levels[level_pos];
+        let n_al = lvl.n_alleles;
+        let row_a = &lvl.out_slots[na_usize * n_al..(na_usize + 1) * n_al];
+        let row_b = &lvl.out_slots[nb_usize * n_al..(nb_usize + 1) * n_al];
+
+        if n_al == 2 {
+            let a0 = row_a[0];
+            let b0 = row_b[0];
+            let a1 = row_a[1];
+            let b1 = row_b[1];
+            if a0.child < 0 {
+                if b0.child >= 0 {
+                    let prop_b_leaf = b0.count / n_b;
+                    if prop_b_leaf >= threshold {
+                        return prop_b_leaf;
+                    }
+                    if prop_b_leaf > max_diff {
+                        max_diff = prop_b_leaf;
+                    }
+                }
+            } else if b0.child < 0 {
+                let prop_a_leaf = a0.count / n_a;
+                if prop_a_leaf >= threshold {
+                    return prop_a_leaf;
+                }
+                if prop_a_leaf > max_diff {
+                    max_diff = prop_a_leaf;
+                }
+            } else if a1.child < 0 && b1.child < 0 {
+                level_pos += 1;
+                na_usize = a0.child as usize;
+                nb_usize = b0.child as usize;
+                node_cnt_a = a0.count;
+                node_cnt_b = b0.count;
+                continue 'outer;
+            } else {
+                let child_max_diff = similar(
+                    levels,
+                    level_pos + 1,
+                    a0.child as usize,
+                    b0.child as usize,
+                    a0.count,
+                    b0.count,
+                    n_a,
+                    n_b,
+                    max_diff,
+                    threshold,
+                    n_unmerged_at_leaf,
+                );
+                if child_max_diff > max_diff {
+                    if child_max_diff >= threshold {
+                        return child_max_diff;
+                    }
+                    max_diff = child_max_diff;
+                }
             }
-            max_diff = child_max_diff;
+
+            if a1.child < 0 {
+                if b1.child >= 0 {
+                    let prop_b_leaf = b1.count / n_b;
+                    if prop_b_leaf >= threshold {
+                        return prop_b_leaf;
+                    }
+                    if prop_b_leaf > max_diff {
+                        max_diff = prop_b_leaf;
+                    }
+                }
+                return max_diff;
+            } else if b1.child < 0 {
+                let prop_a_leaf = a1.count / n_a;
+                if prop_a_leaf >= threshold {
+                    return prop_a_leaf;
+                }
+                if prop_a_leaf > max_diff {
+                    max_diff = prop_a_leaf;
+                }
+                return max_diff;
+            } else {
+                level_pos += 1;
+                na_usize = a1.child as usize;
+                nb_usize = b1.child as usize;
+                node_cnt_a = a1.count;
+                node_cnt_b = b1.count;
+                continue 'outer;
+            }
         }
+
+        let mut last_active = 0usize;
+        for j in (0..n_al).rev() {
+            if row_a[j].child >= 0 || row_b[j].child >= 0 {
+                last_active = j;
+                break;
+            }
+        }
+
+        for j in 0..=last_active {
+            let sa = row_a[j];
+            let sb = row_b[j];
+            if sa.child < 0 {
+                if sb.child >= 0 {
+                    let prop_b_leaf = sb.count / n_b;
+                    if prop_b_leaf >= threshold {
+                        return prop_b_leaf;
+                    }
+                    if prop_b_leaf > max_diff {
+                        max_diff = prop_b_leaf;
+                    }
+                }
+                continue;
+            }
+            if sb.child < 0 {
+                let prop_a_leaf = sa.count / n_a;
+                if prop_a_leaf >= threshold {
+                    return prop_a_leaf;
+                }
+                if prop_a_leaf > max_diff {
+                    max_diff = prop_a_leaf;
+                }
+                continue;
+            }
+            if j == last_active {
+                level_pos += 1;
+                na_usize = sa.child as usize;
+                nb_usize = sb.child as usize;
+                node_cnt_a = sa.count;
+                node_cnt_b = sb.count;
+                continue 'outer;
+            }
+            let child_max_diff = similar(
+                levels,
+                level_pos + 1,
+                sa.child as usize,
+                sb.child as usize,
+                sa.count,
+                sb.count,
+                n_a,
+                n_b,
+                max_diff,
+                threshold,
+                n_unmerged_at_leaf,
+            );
+            if child_max_diff > max_diff {
+                if child_max_diff >= threshold {
+                    return child_max_diff;
+                }
+                max_diff = child_max_diff;
+            }
+        }
+        return max_diff;
     }
-    max_diff
 }
 
 struct ArenaDagBuilder {
@@ -2055,24 +2376,6 @@ impl ArenaDagBuilder {
         Ok(())
     }
 
-    fn rank_nodes_into(rank_buf: &mut Vec<i32>, nodes: &[i32], counts: &[f32], max_id: usize) -> usize {
-        rank_buf.clear();
-        rank_buf.resize(max_id + 1, -1);
-        for (&n, &w) in nodes.iter().zip(counts.iter()) {
-            if w != 0.0 {
-                rank_buf[n as usize] = 0;
-            }
-        }
-        let mut next_rank = 0i32;
-        for slot in rank_buf.iter_mut() {
-            if *slot == 0 {
-                *slot = next_rank;
-                next_rank += 1;
-            }
-        }
-        next_rank as usize
-    }
-
     fn finish(mut self) -> ImmutableDag {
         let mut acc = 0.0f64;
         for p in &mut self.pos_array {
@@ -2101,70 +2404,295 @@ impl ArenaDagBuilder {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn fill_merged_chunks_par(
+        chunks: &[ArenaDagBuilder],
+        lvl_offs: &[usize],
+        edge_offs: &[usize],
+        parent_offs: &[usize],
+        csr_offs: &[usize],
+        levels: &mut [LevelMeta],
+        edge_parent_node: &mut [u32],
+        edge_child_node: &mut [u32],
+        edge_symbol: &mut [u16],
+        edge_prob: &mut [f32],
+        cond_edge_prob: &mut [f32],
+        parent_prob: &mut [f32],
+        inv_parent_prob: &mut [f32],
+        parent_csr_offsets: &mut [u32],
+        parent_csr_edges: &mut [u32],
+        pos_array: &mut [f64],
+    ) {
+        let base_e = edge_offs[0];
+        let total_e = edge_offs[chunks.len()] - base_e;
+        if chunks.len() <= 1 || total_e < 16_384 {
+            let base_l = lvl_offs[0];
+            let base_p = parent_offs[0];
+            let base_c = csr_offs[0];
+            for (i, chunk) in chunks.iter().enumerate() {
+                let l0 = lvl_offs[i] - base_l;
+                let l1 = lvl_offs[i + 1] - base_l;
+                let e0 = edge_offs[i] - base_e;
+                let e1 = edge_offs[i + 1] - base_e;
+                let p0 = parent_offs[i] - base_p;
+                let p1 = parent_offs[i + 1] - base_p;
+                let c0 = csr_offs[i] - base_c;
+                let c1 = csr_offs[i + 1] - base_c;
+
+                let edge_base = edge_offs[i] as u32;
+                let parent_base = parent_offs[i] as u32;
+                let csr_off_base = csr_offs[i] as u32;
+
+                for (dst, &meta) in levels[l0..l1].iter_mut().zip(chunk.levels.iter()) {
+                    let mut m = meta;
+                    m.edge_offset += edge_base;
+                    m.parent_offset += parent_base;
+                    m.parent_csr_offset += csr_off_base;
+                    *dst = m;
+                }
+                for (dst, &off) in parent_csr_offsets[c0..c1]
+                    .iter_mut()
+                    .zip(chunk.parent_csr_offsets.iter())
+                {
+                    *dst = off + edge_base;
+                }
+                edge_parent_node[e0..e1].copy_from_slice(&chunk.edge_parent_node);
+                edge_child_node[e0..e1].copy_from_slice(&chunk.edge_child_node);
+                edge_symbol[e0..e1].copy_from_slice(&chunk.edge_symbol);
+                edge_prob[e0..e1].copy_from_slice(&chunk.edge_prob);
+                cond_edge_prob[e0..e1].copy_from_slice(&chunk.cond_edge_prob);
+                parent_prob[p0..p1].copy_from_slice(&chunk.parent_prob);
+                inv_parent_prob[p0..p1].copy_from_slice(&chunk.inv_parent_prob);
+                parent_csr_edges[e0..e1].copy_from_slice(&chunk.parent_csr_edges);
+                pos_array[l0..l1].copy_from_slice(&chunk.pos_array);
+            }
+            return;
+        }
+
+        let mid = chunks.len() / 2;
+        let l_split = lvl_offs[mid] - lvl_offs[0];
+        let e_split = edge_offs[mid] - edge_offs[0];
+        let p_split = parent_offs[mid] - parent_offs[0];
+        let c_split = csr_offs[mid] - csr_offs[0];
+
+        let (lvl_l, lvl_r) = levels.split_at_mut(l_split);
+        let (epn_l, epn_r) = edge_parent_node.split_at_mut(e_split);
+        let (ecn_l, ecn_r) = edge_child_node.split_at_mut(e_split);
+        let (esym_l, esym_r) = edge_symbol.split_at_mut(e_split);
+        let (eprob_l, eprob_r) = edge_prob.split_at_mut(e_split);
+        let (ceprob_l, ceprob_r) = cond_edge_prob.split_at_mut(e_split);
+        let (pprob_l, pprob_r) = parent_prob.split_at_mut(p_split);
+        let (ipprob_l, ipprob_r) = inv_parent_prob.split_at_mut(p_split);
+        let (pcsroff_l, pcsroff_r) = parent_csr_offsets.split_at_mut(c_split);
+        let (pcsred_l, pcsred_r) = parent_csr_edges.split_at_mut(e_split);
+        let (pos_l, pos_r) = pos_array.split_at_mut(l_split);
+
+        rayon::join(
+            || {
+                Self::fill_merged_chunks_par(
+                    &chunks[..mid],
+                    &lvl_offs[..=mid],
+                    &edge_offs[..=mid],
+                    &parent_offs[..=mid],
+                    &csr_offs[..=mid],
+                    lvl_l,
+                    epn_l,
+                    ecn_l,
+                    esym_l,
+                    eprob_l,
+                    ceprob_l,
+                    pprob_l,
+                    ipprob_l,
+                    pcsroff_l,
+                    pcsred_l,
+                    pos_l,
+                );
+            },
+            || {
+                Self::fill_merged_chunks_par(
+                    &chunks[mid..],
+                    &lvl_offs[mid..],
+                    &edge_offs[mid..],
+                    &parent_offs[mid..],
+                    &csr_offs[mid..],
+                    lvl_r,
+                    epn_r,
+                    ecn_r,
+                    esym_r,
+                    eprob_r,
+                    ceprob_r,
+                    pprob_r,
+                    ipprob_r,
+                    pcsroff_r,
+                    pcsred_r,
+                    pos_r,
+                );
+            },
+        );
+    }
+
     fn merge_chunks(
         markers: Arc<MarkerTable>,
         reversed: bool,
         chunks: Vec<ArenaDagBuilder>,
     ) -> Result<ImmutableDag> {
-        let total_levels: usize = chunks.iter().map(|c| c.levels.len()).sum();
-        let total_edges: usize = chunks.iter().map(|c| c.edge_parent_node.len()).sum();
-        let total_parents: usize = chunks.iter().map(|c| c.parent_prob.len()).sum();
-        let total_csr_offsets: usize = chunks.iter().map(|c| c.parent_csr_offsets.len()).sum();
+        let mut lvl_offs = Vec::with_capacity(chunks.len() + 1);
+        let mut edge_offs = Vec::with_capacity(chunks.len() + 1);
+        let mut parent_offs = Vec::with_capacity(chunks.len() + 1);
+        let mut csr_offs = Vec::with_capacity(chunks.len() + 1);
+        lvl_offs.push(0usize);
+        edge_offs.push(0usize);
+        parent_offs.push(0usize);
+        csr_offs.push(0usize);
 
-        let mut levels: Vec<LevelMeta> = Vec::with_capacity(total_levels);
-        let mut edge_parent_node = Vec::with_capacity(total_edges);
-        let mut edge_child_node = Vec::with_capacity(total_edges);
-        let mut edge_symbol = Vec::with_capacity(total_edges);
-        let mut edge_prob = Vec::with_capacity(total_edges);
-        let mut cond_edge_prob = Vec::with_capacity(total_edges);
-        let mut parent_prob = Vec::with_capacity(total_parents);
-        let mut inv_parent_prob = Vec::with_capacity(total_parents);
-        let mut parent_csr_offsets = Vec::with_capacity(total_csr_offsets);
-        let mut parent_csr_edges = Vec::with_capacity(total_edges);
-        let mut pos_array = Vec::with_capacity(total_levels);
-
+        let mut prev_last_child: Option<u32> = None;
         let mut n_nodes = 1usize;
         let mut max_nodes = 0usize;
         let mut max_edges = 0usize;
 
-        for chunk in chunks {
-            if let Some(prev) = levels.last()
+        for chunk in &chunks {
+            if let Some(prev_c) = prev_last_child
                 && let Some(first) = chunk.levels.first()
-                && prev.n_child_nodes != first.n_parent_nodes
+                && prev_c != first.n_parent_nodes
             {
                 bail!(
                     "inconsistent DAG chunk boundary: prev n_child_nodes={} != next n_parent_nodes={}",
-                    prev.n_child_nodes,
+                    prev_c,
                     first.n_parent_nodes
                 );
             }
-            let edge_base = edge_parent_node.len() as u32;
-            let parent_base = parent_prob.len() as u32;
-            let csr_off_base = parent_csr_offsets.len() as u32;
-
-            for mut meta in chunk.levels {
-                meta.edge_offset += edge_base;
-                meta.parent_offset += parent_base;
-                meta.parent_csr_offset += csr_off_base;
-                levels.push(meta);
+            if let Some(last) = chunk.levels.last() {
+                prev_last_child = Some(last.n_child_nodes);
             }
-            for off in chunk.parent_csr_offsets {
-                parent_csr_offsets.push(off + edge_base);
-            }
-            edge_parent_node.extend_from_slice(&chunk.edge_parent_node);
-            edge_child_node.extend_from_slice(&chunk.edge_child_node);
-            edge_symbol.extend_from_slice(&chunk.edge_symbol);
-            edge_prob.extend_from_slice(&chunk.edge_prob);
-            cond_edge_prob.extend_from_slice(&chunk.cond_edge_prob);
-            parent_prob.extend_from_slice(&chunk.parent_prob);
-            inv_parent_prob.extend_from_slice(&chunk.inv_parent_prob);
-            parent_csr_edges.extend_from_slice(&chunk.parent_csr_edges);
-            pos_array.extend_from_slice(&chunk.pos_array);
-
+            lvl_offs.push(lvl_offs.last().unwrap() + chunk.levels.len());
+            edge_offs.push(edge_offs.last().unwrap() + chunk.edge_parent_node.len());
+            parent_offs.push(parent_offs.last().unwrap() + chunk.parent_prob.len());
+            csr_offs.push(csr_offs.last().unwrap() + chunk.parent_csr_offsets.len());
             n_nodes += chunk.n_nodes - 1;
             max_nodes = max_nodes.max(chunk.max_nodes);
             max_edges = max_edges.max(chunk.max_edges);
         }
+
+        let total_levels = *lvl_offs.last().unwrap();
+        let total_edges = *edge_offs.last().unwrap();
+        let total_parents = *parent_offs.last().unwrap();
+        let total_csr_offsets = *csr_offs.last().unwrap();
+
+        let (
+            levels,
+            edge_parent_node,
+            edge_child_node,
+            edge_symbol,
+            edge_prob,
+            cond_edge_prob,
+            parent_prob,
+            inv_parent_prob,
+            parent_csr_offsets,
+            parent_csr_edges,
+            mut pos_array,
+        ) = if total_edges >= 65_536 && rayon::current_num_threads() > 1 {
+            let zero_meta = LevelMeta {
+                edge_offset: 0,
+                n_edges: 0,
+                parent_offset: 0,
+                n_parent_nodes: 0,
+                parent_csr_offset: 0,
+                n_child_nodes: 0,
+            };
+            let mut levels = vec![zero_meta; total_levels];
+            let mut edge_parent_node = vec![0u32; total_edges];
+            let mut edge_child_node = vec![0u32; total_edges];
+            let mut edge_symbol = vec![0u16; total_edges];
+            let mut edge_prob = vec![0.0f32; total_edges];
+            let mut cond_edge_prob = vec![0.0f32; total_edges];
+            let mut parent_prob = vec![0.0f32; total_parents];
+            let mut inv_parent_prob = vec![0.0f32; total_parents];
+            let mut parent_csr_offsets = vec![0u32; total_csr_offsets];
+            let mut parent_csr_edges = vec![0u32; total_edges];
+            let mut pos_array = vec![0.0f64; total_levels];
+
+            Self::fill_merged_chunks_par(
+                &chunks,
+                &lvl_offs,
+                &edge_offs,
+                &parent_offs,
+                &csr_offs,
+                &mut levels,
+                &mut edge_parent_node,
+                &mut edge_child_node,
+                &mut edge_symbol,
+                &mut edge_prob,
+                &mut cond_edge_prob,
+                &mut parent_prob,
+                &mut inv_parent_prob,
+                &mut parent_csr_offsets,
+                &mut parent_csr_edges,
+                &mut pos_array,
+            );
+            (
+                levels,
+                edge_parent_node,
+                edge_child_node,
+                edge_symbol,
+                edge_prob,
+                cond_edge_prob,
+                parent_prob,
+                inv_parent_prob,
+                parent_csr_offsets,
+                parent_csr_edges,
+                pos_array,
+            )
+        } else {
+            let mut levels: Vec<LevelMeta> = Vec::with_capacity(total_levels);
+            let mut edge_parent_node = Vec::with_capacity(total_edges);
+            let mut edge_child_node = Vec::with_capacity(total_edges);
+            let mut edge_symbol = Vec::with_capacity(total_edges);
+            let mut edge_prob = Vec::with_capacity(total_edges);
+            let mut cond_edge_prob = Vec::with_capacity(total_edges);
+            let mut parent_prob = Vec::with_capacity(total_parents);
+            let mut inv_parent_prob = Vec::with_capacity(total_parents);
+            let mut parent_csr_offsets = Vec::with_capacity(total_csr_offsets);
+            let mut parent_csr_edges = Vec::with_capacity(total_edges);
+            let mut pos_array = Vec::with_capacity(total_levels);
+
+            for chunk in chunks {
+                let edge_base = edge_parent_node.len() as u32;
+                let parent_base = parent_prob.len() as u32;
+                let csr_off_base = parent_csr_offsets.len() as u32;
+
+                for mut meta in chunk.levels {
+                    meta.edge_offset += edge_base;
+                    meta.parent_offset += parent_base;
+                    meta.parent_csr_offset += csr_off_base;
+                    levels.push(meta);
+                }
+                for off in chunk.parent_csr_offsets {
+                    parent_csr_offsets.push(off + edge_base);
+                }
+                edge_parent_node.extend_from_slice(&chunk.edge_parent_node);
+                edge_child_node.extend_from_slice(&chunk.edge_child_node);
+                edge_symbol.extend_from_slice(&chunk.edge_symbol);
+                edge_prob.extend_from_slice(&chunk.edge_prob);
+                cond_edge_prob.extend_from_slice(&chunk.cond_edge_prob);
+                parent_prob.extend_from_slice(&chunk.parent_prob);
+                inv_parent_prob.extend_from_slice(&chunk.inv_parent_prob);
+                parent_csr_edges.extend_from_slice(&chunk.parent_csr_edges);
+                pos_array.extend_from_slice(&chunk.pos_array);
+            }
+            (
+                levels,
+                edge_parent_node,
+                edge_child_node,
+                edge_symbol,
+                edge_prob,
+                cond_edge_prob,
+                parent_prob,
+                inv_parent_prob,
+                parent_csr_offsets,
+                parent_csr_edges,
+                pos_array,
+            )
+        };
 
         let mut acc = 0.0f64;
         for p in &mut pos_array {

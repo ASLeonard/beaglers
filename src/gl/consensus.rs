@@ -196,6 +196,7 @@ impl ConsensusPhaser {
             groups
                 .par_iter()
                 .zip(seeds.par_iter())
+                .with_max_len(1)
                 .map(|(&grp, &seed)| run_group(grp, seed))
                 .collect()
         } else {
@@ -366,6 +367,7 @@ impl GenotypeCorrection {
             hap_pairs
                 .par_iter_mut()
                 .zip(seeds.par_iter())
+                .with_max_len(1)
                 .for_each(|(hp, &s_seed)| {
                     let mut local_rng = BeagleRng::new(s_seed);
                     correct_sample(hp, &mut local_rng);
@@ -402,6 +404,28 @@ impl GenotypeValues {
         }
     }
 
+    /// Reuses this buffer's heap allocation for a new sliding window and zeroes
+    /// it in parallel across samples when large.
+    pub fn reset_for_window(&mut self, markers: Arc<MarkerTable>, samples: Arc<SampleTable>) {
+        let total_genotypes = markers.total_genotypes() as usize;
+        let needed = samples.len() * total_genotypes;
+        self.markers = markers;
+        self.samples = samples;
+        self.total_genotypes = total_genotypes;
+        self.values.resize(needed, 0.0f32);
+        if needed == 0 || total_genotypes == 0 {
+            return;
+        }
+        if needed >= 262_144 && rayon::current_num_threads() > 1 {
+            self.values
+                .par_chunks_mut(total_genotypes)
+                .with_max_len(1)
+                .for_each(|slice| slice.fill(0.0));
+        } else {
+            self.values.fill(0.0);
+        }
+    }
+
     #[inline]
     pub fn n_markers(&self) -> usize {
         self.markers.len()
@@ -432,16 +456,31 @@ impl GenotypeValues {
     pub fn initialize_from_gt(&mut self, gl: &GlMatrix) {
         let n_markers = gl.n_markers();
         let n_samples = gl.n_samples();
-        for s in 0..n_samples {
-            let s_off = s * self.total_genotypes;
+        let total_gt = self.total_genotypes;
+        if n_samples == 0 || n_markers == 0 || total_gt == 0 {
+            return;
+        }
+        let markers = &self.markers;
+        let init_sample = |s: usize, slice: &mut [f32]| {
             for m in 0..n_markers {
                 let a1 = gl.allele1(m, s);
                 let a2 = gl.allele2(m, s);
                 if a1 >= 0 && a2 >= 0 {
                     let gt = genotype_index(a1 as usize, a2 as usize);
-                    let base = s_off + self.markers.cum_genotypes(m) as usize;
-                    self.values[base + gt] += 1.0;
+                    let base = markers.cum_genotypes(m) as usize;
+                    slice[base + gt] += 1.0;
                 }
+            }
+        };
+        if n_samples.saturating_mul(n_markers) >= 32_768 && rayon::current_num_threads() > 1 {
+            self.values
+                .par_chunks_mut(total_gt)
+                .enumerate()
+                .with_max_len(1)
+                .for_each(|(s, slice)| init_sample(s, slice));
+        } else {
+            for (s, slice) in self.values.chunks_mut(total_gt).enumerate() {
+                init_sample(s, slice);
             }
         }
     }

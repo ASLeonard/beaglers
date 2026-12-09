@@ -1,21 +1,147 @@
-//! `HapPairSampler`, `RecombHapPairSampler`, and `Weights` matching
+//! `HapPairSampler`, `RecombHapPairSampler`, `GlBaumPool`, and `Weights` matching
 //! `beagle4/main/{HapPairSampler,RecombHapPairSampler}.java`,
 //! `beagle4/haplotype/Weights.java`, and `beagle4/sample/SamplerData.java`.
 
-use crate::gl::consensus::{ConsensusPhaser, GenotypeValues, HapPair, add_into_sample_slice};
+use crate::core::{BeagleRng, Config, GeneticMap, MarkerTable, Pedigree, RefPanel, profiler};
+use crate::gl::consensus::{ConsensusPhaser, GenotypeValues, HapPair};
 use crate::gl::dag::{Dag, ImmutableDag, LinkageEquilibriumDag, MergeableDag};
 use crate::gl::gl_view::GlView;
-use crate::gl::recomb_baum::{RecombSingleBaum, RestrictedDag};
-use crate::gl::single_baum::SingleBaum;
+use crate::gl::recomb_baum::{
+    PermittedStates, RecombSamplingState, RecombSingleBaum, RecombSingleNodes, RestrictedDag,
+};
+use crate::gl::single_baum::{
+    BackwardScratch, ForwardTraceArena, GtProbSink, SingleBaum, SingleSamplingState, build_hap_list,
+};
 use anyhow::Result;
-use crate::core::{BeagleRng, Config, GeneticMap, MarkerTable, Pedigree, RefPanel, profiler};
 use rayon::prelude::*;
+use std::cmp::Reverse;
+use std::sync::Mutex;
 
 pub(crate) const DEFAULT_N_INIT_LEVELS: usize = 500;
 const LINKAGE_EQ_MIN_FREQ: f32 = 0.0001;
 const MIN_CM_DIST: f64 = 1e-7;
 pub(crate) const IBD_LENGTH: f64 = 0.07;
 pub(crate) const IBD_EXTEND: f64 = 0.13;
+
+/// Reusable per-worker forward-backward HMM workspace kept across iterations and windows.
+pub(crate) struct GlBaumWorkspace {
+    trace: ForwardTraceArena,
+    bwd_scratch: BackwardScratch,
+    fwd_nodes: RecombSingleNodes,
+    bwd_nodes: RecombSingleNodes,
+    permitted: PermittedStates,
+    single_state: SingleSamplingState,
+    recomb_state: RecombSamplingState,
+}
+
+impl GlBaumWorkspace {
+    fn new(n_markers: usize, max_nodes: usize) -> Self {
+        Self {
+            trace: ForwardTraceArena::new(n_markers),
+            bwd_scratch: BackwardScratch::default(),
+            fwd_nodes: RecombSingleNodes::new(max_nodes),
+            bwd_nodes: RecombSingleNodes::new(max_nodes),
+            permitted: PermittedStates::all_dag_edges(),
+            single_state: SingleSamplingState::new(0, 0, 0),
+            recomb_state: RecombSamplingState::new(0, 0, 0),
+        }
+    }
+
+    fn prepare_single(&mut self, seed: i64, n_copies: usize, n_markers: usize) {
+        if self.single_state.alleles1.is_empty() && !self.recomb_state.alleles1.is_empty() {
+            std::mem::swap(&mut self.single_state.alleles1, &mut self.recomb_state.alleles1);
+            std::mem::swap(&mut self.single_state.alleles2, &mut self.recomb_state.alleles2);
+        }
+        self.single_state.rng = BeagleRng::new(seed);
+        self.single_state.node1.resize(n_copies, 0);
+        self.single_state.node2.resize(n_copies, 0);
+        self.single_state.node_value.resize(n_copies, 0.0);
+        Self::resize_hap_bufs(&mut self.single_state.alleles1, &mut self.single_state.alleles2, n_copies, n_markers);
+    }
+
+    fn prepare_recomb(&mut self, seed: i64, n_copies: usize, n_markers: usize) {
+        if self.recomb_state.alleles1.is_empty() && !self.single_state.alleles1.is_empty() {
+            std::mem::swap(&mut self.recomb_state.alleles1, &mut self.single_state.alleles1);
+            std::mem::swap(&mut self.recomb_state.alleles2, &mut self.single_state.alleles2);
+        }
+        self.recomb_state.rng = BeagleRng::new(seed);
+        self.recomb_state.node1.resize(n_copies, 0);
+        self.recomb_state.node2.resize(n_copies, 0);
+        self.recomb_state.base_tr_prob.resize(n_copies, 0.0);
+        self.recomb_state.max_sum.resize(n_copies, 0.0);
+        Self::resize_hap_bufs(&mut self.recomb_state.alleles1, &mut self.recomb_state.alleles2, n_copies, n_markers);
+    }
+
+    #[inline]
+    fn resize_hap_bufs(
+        alleles1: &mut Vec<Vec<u8>>,
+        alleles2: &mut Vec<Vec<u8>>,
+        n_copies: usize,
+        n_markers: usize,
+    ) {
+        alleles1.truncate(n_copies);
+        alleles1.resize_with(n_copies, Vec::new);
+        alleles2.truncate(n_copies);
+        alleles2.resize_with(n_copies, Vec::new);
+        for v in alleles1.iter_mut() {
+            v.resize(n_markers, 0);
+        }
+        for v in alleles2.iter_mut() {
+            v.resize(n_markers, 0);
+        }
+    }
+}
+
+/// Persistent pool of `<= nthreads` Baum HMM workspaces plus per-sample
+/// state-count history for LPT (Longest-Processing-Time-First) scheduling.
+#[derive(Default)]
+pub struct GlBaumPool {
+    workspaces: Mutex<Vec<GlBaumWorkspace>>,
+    sample_costs: Mutex<Vec<usize>>,
+}
+
+impl GlBaumPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Resets per-sample cost weights at the start of a new sliding window.
+    pub fn reset_costs(&self) {
+        if let Ok(mut costs) = self.sample_costs.lock() {
+            costs.clear();
+        }
+    }
+
+    fn acquire(&self, n_markers: usize, max_nodes: usize) -> GlBaumWorkspace {
+        let mut guard = self.workspaces.lock().expect("GlBaumPool lock poisoned");
+        guard
+            .pop()
+            .unwrap_or_else(|| GlBaumWorkspace::new(n_markers, max_nodes))
+    }
+
+    fn release(&self, ws: GlBaumWorkspace) {
+        let mut guard = self.workspaces.lock().expect("GlBaumPool lock poisoned");
+        guard.push(ws);
+    }
+
+    fn snapshot_costs(&self, n_samples: usize) -> Vec<usize> {
+        let mut guard = self.sample_costs.lock().expect("GlBaumPool costs lock poisoned");
+        if guard.len() != n_samples {
+            guard.clear();
+            guard.resize(n_samples, 0);
+        }
+        guard.clone()
+    }
+
+    fn update_costs(&self, sample_start: usize, updated: &[usize]) {
+        let mut guard = self.sample_costs.lock().expect("GlBaumPool costs lock poisoned");
+        let needed = sample_start + updated.len();
+        if guard.len() < needed {
+            guard.resize(needed, 0);
+        }
+        guard[sample_start..needed].copy_from_slice(updated);
+    }
+}
 
 /// Computes per-haplotype DAG weights matching `beagle4/haplotype/Weights.java`.
 pub fn compute_weights(ped: &Pedigree, hap_pairs: &[HapPair], n_ref_haps: usize) -> Vec<f32> {
@@ -94,18 +220,23 @@ fn per_sample_seeds(seed: i64, n_samples: usize) -> Vec<i64> {
     (0..n_samples).map(|_| rng.next_long()).collect()
 }
 
-fn run_parallel_sampling<B>(
+fn run_parallel_sampling(
     gl: &GlView<'_>,
     sample_range: std::ops::Range<usize>,
+    max_nodes: usize,
+    pool: &GlBaumPool,
     gv: Option<&mut GenotypeValues>,
-    make_baum: impl Fn() -> B + Sync + Send,
-    sample_one: impl Fn(&mut B, usize, usize, Option<&mut [f64]>) -> Vec<HapPair> + Sync,
+    run_one: impl Fn(&mut GlBaumWorkspace, usize, usize, Option<&mut [f32]>) -> (Vec<HapPair>, usize)
+        + Sync,
 ) -> Vec<HapPair> {
     let reversed = gl.is_reversed();
-    let total_gt = gl.total_genotypes();
-    let markers = gl.base().markers();
+    let n_markers = gl.n_markers();
     let sample_start = sample_range.start;
     let sample_end = sample_range.end;
+    let count = sample_end.saturating_sub(sample_start);
+    if count == 0 {
+        return Vec::new();
+    }
 
     let finalize_hps = |mut hps: Vec<HapPair>| {
         if reversed {
@@ -116,32 +247,40 @@ fn run_parallel_sampling<B>(
         hps
     };
 
-    let per_sample: Vec<Vec<HapPair>> = match gv {
-        Some(gv_ref) => {
-            let mut chunks: Vec<&mut [f32]> = gv_ref.sample_chunks_mut().collect();
-            chunks[sample_start..sample_end]
-                .par_iter_mut()
-                .with_max_len(1)
-                .enumerate()
-                .map_init(
-                    || (make_baum(), vec![0.0f64; total_gt]),
-                    |(baum, gprobs), (offset, dst_slice)| {
-                        let hps = sample_one(baum, sample_start + offset, offset, Some(gprobs));
-                        add_into_sample_slice(markers, dst_slice, gprobs, reversed);
-                        finalize_hps(hps)
-                    },
-                )
-                .collect()
-        }
-        None => (0..(sample_end - sample_start))
-            .into_par_iter()
-            .with_max_len(1)
-            .map_init(make_baum, |baum, offset| {
-                finalize_hps(sample_one(baum, sample_start + offset, offset, None))
-            })
+    let prev_costs = pool.snapshot_costs(gl.n_samples());
+    let has_gt_slots = gl.total_genotypes() > 0;
+    let mut tasks: Vec<(usize, Option<&mut [f32]>)> = match gv {
+        Some(gv_ref) if has_gt_slots => gv_ref
+            .sample_chunks_mut()
+            .skip(sample_start)
+            .take(count)
+            .enumerate()
+            .map(|(offset, slice)| (offset, Some(slice)))
             .collect(),
+        _ => (0..count).map(|offset| (offset, None)).collect(),
     };
-    per_sample.into_iter().flatten().collect()
+
+    tasks.sort_unstable_by_key(|(offset, _)| (Reverse(prev_costs[sample_start + *offset]), *offset));
+
+    let results: Vec<(usize, Vec<HapPair>, usize)> = tasks
+        .into_par_iter()
+        .with_max_len(1)
+        .map(|(offset, gv_slice)| {
+            let mut ws = pool.acquire(n_markers, max_nodes);
+            let (hps, visited) = run_one(&mut ws, sample_start + offset, offset, gv_slice);
+            pool.release(ws);
+            (offset, finalize_hps(hps), visited)
+        })
+        .collect();
+
+    let mut ordered: Vec<Option<Vec<HapPair>>> = vec![None; count];
+    let mut new_costs = vec![0usize; count];
+    for (offset, hps, visited) in results {
+        ordered[offset] = Some(hps);
+        new_costs[offset] = visited;
+    }
+    pool.update_costs(sample_start, &new_costs);
+    ordered.into_iter().flat_map(Option::unwrap).collect()
 }
 
 /// Samples haplotype pairs using a haplotype-cluster DAG without recombination
@@ -151,17 +290,27 @@ pub struct HapPairSampler;
 impl HapPairSampler {
     /// Initial haplotype sampling under a `LinkageEquilibriumDag`.
     pub fn initial_haps(config: &Config, gl: &GlView<'_>, iter_seed: i64) -> Result<Vec<HapPair>> {
+        Self::initial_haps_with_pool(config, gl, iter_seed, &GlBaumPool::new())
+    }
+
+    pub fn initial_haps_with_pool(
+        config: &Config,
+        gl: &GlView<'_>,
+        iter_seed: i64,
+        pool: &GlBaumPool,
+    ) -> Result<Vec<HapPair>> {
         let dag = {
             let _prof = profiler::guard_gl_dag();
             LinkageEquilibriumDag::new(gl, LINKAGE_EQ_MIN_FREQ)?
         };
-        Ok(Self::sample_with_dag(
+        Ok(Self::sample_with_dag_and_pool(
             &dag,
             gl,
             config.nsamples,
             iter_seed,
             0..gl.n_samples(),
             None,
+            pool,
         ))
     }
 
@@ -178,6 +327,31 @@ impl HapPairSampler {
         gv: Option<&mut GenotypeValues>,
         iter_seed: i64,
     ) -> Result<Vec<HapPair>> {
+        Self::sample_with_pool(
+            config,
+            ped,
+            gl_fwd,
+            ref_panel,
+            hap_pairs,
+            use_rev_dag,
+            gv,
+            iter_seed,
+            &GlBaumPool::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_with_pool(
+        config: &Config,
+        ped: &Pedigree,
+        gl_fwd: &GlView<'_>,
+        ref_panel: Option<&RefPanel>,
+        hap_pairs: &[HapPair],
+        use_rev_dag: bool,
+        gv: Option<&mut GenotypeValues>,
+        iter_seed: i64,
+        pool: &GlBaumPool,
+    ) -> Result<Vec<HapPair>> {
         let dag = {
             let _prof = profiler::guard_gl_dag();
             let n_ref_haps = ref_panel.map_or(0, |r| r.n_haps());
@@ -193,13 +367,14 @@ impl HapPairSampler {
             )?
         };
         let gl = gl_fwd.with_reversed(use_rev_dag);
-        Ok(Self::sample_with_dag(
+        Ok(Self::sample_with_dag_and_pool(
             &dag,
             &gl,
             config.nsamples,
             iter_seed,
             0..gl.n_samples(),
             gv,
+            pool,
         ))
     }
 
@@ -212,18 +387,57 @@ impl HapPairSampler {
         sample_range: std::ops::Range<usize>,
         gv: Option<&mut GenotypeValues>,
     ) -> Vec<HapPair> {
-        let _prof = profiler::guard_gl_baum();
-        let seeds = per_sample_seeds(iter_seed, gl.n_samples());
-        run_parallel_sampling(
+        Self::sample_with_dag_and_pool(
+            dag,
             gl,
+            n_copies,
+            iter_seed,
             sample_range,
             gv,
-            || SingleBaum::new(dag, gl, iter_seed, n_copies),
-            |baum, sample, _offset, gprobs| {
-                baum.reseed(seeds[sample]);
-                baum.random_sample(sample, gprobs)
-            },
+            &GlBaumPool::new(),
         )
+    }
+
+    pub fn sample_with_dag_and_pool<D: Dag>(
+        dag: &D,
+        gl: &GlView<'_>,
+        n_copies: usize,
+        iter_seed: i64,
+        sample_range: std::ops::Range<usize>,
+        gv: Option<&mut GenotypeValues>,
+        pool: &GlBaumPool,
+    ) -> Vec<HapPair> {
+        let _prof = profiler::guard_gl_baum();
+        let n_markers = dag.n_levels();
+        let max_nodes = dag.max_nodes().max(1);
+        let seeds = per_sample_seeds(iter_seed, gl.n_samples());
+        run_parallel_sampling(gl, sample_range, max_nodes, pool, gv, |ws, sample, _offset, gv_slice| {
+            ws.prepare_single(seeds[sample], n_copies, n_markers);
+            let sink = match gv_slice {
+                Some(slice) => GtProbSink::AddGvF32(slice),
+                None => GtProbSink::None,
+            };
+            let visited = SingleBaum::run_with_buffers(
+                dag,
+                gl,
+                sample,
+                n_copies,
+                &mut ws.single_state,
+                &mut ws.trace,
+                ws.fwd_nodes.inner_mut(),
+                ws.bwd_nodes.inner_mut(),
+                &mut ws.bwd_scratch,
+                sink,
+            );
+            let hps = if n_markers == 0 {
+                (0..n_copies)
+                    .map(|_| HapPair::new(sample, Vec::new(), Vec::new()))
+                    .collect()
+            } else {
+                build_hap_list(sample, &ws.single_state.alleles1, &ws.single_state.alleles2)
+            };
+            (hps, visited)
+        })
     }
 }
 
@@ -243,6 +457,33 @@ impl RecombHapPairSampler {
         use_rev_dag: bool,
         gv: Option<&mut GenotypeValues>,
         iter_seed: i64,
+    ) -> Result<Vec<HapPair>> {
+        Self::sample_with_pool(
+            config,
+            ped,
+            gen_map,
+            gl_fwd,
+            ref_panel,
+            hap_pairs,
+            use_rev_dag,
+            gv,
+            iter_seed,
+            &GlBaumPool::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_with_pool(
+        config: &Config,
+        ped: &Pedigree,
+        gen_map: &GeneticMap,
+        gl_fwd: &GlView<'_>,
+        ref_panel: Option<&RefPanel>,
+        hap_pairs: &[HapPair],
+        use_rev_dag: bool,
+        gv: Option<&mut GenotypeValues>,
+        iter_seed: i64,
+        pool: &GlBaumPool,
     ) -> Result<Vec<HapPair>> {
         let markers = gl_fwd.base().markers_arc();
         let (p_recomb, rdag) = {
@@ -274,18 +515,46 @@ impl RecombHapPairSampler {
         let _prof_baum = profiler::guard_gl_baum();
         let gl = gl_fwd.with_fuzzy_err(config.gl_err).with_reversed(use_rev_dag);
         let n_samples = gl.n_samples();
+        let n_markers = gl.n_markers();
+        let max_nodes = rdag.dag().max_nodes().max(1);
         let seeds = per_sample_seeds(iter_seed, n_samples);
         let n_copies = config.nsamples;
 
         Ok(run_parallel_sampling(
             &gl,
             0..n_samples,
+            max_nodes,
+            pool,
             gv,
-            || RecombSingleBaum::new(&rdag, &gl, &p_recomb, iter_seed, n_copies),
-            |baum, sample, _offset, gprobs| {
-                baum.reseed(seeds[sample]);
-                let mut permitted = rdag.single_states(sample);
-                baum.random_sample(sample, &mut permitted, gprobs)
+            |ws, sample, _offset, gv_slice| {
+                ws.prepare_recomb(seeds[sample], n_copies, n_markers);
+                rdag.populate_single_states(sample, &mut ws.permitted);
+                let sink = match gv_slice {
+                    Some(slice) => GtProbSink::AddGvF32(slice),
+                    None => GtProbSink::None,
+                };
+                let visited = RecombSingleBaum::run_with_buffers(
+                    &rdag,
+                    &gl,
+                    &p_recomb,
+                    sample,
+                    n_copies,
+                    &mut ws.permitted,
+                    &mut ws.recomb_state,
+                    &mut ws.trace,
+                    &mut ws.fwd_nodes,
+                    &mut ws.bwd_nodes,
+                    &mut ws.bwd_scratch,
+                    sink,
+                );
+                let hps = if n_markers == 0 {
+                    (0..n_copies)
+                        .map(|_| HapPair::new(sample, Vec::new(), Vec::new()))
+                        .collect()
+                } else {
+                    build_hap_list(sample, &ws.recomb_state.alleles1, &ws.recomb_state.alleles2)
+                };
+                (hps, visited)
             },
         ))
     }
@@ -304,33 +573,83 @@ impl RecombHapPairSampler {
         sample_range: std::ops::Range<usize>,
         gv: Option<&mut GenotypeValues>,
     ) -> Vec<HapPair> {
+        Self::sample_chunk_with_ref_rdag_and_pool(
+            rdag,
+            gl,
+            p_recomb,
+            chunk_consensus,
+            n_copies,
+            iter_seed,
+            sample_range,
+            gv,
+            &GlBaumPool::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_chunk_with_ref_rdag_and_pool(
+        rdag: &RestrictedDag,
+        gl: &GlView<'_>,
+        p_recomb: &[f32],
+        chunk_consensus: Option<&[HapPair]>,
+        n_copies: usize,
+        iter_seed: i64,
+        sample_range: std::ops::Range<usize>,
+        gv: Option<&mut GenotypeValues>,
+        pool: &GlBaumPool,
+    ) -> Vec<HapPair> {
         let _prof = profiler::guard_gl_baum();
         let reversed = gl.is_reversed();
         let n_markers = gl.n_markers();
+        let max_nodes = rdag.dag().max_nodes().max(1);
         let seeds = per_sample_seeds(iter_seed, gl.n_samples());
 
         run_parallel_sampling(
             gl,
             sample_range,
+            max_nodes,
+            pool,
             gv,
-            || RecombSingleBaum::new(rdag, gl, p_recomb, iter_seed, n_copies),
-            |baum, sample, offset, gprobs| {
-                baum.reseed(seeds[sample]);
-                let mut permitted = match chunk_consensus {
-                    None => crate::gl::recomb_baum::PermittedStates::all_dag_edges(),
+            |ws, sample, offset, gv_slice| {
+                ws.prepare_recomb(seeds[sample], n_copies, n_markers);
+                match chunk_consensus {
+                    None => ws.permitted.reset_all_dag_edges(),
                     Some(consensus) => {
                         let hp = &consensus[offset];
-                        let mut a1 = hp.alleles1.clone();
-                        let mut a2 = hp.alleles2.clone();
-                        if reversed {
-                            a1.reverse();
-                            a2.reverse();
-                        }
-                        debug_assert_eq!(a1.len(), n_markers);
-                        rdag.external_states(&a1, &a2)
+                        rdag.populate_external_states_with_order(
+                            &hp.alleles1,
+                            &hp.alleles2,
+                            reversed,
+                            &mut ws.permitted,
+                        );
                     }
+                }
+                let sink = match gv_slice {
+                    Some(slice) => GtProbSink::AddGvF32(slice),
+                    None => GtProbSink::None,
                 };
-                baum.random_sample(sample, &mut permitted, gprobs)
+                let visited = RecombSingleBaum::run_with_buffers(
+                    rdag,
+                    gl,
+                    p_recomb,
+                    sample,
+                    n_copies,
+                    &mut ws.permitted,
+                    &mut ws.recomb_state,
+                    &mut ws.trace,
+                    &mut ws.fwd_nodes,
+                    &mut ws.bwd_nodes,
+                    &mut ws.bwd_scratch,
+                    sink,
+                );
+                let hps = if n_markers == 0 {
+                    (0..n_copies)
+                        .map(|_| HapPair::new(sample, Vec::new(), Vec::new()))
+                        .collect()
+                } else {
+                    build_hap_list(sample, &ws.recomb_state.alleles1, &ws.recomb_state.alleles2)
+                };
+                (hps, visited)
             },
         )
     }

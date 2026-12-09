@@ -7,7 +7,8 @@ use crate::gl::consensus::HapPair;
 use crate::gl::dag::{Dag, ImmutableDag};
 use crate::gl::gl_view::GlView;
 use crate::gl::single_baum::{
-    EmCache, ForwardTraceArena, SingleNodes, build_hap_list, compute_marker_gt_offsets,
+    BackwardScratch, EmCache, ForwardTraceArena, GtProbSink, SingleNodes, build_hap_list,
+    compute_marker_gt_offsets,
 };
 use crate::core::{BeagleRng, RefPanel, genotype_index};
 use rayon::prelude::*;
@@ -106,6 +107,11 @@ impl RecombSingleNodes {
         self.n_nodes = n_nodes;
         self.inner.clear_for_level(n_nodes);
     }
+
+    #[inline]
+    pub(crate) fn inner_mut(&mut self) -> &mut SingleNodes {
+        &mut self.inner
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -125,14 +131,23 @@ struct HapSweepCursor {
 
 impl HapSweepCursor {
     fn new(segments: &[HapSegment]) -> Self {
-        let mut starts = segments.to_vec();
-        starts.sort_unstable_by_key(|s| (s.start, s.end, s.hap));
-        Self {
-            starts,
+        let mut cursor = Self {
+            starts: Vec::new(),
             next_idx: 0,
             active: Vec::new(),
             last_marker: None,
-        }
+        };
+        cursor.reset_from(segments);
+        cursor
+    }
+
+    fn reset_from(&mut self, segments: &[HapSegment]) {
+        self.starts.clear();
+        self.starts.extend_from_slice(segments);
+        self.starts.sort_unstable_by_key(|s| (s.start, s.end, s.hap));
+        self.next_idx = 0;
+        self.active.clear();
+        self.last_marker = None;
     }
 
     #[inline]
@@ -299,21 +314,23 @@ impl RestrictedDag {
 
         let mut hap_states = vec![0u32; n_markers * n_dag_haps];
         if n_markers > 0 && n_dag_haps > 0 {
-            const H_BLOCK: usize = 64;
+            let h_block = (n_dag_haps / 128).clamp(4, 32);
             let strip_markers = ((16 * 1024 * 1024) / (n_dag_haps.max(1) * 4))
-                .clamp(16, 1024)
+                .clamp(16, 4096)
                 .min(n_markers);
             let mut cur_nodes = vec![0u32; n_dag_haps];
+            let mut strip_buf = vec![0u32; strip_markers * n_dag_haps];
             for m0 in (0..n_markers).step_by(strip_markers) {
                 let m1 = (m0 + strip_markers).min(n_markers);
                 let strip_len = m1 - m0;
-                let blocks: Vec<Vec<u32>> = cur_nodes
-                    .par_chunks_mut(H_BLOCK)
+                let active_strip = &mut strip_buf[..strip_len * n_dag_haps];
+                active_strip
+                    .par_chunks_mut(h_block * strip_len)
+                    .zip(cur_nodes.par_chunks_mut(h_block))
                     .enumerate()
-                    .map(|(blk_idx, nodes_chunk)| {
-                        let h0 = blk_idx * H_BLOCK;
+                    .for_each(|(blk_idx, (local, nodes_chunk))| {
+                        let h0 = blk_idx * h_block;
                         let h_len = nodes_chunk.len();
-                        let mut local = vec![0u32; strip_len * h_len];
                         for (lh, node_ref) in nodes_chunk.iter_mut().enumerate() {
                             let h = h0 + lh;
                             let h_off = h * n_markers;
@@ -328,19 +345,18 @@ impl RestrictedDag {
                             }
                             *node_ref = node as u32;
                         }
-                        local
-                    })
-                    .collect();
+                    });
 
                 hap_states[m0 * n_dag_haps..m1 * n_dag_haps]
                     .par_chunks_mut(n_dag_haps)
                     .enumerate()
                     .for_each(|(off, row)| {
-                        for (blk_idx, blk) in blocks.iter().enumerate() {
-                            let h0 = blk_idx * H_BLOCK;
-                            let h_len = (n_dag_haps - h0).min(H_BLOCK);
+                        let mut h0 = 0usize;
+                        for blk in active_strip.chunks(h_block * strip_len) {
+                            let h_len = (n_dag_haps - h0).min(h_block);
                             row[h0..h0 + h_len]
                                 .copy_from_slice(&blk[off * h_len..(off + 1) * h_len]);
+                            h0 += h_len;
                         }
                     });
             }
@@ -387,6 +403,7 @@ impl RestrictedDag {
         let window_starts = Self::compute_window_starts(&pos, ibd_length);
         let windows: Vec<IbsWindow> = (0..window_starts.len())
             .into_par_iter()
+            .with_max_len(1)
             .map(|w| {
                 let start = window_starts[w];
                 let end = if w + 1 < window_starts.len() {
@@ -516,38 +533,58 @@ impl RestrictedDag {
     }
 
     /// Finds filtered & containment-pruned IBS segments for a haplotype in `0..n_dag_haps`.
-    fn ibs_segs_for_dag_hap(&self, hap: usize) -> Vec<HapSegment> {
-        let mut segs = self.filtered_find_with_alleles(
+    fn ibs_segs_for_dag_hap_into(
+        &self,
+        hap: usize,
+        scratch: &mut IbsQueryScratch,
+        out_segs: &mut Vec<HapSegment>,
+    ) {
+        self.filtered_find_with_alleles_into(
             Some(hap),
             &self.hap_alleles[hap * self.n_markers..(hap + 1) * self.n_markers],
+            &mut scratch.prev,
+            &mut scratch.next,
+            &mut scratch.raw_segs,
         );
-        Self::containment_filter(&mut segs, END_FILTER);
-        segs
+        Self::containment_filter_into(&mut scratch.raw_segs, &mut scratch.active, out_segs, END_FILTER);
     }
 
     /// Finds filtered & containment-pruned IBS segments for an external target haplotype
     /// against `self.hap_alleles` (`--gl-ref-dag` mode).
-    fn ibs_segs_for_external_hap(&self, query_alleles: &[u8]) -> Vec<HapSegment> {
-        let mut segs = self.filtered_find_with_alleles(None, query_alleles);
-        Self::containment_filter(&mut segs, END_FILTER);
-        segs
+    fn ibs_segs_for_external_hap_into(
+        &self,
+        query_alleles: &[u8],
+        scratch: &mut IbsQueryScratch,
+        out_segs: &mut Vec<HapSegment>,
+    ) {
+        self.filtered_find_with_alleles_into(
+            None,
+            query_alleles,
+            &mut scratch.prev,
+            &mut scratch.next,
+            &mut scratch.raw_segs,
+        );
+        Self::containment_filter_into(&mut scratch.raw_segs, &mut scratch.active, out_segs, END_FILTER);
     }
 
-    fn filtered_find_with_alleles(
+    fn filtered_find_with_alleles_into(
         &self,
         self_hap: Option<usize>,
         query_alleles: &[u8],
-    ) -> Vec<HapSegment> {
-        let mut segments = Vec::new();
+        prev: &mut FxHashMap<u32, usize>,
+        next: &mut FxHashMap<u32, usize>,
+        segments: &mut Vec<HapSegment>,
+    ) {
+        segments.clear();
         if self.windows.is_empty() {
-            return segments;
+            return;
         }
-        let mut prev: FxHashMap<u32, usize> = FxHashMap::default();
-        let mut next: FxHashMap<u32, usize> = FxHashMap::default();
+        prev.clear();
+        next.clear();
 
-        self.window_matches(0, self_hap, query_alleles, &mut prev);
+        self.window_matches(0, self_hap, query_alleles, prev);
         for w in 1..self.windows.len() {
-            self.window_matches(w, self_hap, query_alleles, &mut next);
+            self.window_matches(w, self_hap, query_alleles, next);
             let mut min_ext_start = usize::MAX;
             for (&h, start_w) in next.iter_mut() {
                 if let Some(prev_start) = prev.remove(&h) {
@@ -557,30 +594,29 @@ impl RestrictedDag {
                     }
                 }
             }
-            for (&h, &start_w) in &prev {
+            for (&h, &start_w) in prev.iter() {
                 if start_w <= min_ext_start {
                     self.maybe_save_segment(
                         query_alleles,
                         h as usize,
                         self.windows[start_w].start,
                         self.windows[w].start,
-                        &mut segments,
+                        segments,
                     );
                 }
             }
             prev.clear();
-            std::mem::swap(&mut prev, &mut next);
+            std::mem::swap(prev, next);
         }
-        for (&h, &start_w) in &prev {
+        for (&h, &start_w) in prev.iter() {
             self.maybe_save_segment(
                 query_alleles,
                 h as usize,
                 self.windows[start_w].start,
                 self.n_markers,
-                &mut segments,
+                segments,
             );
         }
-        segments
     }
 
     fn window_matches(
@@ -649,18 +685,23 @@ impl RestrictedDag {
         }
     }
 
-    fn containment_filter(segs: &mut Vec<HapSegment>, min_end_diff: usize) {
+    fn containment_filter_into(
+        segs: &mut [HapSegment],
+        active: &mut Vec<HapSegment>,
+        filtered: &mut Vec<HapSegment>,
+        min_end_diff: usize,
+    ) {
+        filtered.clear();
         if segs.is_empty() {
             return;
         }
-        segs.sort_by(|a, b| {
+        segs.sort_unstable_by(|a, b| {
             a.start
                 .cmp(&b.start)
                 .then_with(|| b.end.cmp(&a.end))
                 .then_with(|| a.hap.cmp(&b.hap))
         });
-        let mut active: Vec<HapSegment> = Vec::new();
-        let mut filtered: Vec<HapSegment> = Vec::with_capacity(segs.len() / 5 + 1);
+        active.clear();
         for &hs in segs.iter() {
             let mut exclude = false;
             active.retain(|cover| {
@@ -680,11 +721,15 @@ impl RestrictedDag {
                 filtered.push(hs);
             }
         }
-        *segs = filtered;
     }
 
-    fn extend_segments(&self, self_hap: Option<usize>, ibd_segs: &[HapSegment]) -> Vec<HapSegment> {
-        let mut extended = Vec::with_capacity(ibd_segs.len() + 1);
+    fn extend_segments_into(
+        &self,
+        self_hap: Option<usize>,
+        ibd_segs: &[HapSegment],
+        extended: &mut Vec<HapSegment>,
+    ) {
+        extended.clear();
         let last_marker = self.n_markers.saturating_sub(1);
         if let Some(h) = self_hap {
             extended.push(HapSegment {
@@ -718,7 +763,6 @@ impl RestrictedDag {
                 end,
             });
         }
-        extended
     }
 
     fn ext_start_index(&self, start: usize) -> usize {
@@ -731,25 +775,99 @@ impl RestrictedDag {
         self.pos.partition_point(|&p| p <= target).saturating_sub(1)
     }
 
-    /// Builds `PermittedStates` for a target sample whose two haplotypes are in `dag`.
-    pub fn single_states(&self, sample: usize) -> PermittedStates {
+    /// Populates `out` with permitted state segments for a target sample whose two
+    /// haplotypes are in `dag`, reusing internal scratch buffers across samples.
+    pub fn populate_single_states(&self, sample: usize, out: &mut PermittedStates) {
         let hap1 = 2 * sample;
         let hap2 = hap1 + 1;
-        let segs1 = self.ibs_segs_for_dag_hap(hap1);
-        let segs2 = self.ibs_segs_for_dag_hap(hap2);
-        let ext1 = self.extend_segments(Some(hap1), &segs1);
-        let ext2 = self.extend_segments(Some(hap2), &segs2);
-        PermittedStates::from_segments(&ext1, &ext2)
+        {
+            let mut segs1 = std::mem::take(&mut out.query.segs1);
+            let mut segs2 = std::mem::take(&mut out.query.segs2);
+            self.ibs_segs_for_dag_hap_into(hap1, &mut out.query, &mut segs1);
+            self.ibs_segs_for_dag_hap_into(hap2, &mut out.query, &mut segs2);
+            self.extend_segments_into(Some(hap1), &segs1, &mut out.query.ext1);
+            self.extend_segments_into(Some(hap2), &segs2, &mut out.query.ext2);
+            out.query.segs1 = segs1;
+            out.query.segs2 = segs2;
+        }
+        out.all_edges = false;
+        out.sweep1.reset_from(&out.query.ext1);
+        out.sweep2.reset_from(&out.query.ext2);
+    }
+
+    /// Populates `out` for an external target haplotype pair (`--gl-ref-dag` mode),
+    /// reusing all IBS/sweep allocations across samples.
+    pub fn populate_external_states(
+        &self,
+        q_alleles1: &[u8],
+        q_alleles2: &[u8],
+        out: &mut PermittedStates,
+    ) {
+        {
+            let mut segs1 = std::mem::take(&mut out.query.segs1);
+            let mut segs2 = std::mem::take(&mut out.query.segs2);
+            self.ibs_segs_for_external_hap_into(q_alleles1, &mut out.query, &mut segs1);
+            self.ibs_segs_for_external_hap_into(q_alleles2, &mut out.query, &mut segs2);
+            self.extend_segments_into(None, &segs1, &mut out.query.ext1);
+            self.extend_segments_into(None, &segs2, &mut out.query.ext2);
+            out.query.segs1 = segs1;
+            out.query.segs2 = segs2;
+        }
+        out.all_edges = false;
+        out.sweep1.reset_from(&out.query.ext1);
+        out.sweep2.reset_from(&out.query.ext2);
+    }
+
+    /// Reverses forward query haplotypes in scratch when needed and populates `out`.
+    pub fn populate_external_states_with_order(
+        &self,
+        fwd_alleles1: &[u8],
+        fwd_alleles2: &[u8],
+        reversed: bool,
+        out: &mut PermittedStates,
+    ) {
+        if !reversed {
+            self.populate_external_states(fwd_alleles1, fwd_alleles2, out);
+            return;
+        }
+        let mut rev1 = std::mem::take(&mut out.query.rev1);
+        let mut rev2 = std::mem::take(&mut out.query.rev2);
+        rev1.clear();
+        rev1.extend(fwd_alleles1.iter().rev().copied());
+        rev2.clear();
+        rev2.extend(fwd_alleles2.iter().rev().copied());
+        self.populate_external_states(&rev1, &rev2, out);
+        out.query.rev1 = rev1;
+        out.query.rev2 = rev2;
+    }
+
+    /// Builds `PermittedStates` for a target sample whose two haplotypes are in `dag`.
+    pub fn single_states(&self, sample: usize) -> PermittedStates {
+        let mut out = PermittedStates::all_dag_edges();
+        self.populate_single_states(sample, &mut out);
+        out
     }
 
     /// Builds `PermittedStates` for an external target haplotype pair (`--gl-ref-dag` mode).
     pub fn external_states(&self, q_alleles1: &[u8], q_alleles2: &[u8]) -> PermittedStates {
-        let segs1 = self.ibs_segs_for_external_hap(q_alleles1);
-        let segs2 = self.ibs_segs_for_external_hap(q_alleles2);
-        let ext1 = self.extend_segments(None, &segs1);
-        let ext2 = self.extend_segments(None, &segs2);
-        PermittedStates::from_segments(&ext1, &ext2)
+        let mut out = PermittedStates::all_dag_edges();
+        self.populate_external_states(q_alleles1, q_alleles2, &mut out);
+        out
     }
+}
+
+#[derive(Default)]
+struct IbsQueryScratch {
+    prev: FxHashMap<u32, usize>,
+    next: FxHashMap<u32, usize>,
+    raw_segs: Vec<HapSegment>,
+    active: Vec<HapSegment>,
+    segs1: Vec<HapSegment>,
+    segs2: Vec<HapSegment>,
+    ext1: Vec<HapSegment>,
+    ext2: Vec<HapSegment>,
+    rev1: Vec<u8>,
+    rev2: Vec<u8>,
 }
 
 /// Permitted `(edge1, edge2)` state pairs per marker (`SinglePermittedStates`).
@@ -763,23 +881,10 @@ pub struct PermittedStates {
     stamp2: Vec<u32>,
     cur_gen: u32,
     pairs: Vec<(u32, u32)>,
+    query: IbsQueryScratch,
 }
 
 impl PermittedStates {
-    fn from_segments(ext1: &[HapSegment], ext2: &[HapSegment]) -> Self {
-        Self {
-            all_edges: false,
-            sweep1: HapSweepCursor::new(ext1),
-            sweep2: HapSweepCursor::new(ext2),
-            edges1: Vec::new(),
-            edges2: Vec::new(),
-            stamp1: Vec::new(),
-            stamp2: Vec::new(),
-            cur_gen: 0,
-            pairs: Vec::new(),
-        }
-    }
-
     /// Permits all `(edge1, edge2)` pairs in `rdag.dag()` at every marker.
     pub fn all_dag_edges() -> Self {
         Self {
@@ -792,7 +897,13 @@ impl PermittedStates {
             stamp2: Vec::new(),
             cur_gen: 0,
             pairs: Vec::new(),
+            query: IbsQueryScratch::default(),
         }
+    }
+
+    #[inline]
+    pub fn reset_all_dag_edges(&mut self) {
+        self.all_edges = true;
     }
 
     /// Populates `self.pairs` with deduplicated symmetric `(edge1, edge2)` pairs for `marker`.
@@ -873,25 +984,43 @@ impl PermittedStates {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct RecombSamplingState {
+    pub(crate) rng: BeagleRng,
+    pub(crate) node1: Vec<usize>,
+    pub(crate) node2: Vec<usize>,
+    pub(crate) base_tr_prob: Vec<f32>,
+    pub(crate) max_sum: Vec<f32>,
+    pub(crate) alleles1: Vec<Vec<u8>>,
+    pub(crate) alleles2: Vec<Vec<u8>>,
+}
+
+impl RecombSamplingState {
+    pub(crate) fn new(seed: i64, n_copies: usize, n_markers: usize) -> Self {
+        Self {
+            rng: BeagleRng::new(seed),
+            node1: vec![0; n_copies],
+            node2: vec![0; n_copies],
+            base_tr_prob: vec![0.0; n_copies],
+            max_sum: vec![0.0; n_copies],
+            alleles1: vec![vec![0u8; n_markers]; n_copies],
+            alleles2: vec![vec![0u8; n_markers]; n_copies],
+        }
+    }
+}
+
 /// Forward-backward HMM sampler with Li-Stephens-style DAG recombination
 /// (`beagle4/sample/RecombSingleBaum.java`).
 pub struct RecombSingleBaum<'a> {
     rdag: &'a RestrictedDag,
     gl: &'a GlView<'a>,
     p_recomb: &'a [f32],
-    n_markers: usize,
     n_samples_per_individual: usize,
-    rng: BeagleRng,
-    marker_gt_offsets: Vec<usize>,
-    node1: Vec<usize>,
-    node2: Vec<usize>,
-    base_tr_prob: Vec<f32>,
-    max_sum: Vec<f32>,
-    alleles1: Vec<Vec<u8>>,
-    alleles2: Vec<Vec<u8>>,
+    sample_state: RecombSamplingState,
     trace: ForwardTraceArena,
     fwd_nodes: RecombSingleNodes,
     bwd_nodes: RecombSingleNodes,
+    bwd_scratch: BackwardScratch,
 }
 
 impl<'a> RecombSingleBaum<'a> {
@@ -908,132 +1037,269 @@ impl<'a> RecombSingleBaum<'a> {
         assert!(n_samples_per_individual >= 1);
 
         let n_markers = dag.n_levels();
-        let marker_gt_offsets = compute_marker_gt_offsets(gl);
         let max_nodes = dag.max_nodes().max(1);
 
         Self {
             rdag,
             gl,
             p_recomb,
-            n_markers,
             n_samples_per_individual,
-            rng: BeagleRng::new(seed),
-            marker_gt_offsets,
-            node1: vec![0; n_samples_per_individual],
-            node2: vec![0; n_samples_per_individual],
-            base_tr_prob: vec![0.0; n_samples_per_individual],
-            max_sum: vec![0.0; n_samples_per_individual],
-            alleles1: vec![vec![0u8; n_markers]; n_samples_per_individual],
-            alleles2: vec![vec![0u8; n_markers]; n_samples_per_individual],
+            sample_state: RecombSamplingState::new(seed, n_samples_per_individual, n_markers),
             trace: ForwardTraceArena::new(n_markers),
             fwd_nodes: RecombSingleNodes::new(max_nodes),
             bwd_nodes: RecombSingleNodes::new(max_nodes),
+            bwd_scratch: BackwardScratch::default(),
         }
     }
 
     /// Reseeds the RNG before reusing this scratch buffer on another sample.
     #[inline]
     pub fn reseed(&mut self, seed: i64) {
-        self.rng = BeagleRng::new(seed);
+        self.sample_state.rng = BeagleRng::new(seed);
     }
 
     pub fn random_sample(
         &mut self,
         sample: usize,
         permitted: &mut PermittedStates,
-        mut gt_probs: Option<&mut [f64]>,
+        gt_probs: Option<&mut [f64]>,
     ) -> Vec<HapPair> {
-        if self.n_markers == 0 {
-            return (0..self.n_samples_per_individual)
-                .map(|_| HapPair::new(sample, Vec::new(), Vec::new()))
-                .collect();
+        let offsets;
+        let sink = match gt_probs {
+            Some(dst) => {
+                offsets = compute_marker_gt_offsets(self.gl);
+                GtProbSink::WriteF64 {
+                    dst,
+                    offsets: &offsets,
+                }
+            }
+            None => GtProbSink::None,
+        };
+        Self::run_with_buffers(
+            self.rdag,
+            self.gl,
+            self.p_recomb,
+            sample,
+            self.n_samples_per_individual,
+            permitted,
+            &mut self.sample_state,
+            &mut self.trace,
+            &mut self.fwd_nodes,
+            &mut self.bwd_nodes,
+            &mut self.bwd_scratch,
+            sink,
+        );
+        build_hap_list(
+            sample,
+            &self.sample_state.alleles1,
+            &self.sample_state.alleles2,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_with_buffers(
+        rdag: &RestrictedDag,
+        gl: &GlView<'_>,
+        p_recomb: &[f32],
+        sample: usize,
+        n_copies: usize,
+        permitted: &mut PermittedStates,
+        sample_state: &mut RecombSamplingState,
+        trace: &mut ForwardTraceArena,
+        fwd_nodes: &mut RecombSingleNodes,
+        bwd_nodes: &mut RecombSingleNodes,
+        bwd_scratch: &mut BackwardScratch,
+        mut gt_sink: GtProbSink<'_>,
+    ) -> usize {
+        let n_markers = rdag.dag().n_levels();
+        if n_markers == 0 {
+            return 0;
         }
-        self.forward_algorithm(sample, permitted);
-        let last_m = self.n_markers - 1;
-        self.init_sample_alleles(last_m, sample);
-        if let Some(ref mut gp) = gt_probs {
-            self.set_initial_backward_values(last_m, sample, gp);
-        }
-        for m in (0..last_m).rev() {
-            self.sample_alleles(m, sample);
-            if let Some(ref mut gp) = gt_probs {
-                self.set_backward_values(m, sample, gp);
+        Self::forward_algorithm(rdag, gl, p_recomb, sample, permitted, trace, fwd_nodes);
+        let visited = trace.total_states();
+        match gt_sink {
+            GtProbSink::None => {
+                Self::run_backward_sample(rdag, gl, p_recomb, sample, n_copies, trace, sample_state);
+            }
+            _ if gl.n_samples() < 2 * rayon::current_num_threads() => {
+                rayon::join(
+                    || {
+                        Self::run_backward_sample(
+                            rdag,
+                            gl,
+                            p_recomb,
+                            sample,
+                            n_copies,
+                            trace,
+                            sample_state,
+                        );
+                    },
+                    || {
+                        Self::run_backward_gp(
+                            rdag,
+                            gl,
+                            p_recomb,
+                            sample,
+                            trace,
+                            bwd_nodes,
+                            bwd_scratch,
+                            &mut gt_sink,
+                        );
+                    },
+                );
+            }
+            _ => {
+                Self::run_backward_sample(rdag, gl, p_recomb, sample, n_copies, trace, sample_state);
+                Self::run_backward_gp(
+                    rdag,
+                    gl,
+                    p_recomb,
+                    sample,
+                    trace,
+                    bwd_nodes,
+                    bwd_scratch,
+                    &mut gt_sink,
+                );
             }
         }
-        self.hap_list(sample)
+        visited
     }
 
-    fn hap_list(&self, sample: usize) -> Vec<HapPair> {
-        build_hap_list(sample, &self.alleles1, &self.alleles2)
-    }
-
-    fn init_sample_alleles(&mut self, last_marker: usize, sample: usize) {
-        for copy in 0..self.n_samples_per_individual {
-            let state = self.initial_random_state(last_marker);
-            self.save_current_data(last_marker, sample, copy, state);
+    fn run_backward_sample(
+        rdag: &RestrictedDag,
+        gl: &GlView<'_>,
+        p_recomb: &[f32],
+        sample: usize,
+        n_copies: usize,
+        trace: &ForwardTraceArena,
+        st: &mut RecombSamplingState,
+    ) {
+        let n_markers = rdag.dag().n_levels();
+        let last_m = n_markers - 1;
+        let em_cache = EmCache::new(gl, last_m, sample);
+        for copy in 0..n_copies {
+            let state = Self::initial_random_state(trace, last_m, &mut st.rng);
+            Self::save_current_data(rdag, gl, &em_cache, trace, st, last_m, sample, copy, state);
+        }
+        for m in (0..last_m).rev() {
+            let em_cache = EmCache::new(gl, m, sample);
+            for copy in 0..n_copies {
+                let state = Self::random_previous_state(rdag, p_recomb, trace, st, m, copy);
+                Self::save_current_data(rdag, gl, &em_cache, trace, st, m, sample, copy, state);
+            }
         }
     }
 
-    fn initial_random_state(&mut self, marker: usize) -> usize {
-        let range = self.trace.level_range(marker);
-        let d = self.rng.next_float();
+    #[allow(clippy::too_many_arguments)]
+    fn run_backward_gp(
+        rdag: &RestrictedDag,
+        gl: &GlView<'_>,
+        p_recomb: &[f32],
+        sample: usize,
+        trace: &ForwardTraceArena,
+        bwd_nodes: &mut RecombSingleNodes,
+        bwd_scratch: &mut BackwardScratch,
+        gt_sink: &mut GtProbSink<'_>,
+    ) {
+        let n_markers = rdag.dag().n_levels();
+        let last_m = n_markers - 1;
+        Self::set_initial_backward_values(
+            rdag,
+            gl,
+            trace,
+            bwd_nodes,
+            bwd_scratch,
+            last_m,
+            sample,
+            gt_sink,
+        );
+        for m in (0..last_m).rev() {
+            Self::set_backward_values(
+                rdag,
+                gl,
+                p_recomb,
+                trace,
+                bwd_nodes,
+                bwd_scratch,
+                m,
+                sample,
+                gt_sink,
+            );
+        }
+    }
+
+    fn initial_random_state(trace: &ForwardTraceArena, marker: usize, rng: &mut BeagleRng) -> usize {
+        let range = trace.level_range(marker);
+        let d = rng.next_float();
         let mut sum = 0.0f32;
-        for j in range.clone() {
-            sum += self.trace.fwd_values[j];
+        for (off, ts) in trace.states[range.clone()].iter().enumerate() {
+            sum += ts.val;
             if d <= sum {
-                return j;
+                return range.start + off;
             }
         }
         range.end - 1
     }
 
-    fn save_current_data(&mut self, marker: usize, sample: usize, copy: usize, state_idx: usize) {
-        let dag = self.rdag.dag();
-        let e1 = self.trace.edges1[state_idx] as usize;
-        let e2 = self.trace.edges2[state_idx] as usize;
+    #[allow(clippy::too_many_arguments)]
+    fn save_current_data(
+        rdag: &RestrictedDag,
+        gl: &GlView<'_>,
+        em_cache: &EmCache,
+        trace: &ForwardTraceArena,
+        st: &mut RecombSamplingState,
+        marker: usize,
+        sample: usize,
+        copy: usize,
+        state_idx: usize,
+    ) {
+        let dag = rdag.dag();
+        let ts = trace.states[state_idx];
+        let e1 = ts.e1 as usize;
+        let e2 = ts.e2 as usize;
         let s1 = dag.symbol(marker, e1);
         let s2 = dag.symbol(marker, e2);
-        self.node1[copy] = dag.parent_node(marker, e1);
-        self.node2[copy] = dag.parent_node(marker, e2);
+        st.node1[copy] = dag.parent_node(marker, e1);
+        st.node2[copy] = dag.parent_node(marker, e2);
         let p1 = dag.edge_prob(marker, e1);
         let p2 = dag.edge_prob(marker, e2);
-        self.base_tr_prob[copy] = p1 * p2;
-        let em = self.gl.gl(marker, sample, s1, s2);
-        let num = self.trace.fwd_values[state_idx] * self.trace.fwd_value_sums[marker];
-        self.max_sum[copy] = if em > 0.0 { num / em } else { num };
-        self.alleles1[copy][marker] = s1 as u8;
-        self.alleles2[copy][marker] = s2 as u8;
+        st.base_tr_prob[copy] = p1 * p2;
+        let em = em_cache.get(gl, marker, sample, s1, s2);
+        let num = ts.val * trace.fwd_value_sums[marker];
+        st.max_sum[copy] = if em > 0.0 { num / em } else { num };
+        st.alleles1[copy][marker] = s1 as u8;
+        st.alleles2[copy][marker] = s2 as u8;
     }
 
-    fn sample_alleles(&mut self, marker: usize, sample: usize) {
-        for copy in 0..self.n_samples_per_individual {
-            let state = self.random_previous_state(marker, copy);
-            self.save_current_data(marker, sample, copy, state);
-        }
-    }
-
-    fn random_previous_state(&mut self, marker: usize, copy: usize) -> usize {
-        let dag = self.rdag.dag();
-        let range = self.trace.level_range(marker);
-        let n1 = self.node1[copy];
-        let n2 = self.node2[copy];
+    fn random_previous_state(
+        rdag: &RestrictedDag,
+        p_recomb_arr: &[f32],
+        trace: &ForwardTraceArena,
+        st: &mut RecombSamplingState,
+        marker: usize,
+        copy: usize,
+    ) -> usize {
+        let dag = rdag.dag();
+        let range = trace.level_range(marker);
+        let n1 = st.node1[copy];
+        let n2 = st.node2[copy];
         let inv_np1 = dag.inv_parent_prob(marker + 1, n1);
         let inv_np2 = dag.inv_parent_prob(marker + 1, n2);
-        let p_recomb = self.p_recomb[marker + 1];
-        let base_tp = self.base_tr_prob[copy];
+        let p_recomb = p_recomb_arr[marker + 1];
+        let base_tp = st.base_tr_prob[copy];
         let rec0 = (1.0 - p_recomb) * (1.0 - p_recomb) * base_tp * (inv_np1 * inv_np2);
         let rec1_a = (1.0 - p_recomb) * p_recomb * base_tp * inv_np1;
         let rec1_b = p_recomb * (1.0 - p_recomb) * base_tp * inv_np2;
         let rec2 = p_recomb * p_recomb * base_tp;
 
         let c_nodes = dag.edge_child_node_slice(marker);
-        let d = self.rng.next_float() * self.max_sum[copy];
+        let n1_u32 = n1 as u32;
+        let n2_u32 = n2 as u32;
+        let d = st.rng.next_float() * st.max_sum[copy];
         let mut sum = 0.0f32;
-        for j in range.clone() {
-            let cn1 = c_nodes[self.trace.edges1[j] as usize] as usize;
-            let cn2 = c_nodes[self.trace.edges2[j] as usize] as usize;
-            let no_jump1 = cn1 == n1;
-            let no_jump2 = cn2 == n2;
+        for (off, ts) in trace.states[range.clone()].iter().enumerate() {
+            let no_jump1 = c_nodes[ts.e1 as usize] == n1_u32;
+            let no_jump2 = c_nodes[ts.e2 as usize] == n2_u32;
             let mut tp = rec2;
             if no_jump1 && no_jump2 {
                 tp += rec0;
@@ -1044,35 +1310,43 @@ impl<'a> RecombSingleBaum<'a> {
             if no_jump2 {
                 tp += rec1_b;
             }
-            sum += self.trace.fwd_values[j] * tp;
+            sum += ts.val * tp;
             if d <= sum {
-                return j;
+                return range.start + off;
             }
         }
         range.end - 1
     }
 
-    fn forward_algorithm(&mut self, sample: usize, permitted: &mut PermittedStates) {
-        let dag = self.rdag.dag();
-        self.trace.reset(self.n_markers);
-        self.fwd_nodes.clear_for_level(dag.n_parent_nodes(0));
-        self.fwd_nodes.sum_update(0, 0, 1.0);
+    fn forward_algorithm(
+        rdag: &RestrictedDag,
+        gl: &GlView<'_>,
+        p_recomb: &[f32],
+        sample: usize,
+        permitted: &mut PermittedStates,
+        trace: &mut ForwardTraceArena,
+        fwd_nodes: &mut RecombSingleNodes,
+    ) {
+        let dag = rdag.dag();
+        let n_markers = dag.n_levels();
+        trace.reset(n_markers);
+        fwd_nodes.clear_for_level(dag.n_parent_nodes(0));
+        fwd_nodes.sum_update(0, 0, 1.0);
 
-        for marker in 0..self.n_markers {
-            let permitted_pairs = permitted.set_marker(self.rdag, marker);
-            let start = self.trace.cur_offset();
+        for (marker, &p_rec) in p_recomb.iter().enumerate().take(n_markers) {
+            let permitted_pairs = permitted.set_marker(rdag, marker);
+            let start = trace.cur_offset();
 
-            let p_rec = self.p_recomb[marker];
             let rec0 = (1.0 - p_rec) * (1.0 - p_rec);
             let rec1 = p_rec * (1.0 - p_rec);
             let rec2 = p_rec * p_rec;
-            let em_cache = EmCache::new(self.gl, marker, sample);
+            let em_cache = EmCache::new(gl, marker, sample);
 
             let symbols = dag.edge_symbol_slice(marker);
             let cond_ep = dag.cond_edge_prob_slice(marker);
             let p_nodes = dag.edge_parent_node_slice(marker);
             let p_probs = dag.parent_prob_slice(marker);
-            let sum_val = self.fwd_nodes.sum_value();
+            let sum_val = fwd_nodes.sum_value();
 
             let mut value_sum = 0.0f32;
             for check_ep in [true, false] {
@@ -1081,7 +1355,7 @@ impl<'a> RecombSingleBaum<'a> {
                     let e2 = e2_u32 as usize;
                     let em_prob = if check_ep {
                         let em = em_cache.get(
-                            self.gl,
+                            gl,
                             marker,
                             sample,
                             symbols[e1] as usize,
@@ -1100,144 +1374,182 @@ impl<'a> RecombSingleBaum<'a> {
                     let pnp1 = p_probs[pn1];
                     let pnp2 = p_probs[pn2];
 
-                    let mut fwd_val = rec0 * ep * self.fwd_nodes.value(pn1, pn2)
-                        + rec1 * ep * pnp2 * self.fwd_nodes.sum_node1_value(pn1)
-                        + rec1 * ep * pnp1 * self.fwd_nodes.sum_node2_value(pn2)
+                    let mut fwd_val = rec0 * ep * fwd_nodes.value(pn1, pn2)
+                        + rec1 * ep * pnp2 * fwd_nodes.sum_node1_value(pn1)
+                        + rec1 * ep * pnp1 * fwd_nodes.sum_node2_value(pn2)
                         + rec2 * ep * pnp1 * pnp2 * sum_val;
                     if fwd_val < MIN_VALUE {
                         fwd_val = MIN_VALUE;
                     }
-                    self.trace.push_state(e1_u32, e2_u32, fwd_val);
+                    trace.push_state(e1_u32, e2_u32, fwd_val);
                     value_sum += fwd_val;
                 }
-                if self.trace.cur_offset() > start {
+                if trace.cur_offset() > start {
                     break;
                 }
             }
 
-            let range = self.trace.finish_level(start, value_sum);
-            self.fwd_nodes.clear_for_level(dag.n_child_nodes(marker));
+            let range = trace.finish_level(start, value_sum);
+            fwd_nodes.clear_for_level(dag.n_child_nodes(marker));
             let c_nodes = dag.edge_child_node_slice(marker);
             for k in range {
-                let cn1 = c_nodes[self.trace.edges1[k] as usize] as usize;
-                let cn2 = c_nodes[self.trace.edges2[k] as usize] as usize;
-                self.fwd_nodes
-                    .sum_update(cn1, cn2, self.trace.fwd_values[k]);
+                let ts = trace.states[k];
+                let cn1 = c_nodes[ts.e1 as usize] as usize;
+                let cn2 = c_nodes[ts.e2 as usize] as usize;
+                fwd_nodes.sum_update(cn1, cn2, ts.val);
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update_backward_parents(
-        &mut self,
+        rdag: &RestrictedDag,
+        gl: &GlView<'_>,
+        trace: &ForwardTraceArena,
+        bwd_nodes: &mut RecombSingleNodes,
+        scratch: &mut BackwardScratch,
         marker: usize,
         sample: usize,
         inv_bwd: f32,
         uniform_bwd: Option<f32>,
-        gt_probs: &mut [f64],
+        gt_sink: &mut GtProbSink<'_>,
     ) {
-        let dag = self.rdag.dag();
-        let range = self.trace.level_range(marker);
-        let em_cache = EmCache::new(self.gl, marker, sample);
+        let dag = rdag.dag();
+        let range = trace.level_range(marker);
+        let em_cache = EmCache::new(gl, marker, sample);
         let symbols = dag.edge_symbol_slice(marker);
         let e_probs = dag.edge_prob_slice(marker);
         let p_nodes = dag.edge_parent_node_slice(marker);
 
-        let n_gt = self.gl.n_genotypes(marker);
-        let base = self.marker_gt_offsets[marker];
-        let gp_dst = &mut gt_probs[base..base + n_gt];
-        if self.trace.gt_scratch.len() < n_gt {
-            self.trace.gt_scratch.resize(n_gt, 0.0);
+        let n_gt = gl.n_genotypes(marker);
+        if scratch.gt_scratch.len() < n_gt {
+            scratch.gt_scratch.resize(n_gt, 0.0);
         }
-        self.trace.gt_scratch[..n_gt].fill(0.0);
+        scratch.gt_scratch[..n_gt].fill(0.0);
 
         let mut gt_probs_sum = 0.0f32;
         for (local_j, j) in range.enumerate() {
-            let bv_norm = uniform_bwd.unwrap_or_else(|| self.trace.bwd_scratch[local_j] * inv_bwd);
-            let e1 = self.trace.edges1[j] as usize;
-            let e2 = self.trace.edges2[j] as usize;
+            let ts = trace.states[j];
+            let bv_norm = uniform_bwd.unwrap_or_else(|| scratch.bwd_scratch[local_j] * inv_bwd);
+            let e1 = ts.e1 as usize;
+            let e2 = ts.e2 as usize;
             let s1 = symbols[e1] as usize;
             let s2 = symbols[e2] as usize;
             let gt_idx = genotype_index(s1, s2);
             let state_prob = if uniform_bwd.is_some() {
-                self.trace.fwd_values[j]
+                ts.val
             } else {
-                self.trace.fwd_values[j] * bv_norm
+                ts.val * bv_norm
             };
-            self.trace.gt_scratch[gt_idx] += state_prob;
+            scratch.gt_scratch[gt_idx] += state_prob;
             gt_probs_sum += state_prob;
 
-            let em_prob = em_cache.get(self.gl, marker, sample, s1, s2);
+            let em_prob = em_cache.get(gl, marker, sample, s1, s2);
             let mut next_base = em_prob * bv_norm * e_probs[e1] * e_probs[e2];
             if next_base < MIN_VALUE && bv_norm > 0.0 {
                 next_base = MIN_VALUE;
             }
             if uniform_bwd.is_some() || next_base > 0.0 {
-                self.bwd_nodes
-                    .sum_update(p_nodes[e1] as usize, p_nodes[e2] as usize, next_base);
+                bwd_nodes.sum_update(p_nodes[e1] as usize, p_nodes[e2] as usize, next_base);
             }
         }
 
-        self.trace
-            .write_normalized_gt_probs(gt_probs_sum, n_gt, gp_dst);
+        gt_sink.write_marker(gl, marker, gt_probs_sum, n_gt, &scratch.gt_scratch);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn set_initial_backward_values(
-        &mut self,
+        rdag: &RestrictedDag,
+        gl: &GlView<'_>,
+        trace: &ForwardTraceArena,
+        bwd_nodes: &mut RecombSingleNodes,
+        scratch: &mut BackwardScratch,
         last_marker: usize,
         sample: usize,
-        gt_probs: &mut [f64],
+        gt_sink: &mut GtProbSink<'_>,
     ) {
-        let size = self.trace.level_range(last_marker).len();
+        let size = trace.level_range(last_marker).len();
         let bwd_val = 1.0 / (size as f32);
-        self.bwd_nodes
-            .clear_for_level(self.rdag.dag().n_parent_nodes(last_marker));
-        self.update_backward_parents(last_marker, sample, 1.0, Some(bwd_val), gt_probs);
+        bwd_nodes.clear_for_level(rdag.dag().n_parent_nodes(last_marker));
+        Self::update_backward_parents(
+            rdag,
+            gl,
+            trace,
+            bwd_nodes,
+            scratch,
+            last_marker,
+            sample,
+            1.0,
+            Some(bwd_val),
+            gt_sink,
+        );
     }
 
-    fn set_backward_values(&mut self, marker: usize, sample: usize, gt_probs: &mut [f64]) {
-        let dag = self.rdag.dag();
-        let range = self.trace.level_range(marker);
+    #[allow(clippy::too_many_arguments)]
+    fn set_backward_values(
+        rdag: &RestrictedDag,
+        gl: &GlView<'_>,
+        p_recomb: &[f32],
+        trace: &ForwardTraceArena,
+        bwd_nodes: &mut RecombSingleNodes,
+        scratch: &mut BackwardScratch,
+        marker: usize,
+        sample: usize,
+        gt_sink: &mut GtProbSink<'_>,
+    ) {
+        let dag = rdag.dag();
+        let range = trace.level_range(marker);
         let size = range.len();
-        self.trace.bwd_scratch.resize(size, 0.0);
+        scratch.bwd_scratch.resize(size, 0.0);
 
-        let p_rec = self.p_recomb[marker + 1];
+        let p_rec = p_recomb[marker + 1];
         let rec0 = (1.0 - p_rec) * (1.0 - p_rec);
         let rec1 = p_rec * (1.0 - p_rec);
         let rec2 = p_rec * p_rec;
 
         let c_nodes = dag.edge_child_node_slice(marker);
         let inv_cp = dag.inv_parent_prob_slice(marker + 1);
-        let rec2_sum = rec2 * self.bwd_nodes.sum_value();
+        let rec2_sum = rec2 * bwd_nodes.sum_value();
 
         let mut bwd_sum = 0.0f32;
         for (local_j, j) in range.enumerate() {
-            let e1 = self.trace.edges1[j] as usize;
-            let e2 = self.trace.edges2[j] as usize;
+            let ts = trace.states[j];
+            let e1 = ts.e1 as usize;
+            let e2 = ts.e2 as usize;
             let child1 = c_nodes[e1] as usize;
             let child2 = c_nodes[e2] as usize;
             let inv_cp1 = inv_cp[child1];
             let inv_cp2 = inv_cp[child2];
 
-            let bv = rec0 * self.bwd_nodes.value(child1, child2) * (inv_cp1 * inv_cp2)
-                + rec1 * self.bwd_nodes.sum_node1_value(child1) * inv_cp1
-                + rec1 * self.bwd_nodes.sum_node2_value(child2) * inv_cp2
+            let bv = rec0 * bwd_nodes.value(child1, child2) * (inv_cp1 * inv_cp2)
+                + rec1 * bwd_nodes.sum_node1_value(child1) * inv_cp1
+                + rec1 * bwd_nodes.sum_node2_value(child2) * inv_cp2
                 + rec2_sum;
-            self.trace.bwd_scratch[local_j] = bv;
+            scratch.bwd_scratch[local_j] = bv;
             bwd_sum += bv;
         }
-        self.bwd_nodes.clear_for_level(dag.n_parent_nodes(marker));
+        bwd_nodes.clear_for_level(dag.n_parent_nodes(marker));
 
         if bwd_sum <= 0.0 {
-            let n_gt = self.gl.n_genotypes(marker);
-            let base = self.marker_gt_offsets[marker];
-            let gp_dst = &mut gt_probs[base..base + n_gt];
-            if self.trace.gt_scratch.len() < n_gt {
-                self.trace.gt_scratch.resize(n_gt, 0.0);
+            let n_gt = gl.n_genotypes(marker);
+            if scratch.gt_scratch.len() < n_gt {
+                scratch.gt_scratch.resize(n_gt, 0.0);
             }
-            self.trace.write_normalized_gt_probs(0.0, n_gt, gp_dst);
+            gt_sink.write_marker(gl, marker, 0.0, n_gt, &scratch.gt_scratch);
             return;
         }
 
-        self.update_backward_parents(marker, sample, 1.0 / bwd_sum, None, gt_probs);
+        Self::update_backward_parents(
+            rdag,
+            gl,
+            trace,
+            bwd_nodes,
+            scratch,
+            marker,
+            sample,
+            1.0 / bwd_sum,
+            None,
+            gt_sink,
+        );
     }
 }

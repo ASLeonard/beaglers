@@ -385,6 +385,25 @@ impl GlMatrix {
         };
         PL_TO_LIKE_LUT[pl as usize]
     }
+
+    /// Fast path returning `[gl(0,0), gl(0,1), gl(1,0), gl(1,1)]` for dense biallelic
+    /// `PL` markers without `gt_alleles`.
+    #[inline]
+    pub fn biallelic_gl_4(&self, marker: usize, sample: usize) -> Option<[f32; 4]> {
+        if self.gt_alleles.is_some() {
+            return None;
+        }
+        if let MarkerSlot::Biallelic(slot) = self.marker_slots[marker] {
+            let base = slot * 3 * self.samples.len() + sample * 3;
+            let pls = &self.biallelic_pls[base..base + 3];
+            let g00 = PL_TO_LIKE_LUT[pls[0] as usize];
+            let g01 = PL_TO_LIKE_LUT[pls[1] as usize];
+            let g11 = PL_TO_LIKE_LUT[pls[2] as usize];
+            Some([g00, g01, g01, g11])
+        } else {
+            None
+        }
+    }
 }
 
 /// Incremental builder for `GlMatrix`.

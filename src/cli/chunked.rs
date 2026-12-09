@@ -7,7 +7,7 @@ use crate::core::{
     BedMultiallelic, ChromIds, Config, GeneticMap, HaplotypeMatrix, MarkerTable, Pedigree,
     SampleTable, TargetGT, Window, profiler,
 };
-use crate::gl::gl_phase_window;
+use crate::gl::{GlPipelineContext, gl_phase_window_with_ctx};
 use crate::imp::{
     EmitOptions, EmitStats, ImpData, ImpIbs, ImpLS, ShardSiteRaw, ShardTaskOutput,
     beagle_dr2, cluster_ref_bounds, compute_site_dr2_and_maf, plan_imp_subwindows,
@@ -628,13 +628,14 @@ pub fn run_ref_gl_chunked(
     let tmp_dir = create_chunk_temp_dir(cfg)?;
     let mut summary = crate::cli::RunSummary::default();
     let mut overlap_haps: Option<HaplotypeMatrix> = None;
+    let mut gl_ctx = GlPipelineContext::default();
 
     while let Some(mut window) = next_window {
         summary.windows += 1;
         let span = crate::cli::format_window_span(&window, &*read_chrom_ids(chrom_ids)?);
         log::info!("Processing GL window {} ({span})", window.window_index);
         let (phased_targ, gv, next_overlap) =
-            gl_phase_window(cfg, &ped_owned, &window, overlap_haps.as_ref())?;
+            gl_phase_window_with_ctx(cfg, &ped_owned, &window, overlap_haps.as_ref(), &mut gl_ctx)?;
         overlap_haps = next_overlap;
 
         let do_impute =
@@ -645,7 +646,7 @@ pub fn run_ref_gl_chunked(
                 cfg,
                 &window,
                 &phased_targ,
-                &gv,
+                gv,
                 &ids,
                 out_writer.as_writer_mut(),
             )?;

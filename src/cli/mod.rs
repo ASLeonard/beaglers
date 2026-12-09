@@ -13,7 +13,7 @@ use crate::core::{
     ChromIds, Config, GeneticMap, HaplotypeMatrix, OutFormat, Pedigree, SampleTable, TargetGT,
     Window, profiler,
 };
-use crate::gl::{GenotypeValues, gl_phase_window};
+use crate::gl::{GenotypeValues, GlPipelineContext, gl_phase_window_with_ctx};
 use crate::imp::{EmitStats, impute_window};
 use crate::io::{
     BcfGlReader, BcfRefReader, BcfTargetReader, Bref3Reader, ExcludeFilters, GlRecordIter,
@@ -566,6 +566,7 @@ fn run_ref_gl_pipeline<R: RefRecordIter + 'static, G: GlRecordIter + 'static>(
     let targ_samples = Arc::clone(sw.targ_samples_arc());
     let writer = create_writer(cfg, &ped_owned, &gen_map, !cfg.impute)?;
     let mut overlap_haps: Option<HaplotypeMatrix> = None;
+    let mut gl_ctx = GlPipelineContext::default();
 
     let mut summary = run_window_loop(
         &chrom_ids,
@@ -573,8 +574,13 @@ fn run_ref_gl_pipeline<R: RefRecordIter + 'static, G: GlRecordIter + 'static>(
         writer,
         || sw.next_window(),
         |window, ids, w| {
-            let (phased_targ, gv, next_overlap) =
-                gl_phase_window(cfg, &ped_owned, window, overlap_haps.as_ref())?;
+            let (phased_targ, gv, next_overlap) = gl_phase_window_with_ctx(
+                cfg,
+                &ped_owned,
+                window,
+                overlap_haps.as_ref(),
+                &mut gl_ctx,
+            )?;
             overlap_haps = next_overlap;
             let span = format_window_span(window, ids);
             let do_impute =
@@ -582,7 +588,7 @@ fn run_ref_gl_pipeline<R: RefRecordIter + 'static, G: GlRecordIter + 'static>(
             let w_stats = if do_impute {
                 impute_window(cfg, window, &phased_targ, ids, w)?
             } else {
-                emit_gv_window(cfg, window, &phased_targ, &gv, ids, w)?
+                emit_gv_window(cfg, window, &phased_targ, gv, ids, w)?
             };
             log::info!(
                 "GL window {} ({span}): {} target markers, {} reference markers, {} emitted sites",
@@ -630,6 +636,7 @@ fn run_gl_only_pipeline<G: GlRecordIter + 'static>(
     let targ_samples = Arc::clone(sw.targ_samples_arc());
     let writer = create_writer(cfg, &ped_owned, &gen_map, true)?;
     let mut overlap_haps: Option<HaplotypeMatrix> = None;
+    let mut gl_ctx = GlPipelineContext::default();
 
     let mut summary = run_window_loop(
         &chrom_ids,
@@ -637,11 +644,16 @@ fn run_gl_only_pipeline<G: GlRecordIter + 'static>(
         writer,
         || sw.next_window(),
         |window, ids, w| {
-            let (phased_targ, gv, next_overlap) =
-                gl_phase_window(cfg, &ped_owned, window, overlap_haps.as_ref())?;
+            let (phased_targ, gv, next_overlap) = gl_phase_window_with_ctx(
+                cfg,
+                &ped_owned,
+                window,
+                overlap_haps.as_ref(),
+                &mut gl_ctx,
+            )?;
             overlap_haps = next_overlap;
             let span = format_window_span(window, ids);
-            let w_stats = emit_gv_window(cfg, window, &phased_targ, &gv, ids, w)?;
+            let w_stats = emit_gv_window(cfg, window, &phased_targ, gv, ids, w)?;
             log::info!(
                 "Ref-free GL window {} ({span}): {} markers, {} emitted sites",
                 window.window_index,

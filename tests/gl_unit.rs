@@ -1,12 +1,12 @@
 use beaglers::core::gl::{quantize_gl_values, quantize_pl_values};
 use beaglers::core::{
-    BeagleRng, Config, GlMatrix, HaplotypeMatrix, MarkerTable, Pedigree, RefPanel, RefRecord,
-    SampleTable,
+    BeagleRng, Config, GeneticMap, GlMatrix, HaplotypeMatrix, MarkerIndices, MarkerTable, Pedigree,
+    RefPanel, RefRecord, SampleTable, Window,
 };
 use beaglers::gl::{
-    ConsensusPhaser, Dag, GenotypeCorrection, GenotypeValues, GlView, HapPair,
+    ConsensusPhaser, Dag, GenotypeCorrection, GenotypeValues, GlPipelineContext, GlView, HapPair,
     LinkageEquilibriumDag, MergeableDag, RecombSingleBaum, RecombSingleNodes, RestrictedDag,
-    SingleBaum, SingleNodes,
+    SingleBaum, SingleNodes, gl_phase_window_with_ctx,
 };
 use std::sync::Arc;
 
@@ -469,4 +469,209 @@ fn dag_parallel_chunked_stitching_preserves_all_invariants_and_hap_paths() {
             assert!(!pairs.is_empty(), "empty permitted pairs at m={m}");
         }
     }
+}
+
+#[test]
+fn single_nodes_l1_flat_hash_and_rehash_preserve_order_and_sums() {
+    let mut sn = SingleNodes::new();
+    // 1. Flat mode (<= 256)
+    sn.clear_for_level(32);
+    sn.sum_update(3, 9, 1.5);
+    sn.sum_update(5, 11, 2.5);
+    sn.sum_update(3, 9, 0.75);
+    assert_eq!(sn.size(), 2);
+    assert_eq!(sn.enum_node1(0), 3);
+    assert_eq!(sn.enum_node2(0), 9);
+    assert!((sn.enum_value(0) - 2.25).abs() < 1e-6);
+    assert_eq!(sn.enum_node1(1), 5);
+    assert_eq!(sn.enum_node2(1), 11);
+    assert!((sn.enum_value(1) - 2.5).abs() < 1e-6);
+
+    // 2. Hash mode (> 256) with > 512 distinct insertions triggering rehash()
+    sn.clear_for_level(300);
+    assert_eq!(sn.size(), 0);
+    assert_eq!(sn.value(3, 9), 0.0);
+
+    let mut expected = Vec::new();
+    for i in 0..700usize {
+        let n1 = i % 300;
+        let n2 = (i / 300 + i * 7 + 3) % 300;
+        let v = (i as f32 + 1.0) * 0.125;
+        sn.sum_update(n1, n2, v);
+        if let Some((_, _, acc)) = expected.iter_mut().find(|(a, b, _)| *a == n1 && *b == n2) {
+            *acc += v;
+        } else {
+            expected.push((n1, n2, v));
+        }
+    }
+    assert!(expected.len() > 512, "expected rehash over 512 entries, got {}", expected.len());
+    assert_eq!(sn.size(), expected.len());
+    for (idx, &(n1, n2, acc)) in expected.iter().enumerate() {
+        assert_eq!(sn.enum_node1(idx), n1);
+        assert_eq!(sn.enum_node2(idx), n2);
+        assert!((sn.enum_value(idx) - acc).abs() < 1e-4);
+        assert!((sn.value(n1, n2) - acc).abs() < 1e-4);
+    }
+
+    // 3. Re-clearing to hash generation and back to flat resets entries cleanly
+    sn.clear_for_level(320);
+    assert_eq!(sn.size(), 0);
+    assert_eq!(sn.value(expected[0].0, expected[0].1), 0.0);
+    sn.clear_for_level(256);
+    assert_eq!(sn.size(), 0);
+    sn.sum_update(255, 254, 3.5);
+    assert!((sn.value(255, 254) - 3.5).abs() < 1e-6);
+
+    // 4. RecombSingleNodes hash rehash & marginal sums
+    let mut rsn = RecombSingleNodes::new(300);
+    for i in 0..600usize {
+        let n1 = i % 300;
+        let n2 = (i / 300 + i * 11 + 5) % 300;
+        rsn.sum_update(n1, n2, 1.0);
+    }
+    assert!((rsn.sum_value() - 600.0).abs() < 1e-4);
+    rsn.clear_for_level(256);
+    assert_eq!(rsn.sum_value(), 0.0);
+    rsn.sum_update(1, 2, 4.0);
+    assert!((rsn.sum_node1_value(1) - 4.0).abs() < 1e-6);
+    assert!((rsn.sum_node2_value(2) - 4.0).abs() < 1e-6);
+}
+
+#[test]
+fn dag_parallel_boundary_stitching_handles_long_monomorphic_run() {
+    let n_markers = 1_400;
+    let markers = make_markers(n_markers, Some(11));
+    let n_samples = 28;
+    let samples = Arc::new(
+        SampleTable::all_diploid((0..n_samples).map(|i| format!("M{i}")).collect()).unwrap(),
+    );
+    let n_haps = 2 * n_samples;
+
+    let mut rng = BeagleRng::new(71234);
+    let mut founders = vec![vec![0u8; n_markers]; 6];
+    for f in &mut founders {
+        for (m, dst) in f.iter_mut().enumerate() {
+            let n_al = markers.n_alleles(m) as i32;
+            *dst = rng.next_int(n_al) as u8;
+        }
+    }
+    // Force a 600-marker monomorphic span (markers 400..1000) crossing the 512-marker chunk boundary
+    let records: Vec<RefRecord> = (0..n_markers)
+        .map(|m| {
+            let mut row = vec![0u8; n_haps];
+            if (400..1000).contains(&m) {
+                let mono = (m % markers.n_alleles(m) as usize) as u8;
+                row.fill(mono);
+            } else {
+                for (h, dst) in row.iter_mut().enumerate() {
+                    let switch_blk = (m / 130 + h / 7) % 6;
+                    *dst = founders[(h + switch_blk) % 6][m];
+                }
+            }
+            RefRecord::dense_from_alleles(markers.n_alleles(m), &row)
+        })
+        .collect();
+    let panel = RefPanel::new(markers, samples, records).unwrap();
+
+    for reversed in [false, true] {
+        let dag = MergeableDag::from_ref_panel(&panel, 0.8, 120, reversed).unwrap();
+        assert_eq!(dag.n_levels(), n_markers);
+        assert_eq!(dag.n_parent_nodes(0), 1);
+        for lvl in 0..n_markers {
+            if lvl + 1 < n_markers {
+                assert_eq!(dag.n_child_nodes(lvl), dag.n_parent_nodes(lvl + 1));
+            }
+            for p in 0..dag.n_parent_nodes(lvl) {
+                let mut prob_sum = 0.0f32;
+                for oe in 0..dag.n_out_edges(lvl, p) {
+                    let e = dag.out_edge(lvl, p, oe);
+                    prob_sum += dag.cond_edge_prob(lvl, e);
+                }
+                assert!((prob_sum - 1.0).abs() < 1e-4, "lvl={lvl} p={p} prob_sum={prob_sum}");
+            }
+        }
+        // Trace every haplotype cleanly from root to end
+        for h in 0..n_haps {
+            let mut node = 0usize;
+            for lvl in 0..n_markers {
+                let pm = if reversed { n_markers - 1 - lvl } else { lvl };
+                let al = panel.allele(pm, h) as usize;
+                let e = dag
+                    .out_edge_by_symbol(lvl, node, al)
+                    .expect("haplotype path broken across stitched boundary");
+                node = dag.child_node(lvl, e);
+            }
+        }
+    }
+}
+
+#[test]
+fn gl_pipeline_context_reuses_shorter_tail_window_deterministically() {
+    let n_samples = 16;
+    let samples = Arc::new(
+        SampleTable::all_diploid((0..n_samples).map(|i| format!("T{i}")).collect()).unwrap(),
+    );
+
+    let build_gl_window = |window_index: usize, n_markers: usize, last_window: bool| {
+        let markers = make_markers(n_markers, None);
+        let mut builder = GlMatrix::builder(markers, samples.clone(), false);
+        let mut rng = BeagleRng::new(500 + window_index as i64);
+        let mut pls = vec![0u8; n_samples * 3];
+        for _ in 0..n_markers {
+            for s in 0..n_samples {
+                let g = rng.next_int(3) as usize;
+                for gt in 0..3 {
+                    pls[s * 3 + gt] = if gt == g { 0 } else { 20 };
+                }
+            }
+            builder.push_marker_pls(Some(&pls)).unwrap();
+        }
+        let gl = builder.build().unwrap();
+        let idx = MarkerIndices::target_only(0, n_markers, n_markers).unwrap();
+        Window::new(
+            Arc::new(GeneticMap::default()),
+            window_index,
+            last_window,
+            idx,
+            None,
+            Some(gl),
+            None,
+        )
+        .unwrap()
+    };
+
+    let win_long = build_gl_window(1, 1_200, false);
+    let win_tail = build_gl_window(2, 350, true);
+    let cfg = Config::default();
+    let ped = Pedigree::unrelated(n_samples);
+
+    let run_two_windows = |threads: usize| -> (Vec<u8>, Vec<f32>) {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let mut ctx = GlPipelineContext::default();
+            let (p0, _, _) = gl_phase_window_with_ctx(&cfg, &ped, &win_long, None, &mut ctx).unwrap();
+            assert_eq!(p0.n_markers(), 1_200);
+            let (p1, gv1, _) =
+                gl_phase_window_with_ctx(&cfg, &ped, &win_tail, None, &mut ctx).unwrap();
+            assert_eq!(p1.n_markers(), 350);
+            let mut alleles = Vec::with_capacity(350 * 2 * n_samples);
+            let mut probs = Vec::with_capacity(350 * 3 * n_samples);
+            for m in 0..350 {
+                for s in 0..n_samples {
+                    alleles.push(p1.allele(m, 2 * s));
+                    alleles.push(p1.allele(m, 2 * s + 1));
+                    probs.extend_from_slice(gv1.raw_probs(m, s));
+                }
+            }
+            (alleles, probs)
+        })
+    };
+
+    let (al_1, pr_1) = run_two_windows(1);
+    let (al_4, pr_4) = run_two_windows(4);
+    assert_eq!(al_1, al_4, "alleles must be identical between 1 and 4 threads across reused windows");
+    assert_eq!(pr_1, pr_4, "GV probs must be bit-identical between 1 and 4 threads across reused windows");
 }

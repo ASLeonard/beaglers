@@ -229,4 +229,20 @@ impl<'a> GlView<'a> {
 
         self.base.gl(pm, sample, a1, a2)
     }
+
+    /// Fast path returning `[gl(0,0), gl(0,1), gl(1,0), gl(1,1)]` for unmasked
+    /// dense biallelic `PL` sites.
+    #[inline]
+    pub fn biallelic_gl_4(&self, marker: usize, sample: usize) -> Option<[f32; 4]> {
+        let pm = self.phys_marker(marker);
+        if let Some((start, end)) = self.mask_range
+            && (pm < start || pm >= end)
+        {
+            return Some([1.0; 4]);
+        }
+        if self.fuzzy_err.is_some() || self.overlap.is_some_and(|ov| pm < ov.n_markers()) {
+            return None;
+        }
+        self.base.biallelic_gl_4(pm, sample)
+    }
 }

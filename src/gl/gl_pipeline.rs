@@ -7,11 +7,22 @@ use crate::gl::dag::{Dag, ImmutableDag, MergeableDag};
 use crate::gl::gl_view::GlView;
 use crate::gl::recomb_baum::RestrictedDag;
 use crate::gl::sampler::{
-    DEFAULT_N_INIT_LEVELS, HapPairSampler, IBD_EXTEND, IBD_LENGTH, RecombHapPairSampler,
-    compute_recomb_rate,
+    DEFAULT_N_INIT_LEVELS, GlBaumPool, HapPairSampler, IBD_EXTEND, IBD_LENGTH,
+    RecombHapPairSampler, compute_recomb_rate,
 };
 use anyhow::{Result, bail};
-use crate::core::{BeagleRng, Config, HaplotypeMatrix, Pedigree, RefPanel, Window, profiler};
+use crate::core::{
+    BeagleRng, Config, HaplotypeMatrix, MarkerTable, Pedigree, RefPanel, Window, profiler,
+};
+use rayon::prelude::*;
+use std::sync::Arc;
+
+/// Persistent across-window scratch state for `gl_phase_window_with_ctx`.
+#[derive(Default)]
+pub struct GlPipelineContext {
+    pub baum_pool: GlBaumPool,
+    pub gv_buf: Option<GenotypeValues>,
+}
 
 /// Runs Beagle 4.1 GL calling & phasing for one sliding `Window`, returning:
 /// 1. Phased, GT-consistent `HaplotypeMatrix` (ready for `ImpLS` or phased output),
@@ -23,6 +34,25 @@ pub fn gl_phase_window(
     window: &Window,
     overlap_haps: Option<&HaplotypeMatrix>,
 ) -> Result<(HaplotypeMatrix, GenotypeValues, Option<HaplotypeMatrix>)> {
+    let mut ctx = GlPipelineContext::default();
+    let (phased, _gv_ref, next_ov) =
+        gl_phase_window_with_ctx(config, ped, window, overlap_haps, &mut ctx)?;
+    let gv = ctx
+        .gv_buf
+        .take()
+        .expect("gl_phase_window_with_ctx always populates gv_buf");
+    Ok((phased, gv, next_ov))
+}
+
+/// Runs Beagle 4.1 GL calling & phasing for one sliding `Window`, reusing `ctx`
+/// HMM workspaces and `GenotypeValues` backing buffers across windows.
+pub fn gl_phase_window_with_ctx<'a>(
+    config: &Config,
+    ped: &Pedigree,
+    window: &Window,
+    overlap_haps: Option<&HaplotypeMatrix>,
+    ctx: &'a mut GlPipelineContext,
+) -> Result<(HaplotypeMatrix, &'a GenotypeValues, Option<HaplotypeMatrix>)> {
     let targ_gl = window
         .targ_gl
         .as_ref()
@@ -52,7 +82,11 @@ pub fn gl_phase_window(
 
     let markers = targ_gl.markers_arc().clone();
     let samples = targ_gl.samples_arc().clone();
-    let mut gv = GenotypeValues::new(markers.clone(), samples.clone());
+    ctx.baum_pool.reset_costs();
+    let gv = ctx
+        .gv_buf
+        .get_or_insert_with(|| GenotypeValues::new(Arc::new(MarkerTable::new()), samples.clone()));
+    gv.reset_for_window(markers.clone(), samples.clone());
     if config.gtgl.is_some() {
         gv.initialize_from_gt(targ_gl);
     }
@@ -75,7 +109,7 @@ pub fn gl_phase_window(
         }
         let phased = HaplotypeMatrix::from_phased_alleles(markers, samples, &alleles)?;
         let next_ov = extract_next_overlap(&phased, window)?;
-        return Ok((phased, gv, next_ov));
+        return Ok((phased, &*gv, next_ov));
     }
 
     let prev_splice = overlap_haps.map_or(0, |ov| ov.n_markers());
@@ -93,7 +127,8 @@ pub fn gl_phase_window(
             ref_panel,
             prev_splice,
             next_splice,
-            &mut gv,
+            gv,
+            &ctx.baum_pool,
         )?,
         _ => run_standard_gl_phasing(
             config,
@@ -103,13 +138,14 @@ pub fn gl_phase_window(
             window.restrict_ref_gt.as_ref(),
             prev_splice,
             next_splice,
-            &mut gv,
+            gv,
+            &ctx.baum_pool,
         )?,
     };
 
     let phased = hap_pairs_to_matrix(markers, samples, &consensus)?;
     let next_ov = extract_next_overlap(&phased, window)?;
-    Ok((phased, gv, next_ov))
+    Ok((phased, &*gv, next_ov))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -122,13 +158,14 @@ fn run_standard_gl_phasing(
     prev_splice: usize,
     next_splice: usize,
     gv: &mut GenotypeValues,
+    pool: &GlBaumPool,
 ) -> Result<Vec<HapPair>> {
     let mut iter_rng = BeagleRng::new(config.seed ^ ((window.window_index as i64) << 16));
-    let mut hap_pairs = HapPairSampler::initial_haps(config, gl_fwd, iter_rng.next_long())?;
+    let mut hap_pairs = HapPairSampler::initial_haps_with_pool(config, gl_fwd, iter_rng.next_long(), pool)?;
 
     for j in 0..config.gl_burnin_its {
         let use_rev = !j.is_multiple_of(2);
-        hap_pairs = HapPairSampler::sample(
+        hap_pairs = HapPairSampler::sample_with_pool(
             config,
             ped,
             gl_fwd,
@@ -137,10 +174,16 @@ fn run_standard_gl_phasing(
             use_rev,
             None,
             iter_rng.next_long(),
+            pool,
         )?;
     }
 
-    let mut cum_haps = Vec::new();
+    let mut cum_haps = Vec::with_capacity(
+        config
+            .gl_phase_its
+            .saturating_mul(gl_fwd.n_samples())
+            .saturating_mul(config.nsamples),
+    );
     let est_phase_gv = config.gl_niterations == 0;
     let phase_start = config.gl_burnin_its;
     let phase_end = phase_start + config.gl_phase_its;
@@ -151,7 +194,7 @@ fn run_standard_gl_phasing(
         } else {
             None
         };
-        hap_pairs = HapPairSampler::sample(
+        hap_pairs = HapPairSampler::sample_with_pool(
             config,
             ped,
             gl_fwd,
@@ -160,8 +203,13 @@ fn run_standard_gl_phasing(
             use_rev,
             gv_opt,
             iter_rng.next_long(),
+            pool,
         )?;
-        cum_haps.extend(hap_pairs.iter().cloned());
+        if j + 1 < phase_end {
+            cum_haps.par_extend(hap_pairs.par_iter().cloned());
+        } else {
+            cum_haps.append(&mut hap_pairs);
+        }
     }
     if !cum_haps.is_empty() {
         hap_pairs = cum_haps;
@@ -173,12 +221,17 @@ fn run_standard_gl_phasing(
             let _prof = profiler::guard_gl_baum();
             ConsensusPhaser::run(markers, &hap_pairs)
         };
-        let mut cum_recomb = Vec::new();
+        let mut cum_recomb = Vec::with_capacity(
+            config
+                .gl_niterations
+                .saturating_mul(gl_fwd.n_samples())
+                .saturating_mul(config.nsamples),
+        );
         let recomb_start = phase_end;
         let recomb_end = recomb_start + config.gl_niterations;
         for j in recomb_start..recomb_end {
             let use_rev = !j.is_multiple_of(2);
-            hap_pairs = RecombHapPairSampler::sample(
+            hap_pairs = RecombHapPairSampler::sample_with_pool(
                 config,
                 ped,
                 &window.gen_map,
@@ -188,8 +241,13 @@ fn run_standard_gl_phasing(
                 use_rev,
                 Some(&mut *gv),
                 iter_rng.next_long(),
+                pool,
             )?;
-            cum_recomb.extend(hap_pairs.iter().cloned());
+            if j + 1 < recomb_end {
+                cum_recomb.par_extend(hap_pairs.par_iter().cloned());
+            } else {
+                cum_recomb.append(&mut hap_pairs);
+            }
         }
         let _prof = profiler::guard_gl_baum();
         let mut consensus = ConsensusPhaser::run(markers, &cum_recomb);
@@ -250,6 +308,7 @@ impl RefDagModel {
 
 /// `--gl-ref-dag` mode: builds the DAG once from `ref_panel` and evaluates target
 /// samples in independent `--sample-chunk` batches (`O(N_ref + N_chunk)` memory).
+#[allow(clippy::too_many_arguments)]
 fn run_ref_dag_chunked(
     config: &Config,
     window: &Window,
@@ -258,6 +317,7 @@ fn run_ref_dag_chunked(
     prev_splice: usize,
     next_splice: usize,
     gv: &mut GenotypeValues,
+    pool: &GlBaumPool,
 ) -> Result<Vec<HapPair>> {
     let n_samples = gl_fwd.n_samples();
     let markers = gl_fwd.base().markers();
@@ -309,7 +369,7 @@ fn run_ref_dag_chunked(
                     (&model_fwd, &gl_fuzzy_fwd)
                 };
                 if let RefDagModel::Restricted { rdag, p_recomb } = model {
-                    let sampled = RecombHapPairSampler::sample_chunk_with_ref_rdag(
+                    let sampled = RecombHapPairSampler::sample_chunk_with_ref_rdag_and_pool(
                         rdag,
                         gl_view,
                         p_recomb,
@@ -318,12 +378,13 @@ fn run_ref_dag_chunked(
                         iter_rng.next_long(),
                         chunk_start..chunk_end,
                         Some(&mut *gv),
+                        pool,
                     );
                     if cur_consensus.is_some() {
                         let _prof = profiler::guard_gl_baum();
                         cur_consensus = Some(ConsensusPhaser::run(markers, &sampled));
                     }
-                    cum_recomb.extend(sampled);
+                    cum_recomb.par_extend(sampled.into_par_iter());
                 }
             }
             let _prof = profiler::guard_gl_baum();
@@ -349,15 +410,16 @@ fn run_ref_dag_chunked(
                 } else {
                     None
                 };
-                let sampled = HapPairSampler::sample_with_dag(
+                let sampled = HapPairSampler::sample_with_dag_and_pool(
                     dag,
                     gl_view,
                     config.nsamples,
                     iter_rng.next_long(),
                     chunk_start..chunk_end,
                     gv_opt,
+                    pool,
                 );
-                chunk_haps.extend(sampled);
+                chunk_haps.par_extend(sampled.into_par_iter());
             }
             if with_recomb {
                 let cur_consensus = {
