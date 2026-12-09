@@ -22,7 +22,7 @@ const CHUNK_LEN_SMALL: usize = 256;
 const CHUNK_LEN_LARGE: usize = 768;
 const MIN_CHUNK_RUNT: usize = 128;
 const BURNIN_LEN_SMALL: usize = 96;
-const BURNIN_LEN_LARGE: usize = 144;
+const BURNIN_LEN_LARGE: usize = 160;
 const MAX_FLAT_ALLELE_BYTES: usize = 1024 * 1024 * 1024;
 
 #[repr(C)]
@@ -995,6 +995,33 @@ impl MergeableDag {
         n_init_levels: usize,
         reversed: bool,
     ) -> Result<ImmutableDag> {
+        Self::from_hap_pairs_pooled(
+            markers,
+            hap_pairs,
+            ref_panel,
+            weights,
+            scale,
+            n_init_levels,
+            reversed,
+            None,
+            None,
+        )
+    }
+
+    /// Builds an `ImmutableDag` from target `HapPair`s while reusing a caller-supplied
+    /// flat allele buffer and per-chunk build durations for LPT scheduling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_hap_pairs_pooled(
+        markers: Arc<MarkerTable>,
+        hap_pairs: &[HapPair],
+        ref_panel: Option<&RefPanel>,
+        weights: &[f32],
+        scale: f32,
+        n_init_levels: usize,
+        reversed: bool,
+        flat_buf: Option<&mut Vec<u8>>,
+        chunk_costs: Option<&mut Vec<u64>>,
+    ) -> Result<ImmutableDag> {
         let n_targ_haps = 2 * hap_pairs.len();
         let n_ref_haps = ref_panel.map_or(0, |r| r.n_haps());
         let n_haps = n_targ_haps + n_ref_haps;
@@ -1004,52 +1031,62 @@ impl MergeableDag {
         if n_markers >= PAR_CHUNK_THRESHOLD && n_haps > 0 && total_bytes <= MAX_FLAT_ALLELE_BYTES {
             const M_TILE: usize = 64;
             const HP_TILE: usize = 32;
-            let mut flat = vec![0u8; total_bytes];
-            flat.par_chunks_mut(M_TILE * n_haps)
-                .enumerate()
-                .for_each(|(tile_idx, strip)| {
-                    let m0 = tile_idx * M_TILE;
-                    let m_len = strip.len() / n_haps;
-                    for hp_base in (0..hap_pairs.len()).step_by(HP_TILE) {
-                        let hp_end = (hp_base + HP_TILE).min(hap_pairs.len());
-                        for (i, hp) in hap_pairs[hp_base..hp_end].iter().enumerate() {
-                            let col = 2 * (hp_base + i);
-                            let a1 = &hp.alleles1[m0..m0 + m_len];
-                            let a2 = &hp.alleles2[m0..m0 + m_len];
-                            for off in 0..m_len {
-                                let row_off = off * n_haps + col;
-                                strip[row_off] = a1[off];
-                                strip[row_off + 1] = a2[off];
+            let mut owned_flat = Vec::new();
+            let flat = match flat_buf {
+                Some(buf) => buf,
+                None => &mut owned_flat,
+            };
+            {
+                let _prof_flat = crate::core::profiler::guard_gl_dag_flat();
+                flat.resize(total_bytes, 0);
+                flat.par_chunks_mut(M_TILE * n_haps)
+                    .enumerate()
+                    .for_each(|(tile_idx, strip)| {
+                        let m0 = tile_idx * M_TILE;
+                        let m_len = strip.len() / n_haps;
+                        for hp_base in (0..hap_pairs.len()).step_by(HP_TILE) {
+                            let hp_end = (hp_base + HP_TILE).min(hap_pairs.len());
+                            for (i, hp) in hap_pairs[hp_base..hp_end].iter().enumerate() {
+                                let col = 2 * (hp_base + i);
+                                let a1 = &hp.alleles1[m0..m0 + m_len];
+                                let a2 = &hp.alleles2[m0..m0 + m_len];
+                                for off in 0..m_len {
+                                    let row_off = off * n_haps + col;
+                                    strip[row_off] = a1[off];
+                                    strip[row_off + 1] = a2[off];
+                                }
                             }
                         }
-                    }
-                    if let Some(rp) = ref_panel {
-                        for off in 0..m_len {
-                            rp.fill_marker_alleles(
-                                m0 + off,
-                                &mut strip[off * n_haps + n_targ_haps..(off + 1) * n_haps],
-                            );
+                        if let Some(rp) = ref_panel {
+                            for off in 0..m_len {
+                                rp.fill_marker_alleles(
+                                    m0 + off,
+                                    &mut strip[off * n_haps + n_targ_haps..(off + 1) * n_haps],
+                                );
+                            }
                         }
-                    }
-                });
-            return Self::build_parallel_sync(
+                    });
+            }
+            return Self::build_parallel_sync_with_costs(
                 markers,
                 n_haps,
                 weights,
                 scale,
                 n_init_levels,
                 reversed,
+                chunk_costs,
                 |phys_m, out| out.copy_from_slice(&flat[phys_m * n_haps..(phys_m + 1) * n_haps]),
             );
         }
 
-        Self::build_parallel_sync(
+        Self::build_parallel_sync_with_costs(
             markers,
             n_haps,
             weights,
             scale,
             n_init_levels,
             reversed,
+            chunk_costs,
             |phys_m, out| {
                 for (i, hp) in hap_pairs.iter().enumerate() {
                     out[2 * i] = hp.allele1(phys_m);
@@ -1073,6 +1110,32 @@ impl MergeableDag {
         scale: f32,
         n_init_levels: usize,
         reversed: bool,
+        fill_marker_alleles: F,
+    ) -> Result<ImmutableDag>
+    where
+        F: Fn(usize, &mut [u8]) + Sync,
+    {
+        Self::build_parallel_sync_with_costs(
+            markers,
+            n_haps,
+            weights,
+            scale,
+            n_init_levels,
+            reversed,
+            None,
+            fill_marker_alleles,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_parallel_sync_with_costs<F>(
+        markers: Arc<MarkerTable>,
+        n_haps: usize,
+        weights: &[f32],
+        scale: f32,
+        n_init_levels: usize,
+        reversed: bool,
+        chunk_costs: Option<&mut Vec<u64>>,
         fill_marker_alleles: F,
     ) -> Result<ImmutableDag>
     where
@@ -1111,185 +1174,231 @@ impl MergeableDag {
         let n_chunks = chunks.len();
         let max_unmerged = 0.01f32 * weights.iter().sum::<f32>();
 
-        let mut chunk_dags: Vec<ChunkDag> = chunks
-            .into_par_iter()
-            .enumerate()
-            .with_max_len(1)
-            .map(|(chunk_idx, (s_k, e_k))| -> Result<ChunkDag> {
-                let chunk_init = if chunk_idx == 0 {
-                    CHUNK_ZERO_INIT_DEPTH.min(max_chunk_depth)
+        let mut tasks: Vec<(usize, (usize, usize))> = chunks.into_iter().enumerate().collect();
+        if let Some(prev) = chunk_costs.as_deref()
+            && prev.len() == n_chunks
+        {
+            tasks.sort_unstable_by_key(|&(chunk_idx, _)| {
+                let phys_idx = if reversed {
+                    n_chunks - 1 - chunk_idx
                 } else {
-                    CHUNK_INIT_DEPTH.min(max_chunk_depth)
+                    chunk_idx
                 };
-                let start_read = s_k.saturating_sub(burnin_len);
-                let read_limit = (e_k + max_chunk_depth).min(n_markers);
-                let mut last_read_depth = chunk_init;
-                let mut allele_buf = vec![0u8; n_haps];
-                let mut step_allele_buf = vec![0u8; n_haps];
-                let mut cur_hap_node = vec![0u32; n_haps];
-                let mut level_pool: Vec<MergeableDagLevel> =
-                    Vec::with_capacity(max_chunk_depth + 4);
-                let mut hap_next_pool: Vec<Vec<i32>> = Vec::with_capacity(4);
-                let mut parent_rank = Vec::new();
-                let mut child_rank = Vec::new();
-                let mut scratch = DagMergeScratch::default();
+                (std::cmp::Reverse(prev[phys_idx]), chunk_idx)
+            });
+        }
+        let track_costs = crate::core::profiler::is_enabled() || chunk_costs.is_some();
 
-                let mut raw_levels = Vec::with_capacity(e_k - s_k);
-                let mut entry_hap_parent = if chunk_idx > 0 {
-                    vec![0u32; n_haps]
-                } else {
-                    Vec::new()
-                };
-                let mut exit_hap_child = if chunk_idx + 1 < n_chunks {
-                    vec![0u32; n_haps]
-                } else {
-                    Vec::new()
-                };
-
-                let read_one = |g_lvl: usize,
-                                prev: Option<&mut MergeableDagLevel>,
-                                buf: &mut [u8],
-                                level_pool: &mut Vec<MergeableDagLevel>,
-                                hap_next_pool: &mut Vec<Vec<i32>>|
-                 -> MergeableDagLevel {
-                    let phys_m = if reversed { n_markers - 1 - g_lvl } else { g_lvl };
-                    let n_alleles = markers.n_alleles(phys_m) as usize;
-                    fill_marker_alleles(phys_m, buf);
-                    let mut dst = level_pool.pop().unwrap_or_else(MergeableDagLevel::empty);
-                    match prev {
-                        None => MergeableDagLevel::new_first_into(
-                            &mut dst,
-                            n_alleles,
-                            buf,
-                            weights,
-                            hap_next_pool,
-                        ),
-                        Some(p) => MergeableDagLevel::new_next_into(
-                            &mut dst,
-                            p,
-                            n_alleles,
-                            buf,
-                            weights,
-                            hap_next_pool,
-                        ),
-                    }
-                    dst
-                };
-
-                let mut window: VecDeque<MergeableDagLevel> =
-                    VecDeque::with_capacity(max_chunk_depth + 2);
-                let first = read_one(
-                    start_read,
-                    None,
-                    &mut allele_buf,
-                    &mut level_pool,
-                    &mut hap_next_pool,
-                );
-                window.push_back(first);
-                let mut next_g_lvl = start_read + 1;
-                while next_g_lvl < read_limit && (next_g_lvl - start_read) <= chunk_init {
-                    let lvl = {
-                        let back = window.back_mut().unwrap();
-                        read_one(
-                            next_g_lvl,
-                            Some(back),
-                            &mut allele_buf,
-                            &mut level_pool,
-                            &mut hap_next_pool,
-                        )
-                    };
-                    window.push_back(lvl);
-                    next_g_lvl += 1;
-                }
-
-                let mut cur_g_lvl = start_read;
-                let mut process_popped = |lvl: &MergeableDagLevel, g_lvl: usize| -> Result<()> {
-                    let phys_m = if reversed { n_markers - 1 - g_lvl } else { g_lvl };
-                    fill_marker_alleles(phys_m, &mut step_allele_buf);
-
-                    if g_lvl >= s_k {
-                        let mut raw =
-                            RawDagLevel::from_mergeable(lvl, &mut parent_rank, &mut child_rank)?;
-                        raw.level_index = g_lvl;
-                        if chunk_idx > 0 && g_lvl == s_k {
-                            for (h, dst) in entry_hap_parent.iter_mut().enumerate() {
-                                *dst = parent_rank[cur_hap_node[h] as usize] as u32;
-                            }
-                        }
-                        for (h, node) in cur_hap_node.iter_mut().enumerate() {
-                            let c = lvl.out_child(*node as usize, step_allele_buf[h] as usize);
-                            debug_assert!(c >= 0);
-                            *node = c as u32;
-                        }
-                        if chunk_idx + 1 < n_chunks && g_lvl + 1 == e_k {
-                            for (h, dst) in exit_hap_child.iter_mut().enumerate() {
-                                *dst = child_rank[cur_hap_node[h] as usize] as u32;
-                            }
-                        }
-                        raw_levels.push(raw);
+        let mut chunk_dags = {
+            let _prof_chunks = crate::core::profiler::guard_gl_dag_chunks();
+            let built: Vec<(usize, ChunkDag, u64)> = tasks
+                .into_par_iter()
+                .with_max_len(1)
+                .map(|(chunk_idx, (s_k, e_k))| -> Result<(usize, ChunkDag, u64)> {
+                    let t0 = track_costs.then(std::time::Instant::now);
+                    let chunk_init = if chunk_idx == 0 {
+                        CHUNK_ZERO_INIT_DEPTH.min(max_chunk_depth)
                     } else {
-                        for (h, node) in cur_hap_node.iter_mut().enumerate() {
-                            let c = lvl.out_child(*node as usize, step_allele_buf[h] as usize);
-                            debug_assert!(c >= 0);
-                            *node = c as u32;
+                        CHUNK_INIT_DEPTH.min(max_chunk_depth)
+                    };
+                    let start_read = s_k.saturating_sub(burnin_len);
+                    let read_limit = (e_k + max_chunk_depth).min(n_markers);
+                    let mut last_read_depth = chunk_init;
+                    let mut allele_buf = vec![0u8; n_haps];
+                    let mut step_allele_buf = vec![0u8; n_haps];
+                    let mut cur_hap_node = vec![0u32; n_haps];
+                    let mut level_pool: Vec<MergeableDagLevel> =
+                        Vec::with_capacity(max_chunk_depth + 4);
+                    let mut hap_next_pool: Vec<Vec<i32>> = Vec::with_capacity(4);
+                    let mut parent_rank = Vec::new();
+                    let mut child_rank = Vec::new();
+                    let mut scratch = DagMergeScratch::default();
+
+                    let mut raw_levels = Vec::with_capacity(e_k - s_k);
+                    let mut entry_hap_parent = if chunk_idx > 0 {
+                        vec![0u32; n_haps]
+                    } else {
+                        Vec::new()
+                    };
+                    let mut exit_hap_child = if chunk_idx + 1 < n_chunks {
+                        vec![0u32; n_haps]
+                    } else {
+                        Vec::new()
+                    };
+
+                    let read_one = |g_lvl: usize,
+                                    prev: Option<&mut MergeableDagLevel>,
+                                    buf: &mut [u8],
+                                    level_pool: &mut Vec<MergeableDagLevel>,
+                                    hap_next_pool: &mut Vec<Vec<i32>>|
+                     -> MergeableDagLevel {
+                        let phys_m = if reversed { n_markers - 1 - g_lvl } else { g_lvl };
+                        let n_alleles = markers.n_alleles(phys_m) as usize;
+                        fill_marker_alleles(phys_m, buf);
+                        let mut dst = level_pool.pop().unwrap_or_else(MergeableDagLevel::empty);
+                        match prev {
+                            None => MergeableDagLevel::new_first_into(
+                                &mut dst,
+                                n_alleles,
+                                buf,
+                                weights,
+                                hap_next_pool,
+                            ),
+                            Some(p) => MergeableDagLevel::new_next_into(
+                                &mut dst,
+                                p,
+                                n_alleles,
+                                buf,
+                                weights,
+                                hap_next_pool,
+                            ),
                         }
+                        dst
+                    };
+
+                    let mut window: VecDeque<MergeableDagLevel> =
+                        VecDeque::with_capacity(max_chunk_depth + 2);
+                    let first = read_one(
+                        start_read,
+                        None,
+                        &mut allele_buf,
+                        &mut level_pool,
+                        &mut hap_next_pool,
+                    );
+                    window.push_back(first);
+                    let mut next_g_lvl = start_read + 1;
+                    while next_g_lvl < read_limit && (next_g_lvl - start_read) <= chunk_init {
+                        let lvl = {
+                            let back = window.back_mut().unwrap();
+                            read_one(
+                                next_g_lvl,
+                                Some(back),
+                                &mut allele_buf,
+                                &mut level_pool,
+                                &mut hap_next_pool,
+                            )
+                        };
+                        window.push_back(lvl);
+                        next_g_lvl += 1;
                     }
-                    Ok(())
-                };
 
-                while cur_g_lvl < e_k && window.len() > 1 {
-                    let mut n_unmerged_at_leaf = 0.0f32;
-                    merge_parent_nodes(&mut window, scale, &mut n_unmerged_at_leaf, &mut scratch);
-                    let finished_prev = window.pop_front().unwrap();
-                    process_popped(&finished_prev, cur_g_lvl)?;
-                    cur_g_lvl += 1;
-                    level_pool.push(finished_prev);
+                    let mut cur_g_lvl = start_read;
+                    let mut process_popped = |lvl: &MergeableDagLevel, g_lvl: usize| -> Result<()> {
+                        let phys_m = if reversed { n_markers - 1 - g_lvl } else { g_lvl };
+                        fill_marker_alleles(phys_m, &mut step_allele_buf);
 
-                    if cur_g_lvl >= e_k {
-                        break;
-                    }
-
-                    if next_g_lvl < read_limit {
-                        let ratio = n_unmerged_at_leaf / max_unmerged;
-                        let depth = window.len() - 1;
-                        let read_depth = next_read_depth(ratio, depth, last_read_depth, max_chunk_depth);
-                        if read_depth > depth {
-                            let to_read = read_depth - depth;
-                            for _ in 0..to_read {
-                                if next_g_lvl >= read_limit {
-                                    break;
+                        if g_lvl >= s_k {
+                            let mut raw =
+                                RawDagLevel::from_mergeable(lvl, &mut parent_rank, &mut child_rank)?;
+                            raw.level_index = g_lvl;
+                            if chunk_idx > 0 && g_lvl == s_k {
+                                for (h, dst) in entry_hap_parent.iter_mut().enumerate() {
+                                    *dst = parent_rank[cur_hap_node[h] as usize] as u32;
                                 }
-                                let lvl = {
-                                    let back = window.back_mut().unwrap();
-                                    read_one(
-                                        next_g_lvl,
-                                        Some(back),
-                                        &mut allele_buf,
-                                        &mut level_pool,
-                                        &mut hap_next_pool,
-                                    )
-                                };
-                                window.push_back(lvl);
-                                next_g_lvl += 1;
                             }
-                            last_read_depth = read_depth;
+                            for (h, node) in cur_hap_node.iter_mut().enumerate() {
+                                let c = lvl.out_child(*node as usize, step_allele_buf[h] as usize);
+                                debug_assert!(c >= 0);
+                                *node = c as u32;
+                            }
+                            if chunk_idx + 1 < n_chunks && g_lvl + 1 == e_k {
+                                for (h, dst) in exit_hap_child.iter_mut().enumerate() {
+                                    *dst = child_rank[cur_hap_node[h] as usize] as u32;
+                                }
+                            }
+                            raw_levels.push(raw);
+                        } else {
+                            for (h, node) in cur_hap_node.iter_mut().enumerate() {
+                                let c = lvl.out_child(*node as usize, step_allele_buf[h] as usize);
+                                debug_assert!(c >= 0);
+                                *node = c as u32;
+                            }
+                        }
+                        Ok(())
+                    };
+
+                    while cur_g_lvl < e_k && window.len() > 1 {
+                        let mut n_unmerged_at_leaf = 0.0f32;
+                        merge_parent_nodes(&mut window, scale, &mut n_unmerged_at_leaf, &mut scratch);
+                        let finished_prev = window.pop_front().unwrap();
+                        process_popped(&finished_prev, cur_g_lvl)?;
+                        cur_g_lvl += 1;
+                        level_pool.push(finished_prev);
+
+                        if cur_g_lvl >= e_k {
+                            break;
+                        }
+
+                        if next_g_lvl < read_limit {
+                            let ratio = n_unmerged_at_leaf / max_unmerged;
+                            let depth = window.len() - 1;
+                            let read_depth = next_read_depth(ratio, depth, last_read_depth, max_chunk_depth);
+                            if read_depth > depth {
+                                let to_read = read_depth - depth;
+                                for _ in 0..to_read {
+                                    if next_g_lvl >= read_limit {
+                                        break;
+                                    }
+                                    let lvl = {
+                                        let back = window.back_mut().unwrap();
+                                        read_one(
+                                            next_g_lvl,
+                                            Some(back),
+                                            &mut allele_buf,
+                                            &mut level_pool,
+                                            &mut hap_next_pool,
+                                        )
+                                    };
+                                    window.push_back(lvl);
+                                    next_g_lvl += 1;
+                                }
+                                last_read_depth = read_depth;
+                            }
                         }
                     }
-                }
 
-                if cur_g_lvl < e_k
-                    && let Some(last_level) = window.pop_front()
-                {
-                    process_popped(&last_level, cur_g_lvl)?;
-                }
+                    if cur_g_lvl < e_k
+                        && let Some(last_level) = window.pop_front()
+                    {
+                        process_popped(&last_level, cur_g_lvl)?;
+                    }
 
-                Ok(ChunkDag {
-                    levels: raw_levels,
-                    entry_hap_parent,
-                    exit_hap_child,
+                    let elapsed_ns = t0.map_or(0, |t| t.elapsed().as_nanos() as u64);
+                    Ok((
+                        chunk_idx,
+                        ChunkDag {
+                            levels: raw_levels,
+                            entry_hap_parent,
+                            exit_hap_child,
+                        },
+                        elapsed_ns,
+                    ))
                 })
-            })
-            .collect::<Result<Vec<_>>>()?;
+                .collect::<Result<Vec<_>>>()?;
+
+            let mut max_chunk_ns = 0u64;
+            if let Some(costs) = chunk_costs {
+                if costs.len() != n_chunks {
+                    costs.clear();
+                    costs.resize(n_chunks, 0);
+                }
+                for &(chunk_idx, _, ns) in &built {
+                    let phys_idx = if reversed {
+                        n_chunks - 1 - chunk_idx
+                    } else {
+                        chunk_idx
+                    };
+                    costs[phys_idx] = ns;
+                }
+            }
+            let mut ordered: Vec<Option<ChunkDag>> = (0..n_chunks).map(|_| None).collect();
+            for (chunk_idx, cd, ns) in built {
+                max_chunk_ns = max_chunk_ns.max(ns);
+                ordered[chunk_idx] = Some(cd);
+            }
+            crate::core::profiler::add_gl_dag_chunk_max_ns(max_chunk_ns);
+            ordered.into_iter().map(Option::unwrap).collect::<Vec<_>>()
+        };
 
         stitch_chunk_boundaries(
             &mut chunk_dags,
@@ -1300,6 +1409,7 @@ impl MergeableDag {
             &fill_marker_alleles,
         );
 
+        let _prof_arena = crate::core::profiler::guard_gl_dag_arena();
         let chunk_arenas: Vec<ArenaDagBuilder> = chunk_dags
             .par_iter()
             .with_max_len(1)
@@ -1311,6 +1421,11 @@ impl MergeableDag {
                 Ok(local)
             })
             .collect::<Result<Vec<_>>>()?;
+        if rayon::current_num_threads() > 1 {
+            chunk_dags.into_par_iter().for_each(drop);
+        } else {
+            drop(chunk_dags);
+        }
         ArenaDagBuilder::merge_chunks(markers, reversed, chunk_arenas)
     }
 
@@ -1534,12 +1649,20 @@ struct StitchCtx<'a, F> {
     fill_marker_alleles: &'a F,
 }
 
-fn stitch_boundary_at<F>(
-    chunks: &mut [ChunkDag],
-    k: usize,
+struct LeftRemap {
+    new_n_child: usize,
+    edge_remap: Vec<u32>,
+    exit_changed: bool,
+    levels_walked: u64,
+}
+
+fn stitch_right_chunk<F>(
+    left_exit: &[u32],
+    left_n_c: usize,
+    right: &mut ChunkDag,
     ctx: &StitchCtx<'_, F>,
     scratch: &mut StitchScratch,
-) -> bool
+) -> LeftRemap
 where
     F: Fn(usize, &mut [u8]),
 {
@@ -1547,17 +1670,12 @@ where
     let n_markers = ctx.markers.len();
     scratch.ensure_haps(n_haps);
 
-    let (left_slice, right_slice) = chunks.split_at_mut(k + 1);
-    let left = &mut left_slice[k];
-    let right = &mut right_slice[0];
-    let left_last = left.levels.last_mut().unwrap();
-    let n_c = left_last.n_child_nodes;
     let n_p_orig = right.levels[0].n_parent_nodes;
 
     scratch.pairs_buf.clear();
     for h in 0..n_haps {
         scratch.pairs_buf.push((
-            left.exit_hap_child[h],
+            left_exit[h],
             right.entry_hap_parent[h],
             ctx.weights[h],
         ));
@@ -1565,7 +1683,7 @@ where
     scratch.pairs_buf.sort_unstable_by_key(|&(c, p, _)| (c, p));
 
     scratch.c_to_p.clear();
-    scratch.c_to_p.resize(n_c, 0);
+    scratch.c_to_p.resize(left_n_c, 0);
     let mut idx = 0usize;
     while idx < scratch.pairs_buf.len() {
         let c = scratch.pairs_buf[idx].0;
@@ -1592,30 +1710,36 @@ where
     scratch.orig_node[..n_haps].copy_from_slice(&right.entry_hap_parent);
     for (dst, &c) in scratch.routed_node[..n_haps]
         .iter_mut()
-        .zip(left.exit_hap_child.iter())
+        .zip(left_exit.iter())
     {
         *dst = scratch.c_to_p[c as usize];
     }
 
     if scratch.orig_node[..n_haps] == scratch.routed_node[..n_haps] {
-        left_last.n_child_nodes = n_p_orig;
-        for edge in &mut left_last.edges {
-            edge.1 = scratch.c_to_p[edge.1 as usize];
-        }
-        return false;
+        return LeftRemap {
+            new_n_child: n_p_orig,
+            edge_remap: scratch.c_to_p.clone(),
+            exit_changed: false,
+            levels_walked: 0,
+        };
     }
 
     let n_right_lvls = right.levels.len();
+    let mut left_new_n_child = n_p_orig;
+    let mut left_edge_remap = Vec::new();
+
     for t in 0..n_right_lvls {
         let orig_n_p = right.levels[t].n_parent_nodes;
         let dense_n_p =
             build_dense_map(&mut scratch.p_dense_map, &scratch.routed_node[..n_haps], orig_n_p);
 
         if t == 0 {
-            left_last.n_child_nodes = dense_n_p;
-            for edge in &mut left_last.edges {
-                edge.1 = scratch.p_dense_map[scratch.c_to_p[edge.1 as usize] as usize];
-            }
+            left_new_n_child = dense_n_p;
+            left_edge_remap = scratch
+                .c_to_p
+                .iter()
+                .map(|&p| scratch.p_dense_map[p as usize])
+                .collect();
             for h in 0..n_haps {
                 right.entry_hap_parent[h] = scratch.p_dense_map[scratch.routed_node[h] as usize];
             }
@@ -1708,15 +1832,61 @@ where
                     }
                 }
             }
-            return exit_changed;
+            return LeftRemap {
+                new_n_child: left_new_n_child,
+                edge_remap: left_edge_remap,
+                exit_changed,
+                levels_walked: (t + 1) as u64,
+            };
         } else if all_converged {
             let next_n_p = right.levels[t + 1].n_parent_nodes;
             right.levels[t].n_child_nodes = next_n_p;
-            return false;
+            return LeftRemap {
+                new_n_child: left_new_n_child,
+                edge_remap: left_edge_remap,
+                exit_changed: false,
+                levels_walked: (t + 1) as u64,
+            };
         }
     }
 
-    false
+    LeftRemap {
+        new_n_child: left_new_n_child,
+        edge_remap: left_edge_remap,
+        exit_changed: false,
+        levels_walked: 0,
+    }
+}
+
+fn apply_left_remap(left_last: &mut RawDagLevel, remap: &LeftRemap) {
+    left_last.n_child_nodes = remap.new_n_child;
+    for edge in &mut left_last.edges {
+        edge.1 = remap.edge_remap[edge.1 as usize];
+    }
+}
+
+fn stitch_boundary_at<F>(
+    chunks: &mut [ChunkDag],
+    k: usize,
+    ctx: &StitchCtx<'_, F>,
+    scratch: &mut StitchScratch,
+) -> (bool, u64)
+where
+    F: Fn(usize, &mut [u8]),
+{
+    let (left_slice, right_slice) = chunks.split_at_mut(k + 1);
+    let left = &mut left_slice[k];
+    let right = &mut right_slice[0];
+    let left_last = left.levels.last_mut().unwrap();
+    let remap = stitch_right_chunk(
+        &left.exit_hap_child,
+        left_last.n_child_nodes,
+        right,
+        ctx,
+        scratch,
+    );
+    apply_left_remap(left_last, &remap);
+    (remap.exit_changed, remap.levels_walked)
 }
 
 fn stitch_chunk_boundaries<F>(
@@ -1733,6 +1903,7 @@ fn stitch_chunk_boundaries<F>(
     if n_chunks <= 1 || n_haps == 0 {
         return;
     }
+    let _prof_stitch = crate::core::profiler::guard_gl_dag_stitch();
     let ctx = StitchCtx {
         markers,
         n_haps,
@@ -1741,10 +1912,85 @@ fn stitch_chunk_boundaries<F>(
         fill_marker_alleles,
     };
 
-    let mut scratch = StitchScratch::with_haps(n_haps);
-    for k in 0..(n_chunks - 1) {
-        stitch_boundary_at(chunk_dags, k, &ctx, &mut scratch);
+    let n_bounds = n_chunks - 1;
+    let orig_exits: Vec<(Vec<u32>, usize)> = chunk_dags[..n_bounds]
+        .iter()
+        .map(|c| {
+            (
+                c.exit_hap_child.clone(),
+                c.levels.last().unwrap().n_child_nodes,
+            )
+        })
+        .collect();
+
+    let remaps: Vec<LeftRemap> = if n_bounds > 1 && rayon::current_num_threads() > 1 {
+        chunk_dags[1..]
+            .par_iter_mut()
+            .zip(orig_exits.par_iter())
+            .with_max_len(1)
+            .map_init(
+                || StitchScratch::with_haps(n_haps),
+                |scratch, (right, (left_exit, left_n_c))| {
+                    stitch_right_chunk(left_exit, *left_n_c, right, &ctx, scratch)
+                },
+            )
+            .collect()
+    } else {
+        let mut scratch = StitchScratch::with_haps(n_haps);
+        chunk_dags[1..]
+            .iter_mut()
+            .zip(orig_exits.iter())
+            .map(|(right, (left_exit, left_n_c))| {
+                stitch_right_chunk(left_exit, *left_n_c, right, &ctx, &mut scratch)
+            })
+            .collect()
+    };
+
+    let mut needs_repair = vec![false; n_bounds];
+    for (k, r) in remaps.iter().enumerate() {
+        if r.exit_changed && k + 1 < n_bounds {
+            needs_repair[k + 1] = true;
+        }
     }
+
+    if n_bounds > 16 && rayon::current_num_threads() > 1 {
+        chunk_dags[..n_bounds]
+            .par_iter_mut()
+            .zip(remaps.par_iter())
+            .zip(needs_repair.par_iter())
+            .for_each(|((chunk, remap), &skip)| {
+                if !skip {
+                    apply_left_remap(chunk.levels.last_mut().unwrap(), remap);
+                }
+            });
+    } else {
+        for ((chunk, remap), &skip) in chunk_dags[..n_bounds]
+            .iter_mut()
+            .zip(remaps.iter())
+            .zip(needs_repair.iter())
+        {
+            if !skip {
+                apply_left_remap(chunk.levels.last_mut().unwrap(), remap);
+            }
+        }
+    }
+
+    let mut cascades = 0u64;
+    let mut total_lvls: u64 = remaps.iter().map(|r| r.levels_walked).sum();
+    if needs_repair.iter().any(|&b| b) {
+        let mut scratch = StitchScratch::with_haps(n_haps);
+        for j in 0..n_bounds {
+            if needs_repair[j] {
+                cascades += 1;
+                let (changed, lvls) = stitch_boundary_at(chunk_dags, j, &ctx, &mut scratch);
+                total_lvls += lvls;
+                if changed && j + 1 < n_bounds {
+                    needs_repair[j + 1] = true;
+                }
+            }
+        }
+    }
+    crate::core::profiler::add_gl_dag_stitch_stats(total_lvls, cascades);
 }
 
 #[inline]

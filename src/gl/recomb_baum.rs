@@ -28,6 +28,7 @@ pub struct RecombSingleNodes {
     sum_node1_value: Vec<f32>,
     sum_node2_value: Vec<f32>,
     sum_value: f32,
+    used_via_inner: bool,
 }
 
 impl RecombSingleNodes {
@@ -39,6 +40,7 @@ impl RecombSingleNodes {
             sum_node1_value: vec![0.0; n_nodes],
             sum_node2_value: vec![0.0; n_nodes],
             sum_value: 0.0,
+            used_via_inner: false,
         }
     }
 
@@ -74,6 +76,11 @@ impl RecombSingleNodes {
 
     #[inline]
     fn clear_marginals(&mut self) {
+        if self.used_via_inner {
+            self.sum_value = 0.0;
+            self.used_via_inner = false;
+            return;
+        }
         if self.inner.size() * 2 < self.n_nodes {
             let s1 = &mut self.sum_node1_value;
             let s2 = &mut self.sum_node2_value;
@@ -110,6 +117,10 @@ impl RecombSingleNodes {
 
     #[inline]
     pub(crate) fn inner_mut(&mut self) -> &mut SingleNodes {
+        if !self.used_via_inner {
+            self.clear_marginals();
+            self.used_via_inner = true;
+        }
         &mut self.inner
     }
 }
@@ -212,6 +223,7 @@ impl RestrictedDag {
         ibd_length: f64,
         ibd_extend: f64,
     ) -> Self {
+        let _prof_rdag = crate::core::profiler::guard_gl_dag_rdag();
         let n_markers = dag.n_levels();
         let n_targ_haps = 2 * target_haps.len();
         let n_ref_haps = ref_panel.map_or(0, |r| r.n_haps());
@@ -254,6 +266,7 @@ impl RestrictedDag {
         ibd_length: f64,
         ibd_extend: f64,
     ) -> Self {
+        let _prof_rdag = crate::core::profiler::guard_gl_dag_rdag();
         let n_markers = dag.n_levels();
         let n_dag_haps = ref_panel.n_haps();
         let mut hap_alleles = vec![0u8; n_dag_haps * n_markers];
@@ -1183,9 +1196,100 @@ impl<'a> RecombSingleBaum<'a> {
         }
         for m in (0..last_m).rev() {
             let em_cache = EmCache::new(gl, m, sample);
-            for copy in 0..n_copies {
-                let state = Self::random_previous_state(rdag, p_recomb, trace, st, m, copy);
-                Self::save_current_data(rdag, gl, &em_cache, trace, st, m, sample, copy, state);
+            if n_copies > 1 && n_copies <= 8 {
+                let dag = rdag.dag();
+                let range = trace.level_range(m);
+                let last_idx = range.end - 1;
+                let c_nodes = dag.edge_child_node_slice(m);
+                let p_rec = p_recomb[m + 1];
+                let one_m = 1.0 - p_rec;
+                let f00 = one_m * one_m;
+                let f01_a = one_m * p_rec;
+                let f01_b = p_rec * one_m;
+                let f11 = p_rec * p_rec;
+
+                let mut n1s = [0u32; 8];
+                let mut n2s = [0u32; 8];
+                let mut rec0 = [0.0f32; 8];
+                let mut rec1_a = [0.0f32; 8];
+                let mut rec1_b = [0.0f32; 8];
+                let mut rec2 = [0.0f32; 8];
+                let mut d = [0.0f32; 8];
+                for copy in 0..n_copies {
+                    let n1 = st.node1[copy];
+                    let n2 = st.node2[copy];
+                    let inv_np1 = dag.inv_parent_prob(m + 1, n1);
+                    let inv_np2 = dag.inv_parent_prob(m + 1, n2);
+                    let base_tp = st.base_tr_prob[copy];
+                    n1s[copy] = n1 as u32;
+                    n2s[copy] = n2 as u32;
+                    rec0[copy] = f00 * base_tp * (inv_np1 * inv_np2);
+                    rec1_a[copy] = f01_a * base_tp * inv_np1;
+                    rec1_b[copy] = f01_b * base_tp * inv_np2;
+                    rec2[copy] = f11 * base_tp;
+                    d[copy] = st.rng.next_float() * st.max_sum[copy];
+                }
+
+                let mut states = [last_idx; 8];
+                let mut sums = [0.0f32; 8];
+                let mut done_mask = 0u8;
+                let all_done_mask = if n_copies == 8 {
+                    u8::MAX
+                } else {
+                    (1u8 << n_copies) - 1
+                };
+
+                for (off, &ts) in trace.states[range.clone()].iter().enumerate() {
+                    let cn1 = c_nodes[ts.e1 as usize];
+                    let cn2 = c_nodes[ts.e2 as usize];
+                    let val = ts.val;
+                    let abs_idx = range.start + off;
+                    for c in 0..n_copies {
+                        let bit = 1u8 << c;
+                        if (done_mask & bit) != 0 {
+                            continue;
+                        }
+                        let no_jump1 = cn1 == n1s[c];
+                        let no_jump2 = cn2 == n2s[c];
+                        let mut tp = rec2[c];
+                        if no_jump1 && no_jump2 {
+                            tp += rec0[c];
+                        }
+                        if no_jump1 {
+                            tp += rec1_a[c];
+                        }
+                        if no_jump2 {
+                            tp += rec1_b[c];
+                        }
+                        sums[c] += val * tp;
+                        if d[c] <= sums[c] {
+                            states[c] = abs_idx;
+                            done_mask |= bit;
+                        }
+                    }
+                    if done_mask == all_done_mask {
+                        break;
+                    }
+                }
+
+                for (copy, &state) in states.iter().enumerate().take(n_copies) {
+                    Self::save_current_data(
+                        rdag,
+                        gl,
+                        &em_cache,
+                        trace,
+                        st,
+                        m,
+                        sample,
+                        copy,
+                        state,
+                    );
+                }
+            } else {
+                for copy in 0..n_copies {
+                    let state = Self::random_previous_state(rdag, p_recomb, trace, st, m, copy);
+                    Self::save_current_data(rdag, gl, &em_cache, trace, st, m, sample, copy, state);
+                }
             }
         }
     }

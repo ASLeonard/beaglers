@@ -98,6 +98,8 @@ impl GlBaumWorkspace {
 pub struct GlBaumPool {
     workspaces: Mutex<Vec<GlBaumWorkspace>>,
     sample_costs: Mutex<Vec<usize>>,
+    flat_alleles: Mutex<Vec<u8>>,
+    dag_chunk_costs: Mutex<Vec<u64>>,
 }
 
 impl GlBaumPool {
@@ -105,10 +107,38 @@ impl GlBaumPool {
         Self::default()
     }
 
-    /// Resets per-sample cost weights at the start of a new sliding window.
+    /// Resets per-sample cost weights and DAG chunk costs at the start of a new sliding window.
     pub fn reset_costs(&self) {
         if let Ok(mut costs) = self.sample_costs.lock() {
             costs.clear();
+        }
+        if let Ok(mut chunk_costs) = self.dag_chunk_costs.lock() {
+            chunk_costs.clear();
+        }
+    }
+
+    fn take_dag_buffers(&self) -> (Vec<u8>, Vec<u64>) {
+        let flat = self
+            .flat_alleles
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        let costs = self
+            .dag_chunk_costs
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        (flat, costs)
+    }
+
+    fn put_dag_buffers(&self, flat: Vec<u8>, costs: Vec<u64>) {
+        if let Ok(mut g) = self.flat_alleles.lock()
+            && flat.capacity() >= g.capacity()
+        {
+            *g = flat;
+        }
+        if let Ok(mut g) = self.dag_chunk_costs.lock() {
+            *g = costs;
         }
     }
 
@@ -262,23 +292,29 @@ fn run_parallel_sampling(
 
     tasks.sort_unstable_by_key(|(offset, _)| (Reverse(prev_costs[sample_start + *offset]), *offset));
 
-    let results: Vec<(usize, Vec<HapPair>, usize)> = tasks
+    let track_sample_max = profiler::is_enabled();
+    let results: Vec<(usize, Vec<HapPair>, usize, u64)> = tasks
         .into_par_iter()
         .with_max_len(1)
         .map(|(offset, gv_slice)| {
+            let t0 = track_sample_max.then(std::time::Instant::now);
             let mut ws = pool.acquire(n_markers, max_nodes);
             let (hps, visited) = run_one(&mut ws, sample_start + offset, offset, gv_slice);
             pool.release(ws);
-            (offset, finalize_hps(hps), visited)
+            let elapsed_ns = t0.map_or(0, |t| t.elapsed().as_nanos() as u64);
+            (offset, finalize_hps(hps), visited, elapsed_ns)
         })
         .collect();
 
     let mut ordered: Vec<Option<Vec<HapPair>>> = vec![None; count];
     let mut new_costs = vec![0usize; count];
-    for (offset, hps, visited) in results {
+    let mut max_sample_ns = 0u64;
+    for (offset, hps, visited, elapsed_ns) in results {
         ordered[offset] = Some(hps);
         new_costs[offset] = visited;
+        max_sample_ns = max_sample_ns.max(elapsed_ns);
     }
+    profiler::add_gl_baum_sample_max_ns(max_sample_ns);
     pool.update_costs(sample_start, &new_costs);
     ordered.into_iter().flat_map(Option::unwrap).collect()
 }
@@ -356,7 +392,8 @@ impl HapPairSampler {
             let _prof = profiler::guard_gl_dag();
             let n_ref_haps = ref_panel.map_or(0, |r| r.n_haps());
             let weights = compute_weights(ped, hap_pairs, n_ref_haps);
-            MergeableDag::from_hap_pairs(
+            let (mut flat_buf, mut chunk_costs) = pool.take_dag_buffers();
+            let dag_res = MergeableDag::from_hap_pairs_pooled(
                 gl_fwd.base().markers_arc().clone(),
                 hap_pairs,
                 ref_panel,
@@ -364,7 +401,11 @@ impl HapPairSampler {
                 config.modelscale,
                 DEFAULT_N_INIT_LEVELS,
                 use_rev_dag,
-            )?
+                Some(&mut flat_buf),
+                Some(&mut chunk_costs),
+            );
+            pool.put_dag_buffers(flat_buf, chunk_costs);
+            dag_res?
         };
         let gl = gl_fwd.with_reversed(use_rev_dag);
         Ok(Self::sample_with_dag_and_pool(
@@ -408,6 +449,7 @@ impl HapPairSampler {
         pool: &GlBaumPool,
     ) -> Vec<HapPair> {
         let _prof = profiler::guard_gl_baum();
+        let _prof_single = profiler::guard_gl_baum_single();
         let n_markers = dag.n_levels();
         let max_nodes = dag.max_nodes().max(1);
         let seeds = per_sample_seeds(iter_seed, gl.n_samples());
@@ -491,7 +533,8 @@ impl RecombHapPairSampler {
             let consensus = ConsensusPhaser::run(markers, hap_pairs);
             let n_ref_haps = ref_panel.map_or(0, |r| r.n_haps());
             let weights = compute_weights(ped, &consensus, n_ref_haps);
-            let dag = MergeableDag::from_hap_pairs(
+            let (mut flat_buf, mut chunk_costs) = pool.take_dag_buffers();
+            let dag_res = MergeableDag::from_hap_pairs_pooled(
                 markers.clone(),
                 &consensus,
                 ref_panel,
@@ -499,7 +542,11 @@ impl RecombHapPairSampler {
                 config.modelscale,
                 DEFAULT_N_INIT_LEVELS,
                 use_rev_dag,
-            )?;
+                Some(&mut flat_buf),
+                Some(&mut chunk_costs),
+            );
+            pool.put_dag_buffers(flat_buf, chunk_costs);
+            let dag = dag_res?;
             let p_recomb =
                 compute_recomb_rate(markers, gen_map, config.mapscale, &dag, use_rev_dag)?;
             let rdag = RestrictedDag::new(
@@ -513,6 +560,7 @@ impl RecombHapPairSampler {
             (p_recomb, rdag)
         };
         let _prof_baum = profiler::guard_gl_baum();
+        let _prof_recomb = profiler::guard_gl_baum_recomb();
         let gl = gl_fwd.with_fuzzy_err(config.gl_err).with_reversed(use_rev_dag);
         let n_samples = gl.n_samples();
         let n_markers = gl.n_markers();
@@ -599,6 +647,7 @@ impl RecombHapPairSampler {
         pool: &GlBaumPool,
     ) -> Vec<HapPair> {
         let _prof = profiler::guard_gl_baum();
+        let _prof_recomb = profiler::guard_gl_baum_recomb();
         let reversed = gl.is_reversed();
         let n_markers = gl.n_markers();
         let max_nodes = rdag.dag().max_nodes().max(1);

@@ -206,6 +206,8 @@ fn run_standard_gl_phasing(
             pool,
         )?;
         if j + 1 < phase_end {
+            let _prof = profiler::guard_gl_baum();
+            let _prof_post = profiler::guard_gl_baum_post();
             cum_haps.par_extend(hap_pairs.par_iter().cloned());
         } else {
             cum_haps.append(&mut hap_pairs);
@@ -219,6 +221,7 @@ fn run_standard_gl_phasing(
     if config.gl_niterations > 0 {
         hap_pairs = {
             let _prof = profiler::guard_gl_baum();
+            let _prof_post = profiler::guard_gl_baum_post();
             ConsensusPhaser::run(markers, &hap_pairs)
         };
         let mut cum_recomb = Vec::with_capacity(
@@ -244,18 +247,22 @@ fn run_standard_gl_phasing(
                 pool,
             )?;
             if j + 1 < recomb_end {
+                let _prof = profiler::guard_gl_baum();
+                let _prof_post = profiler::guard_gl_baum_post();
                 cum_recomb.par_extend(hap_pairs.par_iter().cloned());
             } else {
                 cum_recomb.append(&mut hap_pairs);
             }
         }
         let _prof = profiler::guard_gl_baum();
+        let _prof_post = profiler::guard_gl_baum_post();
         let mut consensus = ConsensusPhaser::run(markers, &cum_recomb);
         let masked_gl = gl_fwd.with_mask_range(prev_splice, next_splice);
         GenotypeCorrection::run(&mut consensus, &masked_gl, config.seed);
         Ok(consensus)
     } else {
         let _prof = profiler::guard_gl_baum();
+        let _prof_post = profiler::guard_gl_baum_post();
         Ok(ConsensusPhaser::run(markers, &hap_pairs))
     }
 }
@@ -382,12 +389,14 @@ fn run_ref_dag_chunked(
                     );
                     if cur_consensus.is_some() {
                         let _prof = profiler::guard_gl_baum();
+                        let _prof_post = profiler::guard_gl_baum_post();
                         cur_consensus = Some(ConsensusPhaser::run(markers, &sampled));
                     }
                     cum_recomb.par_extend(sampled.into_par_iter());
                 }
             }
             let _prof = profiler::guard_gl_baum();
+            let _prof_post = profiler::guard_gl_baum_post();
             let mut final_chunk = ConsensusPhaser::run(markers, &cum_recomb);
             GenotypeCorrection::run(&mut final_chunk, &masked_gl, config.seed);
             final_chunk
@@ -424,11 +433,13 @@ fn run_ref_dag_chunked(
             if with_recomb {
                 let cur_consensus = {
                     let _prof = profiler::guard_gl_baum();
+                    let _prof_post = profiler::guard_gl_baum_post();
                     ConsensusPhaser::run(markers, &chunk_haps)
                 };
                 run_recomb_iters(Some(cur_consensus), &mut iter_rng, gv)
             } else {
                 let _prof = profiler::guard_gl_baum();
+                let _prof_post = profiler::guard_gl_baum_post();
                 ConsensusPhaser::run(markers, &chunk_haps)
             }
         };

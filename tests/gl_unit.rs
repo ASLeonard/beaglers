@@ -675,3 +675,156 @@ fn gl_pipeline_context_reuses_shorter_tail_window_deterministically() {
     assert_eq!(al_1, al_4, "alleles must be identical between 1 and 4 threads across reused windows");
     assert_eq!(pr_1, pr_4, "GV probs must be bit-identical between 1 and 4 threads across reused windows");
 }
+
+#[test]
+fn dag_speculative_stitching_deterministic_and_cascade_valid() {
+    let n_markers = 2_600;
+    let markers = make_markers(n_markers, Some(13));
+    let n_samples = 40;
+    let samples = Arc::new(
+        SampleTable::all_diploid((0..n_samples).map(|i| format!("S{i}")).collect()).unwrap(),
+    );
+    let n_haps = 2 * n_samples;
+
+    let mut rng = BeagleRng::new(99113);
+    let mut founders = vec![vec![0u8; n_markers]; 10];
+    for f in &mut founders {
+        for (m, dst) in f.iter_mut().enumerate() {
+            let n_al = markers.n_alleles(m) as i32;
+            *dst = rng.next_int(n_al) as u8;
+        }
+    }
+    let records: Vec<RefRecord> = (0..n_markers)
+        .map(|m| {
+            let mut row = vec![0u8; n_haps];
+            for (h, dst) in row.iter_mut().enumerate() {
+                let switch_blk = (m / 97 + h / 5) % 10;
+                *dst = founders[(h + switch_blk) % 10][m];
+            }
+            RefRecord::dense_from_alleles(markers.n_alleles(m), &row)
+        })
+        .collect();
+    let panel = RefPanel::new(markers, samples, records).unwrap();
+
+    let build_on_threads = |threads: usize| {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        pool.install(|| MergeableDag::from_ref_panel(&panel, 0.8, 120, false).unwrap())
+    };
+
+    let dag1 = build_on_threads(1);
+    let dag4 = build_on_threads(4);
+
+    assert_eq!(dag1.n_levels(), n_markers);
+    assert_eq!(dag4.n_levels(), n_markers);
+    assert_eq!(dag1.pos_array(), dag4.pos_array());
+
+    for lvl in 0..n_markers {
+        assert_eq!(dag1.n_parent_nodes(lvl), dag4.n_parent_nodes(lvl));
+        assert_eq!(dag1.n_child_nodes(lvl), dag4.n_child_nodes(lvl));
+        let n_p = dag1.n_parent_nodes(lvl);
+        for p in 0..n_p {
+            let oe1 = dag1.n_out_edges(lvl, p);
+            let oe4 = dag4.n_out_edges(lvl, p);
+            assert_eq!(oe1, oe4);
+            for k in 0..oe1 {
+                let e1 = dag1.out_edge(lvl, p, k);
+                let e4 = dag4.out_edge(lvl, p, k);
+                assert_eq!(dag1.symbol(lvl, e1), dag4.symbol(lvl, e4));
+                assert_eq!(dag1.child_node(lvl, e1), dag4.child_node(lvl, e4));
+                assert_eq!(
+                    dag1.cond_edge_prob(lvl, e1).to_bits(),
+                    dag4.cond_edge_prob(lvl, e4).to_bits()
+                );
+            }
+        }
+    }
+
+    for h in 0..n_haps {
+        let mut node = 0usize;
+        for lvl in 0..n_markers {
+            let al = panel.allele(lvl, h) as usize;
+            let e = dag4
+                .out_edge_by_symbol(lvl, node, al)
+                .expect("haplotype path broken after speculative stitching");
+            node = dag4.child_node(lvl, e);
+        }
+    }
+}
+
+#[test]
+fn fused_multicopy_baum_and_recomb_deterministic_across_threads() {
+    let n_samples = 14;
+    let n_markers = 64;
+    let markers = make_markers(n_markers, Some(11));
+    let samples = Arc::new(
+        SampleTable::all_diploid((0..n_samples).map(|i| format!("F{i}")).collect()).unwrap(),
+    );
+
+    let mut gl_builder = GlMatrix::builder(markers.clone(), samples.clone(), false);
+    let mut rng = BeagleRng::new(88221);
+    for m in 0..n_markers {
+        let n_gt = markers.n_genotypes(m) as usize;
+        let mut pls = vec![0u8; n_samples * n_gt];
+        for s in 0..n_samples {
+            let g_best = rng.next_int(n_gt as i32) as usize;
+            for g in 0..n_gt {
+                pls[s * n_gt + g] = if g == g_best { 0 } else { 15 };
+            }
+        }
+        gl_builder.push_marker_pls(Some(&pls)).unwrap();
+    }
+    let gl = gl_builder.build().unwrap();
+    let idx = MarkerIndices::target_only(0, n_markers, n_markers).unwrap();
+    let window = Window::new(
+        Arc::new(GeneticMap::default()),
+        1,
+        true,
+        idx,
+        None,
+        Some(gl),
+        None,
+    )
+    .unwrap();
+
+    let cfg = Config {
+        nsamples: 4,
+        gl_burnin_its: 1,
+        gl_phase_its: 2,
+        gl_niterations: 2,
+        ..Config::default()
+    };
+    let ped = Pedigree::unrelated(n_samples);
+
+    let run_with_threads = |threads: usize| {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let mut ctx = GlPipelineContext::default();
+            let (phased, gv, _) =
+                gl_phase_window_with_ctx(&cfg, &ped, &window, None, &mut ctx).unwrap();
+            let mut alleles = Vec::with_capacity(n_markers * 2 * n_samples);
+            let mut probs = Vec::new();
+            for m in 0..n_markers {
+                for s in 0..n_samples {
+                    alleles.push(phased.allele(m, 2 * s));
+                    alleles.push(phased.allele(m, 2 * s + 1));
+                    let raw = gv.raw_probs(m, s);
+                    let sum: f32 = raw.iter().sum();
+                    assert!(sum > 0.0 && sum.is_finite());
+                    probs.extend_from_slice(raw);
+                }
+            }
+            (alleles, probs)
+        })
+    };
+
+    let (al_1, pr_1) = run_with_threads(1);
+    let (al_4, pr_4) = run_with_threads(4);
+    assert_eq!(al_1, al_4);
+    assert_eq!(pr_1, pr_4);
+}

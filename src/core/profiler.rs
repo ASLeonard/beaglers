@@ -145,6 +145,20 @@ define_profiler_metrics!(
         IMP_EMIT_NS => ns imp_emit_s,
         GL_DAG_NS => ns gl_dag_s,
         GL_BAUM_NS => ns gl_baum_s,
+        GL_DAG_CPU_NS => ns gl_dag_cpu_s,
+        GL_BAUM_CPU_NS => ns gl_baum_cpu_s,
+        GL_DAG_FLAT_NS => ns gl_dag_flat_s,
+        GL_DAG_CHUNKS_NS => ns gl_dag_chunks_s,
+        GL_DAG_CHUNK_MAX_NS => ns gl_dag_chunk_max_s,
+        GL_DAG_STITCH_NS => ns gl_dag_stitch_s,
+        GL_DAG_STITCH_LVLS => count gl_dag_stitch_lvls,
+        GL_DAG_STITCH_CASCADES => count gl_dag_stitch_cascades,
+        GL_DAG_ARENA_NS => ns gl_dag_arena_s,
+        GL_DAG_RDAG_NS => ns gl_dag_rdag_s,
+        GL_BAUM_SINGLE_NS => ns gl_baum_single_s,
+        GL_BAUM_RECOMB_NS => ns gl_baum_recomb_s,
+        GL_BAUM_POST_NS => ns gl_baum_post_s,
+        GL_BAUM_SAMPLE_MAX_NS => ns gl_baum_sample_max_s,
         EMIT_WRITE_WALL_NS => ns emit_write_wall_s,
         EMIT_QUEUE_WAIT_NS => ns emit_wait_s,
         WRITER_IDLE_WAIT_NS => ns write_wait_s,
@@ -230,12 +244,26 @@ define_add_counters!(
         add_phase_states_ns => PHASE_STATES_NS,
         add_phase_baum_ns => PHASE_BAUM_NS,
         add_pipe_output_write_ns => PIPE_OUTPUT_WRITE_NS,
-        add_io_thread_write_ns => IO_THREAD_WRITE_NS;
+        add_io_thread_write_ns => IO_THREAD_WRITE_NS,
+        add_gl_dag_chunk_max_ns => GL_DAG_CHUNK_MAX_NS,
+        add_gl_baum_sample_max_ns => GL_BAUM_SAMPLE_MAX_NS;
     nonzero:
         add_uncompressed_bytes_out => UNCOMPRESSED_BYTES_OUT,
         add_disk_bytes_out => DISK_BYTES_OUT,
         add_emit_queue_wait_ns => EMIT_QUEUE_WAIT_NS,
 );
+
+#[inline(always)]
+pub fn add_gl_dag_stitch_stats(lvls: u64, cascades: u64) {
+    if is_enabled() {
+        if lvls > 0 {
+            GL_DAG_STITCH_LVLS.fetch_add(lvls, Ordering::Relaxed);
+        }
+        if cascades > 0 {
+            GL_DAG_STITCH_CASCADES.fetch_add(cascades, Ordering::Relaxed);
+        }
+    }
+}
 
 #[inline(always)]
 pub fn add_emit_batch(clusters: usize) {
@@ -444,6 +472,53 @@ pub fn guard_window_read() -> ReentrantProfileGuard {
     ReentrantProfileGuard::new(&WINDOW_READ_NS, &WINDOW_READ_DEPTH)
 }
 
+/// RAII scope timer recording both wall nanoseconds and process CPU nanoseconds via `getrusage`.
+pub struct CpuProfileGuard {
+    wall_slot: &'static AtomicU64,
+    cpu_slot: &'static AtomicU64,
+    start: Option<(Instant, u64)>,
+}
+
+impl CpuProfileGuard {
+    #[inline(always)]
+    pub fn new(wall_slot: &'static AtomicU64, cpu_slot: &'static AtomicU64) -> Self {
+        let start = if is_enabled() {
+            let (cpu_ns, _) = process_rusage();
+            Some((Instant::now(), cpu_ns))
+        } else {
+            None
+        };
+        Self {
+            wall_slot,
+            cpu_slot,
+            start,
+        }
+    }
+}
+
+impl Drop for CpuProfileGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if let Some((t0, start_cpu_ns)) = self.start {
+            self.wall_slot
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let (end_cpu_ns, _) = process_rusage();
+            self.cpu_slot
+                .fetch_add(end_cpu_ns.saturating_sub(start_cpu_ns), Ordering::Relaxed);
+        }
+    }
+}
+
+#[inline(always)]
+pub fn guard_gl_dag() -> CpuProfileGuard {
+    CpuProfileGuard::new(&GL_DAG_NS, &GL_DAG_CPU_NS)
+}
+
+#[inline(always)]
+pub fn guard_gl_baum() -> CpuProfileGuard {
+    CpuProfileGuard::new(&GL_BAUM_NS, &GL_BAUM_CPU_NS)
+}
+
 define_profile_guards!(
     guard_phase_init => PHASE_INIT_NS,
     guard_phase_pbwt_ibs => PHASE_PBWT_IBS_NS,
@@ -457,8 +532,14 @@ define_profile_guards!(
     guard_writer_idle_wait => WRITER_IDLE_WAIT_NS,
     guard_vcf_fmt_bgzf => VCF_FMT_BGZF_NS,
     guard_io_wait => IO_WAIT_NS,
-    guard_gl_dag => GL_DAG_NS,
-    guard_gl_baum => GL_BAUM_NS,
+    guard_gl_dag_flat => GL_DAG_FLAT_NS,
+    guard_gl_dag_chunks => GL_DAG_CHUNKS_NS,
+    guard_gl_dag_stitch => GL_DAG_STITCH_NS,
+    guard_gl_dag_arena => GL_DAG_ARENA_NS,
+    guard_gl_dag_rdag => GL_DAG_RDAG_NS,
+    guard_gl_baum_single => GL_BAUM_SINGLE_NS,
+    guard_gl_baum_recomb => GL_BAUM_RECOMB_NS,
+    guard_gl_baum_post => GL_BAUM_POST_NS,
 );
 
 #[inline(always)]
@@ -561,6 +642,20 @@ impl ProfileSnapshot {
             "output_write_s": f6 = self.output_write_s,
             "gl_dag_s": f6 = self.gl_dag_s,
             "gl_baum_s": f6 = self.gl_baum_s,
+            "gl_dag_cpu_s": f6 = self.gl_dag_cpu_s,
+            "gl_baum_cpu_s": f6 = self.gl_baum_cpu_s,
+            "gl_dag_flat_s": f6 = self.gl_dag_flat_s,
+            "gl_dag_chunks_s": f6 = self.gl_dag_chunks_s,
+            "gl_dag_chunk_max_s": f6 = self.gl_dag_chunk_max_s,
+            "gl_dag_stitch_s": f6 = self.gl_dag_stitch_s,
+            "gl_dag_stitch_lvls": u = self.gl_dag_stitch_lvls,
+            "gl_dag_stitch_cascades": u = self.gl_dag_stitch_cascades,
+            "gl_dag_arena_s": f6 = self.gl_dag_arena_s,
+            "gl_dag_rdag_s": f6 = self.gl_dag_rdag_s,
+            "gl_baum_single_s": f6 = self.gl_baum_single_s,
+            "gl_baum_recomb_s": f6 = self.gl_baum_recomb_s,
+            "gl_baum_post_s": f6 = self.gl_baum_post_s,
+            "gl_baum_sample_max_s": f6 = self.gl_baum_sample_max_s,
             "other_s": f6 = other_s,
             "total_s": f6 = self.total_s,
             "emit_write_wall_s": f6 = self.emit_write_wall_s,
@@ -725,6 +820,35 @@ impl ProfileSnapshot {
             empty_skip_pct,
         ))
     }
+
+    /// Formats nested GL DAG/HMM sub-phase wall, CPU utilization, and straggler telemetry when active.
+    pub fn to_gl_detail_line(&self) -> Option<String> {
+        if self.gl_dag_s == 0.0 && self.gl_baum_s == 0.0 {
+            return None;
+        }
+        let threads = self.threads_hint.max(1);
+        let dag_cores = safe_div(self.gl_dag_cpu_s, self.gl_dag_s);
+        let baum_cores = safe_div(self.gl_baum_cpu_s, self.gl_baum_s);
+        Some(format!(
+            "[PROFILE_GL] dag={:.2}s ({:.2}/{threads} cores) [flat={:.2}s chunks={:.2}s (max={:.2}s) stitch={:.2}s (lvls={} casc={}) arena={:.2}s rdag={:.2}s] | baum={:.2}s ({:.2}/{threads} cores) [single={:.2}s recomb={:.2}s post={:.2}s (sample_max={:.2}s)]",
+            self.gl_dag_s,
+            dag_cores,
+            self.gl_dag_flat_s,
+            self.gl_dag_chunks_s,
+            self.gl_dag_chunk_max_s,
+            self.gl_dag_stitch_s,
+            self.gl_dag_stitch_lvls,
+            self.gl_dag_stitch_cascades,
+            self.gl_dag_arena_s,
+            self.gl_dag_rdag_s,
+            self.gl_baum_s,
+            baum_cores,
+            self.gl_baum_single_s,
+            self.gl_baum_recomb_s,
+            self.gl_baum_post_s,
+            self.gl_baum_sample_max_s,
+        ))
+    }
 }
 
 /// RAII session guard that resets/enables the profiler and prints the `[PROFILE]` report on finish.
@@ -784,6 +908,9 @@ impl ProfileSession {
             eprintln!("{}", snap.to_detail_line());
             if let Some(phase_line) = snap.to_phase_detail_line() {
                 eprintln!("{phase_line}");
+            }
+            if let Some(gl_line) = snap.to_gl_detail_line() {
+                eprintln!("{gl_line}");
             }
             self.reported = true;
             set_enabled(false);
@@ -907,6 +1034,44 @@ mod tests {
         assert_eq!(zero.ibs2_segs_total, 0);
         assert_eq!(zero.pbwt_ibs2_queries, 0);
         assert!(zero.to_phase_detail_line().is_none());
+        assert!(zero.to_gl_detail_line().is_none());
+        set_enabled(false);
+    }
+
+    #[test]
+    fn gl_detail_line_formats_and_resets() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        reset();
+        set_enabled(true);
+
+        GL_DAG_NS.store(10_000_000_000, Ordering::Relaxed);
+        GL_DAG_CPU_NS.store(80_000_000_000, Ordering::Relaxed);
+        GL_DAG_FLAT_NS.store(1_000_000_000, Ordering::Relaxed);
+        GL_DAG_CHUNKS_NS.store(6_000_000_000, Ordering::Relaxed);
+        add_gl_dag_chunk_max_ns(2_500_000_000);
+        GL_DAG_STITCH_NS.store(2_000_000_000, Ordering::Relaxed);
+        add_gl_dag_stitch_stats(420, 3);
+        GL_DAG_ARENA_NS.store(500_000_000, Ordering::Relaxed);
+        GL_DAG_RDAG_NS.store(500_000_000, Ordering::Relaxed);
+
+        GL_BAUM_NS.store(20_000_000_000, Ordering::Relaxed);
+        GL_BAUM_CPU_NS.store(180_000_000_000, Ordering::Relaxed);
+        GL_BAUM_SINGLE_NS.store(12_000_000_000, Ordering::Relaxed);
+        GL_BAUM_RECOMB_NS.store(7_000_000_000, Ordering::Relaxed);
+        GL_BAUM_POST_NS.store(1_000_000_000, Ordering::Relaxed);
+        add_gl_baum_sample_max_ns(1_500_000_000);
+
+        let snap = ProfileSnapshot::capture_with_rusage(30_000_000_000, 260_000_000_000, 0, 10);
+        let gl_line = snap.to_gl_detail_line().expect("expected [PROFILE_GL]");
+        assert!(gl_line.contains("[PROFILE_GL] dag=10.00s (8.00/10 cores)"), "{gl_line}");
+        assert!(gl_line.contains("max=2.50s"), "{gl_line}");
+        assert!(gl_line.contains("stitch=2.00s (lvls=420 casc=3)"), "{gl_line}");
+        assert!(gl_line.contains("baum=20.00s (9.00/10 cores)"), "{gl_line}");
+        assert!(gl_line.contains("sample_max=1.50s"), "{gl_line}");
+
+        reset();
+        let zero = ProfileSnapshot::capture(0);
+        assert!(zero.to_gl_detail_line().is_none());
         set_enabled(false);
     }
 }
