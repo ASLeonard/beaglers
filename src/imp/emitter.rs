@@ -1730,7 +1730,9 @@ fn stream_imputed_window_fused<S: StateProbsAccess + ?Sized>(
         return Ok(EmitStats::default());
     }
 
-    let n_threads = imp_data.config().nthreads.max(1);
+    let n_threads = rayon::current_num_threads()
+        .min(imp_data.config().nthreads.max(1))
+        .max(1);
     let worker_count = n_threads.min(n_tasks);
     let max_reorder_bytes = shard_reorder_budget_bytes(n_threads);
 
@@ -1898,7 +1900,9 @@ where
         profiler::add_emit_tasks(n_tasks, active_clusters_emitted);
     }
 
-    let n_threads = imp_data.config().nthreads.max(1);
+    let n_threads = rayon::current_num_threads()
+        .min(imp_data.config().nthreads.max(1))
+        .max(1);
     let worker_count = n_threads.min(n_tasks);
     let max_reorder_bytes =
         (n_threads.saturating_mul(32 * 1024 * 1024)).clamp(256 * 1024 * 1024, 1024 * 1024 * 1024);

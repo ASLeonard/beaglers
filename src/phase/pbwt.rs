@@ -1008,9 +1008,8 @@ impl PbwtPhaser {
         let _prof = crate::core::profiler::guard_pbwt_init();
         let ppa = Self::pbwt_phasers(fpd, seed);
         let n_samples = fpd.stage1_targ_gt.n_samples();
-        let n_threads = fpd.config.nthreads.max(1);
-        let max_step_size = 128usize;
-        let step_size = n_samples.div_ceil(n_threads).min(max_step_size).max(1);
+        const SAMPLE_PHASE_BATCH: usize = 64;
+        let step_size = SAMPLE_PHASE_BATCH.min(n_samples).max(1);
         let n_steps = n_samples.div_ceil(step_size);
 
         let batches: Vec<Vec<SamplePhase>> = (0..n_steps)
@@ -1148,19 +1147,19 @@ impl PbwtPhaser {
     }
 
     fn hi_freq_windows(fpd: &FixedPhaseData) -> Vec<(usize, usize)> {
+        const OVERLAP_CM: f64 = 0.5;
+        const ADVANCE_CM: f64 = 1.25;
         let gen_pos = fpd.stage1_map.gen_pos();
         let n_markers = gen_pos.len();
-        let n_threads = fpd.config.nthreads.max(1);
         let total_cm = gen_pos[n_markers - 1] - gen_pos[0];
-        let overlap_cm = 0.5f64;
-        let advance_cm = (4.0 * overlap_cm).max(total_cm / (n_threads as f64));
-        let mut windows = Vec::with_capacity(n_threads);
+        let est_windows = ((total_cm / ADVANCE_CM).ceil() as usize).max(1) + 1;
+        let mut windows = Vec::with_capacity(est_windows);
         let mut from = 0usize;
-        let mut to = gen_pos.partition_point(|&x| x <= gen_pos[from] + advance_cm);
+        let mut to = gen_pos.partition_point(|&x| x <= gen_pos[from] + ADVANCE_CM);
         while to < n_markers {
             windows.push((from, to));
-            from = gen_pos.partition_point(|&x| x < gen_pos[to] - overlap_cm);
-            to = gen_pos.partition_point(|&x| x <= gen_pos[to] + advance_cm);
+            from = gen_pos.partition_point(|&x| x < gen_pos[to] - OVERLAP_CM);
+            to = gen_pos.partition_point(|&x| x <= gen_pos[to] + ADVANCE_CM);
         }
         debug_assert_eq!(to, n_markers);
         windows.push((from, to));

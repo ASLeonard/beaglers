@@ -454,7 +454,9 @@ impl PbwtIbsData {
     pub fn new(phase_data: &PhaseData, coded_steps: &CodedSteps) -> Self {
         let fpd = phase_data.fpd();
         let cfg = &fpd.config;
-        let n_threads = cfg.nthreads.max(1);
+        let n_threads = rayon::current_num_threads()
+            .min(cfg.nthreads.max(1))
+            .max(1);
         let n_its = cfg.burnin + cfg.iterations;
         let n_haps = fpd.n_haps;
         let n_targ_haps = fpd.targ_gt.n_haps();
