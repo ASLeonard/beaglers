@@ -1606,6 +1606,34 @@ where
     Ok(())
 }
 
+#[inline]
+fn merge_2bit_shard_row<'a>(
+    cur_gt: &'a mut [u8],
+    merged_gt: &'a mut [u8],
+    chunk_gt_lens: &[usize],
+    chunk_counts: &[usize],
+    byte_aligned: bool,
+    tail_mask: u8,
+) -> &'a [u8] {
+    if byte_aligned {
+        if tail_mask != 0xFF
+            && let Some(last) = cur_gt.last_mut()
+        {
+            *last &= tail_mask;
+        }
+        cur_gt
+    } else {
+        let mut refs: Vec<&[u8]> = Vec::with_capacity(chunk_gt_lens.len());
+        let mut off = 0usize;
+        for &c_len in chunk_gt_lens {
+            refs.push(&cur_gt[off..off + c_len]);
+            off += c_len;
+        }
+        bit_interleave_2bit_rows(&refs, chunk_counts, merged_gt);
+        merged_gt
+    }
+}
+
 fn assemble_open_shards(
     shard_paths: &[PathBuf],
     chunk_counts: &[usize],
@@ -1613,24 +1641,20 @@ fn assemble_open_shards(
     site_metas: &[WindowSiteMeta],
     out_writer: &mut ChunkAssemblyWriter,
 ) -> Result<EmitStats> {
-    struct Pending2BitRow {
-        chrom_idx: u16,
-        chrom: String,
-        pos: u32,
-        id: String,
-        ref_allele: String,
-        alt: String,
-        af: f32,
-        dr2: f32,
-        imputed: bool,
-        ds_off: usize,
-    }
-
     let mut readers: Vec<BufReader<File>> = shard_paths
         .iter()
         .map(|p| Ok(BufReader::with_capacity(SHARD_READ_BUF_BYTES, File::open(p)?)))
         .collect::<Result<Vec<_>>>()?;
     let n_total_samples: usize = chunk_counts.iter().sum();
+    let byte_aligned = chunk_counts.len() <= 1
+        || chunk_counts[..chunk_counts.len() - 1]
+            .iter()
+            .all(|&n| (n & 3) == 0);
+    let tail_mask: u8 = if (n_total_samples & 3) == 0 {
+        0xFF
+    } else {
+        (1u8 << ((n_total_samples & 3) << 1)) - 1
+    };
     let mut stats = EmitStats::default();
 
     match out_writer {
@@ -1645,67 +1669,15 @@ fn assemble_open_shards(
                 chunk_counts.iter().map(|&n| n.div_ceil(4)).collect();
             let row_shard_gt_bytes: usize = chunk_gt_lens.iter().sum();
             let merged_gt_len = n_total_samples.div_ceil(4);
-            let batch_cap = (32 * 1024 * 1024 / merged_gt_len.max(1)).clamp(8, 256);
 
             let mut cur_row_gt = vec![0u8; row_shard_gt_bytes];
-            let mut gt_batch_slab = Vec::with_capacity(batch_cap * row_shard_gt_bytes);
-            let mut merged_gt_slab = Vec::with_capacity(batch_cap * merged_gt_len);
-            let mut pending: Vec<Pending2BitRow> = Vec::with_capacity(batch_cap);
-
-            let flush_bed_batch = |pending: &mut Vec<Pending2BitRow>,
-                                   gt_batch_slab: &mut Vec<u8>,
-                                   merged_gt_slab: &mut Vec<u8>,
-                                   w: &mut Box<PlinkBedWriter>|
-             -> Result<()> {
-                if pending.is_empty() {
-                    return Ok(());
-                }
-                let n_rows = pending.len();
-                merged_gt_slab.resize(n_rows * merged_gt_len, 0);
-                merged_gt_slab
-                    .par_chunks_exact_mut(merged_gt_len)
-                    .zip(gt_batch_slab.par_chunks_exact(row_shard_gt_bytes))
-                    .for_each_init(
-                        || Vec::with_capacity(chunk_gt_lens.len()),
-                        |refs, (out, src)| {
-                            refs.clear();
-                            let mut off = 0usize;
-                            for &c_len in &chunk_gt_lens {
-                                refs.push(&src[off..off + c_len]);
-                                off += c_len;
-                            }
-                            bit_interleave_2bit_rows(refs, chunk_counts, out);
-                        },
-                    );
-                for (p, merged) in pending
-                    .iter()
-                    .zip(merged_gt_slab.chunks_exact(merged_gt_len))
-                {
-                    w.write_prebuilt_biallelic_row(
-                        p.chrom_idx,
-                        &p.chrom,
-                        p.pos,
-                        &p.id,
-                        &p.ref_allele,
-                        &p.alt,
-                        p.af,
-                        p.dr2,
-                        p.imputed,
-                        merged,
-                    )?;
-                }
-                pending.clear();
-                gt_batch_slab.clear();
-                Ok(())
+            let mut merged_gt = if byte_aligned {
+                Vec::new()
+            } else {
+                vec![0u8; merged_gt_len]
             };
 
-            let mut state = (
-                &mut cur_row_gt,
-                &mut pending,
-                &mut gt_batch_slab,
-                &mut merged_gt_slab,
-                writer,
-            );
+            let mut state = (&mut cur_row_gt, &mut merged_gt, writer);
             assemble_2bit_shards(
                 site_metas,
                 &mut readers,
@@ -1716,7 +1688,7 @@ fn assemble_open_shards(
                 n_input_targ_haps_total,
                 &mut stats,
                 &mut state,
-                |(cur_gt, _, _, _, _), rds, _| {
+                |(cur_gt, _, _), rds, _| {
                     let mut off = 0usize;
                     for (r, &c_len) in rds.iter_mut().zip(chunk_gt_lens.iter()) {
                         r.read_exact(&mut cur_gt[off..off + c_len])?;
@@ -1724,28 +1696,31 @@ fn assemble_open_shards(
                     }
                     Ok(())
                 },
-                |(cur_gt, pending, gt_slab, m_slab, w), meta, alt, af_val, dr2_val, _| {
-                    gt_slab.extend_from_slice(cur_gt);
-                    pending.push(Pending2BitRow {
-                        chrom_idx: meta.chrom_idx,
-                        chrom: meta.chrom.clone(),
-                        pos: meta.pos,
-                        id: meta.id.clone(),
-                        ref_allele: meta.ref_allele.clone(),
-                        alt: alt.to_owned(),
-                        af: af_val,
-                        dr2: dr2_val,
-                        imputed: meta.imputed,
-                        ds_off: usize::MAX,
-                    });
-                    if pending.len() >= batch_cap {
-                        flush_bed_batch(pending, gt_slab, m_slab, w)?;
-                    }
+                |(cur_gt, merged_gt, w), meta, alt, af_val, dr2_val, _| {
+                    debug_assert!(!byte_aligned || cur_gt.len() == merged_gt_len);
+                    let row_gt = merge_2bit_shard_row(
+                        cur_gt,
+                        merged_gt,
+                        &chunk_gt_lens,
+                        chunk_counts,
+                        byte_aligned,
+                        tail_mask,
+                    );
+                    w.write_prebuilt_biallelic_row(
+                        meta.chrom_idx,
+                        &meta.chrom,
+                        meta.pos,
+                        &meta.id,
+                        &meta.ref_allele,
+                        alt,
+                        af_val,
+                        dr2_val,
+                        meta.imputed,
+                        row_gt,
+                    )?;
                     Ok(())
                 },
             )?;
-            let (_, pending, gt_slab, m_slab, w) = state;
-            flush_bed_batch(pending, gt_slab, m_slab, w)?;
         }
         ChunkAssemblyWriter::Pgen {
             writer,
@@ -1761,8 +1736,6 @@ fn assemble_open_shards(
             let row_shard_gt_bytes: usize = chunk_gt_lens.iter().sum();
             let merged_gt_len = n_total_samples.div_ceil(4);
             let merged_ds_len = n_total_samples * 2;
-            let row_bytes = merged_gt_len + if *hardcall_only { 0 } else { merged_ds_len };
-            let batch_cap = (32 * 1024 * 1024 / row_bytes.max(1)).clamp(8, 256);
 
             let mut cur_row_gt = vec![0u8; row_shard_gt_bytes];
             let mut cur_row_ds = if *hardcall_only {
@@ -1770,78 +1743,13 @@ fn assemble_open_shards(
             } else {
                 vec![0u8; merged_ds_len]
             };
-            let mut gt_batch_slab = Vec::with_capacity(batch_cap * row_shard_gt_bytes);
-            let mut ds_batch_slab = if *hardcall_only {
+            let mut merged_gt = if byte_aligned {
                 Vec::new()
             } else {
-                Vec::with_capacity(batch_cap * merged_ds_len)
-            };
-            let mut merged_gt_slab = Vec::with_capacity(batch_cap * merged_gt_len);
-            let mut pending: Vec<Pending2BitRow> = Vec::with_capacity(batch_cap);
-
-            let flush_pgen_batch = |pending: &mut Vec<Pending2BitRow>,
-                                    gt_batch_slab: &mut Vec<u8>,
-                                    ds_batch_slab: &mut Vec<u8>,
-                                    merged_gt_slab: &mut Vec<u8>,
-                                    w: &mut Box<PlinkPgenWriter>|
-             -> Result<()> {
-                if pending.is_empty() {
-                    return Ok(());
-                }
-                let n_rows = pending.len();
-                merged_gt_slab.resize(n_rows * merged_gt_len, 0);
-                merged_gt_slab
-                    .par_chunks_exact_mut(merged_gt_len)
-                    .zip(gt_batch_slab.par_chunks_exact(row_shard_gt_bytes))
-                    .for_each_init(
-                        || Vec::with_capacity(chunk_gt_lens.len()),
-                        |refs, (out, src)| {
-                            refs.clear();
-                            let mut off = 0usize;
-                            for &c_len in &chunk_gt_lens {
-                                refs.push(&src[off..off + c_len]);
-                                off += c_len;
-                            }
-                            bit_interleave_2bit_rows(refs, chunk_counts, out);
-                        },
-                    );
-                for (p, merged) in pending
-                    .iter()
-                    .zip(merged_gt_slab.chunks_exact(merged_gt_len))
-                {
-                    let ds_slice = if p.ds_off == usize::MAX {
-                        None
-                    } else {
-                        Some(&ds_batch_slab[p.ds_off..p.ds_off + merged_ds_len])
-                    };
-                    w.write_prebuilt_biallelic_row(
-                        &p.chrom,
-                        p.pos,
-                        &p.id,
-                        &p.ref_allele,
-                        &p.alt,
-                        p.af,
-                        p.dr2,
-                        p.imputed,
-                        merged,
-                        ds_slice,
-                    )?;
-                }
-                pending.clear();
-                gt_batch_slab.clear();
-                ds_batch_slab.clear();
-                Ok(())
+                vec![0u8; merged_gt_len]
             };
 
-            let mut state = (
-                &mut cur_row_gt,
-                &mut cur_row_ds,
-                &mut pending,
-                &mut gt_batch_slab,
-                &mut ds_batch_slab,
-                &mut merged_gt_slab,
-                writer,
-            );
+            let mut state = (&mut cur_row_gt, &mut cur_row_ds, &mut merged_gt, writer);
             assemble_2bit_shards(
                 site_metas,
                 &mut readers,
@@ -1852,7 +1760,7 @@ fn assemble_open_shards(
                 n_input_targ_haps_total,
                 &mut stats,
                 &mut state,
-                |(cur_gt, cur_ds, _, _, _, _, _), rds, has_ds| {
+                |(cur_gt, cur_ds, _, _), rds, has_ds| {
                     let mut gt_off = 0usize;
                     let mut ds_off = 0usize;
                     for (i, r) in rds.iter_mut().enumerate() {
@@ -1867,40 +1775,36 @@ fn assemble_open_shards(
                     }
                     Ok(())
                 },
-                |(cur_gt, cur_ds, pending, gt_slab, ds_slab, m_slab, w),
-                 meta,
-                 alt,
-                 af_val,
-                 dr2_val,
-                 has_ds| {
-                    gt_slab.extend_from_slice(cur_gt);
-                    let ds_off = if has_ds {
-                        let off = ds_slab.len();
-                        ds_slab.extend_from_slice(cur_ds);
-                        off
+                |(cur_gt, cur_ds, merged_gt, w), meta, alt, af_val, dr2_val, has_ds| {
+                    debug_assert!(!byte_aligned || cur_gt.len() == merged_gt_len);
+                    let row_gt = merge_2bit_shard_row(
+                        cur_gt,
+                        merged_gt,
+                        &chunk_gt_lens,
+                        chunk_counts,
+                        byte_aligned,
+                        tail_mask,
+                    );
+                    let ds_slice = if has_ds {
+                        Some(cur_ds.as_slice())
                     } else {
-                        usize::MAX
+                        None
                     };
-                    pending.push(Pending2BitRow {
-                        chrom_idx: meta.chrom_idx,
-                        chrom: meta.chrom.clone(),
-                        pos: meta.pos,
-                        id: meta.id.clone(),
-                        ref_allele: meta.ref_allele.clone(),
-                        alt: alt.to_owned(),
-                        af: af_val,
-                        dr2: dr2_val,
-                        imputed: meta.imputed,
-                        ds_off,
-                    });
-                    if pending.len() >= batch_cap {
-                        flush_pgen_batch(pending, gt_slab, ds_slab, m_slab, w)?;
-                    }
+                    w.write_prebuilt_biallelic_row(
+                        &meta.chrom,
+                        meta.pos,
+                        &meta.id,
+                        &meta.ref_allele,
+                        alt,
+                        af_val,
+                        dr2_val,
+                        meta.imputed,
+                        row_gt,
+                        ds_slice,
+                    )?;
                     Ok(())
                 },
             )?;
-            let (_, _, pending, gt_slab, ds_slab, m_slab, w) = state;
-            flush_pgen_batch(pending, gt_slab, ds_slab, m_slab, w)?;
         }
         ChunkAssemblyWriter::Vcf {
             writer,
