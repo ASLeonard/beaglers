@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "High-throughput Rust genotype phasing, calling, and imputation engine"
+default-run = "beaglers"
 
 [dependencies]
 anyhow = "1.0.105"

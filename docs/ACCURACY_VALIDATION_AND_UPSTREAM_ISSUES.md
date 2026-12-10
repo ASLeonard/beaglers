@@ -120,3 +120,52 @@ Compute all metrics overall **and** in MAF strata (`< 0.001`, `0.001–0.01`, `0
    - Re-run with `--sample-chunk 0` ⇒ isolates chunking LD loss.
    - Re-run with `--no-em` (fixed params) ⇒ isolates EM estimation differences.
    - Compare GL default vs `--gl-ref-dag` ⇒ isolates DAG construction vs `SingleBaum`/`RecombSingleBaum` pruning.
+
+---
+
+## 5. Two-File Accuracy & Difference-Attribution Tool (`beaglers-parity`)
+
+[`src/bin/beaglers-parity/main.rs`](../src/bin/beaglers-parity/main.rs) is a fast, streaming, parallel Rust validator shipped as a companion binary alongside `beaglers`. It takes one output file from Java Beagle (4.1 `gl=`/`gtgl=` or 5.5 `gt=`) and one output file from `beaglers` (`.vcf`, `.vcf.gz`, or `.bcf` via `bcftools`), quantifies agreement across every mode (`GT` phasing, `GT` imputation, `GL` calling, `GL`+`ref` imputation, biallelic & multiallelic), categorises every genotype and marker difference, and prints an attribution summary explaining *why* differences exist.
+
+```bash
+cargo build --release --bin beaglers-parity
+./target/release/beaglers-parity ref.vcf.gz beaglers.vcf.gz \
+    [--truth truth.vcf.gz] \
+    [--markers-tsv markers.tsv] [--samples-tsv samples.tsv] [--json report.json]
+```
+
+### Genotype difference tiers (8 categories)
+Every called `(marker, sample)` pair (plus `missing_mismatch` where one file is `./.`) is classified using every FORMAT field present in both files (`GT`, `DS`, `GP`, and phase-invariant `AP1`/`AP2`):
+
+| Tier | Meaning |
+| :--- | :--- |
+| `exact` | Same unphased `GT`, all numeric fields identical (`<= 1e-6`) |
+| `ulp_rounding` | Same `GT`, `GP`/`AP` within 1 printed ULP quantum (`0.01` auto-detected) and `DS` within `1×` (or `2×` when summed from two rounded terms) |
+| `small_posterior` / `large_posterior` | Same `GT`, max numeric delta `<=` / `>` `--small-tol` (`0.05`) |
+| `boundary_tie` | `GT` differs, both posteriors within `--tie-tol` (`0.05`) of the call boundary |
+| `uncertain_flip` | `GT` differs, neither side confident (`max(GP) < --confident-gp`, default `0.90`) |
+| `confident_flip` | `GT` differs with at least one confident call (split into `het<->hom` vs `0/0<->1/1`) |
+| `missing_mismatch` | Called in one file, missing (`./.`) in the other |
+
+### Marker attribution & numerical audit (9 categories)
+Each matched marker is assigned a primary cause to separate numerical artifacts from statistical/model differences:
+
+| Category | Diagnosis |
+| :--- | :--- |
+| `exact` | All genotypes `exact` and `INFO/DR2`, `INFO/AF` within half a printed quantum |
+| `float_rounding_only` | Genotypes only in `exact`/`ulp_rounding`/`boundary_tie` and `INFO` within 1 quantum |
+| `info_f32_precision` | Sample dosages match (`MAE <= quantum`, no confident flips), but `INFO/DR2` or `AF` diverges and the per-marker `f32`-vs-`f64` `AP`/`DS` audit or analytical `f32` ULP step flags `f32` accumulation/cancellation error (e.g. Beagle 5.5 §1.2) |
+| `info_dr2_formula` | Sample dosages closely match, but `DR2` differs (`>= 0.02`) because one file emits diploid `R2Estimator(GP)` (Beagle 4.1) while the other emits hard-consensus `{0.00, 1.00}` or haploid `ImpLS` `DR2` |
+| `imp_flag_mismatch` | Genotyped in one file and `IMP` in the other (e.g. sites dropped by PLINK allele reconciliation) |
+| `rare_variant_noise` | `MAF < 0.005` or `<= 5` ALT copies (expected singleton Monte Carlo variance) |
+| `systematic_dosage_bias` | `|mean dDS| >= --bias-tol` (`0.02`) and `|t| >= --marker-t` (`4.0`) |
+| `confident_discordance` | Confident `GT` flip rate `>= --disc-tol` (`0.02`) or `>= 2` flips & `>= 1%` |
+| `posterior_mc_jitter` | Remaining zero-mean posterior or uncertain-GT sampling variance |
+
+The report also computes per-file FORMAT self-consistency checks (`GT != argmax(GP)`, `GP_sum != 1`, `DS != AP1+AP2`, `DS != GP_dose`), spatial clustering of divergent markers into haplotype segments, per-sample quantile concentration (`--samples-tsv`), `INFO/DR2` stratified at `MAF >= 0.01`, and optional `--truth` accuracy with `DR2` calibration bins.
+
+### Performance
+On a 10-core laptop, `beaglers-parity` compares a 1,000-sample × 40,000-marker `GT:DS:AP1:AP2:GP` pair (40M genotypes) in **0.53 s (~77 M genotypes/s) with ~451 MB peak RSS** including `--markers-tsv`, `--samples-tsv`, and `--json`.
+
+> [!NOTE]
+> Beagle 4.1 `gl=` + `ref=` emits only the GL markers, with unphased `GT`. `beaglers` also emits reference-only `IMP` markers through `ImpLS`. Those markers appear as `only in test` and are scored under `beaglers-all` when `--truth` is supplied.
