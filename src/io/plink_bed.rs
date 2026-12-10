@@ -3,19 +3,21 @@
 //! `.bed`/`.bim`/`.fam` + `.dr2.tsv` writer.
 
 use crate::io::bgzip::AsyncStreamWriter;
-use crate::io::bref3::find_overlap_start_pos;
 use crate::io::{
     DirectBufWriter, DirectPositionalReader, ExcludeFilters, ImputedSiteSummary, ImputedWriter,
     IoOptions, MarkerMeta, PreencodedChunk, SharedChromIds, TargetRecord, TargetRecordIter,
-    TargetReader, build_target_gt, intern_chrom, new_shared_chrom_ids,
+    build_target_gt, intern_chrom, new_shared_chrom_ids,
 };
 use anyhow::{Context, Result, bail};
 use crate::core::{
     BedMultiallelic, BitArray, ChromIds, GeneticMap, MarkerTable, Pedigree, PlinkGenMap, RefPanel,
     SampleTable, TargetGT, profiler,
 };
+use crate::io::plink_common::{
+    PlinkAlts, for_each_plink_alt, sample_2bit_gt_and_dosage, write_bim_record, write_dr2_record,
+    write_plink_sample_table,
+};
 use rayon::prelude::*;
-use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Cursor, Write};
 use std::path::{Path, PathBuf};
@@ -373,12 +375,7 @@ pub fn reconcile_target_gt(
     }
 
     let out_m = out_markers.len();
-    let mut phased = BitArray::new(out_m * n_samples);
-    // Preserve phase if all markers happened to be phased (though PLINK .bed is unphased).
-    for (new_m, _) in matched_ref_indices.iter().enumerate() {
-        // Keep unphased for PLINK.
-        let _ = (new_m, &mut phased);
-    }
+    let phased = BitArray::new(out_m * n_samples);
     let reconciled = TargetGT::new(
         Arc::new(out_markers),
         tgt.samples_arc().clone(),
@@ -391,7 +388,6 @@ pub fn reconcile_target_gt(
 
 #[derive(Debug, Clone)]
 struct BimEntry {
-    chrom: String,
     chrom_idx: u16,
     id: String,
     cm: f64,
@@ -418,10 +414,6 @@ pub struct PlinkBedReader {
     run_end_cursor: usize,
     run_hint_end: u64,
     gen_map_fallback: GeneticMap,
-    // State for `TargetReader::read_next_window`
-    window_overlap: Vec<TargetRecord>,
-    window_next: Option<TargetRecord>,
-    window_started: bool,
 }
 
 impl PlinkBedReader {
@@ -556,7 +548,6 @@ impl PlinkBedReader {
             }
 
             entries.push(BimEntry {
-                chrom: chrom.to_owned(),
                 chrom_idx,
                 id: id.to_owned(),
                 cm,
@@ -603,7 +594,7 @@ impl PlinkBedReader {
             );
         }
 
-        let gen_map_fallback = build_bim_genetic_map(&entries, &chrom_ids)?;
+        let gen_map_fallback = build_bim_genetic_map(&entries)?;
         if entries.is_empty() {
             log::debug!(
                 "Opened PLINK .bed {}: {} samples ({} total), 0 / {} SNPs selected",
@@ -645,9 +636,6 @@ impl PlinkBedReader {
             run_end_cursor: 0,
             run_hint_end: 3,
             gen_map_fallback,
-            window_overlap: Vec::new(),
-            window_next: None,
-            window_started: false,
         })
     }
 
@@ -740,82 +728,81 @@ impl PlinkBedReader {
     }
 }
 
-fn build_bim_genetic_map(entries: &[BimEntry], chrom_ids: &SharedChromIds) -> Result<GeneticMap> {
-    if entries.len() < 2 {
-        return Ok(GeneticMap::default());
-    }
-    let has_nonzero_cm = entries.iter().any(|e| e.cm != 0.0);
-    if !has_nonzero_cm {
+fn build_bim_genetic_map(entries: &[BimEntry]) -> Result<GeneticMap> {
+    if entries.len() < 2 || !entries.iter().any(|e| e.cm != 0.0) {
         return Ok(GeneticMap::default());
     }
 
-    // Check per-chrom distinct positions and monotonic non-constant cM.
-    let mut buf = String::with_capacity(entries.len() * 32);
+    let mut base_pos: Vec<Vec<i32>> = Vec::new();
+    let mut gen_pos: Vec<Vec<f64>> = Vec::new();
     let mut prev_chrom: Option<u16> = None;
-    let mut prev_bp: Option<u32> = None;
-    let mut prev_cm = f64::NEG_INFINITY;
-    let mut chrom_first_cm: Option<f64> = None;
-    let mut chrom_last_cm = 0.0f64;
-    let mut chrom_pts = 0usize;
+    let mut cbps: Vec<i32> = Vec::new();
+    let mut ccms: Vec<f64> = Vec::new();
     let mut any_valid_chrom = false;
-    let mut chrom_buf = String::new();
 
-    let flush_chrom = |out: &mut String,
-                       cbuf: &mut String,
-                       pts: usize,
-                       first_cm: Option<f64>,
-                       last_cm: f64,
+    let flush_chrom = |cidx_opt: Option<u16>,
+                       cbps: &mut Vec<i32>,
+                       ccms: &mut Vec<f64>,
+                       base_pos: &mut Vec<Vec<i32>>,
+                       gen_pos: &mut Vec<Vec<f64>>,
                        any_valid: &mut bool| {
-        if pts >= 2
-            && let Some(fc) = first_cm
-            && last_cm > fc
+        if let Some(cidx) = cidx_opt
+            && cbps.len() >= 2
+            && ccms[ccms.len() - 1] > ccms[0]
         {
-            out.push_str(cbuf);
+            let c = cidx as usize;
+            if c >= base_pos.len() {
+                base_pos.resize_with(c + 1, Vec::new);
+                gen_pos.resize_with(c + 1, Vec::new);
+            }
+            if base_pos[c].is_empty() {
+                base_pos[c] = std::mem::take(cbps);
+                gen_pos[c] = std::mem::take(ccms);
+            } else {
+                base_pos[c].append(cbps);
+                gen_pos[c].append(ccms);
+            }
             *any_valid = true;
         }
-        cbuf.clear();
+        cbps.clear();
+        ccms.clear();
     };
 
     for e in entries {
         if prev_chrom != Some(e.chrom_idx) {
             flush_chrom(
-                &mut buf,
-                &mut chrom_buf,
-                chrom_pts,
-                chrom_first_cm,
-                chrom_last_cm,
+                prev_chrom,
+                &mut cbps,
+                &mut ccms,
+                &mut base_pos,
+                &mut gen_pos,
                 &mut any_valid_chrom,
             );
             prev_chrom = Some(e.chrom_idx);
-            prev_bp = None;
-            prev_cm = f64::NEG_INFINITY;
-            chrom_first_cm = None;
-            chrom_pts = 0;
         }
-        if prev_bp == Some(e.pos) {
+        let Ok(bp) = i32::try_from(e.pos) else {
+            return Ok(GeneticMap::default());
+        };
+        if !e.cm.is_finite() {
+            return Ok(GeneticMap::default());
+        }
+        if cbps.last() == Some(&bp) {
             continue;
         }
-        if let Some(pb) = prev_bp
-            && (e.pos < pb || e.cm < prev_cm)
+        if let Some(&pb) = cbps.last()
+            && (bp < pb || e.cm < *ccms.last().unwrap())
         {
             return Ok(GeneticMap::default());
         }
-        if chrom_first_cm.is_none() {
-            chrom_first_cm = Some(e.cm);
-        }
-        chrom_last_cm = e.cm;
-        prev_bp = Some(e.pos);
-        prev_cm = e.cm;
-        chrom_pts += 1;
-        use std::fmt::Write as _;
-        let _ = writeln!(chrom_buf, "{}\t{}\t{}\t{}", e.chrom, e.id, e.cm, e.pos);
+        cbps.push(bp);
+        ccms.push(e.cm);
     }
     flush_chrom(
-        &mut buf,
-        &mut chrom_buf,
-        chrom_pts,
-        chrom_first_cm,
-        chrom_last_cm,
+        prev_chrom,
+        &mut cbps,
+        &mut ccms,
+        &mut base_pos,
+        &mut gen_pos,
         &mut any_valid_chrom,
     );
 
@@ -823,10 +810,7 @@ fn build_bim_genetic_map(entries: &[BimEntry], chrom_ids: &SharedChromIds) -> Re
         return Ok(GeneticMap::default());
     }
 
-    let mut ids_guard = chrom_ids
-        .write()
-        .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
-    match PlinkGenMap::from_reader(Cursor::new(buf.as_bytes()), &mut ids_guard, None) {
+    match PlinkGenMap::from_chrom_maps(base_pos, gen_pos) {
         Ok(pm) => Ok(GeneticMap::Plink(pm)),
         Err(_) => Ok(GeneticMap::default()),
     }
@@ -883,69 +867,6 @@ impl TargetRecordIter for PlinkBedReader {
             marker,
             row: Arc::new(crate::core::TargetRow::PackedBed(packed.into_boxed_slice())),
         }))
-    }
-}
-
-impl TargetReader for PlinkBedReader {
-    fn samples(&self) -> &SampleTable {
-        &self.samples
-    }
-
-    fn pedigree(&self) -> Option<&Pedigree> {
-        Some(&self.pedigree)
-    }
-
-    fn read_next_window(
-        &mut self,
-        gen_map: &GeneticMap,
-        window_cm: f32,
-        window_markers: usize,
-        overlap_cm: f32,
-    ) -> Result<Option<TargetGT>> {
-        if !self.window_started {
-            self.window_started = true;
-            self.window_next = TargetRecordIter::next_record(self)?;
-        }
-        let Some(first) = self.window_next.clone() else {
-            return Ok(None);
-        };
-        let chrom_idx = first.marker.chrom_idx;
-        let first_cm = gen_map.gen_pos(chrom_idx, first.marker.pos)?;
-        let end_cm = if self.window_overlap.is_empty() {
-            first_cm + window_cm as f64
-        } else {
-            first_cm + (window_cm - overlap_cm) as f64
-        };
-        let end_pos = gen_map.base_pos(chrom_idx, end_cm)? as i64;
-
-        let mut recs = std::mem::take(&mut self.window_overlap);
-        while let Some(ref cur) = self.window_next {
-            if cur.marker.chrom_idx != chrom_idx
-                || (cur.marker.pos as i64) >= end_pos
-                || recs.len() >= window_markers
-            {
-                break;
-            }
-            recs.push(self.window_next.take().unwrap());
-            self.window_next = TargetRecordIter::next_record(self)?;
-        }
-
-        let chrom_end = self
-            .window_next
-            .as_ref()
-            .is_none_or(|n| n.marker.chrom_idx != chrom_idx);
-        if !chrom_end && !recs.is_empty() {
-            let overlap_markers = window_markers >> 2;
-            let last_pos = recs.last().unwrap().marker.pos;
-            let last_cm = gen_map.gen_pos(chrom_idx, last_pos)?;
-            let start_cm = last_cm - overlap_cm as f64;
-            let key = gen_map.base_pos(chrom_idx, start_cm)? as i64;
-            let ov_start =
-                find_overlap_start_pos(&recs, |r| r.marker.pos, key, overlap_markers);
-            self.window_overlap = recs[ov_start..].to_vec();
-        }
-        let tgt = build_target_gt(&recs, Arc::clone(&self.samples))?;
-        Ok(Some(tgt))
     }
 }
 
@@ -1018,18 +939,26 @@ impl BedFusedEncoder {
             Some(gm) => gm.gen_pos(chrom_idx, pos).unwrap_or(0.0),
             None => 0.0,
         };
-        let id_str = if id.is_empty() { "." } else { id };
-        let mut s_bim = String::with_capacity(64);
-        writeln!(s_bim, "{chrom}\t{id_str}\t{cm:.6}\t{pos}\t{alt_str}\t{ref_allele}")?;
-        chunk.sidecar_primary.extend_from_slice(s_bim.as_bytes());
-
-        let mut s_dr2 = String::with_capacity(64);
-        writeln!(
-            s_dr2,
-            "{chrom}\t{pos}\t{id_str}\t{ref_allele}\t{alt_str}\t{af_val:.4}\t{dr2_val:.2}\t{}",
-            u8::from(imputed)
+        write_bim_record(
+            &mut chunk.sidecar_primary,
+            chrom,
+            id,
+            cm,
+            pos,
+            ref_allele,
+            alt_str,
         )?;
-        chunk.sidecar_secondary.extend_from_slice(s_dr2.as_bytes());
+        write_dr2_record(
+            &mut chunk.sidecar_secondary,
+            chrom,
+            pos,
+            id,
+            ref_allele,
+            alt_str,
+            af_val,
+            dr2_val,
+            imputed,
+        )?;
 
         chunk.written_sites += 1;
         chunk.uncomp_bytes += bed_row.len() as u64;
@@ -1052,93 +981,49 @@ impl BedFusedEncoder {
                 hap_alleles.len()
             );
         }
-        if meta.dr2 < self.min_dr2 {
-            chunk.skipped_qc += 1;
-            return Ok(());
-        }
-
         bufs.row_buf.resize(self.bytes_per_snp, 0);
-        if meta.n_alleles <= 1 || meta.alt_raw == "." {
-            if self.min_maf > 0.0 {
-                chunk.skipped_qc += 1;
-                return Ok(());
-            }
-            encode_bed_row_biallelic_fast(hap_alleles, self.n_samples, &mut bufs.row_buf);
-            let dr2_val = meta.dr2;
-            return self.push_biallelic_record(
-                meta.chrom_idx,
-                meta.chrom,
-                meta.pos,
-                meta.id,
-                meta.ref_allele,
-                ".",
-                0.0,
-                dr2_val,
-                meta.imputed,
-                &bufs.row_buf,
-                chunk,
-            );
-        }
-
-        if meta.n_alleles == 2 {
-            let af = meta.af.first().copied().unwrap_or(0.0);
-            if af.min(1.0 - af) < self.min_maf {
-                chunk.skipped_qc += 1;
-                return Ok(());
-            }
-            let dr2_val = meta.allele_dr2.first().copied().unwrap_or(meta.dr2);
-            encode_bed_row_biallelic_fast(hap_alleles, self.n_samples, &mut bufs.row_buf);
-            return self.push_biallelic_record(
-                meta.chrom_idx,
-                meta.chrom,
-                meta.pos,
-                meta.id,
-                meta.ref_allele,
-                meta.alt_raw,
-                af,
-                dr2_val,
-                meta.imputed,
-                &bufs.row_buf,
-                chunk,
-            );
-        }
-
-        match self.bed_multiallelic {
-            BedMultiallelic::Skip => {
-                chunk.skipped_multiallelic += 1;
-                Ok(())
-            }
-            BedMultiallelic::Split => {
-                for (k, alt) in meta.alt_raw.split(',').enumerate() {
-                    let af = meta.af.get(k).copied().unwrap_or(0.0);
-                    if af.min(1.0 - af) < self.min_maf {
-                        chunk.skipped_qc += 1;
-                        continue;
-                    }
-                    let dr2_val = meta.allele_dr2.get(k).copied().unwrap_or(meta.dr2);
-                    encode_bed_row_multiallelic_alt(
-                        hap_alleles,
-                        self.n_samples,
-                        k + 1,
-                        &mut bufs.row_buf,
-                    );
-                    self.push_biallelic_record(
-                        meta.chrom_idx,
-                        meta.chrom,
-                        meta.pos,
-                        meta.id,
-                        meta.ref_allele,
-                        alt,
-                        af,
-                        dr2_val,
-                        meta.imputed,
-                        &bufs.row_buf,
-                        chunk,
-                    )?;
-                }
-                Ok(())
-            }
-        }
+        let eff_n_al = if meta.n_alleles <= 1 || meta.alt_raw == "." {
+            2
+        } else {
+            meta.n_alleles
+        };
+        let out = for_each_plink_alt(
+            meta.dr2,
+            self.min_dr2,
+            self.min_maf,
+            self.bed_multiallelic,
+            meta.af,
+            meta.allele_dr2,
+            PlinkAlts::Raw {
+                alt_raw: meta.alt_raw,
+                n_alleles: meta.n_alleles,
+            },
+            |alt_idx, alt_str, af, dr2_val| {
+                PlinkBedWriter::encode_raw_biallelic_row_from_haps(
+                    hap_alleles,
+                    self.n_samples,
+                    alt_idx,
+                    eff_n_al,
+                    &mut bufs.row_buf,
+                );
+                self.push_biallelic_record(
+                    meta.chrom_idx,
+                    meta.chrom,
+                    meta.pos,
+                    meta.id,
+                    meta.ref_allele,
+                    alt_str,
+                    af,
+                    dr2_val,
+                    meta.imputed,
+                    &bufs.row_buf,
+                    chunk,
+                )
+            },
+        )?;
+        chunk.skipped_qc += out.skipped_qc;
+        chunk.skipped_multiallelic += out.skipped_multiallelic;
+        Ok(())
     }
 
     pub fn encode_site_summary(
@@ -1156,105 +1041,41 @@ impl BedFusedEncoder {
                 site.hap_alleles.len()
             );
         }
-        if site.dr2 < self.min_dr2 {
-            chunk.skipped_qc += 1;
-            return Ok(());
-        }
-
         bufs.row_buf.resize(self.bytes_per_snp, 0);
-        if site.alt_alleles.is_empty() {
-            if self.min_maf > 0.0 {
-                chunk.skipped_qc += 1;
-                return Ok(());
-            }
-            PlinkBedWriter::encode_biallelic_row(
-                site,
-                self.n_samples,
-                1,
-                self.hardcall_thresh,
-                &mut bufs.row_buf,
-            );
-            return self.push_biallelic_record(
-                site.chrom_idx,
-                &site.chrom,
-                site.pos,
-                &site.id,
-                &site.ref_allele,
-                ".",
-                0.0,
-                site.dr2,
-                site.imputed,
-                &bufs.row_buf,
-                chunk,
-            );
-        }
-
-        if site.alt_alleles.len() == 1 {
-            let af = site.af.first().copied().unwrap_or(0.0);
-            if af.min(1.0 - af) < self.min_maf {
-                chunk.skipped_qc += 1;
-                return Ok(());
-            }
-            let dr2_val = site.allele_dr2.first().copied().unwrap_or(site.dr2);
-            PlinkBedWriter::encode_biallelic_row(
-                site,
-                self.n_samples,
-                1,
-                self.hardcall_thresh,
-                &mut bufs.row_buf,
-            );
-            return self.push_biallelic_record(
-                site.chrom_idx,
-                &site.chrom,
-                site.pos,
-                &site.id,
-                &site.ref_allele,
-                &site.alt_alleles[0],
-                af,
-                dr2_val,
-                site.imputed,
-                &bufs.row_buf,
-                chunk,
-            );
-        }
-
-        match self.bed_multiallelic {
-            BedMultiallelic::Skip => {
-                chunk.skipped_multiallelic += 1;
-                Ok(())
-            }
-            BedMultiallelic::Split => {
-                for (k, alt) in site.alt_alleles.iter().enumerate() {
-                    let af = site.af.get(k).copied().unwrap_or(0.0);
-                    if af.min(1.0 - af) < self.min_maf {
-                        chunk.skipped_qc += 1;
-                        continue;
-                    }
-                    let dr2_val = site.allele_dr2.get(k).copied().unwrap_or(site.dr2);
-                    PlinkBedWriter::encode_biallelic_row(
-                        site,
-                        self.n_samples,
-                        k + 1,
-                        self.hardcall_thresh,
-                        &mut bufs.row_buf,
-                    );
-                    self.push_biallelic_record(
-                        site.chrom_idx,
-                        &site.chrom,
-                        site.pos,
-                        &site.id,
-                        &site.ref_allele,
-                        alt,
-                        af,
-                        dr2_val,
-                        site.imputed,
-                        &bufs.row_buf,
-                        chunk,
-                    )?;
-                }
-                Ok(())
-            }
-        }
+        let out = for_each_plink_alt(
+            site.dr2,
+            self.min_dr2,
+            self.min_maf,
+            self.bed_multiallelic,
+            &site.af,
+            &site.allele_dr2,
+            PlinkAlts::Slice(&site.alt_alleles),
+            |alt_idx, alt_str, af, dr2_val| {
+                PlinkBedWriter::encode_biallelic_row(
+                    site,
+                    self.n_samples,
+                    alt_idx,
+                    self.hardcall_thresh,
+                    &mut bufs.row_buf,
+                );
+                self.push_biallelic_record(
+                    site.chrom_idx,
+                    &site.chrom,
+                    site.pos,
+                    &site.id,
+                    &site.ref_allele,
+                    alt_str,
+                    af,
+                    dr2_val,
+                    site.imputed,
+                    &bufs.row_buf,
+                    chunk,
+                )
+            },
+        )?;
+        chunk.skipped_qc += out.skipped_qc;
+        chunk.skipped_multiallelic += out.skipped_multiallelic;
+        Ok(())
     }
 }
 
@@ -1425,24 +1246,33 @@ impl PlinkBedWriter {
             .bim_out
             .as_mut()
             .context("PlinkBedWriter::write_header must be called before write_site")?;
-        let id_str = if id.is_empty() { "." } else { id };
-        writeln!(
-            bim,
-            "{chrom}\t{id_str}\t{cm:.6}\t{pos}\t{alt_str}\t{ref_allele}"
-        )?;
+        write_bim_record(bim, chrom, id, cm, pos, ref_allele, alt_str)?;
 
         let bed = self.bed_out.as_mut().unwrap();
         profiler::add_uncompressed_bytes_out(bed_row.len() as u64);
         bed.send_chunks(vec![bed_row.to_vec()])?;
 
         let dr2_out = self.dr2_out.as_mut().unwrap();
-        writeln!(
-            dr2_out,
-            "{chrom}\t{pos}\t{id_str}\t{ref_allele}\t{alt_str}\t{af_val:.4}\t{dr2:.2}\t{}",
-            u8::from(imputed)
+        write_dr2_record(
+            dr2_out, chrom, pos, id, ref_allele, alt_str, af_val, dr2, imputed,
         )?;
         self.written_sites += 1;
         Ok(())
+    }
+
+    /// Encodes a biallelic 2-bit BED row directly from `hap_alleles` (no `AP`/`GP`/threshold).
+    pub fn encode_raw_biallelic_row_from_haps(
+        hap_alleles: &[u8],
+        n_samples: usize,
+        alt_idx: usize,
+        n_alleles: usize,
+        out_row: &mut [u8],
+    ) {
+        if n_alleles == 2 && alt_idx == 1 {
+            encode_bed_row_biallelic_fast(hap_alleles, n_samples, out_row);
+        } else {
+            encode_bed_row_multiallelic_alt(hap_alleles, n_samples, alt_idx, out_row);
+        }
     }
 
     /// Encodes a biallelic 2-bit BED row for `site` (at allele `alt_idx`) into `out_row`.
@@ -1496,184 +1326,10 @@ impl PlinkBedWriter {
         self.row_buf = row;
         res
     }
-
-    #[inline]
-    #[allow(dead_code)]
-    fn sample_bed_code(
-        &self,
-        site: &ImputedSiteSummary,
-        sample: usize,
-        alt_idx: usize,
-        n_al: usize,
-    ) -> u8 {
-        sample_bed_code_with(site, sample, alt_idx, n_al, self.hardcall_thresh)
-    }
-}
-
-#[inline(always)]
-fn bed_code_biallelic(a1: u8, a2: u8) -> u8 {
-    if a1 == u8::MAX || a2 == u8::MAX {
-        return 0b01;
-    }
-    const CODES: [u8; 3] = [0b11, 0b10, 0b00];
-    let idx = usize::from(a1 == 1) + usize::from(a2 == 1);
-    CODES[idx]
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn encode_bed_row_biallelic_neon(hap_alleles: &[u8], n_samples: usize, out_row: &mut [u8]) {
-    use std::arch::aarch64::*;
-    let one = vdupq_n_u8(1);
-    let three = vdupq_n_u8(3);
-    let ff = vdupq_n_u8(u8::MAX);
-    let mut s = 0usize;
-    let mut out_idx = 0usize;
-    while s + 16 <= n_samples {
-        let pair = unsafe { vld2q_u8(hap_alleles.as_ptr().add(s * 2)) };
-        let miss = vorrq_u8(vceqq_u8(pair.0, ff), vceqq_u8(pair.1, ff));
-        let is1_0 = vandq_u8(vceqq_u8(pair.0, one), one);
-        let is1_1 = vandq_u8(vceqq_u8(pair.1, one), one);
-        let sum = vaddq_u8(is1_0, is1_1);
-        let non_miss = vsubq_u8(vsubq_u8(three, sum), vshrq_n_u8::<1>(sum));
-        let code = vbslq_u8(miss, one, non_miss);
-        let even = vuzp1q_u8(code, code);
-        let odd = vuzp2q_u8(code, code);
-        let pairs = vorrq_u8(even, vshlq_n_u8::<2>(odd));
-        let ep = vuzp1q_u8(pairs, pairs);
-        let op = vuzp2q_u8(pairs, pairs);
-        let packed = vorrq_u8(ep, vshlq_n_u8::<4>(op));
-        let word = vgetq_lane_u32::<0>(vreinterpretq_u32_u8(packed));
-        out_row[out_idx..out_idx + 4].copy_from_slice(&word.to_le_bytes());
-        s += 16;
-        out_idx += 4;
-    }
-    encode_bed_row_biallelic_scalar_from(hap_alleles, n_samples, out_row, s);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw")]
-unsafe fn encode_bed_row_biallelic_avx512(hap_alleles: &[u8], n_samples: usize, out_row: &mut [u8]) {
-    use std::arch::x86_64::*;
-    const EVEN_MASK: u64 = 0x5555_5555_5555_5555;
-    let one = _mm512_set1_epi8(1);
-    let ff = _mm512_set1_epi8(-1);
-    let mut s = 0usize;
-    let mut out_idx = 0usize;
-    while s + 32 <= n_samples {
-        let v = unsafe { _mm512_loadu_si512(hap_alleles.as_ptr().add(s * 2) as *const __m512i) };
-        let eq1 = _mm512_cmpeq_epi8_mask(v, one);
-        let miss_b = _mm512_cmpeq_epi8_mask(v, ff);
-        let miss = (miss_b | (miss_b >> 1)) & EVEN_MASK;
-        let b0 = eq1 & EVEN_MASK;
-        let b1 = (eq1 >> 1) & EVEN_MASK;
-        let lo_bits = (!(b0 | b1) & EVEN_MASK) | miss;
-        let hi_bits = (!(b0 & b1) & !miss) & EVEN_MASK;
-        let packed = lo_bits | (hi_bits << 1);
-        out_row[out_idx..out_idx + 8].copy_from_slice(&packed.to_le_bytes());
-        s += 32;
-        out_idx += 8;
-    }
-    if s < n_samples {
-        encode_bed_row_biallelic_scalar_from(hap_alleles, n_samples, out_row, s);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn encode_bed_row_biallelic_avx2_from(
-    hap_alleles: &[u8],
-    n_samples: usize,
-    out_row: &mut [u8],
-    mut s: usize,
-) {
-    use std::arch::x86_64::*;
-    let zero = _mm256_setzero_si256();
-    let one = _mm256_set1_epi8(1);
-    let ff = _mm256_set1_epi8(-1);
-    let one16 = _mm256_set1_epi16(1);
-    let three16 = _mm256_set1_epi16(3);
-    let mul_pairs = _mm_set1_epi16(0x0401);
-    let mul_quads = _mm_set1_epi32(0x0010_0001);
-    let pack_shuf = _mm_set_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 12, 8, 4, 0);
-
-    let mut out_idx = s >> 2;
-    while s + 16 <= n_samples {
-        let v = unsafe { _mm256_loadu_si256(hap_alleles.as_ptr().add(s * 2) as *const __m256i) };
-        let is_one = _mm256_and_si256(_mm256_cmpeq_epi8(v, one), one);
-        let sum16 = _mm256_maddubs_epi16(is_one, one);
-        let is_ff = _mm256_cmpeq_epi8(v, ff);
-        let non_miss_mask = _mm256_cmpeq_epi16(is_ff, zero);
-        let non_miss16 = _mm256_sub_epi16(_mm256_sub_epi16(three16, sum16), _mm256_srli_epi16::<1>(sum16));
-        let code16 = _mm256_blendv_epi8(one16, non_miss16, non_miss_mask);
-        let lo = _mm256_castsi256_si128(code16);
-        let hi = _mm256_extracti128_si256::<1>(code16);
-        let codes_u8 = _mm_packus_epi16(lo, hi);
-        let pair16 = _mm_maddubs_epi16(codes_u8, mul_pairs);
-        let quad32 = _mm_madd_epi16(pair16, mul_quads);
-        let packed = _mm_shuffle_epi8(quad32, pack_shuf);
-        let word = _mm_cvtsi128_si32(packed) as u32;
-        out_row[out_idx..out_idx + 4].copy_from_slice(&word.to_le_bytes());
-        s += 16;
-        out_idx += 4;
-    }
-    encode_bed_row_biallelic_scalar_from(hap_alleles, n_samples, out_row, s);
-}
-
-fn encode_bed_row_biallelic_scalar_from(
-    hap_alleles: &[u8],
-    n_samples: usize,
-    out_row: &mut [u8],
-    start_sample: usize,
-) {
-    let mut s = start_sample;
-    let mut out_idx = start_sample >> 2;
-    let full_end = n_samples & !3;
-    while s < full_end {
-        let h = s * 2;
-        let c0 = bed_code_biallelic(hap_alleles[h], hap_alleles[h + 1]);
-        let c1 = bed_code_biallelic(hap_alleles[h + 2], hap_alleles[h + 3]);
-        let c2 = bed_code_biallelic(hap_alleles[h + 4], hap_alleles[h + 5]);
-        let c3 = bed_code_biallelic(hap_alleles[h + 6], hap_alleles[h + 7]);
-        out_row[out_idx] = c0 | (c1 << 2) | (c2 << 4) | (c3 << 6);
-        s += 4;
-        out_idx += 1;
-    }
-    let rem_samples = n_samples - full_end;
-    if rem_samples > 0 {
-        let mut last_byte = 0u8;
-        for i in 0..rem_samples {
-            let h = (full_end + i) * 2;
-            let code = bed_code_biallelic(hap_alleles[h], hap_alleles[h + 1]);
-            last_byte |= code << (i << 1);
-        }
-        out_row[out_idx] = last_byte;
-    }
 }
 
 fn encode_bed_row_biallelic_fast(hap_alleles: &[u8], n_samples: usize, out_row: &mut [u8]) {
-    let n_bytes = n_samples.div_ceil(4);
-    if out_row.len() > n_bytes {
-        out_row[n_bytes..].fill(0);
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw") {
-            unsafe { encode_bed_row_biallelic_avx512(hap_alleles, n_samples, out_row) };
-            return;
-        }
-        if std::is_x86_feature_detected!("avx2") {
-            unsafe { encode_bed_row_biallelic_avx2_from(hap_alleles, n_samples, out_row, 0) };
-            return;
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        unsafe { encode_bed_row_biallelic_neon(hap_alleles, n_samples, out_row) };
-        return;
-    }
-    #[allow(unreachable_code)]
-    encode_bed_row_biallelic_scalar_from(hap_alleles, n_samples, out_row, 0);
+    crate::io::plink_common::encode_2bit_biallelic_row::<true>(hap_alleles, n_samples, out_row);
 }
 
 fn encode_bed_row_multiallelic_alt(
@@ -1682,42 +1338,12 @@ fn encode_bed_row_multiallelic_alt(
     alt_idx: usize,
     out_row: &mut [u8],
 ) {
-    #[inline(always)]
-    fn code_for(a1: u8, a2: u8, alt_idx: usize) -> u8 {
-        if a1 == u8::MAX || a2 == u8::MAX {
-            return 0b01;
-        }
-        const CODES: [u8; 3] = [0b11, 0b10, 0b00];
-        let idx = usize::from(a1 as usize == alt_idx) + usize::from(a2 as usize == alt_idx);
-        CODES[idx]
-    }
-    let n_bytes = n_samples.div_ceil(4);
-    if out_row.len() > n_bytes {
-        out_row[n_bytes..].fill(0);
-    }
-    let full_end = n_samples & !3;
-    let mut s = 0usize;
-    let mut out_idx = 0usize;
-    while s < full_end {
-        let h = s * 2;
-        let c0 = code_for(hap_alleles[h], hap_alleles[h + 1], alt_idx);
-        let c1 = code_for(hap_alleles[h + 2], hap_alleles[h + 3], alt_idx);
-        let c2 = code_for(hap_alleles[h + 4], hap_alleles[h + 5], alt_idx);
-        let c3 = code_for(hap_alleles[h + 6], hap_alleles[h + 7], alt_idx);
-        out_row[out_idx] = c0 | (c1 << 2) | (c2 << 4) | (c3 << 6);
-        s += 4;
-        out_idx += 1;
-    }
-    let rem_samples = n_samples - full_end;
-    if rem_samples > 0 {
-        let mut last_byte = 0u8;
-        for i in 0..rem_samples {
-            let h = (full_end + i) * 2;
-            let code = code_for(hap_alleles[h], hap_alleles[h + 1], alt_idx);
-            last_byte |= code << (i << 1);
-        }
-        out_row[out_idx] = last_byte;
-    }
+    crate::io::plink_common::encode_2bit_multiallelic_alt::<true>(
+        hap_alleles,
+        n_samples,
+        alt_idx,
+        out_row,
+    );
 }
 
 #[inline]
@@ -1728,57 +1354,7 @@ fn sample_bed_code_with(
     n_al: usize,
     hardcall_thresh: f32,
 ) -> u8 {
-    let h1 = sample << 1;
-    let h2 = h1 | 1;
-
-    // 1. Prefer haplotype allele probabilities if available
-    if let Some(ref ap) = site.hap_allele_probs {
-        let base1 = h1 * n_al;
-        let base2 = h2 * n_al;
-        if alt_idx == 1 && n_al == 2 {
-            let a1_0 = ap[base1];
-            let a1_1 = ap[base1 + 1];
-            let a2_0 = ap[base2];
-            let a2_1 = ap[base2 + 1];
-            let p00 = a1_0 * a2_0; // A2/A2 (REF/REF) -> 0b11
-            let p01 = a1_0 * a2_1 + a1_1 * a2_0; // A1/A2 -> 0b10
-            let p11 = a1_1 * a2_1; // A1/A1 (ALT/ALT) -> 0b00
-            return probs_to_bed_code(p00, p01, p11, hardcall_thresh);
-        } else {
-            let p1 = ap[base1 + alt_idx];
-            let p2 = ap[base2 + alt_idx];
-            let q1 = 1.0 - p1;
-            let q2 = 1.0 - p2;
-            let p00 = q1 * q2;
-            let p01 = q1 * p2 + p1 * q2;
-            let p11 = p1 * p2;
-            return probs_to_bed_code(p00, p01, p11, hardcall_thresh);
-        }
-    }
-
-    // 2. Else use genotype_probs if available (biallelic)
-    if let Some(ref gp) = site.genotype_probs
-        && n_al == 2
-        && alt_idx == 1
-    {
-        let base = sample * 3;
-        return probs_to_bed_code(gp[base], gp[base + 1], gp[base + 2], hardcall_thresh);
-    }
-
-    // 3. Fall back to hard-called hap_alleles
-    let a1 = site.hap_alleles[h1];
-    let a2 = site.hap_alleles[h2];
-    if a1 == u8::MAX || a2 == u8::MAX {
-        return 0b01;
-    }
-    let d1 = u8::from(a1 as usize == alt_idx);
-    let d2 = u8::from(a2 as usize == alt_idx);
-    match d1 + d2 {
-        0 => 0b11, // REF/REF = A2/A2
-        1 => 0b10, // REF/ALT = A1/A2
-        2 => 0b00, // ALT/ALT = A1/A1
-        _ => 0b01,
-    }
+    sample_2bit_gt_and_dosage::<true>(site, sample, alt_idx, n_al, hardcall_thresh).0
 }
 
 /// Concatenates per-chunk 2-bit variant rows (`shard_rows[c]` with `chunk_sample_counts[c]` samples)
@@ -1829,21 +1405,6 @@ pub fn bit_interleave_2bit_rows(
     }
 }
 
-#[inline]
-fn probs_to_bed_code(p00: f32, p01: f32, p11: f32, hardcall_thresh: f32) -> u8 {
-    let max_p = p00.max(p01).max(p11);
-    if !max_p.is_finite() || max_p < hardcall_thresh {
-        return 0b01; // missing
-    }
-    if p11 >= p00 && p11 >= p01 {
-        0b00 // A1/A1 (ALT/ALT)
-    } else if p01 >= p00 {
-        0b10 // A1/A2 (het)
-    } else {
-        0b11 // A2/A2 (REF/REF)
-    }
-}
-
 impl ImputedWriter for PlinkBedWriter {
     fn write_header(&mut self, samples: &SampleTable, _chrom_ids: &ChromIds) -> Result<()> {
         let _prof = profiler::guard_output_write();
@@ -1857,25 +1418,13 @@ impl ImputedWriter for PlinkBedWriter {
         self.bytes_per_snp = self.n_samples.div_ceil(4);
         self.row_buf = vec![0u8; self.bytes_per_snp];
 
-        // Write .fam
-        {
-            let fam_file = File::create(&self.fam_path)?;
-            let mut fam = BufWriter::with_capacity(1024 * 1024, fam_file);
-            for (s, id) in samples.ids().iter().enumerate() {
-                let pat = self
-                    .pedigree
-                    .as_ref()
-                    .and_then(|p| p.father(s))
-                    .map_or("0", |f| samples.id(f));
-                let mat = self
-                    .pedigree
-                    .as_ref()
-                    .and_then(|p| p.mother(s))
-                    .map_or("0", |m| samples.id(m));
-                writeln!(fam, "{id}\t{id}\t{pat}\t{mat}\t0\t-9")?;
-            }
-            fam.flush()?;
-        }
+        write_plink_sample_table(
+            &self.fam_path,
+            samples,
+            self.pedigree.as_ref(),
+            None,
+            "\t0\t-9",
+        )?;
 
         // Open .bed and write 3-byte magic, then hand over to AsyncStreamWriter
         let mut bed = DirectBufWriter::create(&self.bed_path, self.io_opts)?;
@@ -1908,51 +1457,26 @@ impl ImputedWriter for PlinkBedWriter {
                 site.hap_alleles.len()
             );
         }
-
-        if site.dr2 < self.min_dr2 {
-            self.skipped_qc += 1;
-            return Ok(());
-        }
-
-        if site.alt_alleles.is_empty() {
-            if self.min_maf > 0.0 {
-                self.skipped_qc += 1;
-                return Ok(());
-            }
-            return self.write_biallelic_record(site, 1, ".", 0.0, site.dr2);
-        }
-
-        if site.alt_alleles.len() == 1 {
-            let af = site.af.first().copied().unwrap_or(0.0);
-            let maf = af.min(1.0 - af);
-            if maf < self.min_maf {
-                self.skipped_qc += 1;
-                return Ok(());
-            }
-            let dr2_val = site.allele_dr2.first().copied().unwrap_or(site.dr2);
-            return self.write_biallelic_record(site, 1, &site.alt_alleles[0], af, dr2_val);
-        }
-
-        // Multiallelic site
-        match self.bed_multiallelic {
-            BedMultiallelic::Skip => {
-                self.skipped_multiallelic += 1;
+        let mut to_write: Vec<(usize, String, f32, f32)> = Vec::new();
+        let out = for_each_plink_alt(
+            site.dr2,
+            self.min_dr2,
+            self.min_maf,
+            self.bed_multiallelic,
+            &site.af,
+            &site.allele_dr2,
+            PlinkAlts::Slice(&site.alt_alleles),
+            |alt_idx, alt_str, af_val, dr2_val| {
+                to_write.push((alt_idx, alt_str.to_owned(), af_val, dr2_val));
                 Ok(())
-            }
-            BedMultiallelic::Split => {
-                for (k, alt) in site.alt_alleles.iter().enumerate() {
-                    let af = site.af.get(k).copied().unwrap_or(0.0);
-                    let maf = af.min(1.0 - af);
-                    if maf < self.min_maf {
-                        self.skipped_qc += 1;
-                        continue;
-                    }
-                    let dr2_val = site.allele_dr2.get(k).copied().unwrap_or(site.dr2);
-                    self.write_biallelic_record(site, k + 1, alt, af, dr2_val)?;
-                }
-                Ok(())
-            }
+            },
+        )?;
+        self.skipped_qc += out.skipped_qc;
+        self.skipped_multiallelic += out.skipped_multiallelic;
+        for (alt_idx, alt_str, af_val, dr2_val) in to_write {
+            self.write_biallelic_record(site, alt_idx, &alt_str, af_val, dr2_val)?;
         }
+        Ok(())
     }
 
     fn write_sites_batch(&mut self, sites: &[ImputedSiteSummary]) -> Result<()> {
@@ -1976,42 +1500,21 @@ impl ImputedWriter for PlinkBedWriter {
                     site.hap_alleles.len()
                 );
             }
-            if site.dr2 < self.min_dr2 {
-                self.skipped_qc += 1;
-                continue;
-            }
-            if site.alt_alleles.is_empty() {
-                if self.min_maf > 0.0 {
-                    self.skipped_qc += 1;
-                    continue;
-                }
-                items.push((site, 1, ".", 0.0, site.dr2));
-            } else if site.alt_alleles.len() == 1 {
-                let af = site.af.first().copied().unwrap_or(0.0);
-                if af.min(1.0 - af) < self.min_maf {
-                    self.skipped_qc += 1;
-                    continue;
-                }
-                let dr2_val = site.allele_dr2.first().copied().unwrap_or(site.dr2);
-                items.push((site, 1, &site.alt_alleles[0], af, dr2_val));
-            } else {
-                match self.bed_multiallelic {
-                    BedMultiallelic::Skip => {
-                        self.skipped_multiallelic += 1;
-                    }
-                    BedMultiallelic::Split => {
-                        for (k, alt) in site.alt_alleles.iter().enumerate() {
-                            let af = site.af.get(k).copied().unwrap_or(0.0);
-                            if af.min(1.0 - af) < self.min_maf {
-                                self.skipped_qc += 1;
-                                continue;
-                            }
-                            let dr2_val = site.allele_dr2.get(k).copied().unwrap_or(site.dr2);
-                            items.push((site, k + 1, alt.as_str(), af, dr2_val));
-                        }
-                    }
-                }
-            }
+            let out = for_each_plink_alt(
+                site.dr2,
+                self.min_dr2,
+                self.min_maf,
+                self.bed_multiallelic,
+                &site.af,
+                &site.allele_dr2,
+                PlinkAlts::Slice(&site.alt_alleles),
+                |alt_idx, alt_str, af_val, dr2_val| {
+                    items.push((site, alt_idx, alt_str, af_val, dr2_val));
+                    Ok(())
+                },
+            )?;
+            self.skipped_qc += out.skipped_qc;
+            self.skipped_multiallelic += out.skipped_multiallelic;
         }
 
         if items.is_empty() {
@@ -2031,7 +1534,7 @@ impl ImputedWriter for PlinkBedWriter {
         let hardcall_thresh = self.hardcall_thresh;
         let gen_map = self.gen_map.as_ref();
 
-        let encoded: Vec<(Vec<u8>, String, String)> = items
+        let encoded: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = items
             .par_iter()
             .map(|&(site, alt_idx, alt_str, af_val, dr2_val)| {
                 let mut bed_row = vec![0u8; bytes_per_snp];
@@ -2041,23 +1544,27 @@ impl ImputedWriter for PlinkBedWriter {
                     Some(gm) => gm.gen_pos(site.chrom_idx, site.pos).unwrap_or(0.0),
                     None => 0.0,
                 };
-                let id_str = if site.id.is_empty() { "." } else { &site.id };
-
-                let mut bim_line = String::with_capacity(64);
-                let _ = writeln!(
-                    bim_line,
-                    "{}\t{id_str}\t{cm:.6}\t{}\t{alt_str}\t{}",
-                    site.chrom, site.pos, site.ref_allele
-                );
-
-                let mut dr2_line = String::with_capacity(64);
-                let _ = writeln!(
-                    dr2_line,
-                    "{}\t{}\t{id_str}\t{}\t{alt_str}\t{af_val:.4}\t{dr2_val:.2}\t{}",
-                    site.chrom,
+                let mut bim_line = Vec::with_capacity(64);
+                let _ = write_bim_record(
+                    &mut bim_line,
+                    &site.chrom,
+                    &site.id,
+                    cm,
                     site.pos,
-                    site.ref_allele,
-                    u8::from(site.imputed)
+                    &site.ref_allele,
+                    alt_str,
+                );
+                let mut dr2_line = Vec::with_capacity(64);
+                let _ = write_dr2_record(
+                    &mut dr2_line,
+                    &site.chrom,
+                    site.pos,
+                    &site.id,
+                    &site.ref_allele,
+                    alt_str,
+                    af_val,
+                    dr2_val,
+                    site.imputed,
                 );
                 (bed_row, bim_line, dr2_line)
             })
@@ -2070,8 +1577,8 @@ impl ImputedWriter for PlinkBedWriter {
         let mut bed_chunks = Vec::with_capacity(n_encoded);
         let mut uncomp_bytes = 0u64;
         for (bed_row, bim_line, dr2_line) in encoded {
-            bim.write_all(bim_line.as_bytes())?;
-            dr2.write_all(dr2_line.as_bytes())?;
+            bim.write_all(&bim_line)?;
+            dr2.write_all(&dr2_line)?;
             uncomp_bytes += bed_row.len() as u64;
             bed_chunks.push(bed_row);
         }
@@ -2467,7 +1974,12 @@ mod tests {
             let mut scalar_row = vec![0xffu8; n_bytes + 3];
             encode_bed_row_biallelic_fast(&hap_alleles, n_samples, &mut fast_row);
             scalar_row[n_bytes..].fill(0);
-            encode_bed_row_biallelic_scalar_from(&hap_alleles, n_samples, &mut scalar_row, 0);
+            crate::io::plink_common::encode_2bit_biallelic_scalar_from::<true>(
+                &hap_alleles,
+                n_samples,
+                &mut scalar_row,
+                0,
+            );
             assert_eq!(fast_row, scalar_row, "mismatch at n_samples={n_samples}");
         }
     }

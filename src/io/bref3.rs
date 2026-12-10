@@ -3,10 +3,10 @@
 
 use crate::io::{
     DirectBufReader, ExcludeFilters, IoOptions, MarkerMeta, RefMarkerRecord, RefRecordIter,
-    RefReader, SharedChromIds, build_ref_panel, intern_chrom, new_shared_chrom_ids,
+    SharedChromIds, build_ref_panel, intern_chrom, new_shared_chrom_ids,
 };
 use anyhow::{Context, Result, bail};
-use crate::core::{GeneticMap, RefPanel, RefRecord, SampleTable};
+use crate::core::{RefPanel, RefRecord, SampleTable};
 use std::collections::VecDeque;
 use std::io::Read;
 use std::path::Path;
@@ -60,10 +60,6 @@ pub struct Bref3Reader<R: Read + Send = DirectBufReader> {
     next_block_id: u32,
     eof: bool,
     entered_interval: bool,
-    // State for standalone `RefReader::read_next_window`
-    window_overlap: Vec<RefMarkerRecord>,
-    window_next: Option<RefMarkerRecord>,
-    window_started: bool,
 }
 
 impl Bref3Reader<DirectBufReader> {
@@ -149,9 +145,6 @@ impl<R: Read + Send> Bref3Reader<R> {
             next_block_id: 0,
             eof: false,
             entered_interval: false,
-            window_overlap: Vec::new(),
-            window_next: None,
-            window_started: false,
         })
     }
 
@@ -357,69 +350,6 @@ impl<R: Read + Send> RefRecordIter for Bref3Reader<R> {
     }
 }
 
-impl<R: Read + Send> RefReader for Bref3Reader<R> {
-    fn samples(&self) -> &SampleTable {
-        &self.samples
-    }
-
-    fn read_next_window(
-        &mut self,
-        gen_map: &GeneticMap,
-        window_cm: f32,
-        window_markers: usize,
-        overlap_cm: f32,
-    ) -> Result<Option<RefPanel>> {
-        if !self.window_started {
-            self.window_started = true;
-            self.window_next = RefRecordIter::next_record(self)?;
-        }
-        let Some(first) = self.window_next.clone() else {
-            return Ok(None);
-        };
-        let chrom_idx = first.marker.chrom_idx;
-        let first_cm = gen_map.gen_pos(chrom_idx, first.marker.pos)?;
-        let end_cm = if self.window_overlap.is_empty() {
-            first_cm + window_cm as f64
-        } else {
-            first_cm + (window_cm - overlap_cm) as f64
-        };
-        let end_pos = gen_map.base_pos(chrom_idx, end_cm)? as i64;
-
-        let mut recs = std::mem::take(&mut self.window_overlap);
-        while let Some(ref cur) = self.window_next {
-            if cur.marker.chrom_idx != chrom_idx
-                || (cur.marker.pos as i64) >= end_pos
-                || recs.len() >= window_markers
-            {
-                break;
-            }
-            recs.push(self.window_next.take().unwrap());
-            self.window_next = RefRecordIter::next_record(self)?;
-        }
-
-        let chrom_end = self
-            .window_next
-            .as_ref()
-            .is_none_or(|n| n.marker.chrom_idx != chrom_idx);
-        if !chrom_end && !recs.is_empty() {
-            let overlap_markers = window_markers >> 2;
-            let last_pos = recs.last().unwrap().marker.pos;
-            let last_cm = gen_map.gen_pos(chrom_idx, last_pos)?;
-            let start_cm = last_cm - overlap_cm as f64;
-            let key = gen_map.base_pos(chrom_idx, start_cm)? as i64;
-            let ov_start = find_overlap_start_pos(
-                &recs,
-                |r| r.marker.pos,
-                key,
-                overlap_markers,
-            );
-            self.window_overlap = recs[ov_start..].to_vec();
-        }
-        let panel = build_ref_panel(&recs, Arc::clone(&self.samples))?;
-        Ok(Some(panel))
-    }
-}
-
 pub(crate) fn find_overlap_start_pos<T, F: Fn(&T) -> u32>(
     recs: &[T],
     pos_fn: F,
@@ -430,31 +360,19 @@ pub(crate) fn find_overlap_start_pos<T, F: Fn(&T) -> u32>(
     if n == 0 {
         return 0;
     }
-    let mut low = n.saturating_sub(overlap_markers);
-    let mut high = n - 1;
-    let found = loop {
-        if low > high {
-            break high;
-        }
-        let mid = (low + high) >> 1;
-        let mid_pos = pos_fn(&recs[mid]) as i64;
-        if mid_pos < key {
-            low = mid + 1;
-        } else if mid_pos > key {
-            if mid == 0 {
-                break 0;
-            }
-            high = mid - 1;
-        } else {
-            break mid;
-        }
+    let low = n.saturating_sub(overlap_markers);
+    let idx = low + recs[low..].partition_point(|r| (pos_fn(r) as i64) < key);
+    let pick = if idx < n && (pos_fn(&recs[idx]) as i64) == key {
+        idx
+    } else {
+        idx.saturating_sub(1)
     };
-    let mut idx = found;
-    let p = pos_fn(&recs[idx]);
-    while idx > 0 && pos_fn(&recs[idx - 1]) == p {
-        idx -= 1;
+    let p = pos_fn(&recs[pick]);
+    let mut out = pick;
+    while out > 0 && pos_fn(&recs[out - 1]) == p {
+        out -= 1;
     }
-    idx
+    out
 }
 
 fn format_ref_alt<S: AsRef<str>>(alleles: &[S]) -> String {
@@ -512,8 +430,7 @@ pub fn read_java_utf<R: Read>(r: &mut R) -> Result<String> {
 pub fn decode_modified_utf8(bytes: &[u8]) -> Result<String> {
     // Fast path: pure ASCII with no NUL
     if bytes.iter().all(|&b| b > 0 && b < 0x80) {
-        // SAFETY: all bytes are 0x01..=0x7F.
-        return Ok(unsafe { String::from_utf8_unchecked(bytes.to_vec()) });
+        return Ok(String::from_utf8(bytes.to_vec())?);
     }
 
     let mut out = String::with_capacity(bytes.len());

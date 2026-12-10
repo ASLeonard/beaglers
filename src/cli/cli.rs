@@ -17,7 +17,7 @@ pub enum CliOutFormat {
     /// Uncompressed PLINK1 binary `.bed` + `.bim` + `.fam` + `.dr2.tsv`.
     #[value(name = "bed")]
     Bed,
-    /// Uncompressed PLINK2 mode `0x02` hardcall-only `.pgen` + `.pvar` + `.psam` (default).
+    /// Uncompressed PLINK2 mode `0x02` hardcall-only `.pgen` + `.pvar` + `.psam`.
     #[value(name = "pgen")]
     Pgen,
     /// Uncompressed PLINK2 mode `0x10` `.pgen` with 16-bit dosages + `.pvar` + `.psam`.
@@ -55,106 +55,71 @@ impl From<CliBedMultiallelic> for BedMultiallelic {
     }
 }
 
-fn parse_pos_f32(s: &str) -> std::result::Result<f32, String> {
+fn parse_f32_checked(
+    s: &str,
+    constraint: &str,
+    ok: impl FnOnce(f32) -> bool,
+) -> std::result::Result<f32, String> {
     let v: f32 = s
         .parse()
         .map_err(|_| format!("invalid floating-point number '{s}'"))?;
-    if !v.is_finite() || v <= 0.0 {
-        return Err(format!("value must be > 0, got {v}"));
+    if !v.is_finite() || !ok(v) {
+        return Err(format!("value must be {constraint}, got {v}"));
     }
     Ok(v)
+}
+
+fn parse_pos_f32(s: &str) -> std::result::Result<f32, String> {
+    parse_f32_checked(s, "> 0", |v| v > 0.0)
 }
 
 fn parse_nonneg_f32(s: &str) -> std::result::Result<f32, String> {
-    let v: f32 = s
-        .parse()
-        .map_err(|_| format!("invalid floating-point number '{s}'"))?;
-    if !v.is_finite() || v < 0.0 {
-        return Err(format!("value must be >= 0, got {v}"));
-    }
-    Ok(v)
+    parse_f32_checked(s, ">= 0", |v| v >= 0.0)
 }
 
 fn parse_prob_f32(s: &str) -> std::result::Result<f32, String> {
-    let v: f32 = s
-        .parse()
-        .map_err(|_| format!("invalid floating-point number '{s}'"))?;
-    if !v.is_finite() || !(0.0..=1.0).contains(&v) {
-        return Err(format!("value must be in [0.0, 1.0], got {v}"));
-    }
-    Ok(v)
+    parse_f32_checked(s, "in [0.0, 1.0]", |v| (0.0..=1.0).contains(&v))
 }
 
 fn parse_maf_f32(s: &str) -> std::result::Result<f32, String> {
-    let v: f32 = s
-        .parse()
-        .map_err(|_| format!("invalid floating-point number '{s}'"))?;
-    if !v.is_finite() || !(0.0..=0.5).contains(&v) {
-        return Err(format!("value must be in [0.0, 0.5], got {v}"));
-    }
-    Ok(v)
+    parse_f32_checked(s, "in [0.0, 0.5]", |v| (0.0..=0.5).contains(&v))
 }
 
 fn parse_rare_f32(s: &str) -> std::result::Result<f32, String> {
-    let v: f32 = s
-        .parse()
-        .map_err(|_| format!("invalid floating-point number '{s}'"))?;
-    if !v.is_finite() || v <= 0.0 || v > 0.5 {
-        return Err(format!("value must be in (0.0, 0.5], got {v}"));
-    }
-    Ok(v)
+    parse_f32_checked(s, "in (0.0, 0.5]", |v| v > 0.0 && v <= 0.5)
 }
 
 fn parse_ge_1_f32(s: &str) -> std::result::Result<f32, String> {
-    let v: f32 = s
-        .parse()
-        .map_err(|_| format!("invalid floating-point number '{s}'"))?;
-    if !v.is_finite() || v < 1.0 {
-        return Err(format!("value must be >= 1.0, got {v}"));
-    }
-    Ok(v)
+    parse_f32_checked(s, ">= 1.0", |v| v >= 1.0)
 }
 
 fn parse_maxlr_f32(s: &str) -> std::result::Result<f32, String> {
-    let v: f32 = s
-        .parse()
-        .map_err(|_| format!("invalid floating-point number '{s}'"))?;
-    if !v.is_finite() || v < 1.1 {
-        return Err(format!("value must be >= 1.1, got {v}"));
+    parse_f32_checked(s, ">= 1.1", |v| v >= 1.1)
+}
+
+fn parse_usize_range(
+    s: &str,
+    min: usize,
+    max: usize,
+    msg: &str,
+) -> std::result::Result<usize, String> {
+    let v: usize = s.parse().map_err(|_| format!("invalid integer '{s}'"))?;
+    if !(min..=max).contains(&v) {
+        return Err(format!("{msg}, got {v}"));
     }
     Ok(v)
 }
 
 fn parse_pos_usize(s: &str) -> std::result::Result<usize, String> {
-    let v: usize = s.parse().map_err(|_| format!("invalid integer '{s}'"))?;
-    if v < 1 {
-        return Err(format!("value must be >= 1, got {v}"));
-    }
-    Ok(v)
+    parse_usize_range(s, 1, usize::MAX, "value must be >= 1")
 }
 
 fn parse_window_markers(s: &str) -> std::result::Result<usize, String> {
-    let v: usize = s.parse().map_err(|_| format!("invalid integer '{s}'"))?;
-    if v < 100_000 {
-        return Err(format!("window-markers must be >= 100000, got {v}"));
-    }
-    Ok(v)
+    parse_usize_range(s, 100_000, usize::MAX, "window-markers must be >= 100000")
 }
 
 fn parse_io_buffer_mb(s: &str) -> std::result::Result<usize, String> {
-    let v: usize = s.parse().map_err(|_| format!("invalid integer '{s}'"))?;
-    if !(1..=256).contains(&v) {
-        return Err(format!("io-buffer-mb must be in [1, 256], got {v}"));
-    }
-    Ok(v)
-}
-
-fn parse_bgzf_level(s: &str) -> std::result::Result<u8, String> {
-    let v: u8 = s.parse().map_err(|_| format!("invalid integer '{s}'"))?;
-    if !(1..=12).contains(&v) {
-        return Err(format!("bgzf-level must be in [1, 12], got {v}"));
-    }
-    Ok(v)
+    parse_usize_range(s, 1, 256, "io-buffer-mb must be in [1, 256]")
 }
 
 /// High-throughput Rust genotype phasing, GL calling, and imputation engine.
@@ -485,14 +450,10 @@ pub struct CliArgs {
     )]
     pub maxlr: f32,
 
-    /// Disable low-memory checkpointing in Beagle 4.1 GL Baum-Welch
-    #[arg(long, hide_short_help = true, help_heading = "Genotype Likelihoods (GL)")]
-    pub no_lowmem: bool,
-
     /// GL sliding window length in markers
     #[arg(
         long,
-        default_value_t = 50_000,
+        default_value_t = 100_000,
         value_parser = parse_pos_usize,
         value_name = "INT",
         hide_short_help = true,
@@ -660,11 +621,11 @@ pub struct CliArgs {
     )]
     pub io_buffer_mb: usize,
 
-    /// BGZF compression level (1..=12) for .vcf.gz and .bcf output
+    /// BGZF compression level (1..=9) for .vcf.gz and .bcf output
     #[arg(
         long,
-        default_value_t = 3,
-        value_parser = parse_bgzf_level,
+        default_value_t = 4,
+        value_parser = clap::value_parser!(u8).range(1..=9),
         value_name = "INT",
         help_heading = "Performance & HPC I/O"
     )]
@@ -701,17 +662,9 @@ pub struct CliArgs {
     #[arg(short = 'q', long, conflicts_with = "verbose", help_heading = "Diagnostics")]
     pub quiet: bool,
 
-    /// Force strict IEEE-754 scalar Beagle 5.5 parity mode
-    #[arg(long, help_heading = "Diagnostics")]
-    pub exact: bool,
-
     /// Emit subsystem wall-clock profile JSON and summary to stderr
     #[arg(long, help_heading = "Diagnostics")]
     pub profile: bool,
-
-    /// Disable Beagle/Java 48-bit LCG RNG compatibility (use native RNG where applicable)
-    #[arg(long, hide_short_help = true, help_heading = "Diagnostics")]
-    pub no_java_rng: bool,
 }
 
 impl CliArgs {
@@ -719,10 +672,7 @@ impl CliArgs {
     pub fn into_config(self, chrom_ids: &mut ChromIds) -> Result<Config> {
         let mut cfg = Config::default();
 
-        if let Some(t) = self.threads {
-            cfg.nthreads = t;
-            cfg.no_nthreads = false;
-        }
+        cfg.nthreads = self.threads.unwrap_or(cfg.nthreads);
 
         cfg.gt = self.gt;
         cfg.bed = self.bed;
@@ -795,7 +745,6 @@ impl CliArgs {
         cfg.gl_ref_dag = self.gl_ref_dag;
         cfg.gl_err = self.gl_err;
         cfg.maxlr = self.maxlr;
-        cfg.lowmem = !self.no_lowmem;
         cfg.gl_window = self.gl_window;
         cfg.gl_overlap = self.gl_overlap;
         cfg.gl_burnin_its = self.gl_burnin_its;
@@ -821,9 +770,7 @@ impl CliArgs {
         cfg.max_state_probs = self.max_state_probs.filter(|&v| v > 0);
         cfg.imp_state_mem_gb = self.imp_state_mem_gb;
 
-        cfg.exact = self.exact;
         cfg.profile = self.profile;
-        cfg.java_rng = !self.no_java_rng || self.exact;
 
         Ok(cfg)
     }
@@ -880,8 +827,6 @@ mod tests {
             "64",
             "--no-impute",
             "--no-em",
-            "--no-lowmem",
-            "--no-java-rng",
             "--profile",
         ])
         .unwrap();
@@ -897,7 +842,6 @@ mod tests {
         assert_eq!(cfg.window, 1.5);
         assert_eq!(cfg.overlap, 0.4);
         assert_eq!(cfg.nthreads, 8);
-        assert!(!cfg.no_nthreads);
         assert_eq!(cfg.seed, -12345);
         assert_eq!(cfg.min_dr2, 0.8);
         assert!(cfg.allow_strand_flip);
@@ -909,24 +853,18 @@ mod tests {
         assert_eq!(cfg.max_state_probs, Some(64));
         assert!(!cfg.impute);
         assert!(!cfg.em);
-        assert!(!cfg.lowmem);
-        assert!(!cfg.java_rng);
         assert!(cfg.profile);
 
-        let exact_cfg = parse(&[
+        let uncapped_cfg = parse(&[
             "--gt",
             "in.vcf.gz",
             "--out",
             "out",
-            "--no-java-rng",
-            "--exact",
             "--max-state-probs",
             "0",
         ])
         .unwrap();
-        assert!(exact_cfg.exact);
-        assert!(exact_cfg.java_rng);
-        assert_eq!(exact_cfg.max_state_probs, None);
+        assert_eq!(uncapped_cfg.max_state_probs, None);
     }
 
     #[test]
@@ -997,13 +935,13 @@ mod tests {
         assert!(parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--ne", "0"]).is_err());
         assert!(parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--io-buffer-mb", "512"]).is_err());
         assert!(parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--bgzf-level", "0"]).is_err());
-        assert!(parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--bgzf-level", "13"]).is_err());
+        assert!(parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--bgzf-level", "10"]).is_err());
     }
 
     #[test]
     fn bgzf_level_defaults_and_bounds() {
         let def = parse(&["--gt", "in.vcf.gz", "--out", "imputed"]).unwrap();
-        assert_eq!(def.bgzf_level, 3);
+        assert_eq!(def.bgzf_level, 4);
         assert_eq!(def.sample_chunk, Some(crate::core::DEFAULT_SAMPLE_CHUNK));
         let off = parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--sample-chunk", "0"]).unwrap();
         assert_eq!(off.sample_chunk, None);
@@ -1011,7 +949,7 @@ mod tests {
         assert_eq!(custom.sample_chunk, Some(50_000));
         let low = parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--bgzf-level", "1"]).unwrap();
         assert_eq!(low.bgzf_level, 1);
-        let high = parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--bgzf-level", "12"]).unwrap();
-        assert_eq!(high.bgzf_level, 12);
+        let high = parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--bgzf-level", "9"]).unwrap();
+        assert_eq!(high.bgzf_level, 9);
     }
 }

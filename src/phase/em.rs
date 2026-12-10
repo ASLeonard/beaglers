@@ -8,17 +8,15 @@ use crate::phase::phase_ibs::{CodedSteps, PbwtPhaseIbs};
 use crate::phase::phase_states::BasicPhaseStates;
 use crate::phase::stage2::{LowFreqPhaseIbs, Stage2Baum, Stage2Haps};
 use anyhow::Result;
-use crate::core::{JavaRng, profiler};
+use crate::core::{BeagleRng, profiler};
 use rayon::prelude::*;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-/// Thread-safe accumulator for EM estimates of `p_mismatch` and `recomb_intensity`
+/// Accumulator for EM estimates of `p_mismatch` and `recomb_intensity`
 /// (`beagle5/phase/ParamEstimates.java`).
 #[derive(Debug, Default)]
 pub struct ParamEstimates {
-    switch_data: Mutex<Vec<(f64, f64)>>,
-    mismatch_data: Mutex<Vec<(usize, f64)>>,
+    switch_data: Vec<(f64, f64)>,
+    mismatch_data: Vec<(usize, f64)>,
 }
 
 impl ParamEstimates {
@@ -26,30 +24,29 @@ impl ParamEstimates {
         Self::default()
     }
 
-    pub fn add_mismatch_data(&self, marker_cnt: usize, p_mismatch_sum: f64) {
+    pub fn add_mismatch_data(&mut self, marker_cnt: usize, p_mismatch_sum: f64) {
         if marker_cnt > 0 && p_mismatch_sum > 0.0 && p_mismatch_sum.is_finite() {
-            self.mismatch_data
-                .lock()
-                .unwrap()
-                .push((marker_cnt, p_mismatch_sum));
+            self.mismatch_data.push((marker_cnt, p_mismatch_sum));
         }
     }
 
-    pub fn add_switch_data(&self, gen_distances: f64, switch_probs: f64) {
+    pub fn add_switch_data(&mut self, gen_distances: f64, switch_probs: f64) {
         if gen_distances > 0.0
             && switch_probs > 0.0
             && gen_distances.is_finite()
             && switch_probs.is_finite()
         {
-            self.switch_data
-                .lock()
-                .unwrap()
-                .push((gen_distances, switch_probs));
+            self.switch_data.push((gen_distances, switch_probs));
         }
     }
 
+    pub fn merge(&mut self, mut other: Self) {
+        self.switch_data.append(&mut other.switch_data);
+        self.mismatch_data.append(&mut other.mismatch_data);
+    }
+
     pub fn p_mismatch(&self) -> Option<f32> {
-        let mut data = self.mismatch_data.lock().unwrap().clone();
+        let mut data = self.mismatch_data.clone();
         data.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         let mut sum_markers = 0u64;
         let mut sum_p_mismatch = 0.0f64;
@@ -65,7 +62,7 @@ impl ParamEstimates {
     }
 
     pub fn recomb_intensity(&self) -> Option<f32> {
-        let mut data = self.switch_data.lock().unwrap().clone();
+        let mut data = self.switch_data.clone();
         data.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
         let mut sum_switches = 0.0f64;
         let mut sum_distances = 0.0f64;
@@ -79,17 +76,11 @@ impl ParamEstimates {
             Some((sum_switches / sum_distances) as f32)
         }
     }
-
-    pub fn clear(&self) {
-        self.switch_data.lock().unwrap().clear();
-        self.mismatch_data.lock().unwrap().clear();
-    }
 }
 
 /// Per-thread EM statistics generator for a haploid Li & Stephens HMM
 /// (`beagle5/phase/HmmParamData.java`).
 pub struct HmmParamData<'a> {
-    exact: bool,
     use_avx512: bool,
     n_markers: usize,
     max_states: usize,
@@ -120,7 +111,6 @@ impl<'a> HmmParamData<'a> {
         let states = BasicPhaseStates::new(phase_ibs, max_states);
 
         Self {
-            exact: fpd.config.exact,
             use_avx512: hmm::has_avx512(),
             n_markers,
             max_states,
@@ -141,13 +131,24 @@ impl<'a> HmmParamData<'a> {
         }
     }
 
-    pub fn add_estimation_data(&mut self, param_est: &ParamEstimates) {
-        param_est.add_mismatch_data(self.mismatch_cnt, self.sum_mismatch_prob);
-        param_est.add_switch_data(self.sum_gen_dist, self.sum_switch_prob);
+    fn take_estimation_sample(&mut self) -> (usize, f64, f64, f64) {
+        let entry = (
+            self.mismatch_cnt,
+            self.sum_mismatch_prob,
+            self.sum_gen_dist,
+            self.sum_switch_prob,
+        );
         self.mismatch_cnt = 0;
         self.sum_mismatch_prob = 0.0;
         self.sum_gen_dist = 0.0;
         self.sum_switch_prob = 0.0;
+        entry
+    }
+
+    pub fn add_estimation_data(&mut self, param_est: &mut ParamEstimates) {
+        let (cnt, m_sum, g_dist, sw_sum) = self.take_estimation_sample();
+        param_est.add_mismatch_data(cnt, m_sum);
+        param_est.add_switch_data(g_dist, sw_sum);
     }
 
     #[inline]
@@ -181,24 +182,14 @@ impl<'a> HmmParamData<'a> {
         for m in (0..self.n_markers - 1).rev() {
             let m_p1 = m + 1;
             let p1_bit_off = m_p1 * bit_stride;
-            if self.exact {
-                hmm::bwd_update_bits_exact(
-                    &mut self.bwd,
-                    self.p_recomb[m_p1],
-                    &self.em_probs,
-                    &al_match_bits[p1_bit_off..],
-                    n_states,
-                );
-            } else {
-                hmm::bwd_update_bits_with_isa(
-                    &mut self.bwd,
-                    self.p_recomb[m_p1],
-                    &self.em_probs,
-                    &al_match_bits[p1_bit_off..],
-                    n_states,
-                    self.use_avx512,
-                );
-            }
+            hmm::bwd_update_bits_with_isa(
+                &mut self.bwd,
+                self.p_recomb[m_p1],
+                &self.em_probs,
+                &al_match_bits[p1_bit_off..],
+                n_states,
+                self.use_avx512,
+            );
             let cur_off = m * val_stride;
             self.saved_bwd[cur_off..cur_off + n_states].copy_from_slice(&self.bwd[..n_states]);
         }
@@ -225,49 +216,26 @@ impl<'a> HmmParamData<'a> {
         let no_switch_scale = ((1.0f32 - p_switch) + shift) / last_sum;
         let bwd_m = &self.saved_bwd[m * self.max_states..];
 
-        let (fwd_sum, joint_state_sum, state_sum, mismatch_sum) = if self.exact {
-            let mut joint_state_sum = 0.0f32;
-            let mut state_sum = 0.0f32;
-            let mut fwd_sum = 0.0f32;
-            let mut mismatch_sum = 0.0f32;
-            let pm0 = self.em_probs[0];
-            let pm1 = self.em_probs[1];
-            for k in 0..n_states {
-                let mm = (al_discord_bits[k >> 6] >> (k & 63)) & 1;
-                let em = if mm == 0 { pm0 } else { pm1 };
-                let fk = self.fwd[k];
-                let bk = bwd_m[k];
-                joint_state_sum += bk * em * no_switch_scale * fk;
-                let new_fk = em * (scale * fk + shift);
-                self.fwd[k] = new_fk;
-                fwd_sum += new_fk;
-                let state_prob = new_fk * bk;
-                state_sum += state_prob;
-                if mm > 0 {
-                    mismatch_sum += state_prob;
-                }
-            }
-            (fwd_sum, joint_state_sum, state_sum, mismatch_sum)
-        } else {
-            hmm::em_fwd_step_bits_with_isa(
-                &mut self.fwd,
-                bwd_m,
-                al_discord_bits,
-                n_states,
-                shift,
-                scale,
-                no_switch_scale,
-                &self.em_probs,
-                self.use_avx512,
-            )
-        };
+        let (fwd_sum, joint_state_sum, state_sum, mismatch_sum) = hmm::em_fwd_step_bits_with_isa(
+            &mut self.fwd,
+            bwd_m,
+            al_discord_bits,
+            n_states,
+            shift,
+            scale,
+            no_switch_scale,
+            &self.em_probs,
+            self.use_avx512,
+        );
 
-        self.mismatch_cnt += 1;
-        self.sum_mismatch_prob += (mismatch_sum / state_sum) as f64;
-        let switch_prob = (h_factor * (1.0f32 - joint_state_sum / state_sum)) as f64;
-        if switch_prob > 0.0 {
-            self.sum_gen_dist += self.gen_dist[m] as f64;
-            self.sum_switch_prob += switch_prob;
+        if state_sum > 0.0 {
+            self.mismatch_cnt += 1;
+            self.sum_mismatch_prob += (mismatch_sum / state_sum) as f64;
+            let switch_prob = (h_factor * (1.0f32 - joint_state_sum / state_sum)) as f64;
+            if switch_prob > 0.0 {
+                self.sum_gen_dist += self.gen_dist[m] as f64;
+                self.sum_switch_prob += switch_prob;
+            }
         }
         fwd_sum
     }
@@ -305,13 +273,13 @@ impl PhaseLS {
         let phase_ibs = {
             let _prof = profiler::guard_phase_pbwt_ibs();
             let coded_steps = CodedSteps::new(pd)?;
-            let use_bwd = (it & 1) == 0;
+            let use_bwd = it.is_multiple_of(2);
             PbwtPhaseIbs::new(pd, &coded_steps, use_bwd)
         };
 
         if em {
             let _prof = profiler::guard_phase_em();
-            let mut rng = JavaRng::new(pd.seed());
+            let mut rng = BeagleRng::new(pd.seed());
             if it == 0 {
                 Self::initialize_parameters(pd, &phase_ibs, &mut rng)?;
             } else if it < n_burnin {
@@ -320,26 +288,26 @@ impl PhaseLS {
         }
 
         let (samples, swap_rate, p_recomb, p_mismatch, lr_threshold) = pd.split_for_baum();
-        if profiler::is_enabled() {
-            let states_cpu_ns = AtomicU64::new(0);
-            let baum_cpu_ns = AtomicU64::new(0);
-            let par_t0 = std::time::Instant::now();
-            samples.par_iter_mut().for_each_init(
-                || {
-                    PhaseBaum2::new_with_sinks(
-                        &phase_ibs,
-                        p_recomb,
-                        p_mismatch,
-                        lr_threshold,
-                        &states_cpu_ns,
-                        &baum_cpu_ns,
-                    )
+        let prof = profiler::is_enabled();
+        let par_t0 = prof.then(std::time::Instant::now);
+        let (tot_unph, tot_swaps, s_cpu, b_cpu) = samples
+            .par_iter_mut()
+            .with_min_len(64)
+            .fold(
+                || PhaseBaum2::new(&phase_ibs, p_recomb, p_mismatch, lr_threshold, prof),
+                |mut baum, sp| {
+                    baum.phase(sp);
+                    baum
                 },
-                |baum, sp| baum.phase(sp, swap_rate),
+            )
+            .map(|b| b.stats())
+            .reduce(
+                || (0, 0, 0, 0),
+                |(u1, sw1, s1, b1), (u2, sw2, s2, b2)| (u1 + u2, sw1 + sw2, s1 + s2, b1 + b2),
             );
-            let wall_ns = par_t0.elapsed().as_nanos() as u64;
-            let s_cpu = states_cpu_ns.load(Ordering::Relaxed);
-            let b_cpu = baum_cpu_ns.load(Ordering::Relaxed);
+        swap_rate.increment(tot_unph, tot_swaps);
+        if let Some(t0) = par_t0 {
+            let wall_ns = t0.elapsed().as_nanos() as u64;
             let tot = s_cpu + b_cpu;
             if tot > 0 {
                 let s_wall = ((wall_ns as u128 * s_cpu as u128) / (tot as u128)) as u64;
@@ -349,11 +317,6 @@ impl PhaseLS {
             } else {
                 profiler::add_phase_baum_ns(wall_ns);
             }
-        } else {
-            samples.par_iter_mut().for_each_init(
-                || PhaseBaum2::new(&phase_ibs, p_recomb, p_mismatch, lr_threshold),
-                |baum, sp| baum.phase(sp, swap_rate),
-            );
         }
         Ok(())
     }
@@ -361,7 +324,7 @@ impl PhaseLS {
     fn initialize_parameters(
         pd: &mut PhaseData,
         phase_ibs: &PbwtPhaseIbs,
-        rng: &mut JavaRng,
+        rng: &mut BeagleRng,
     ) -> Result<()> {
         let mut prev_rec_int = pd.recomb_intensity();
         let max_initial_its = 15usize;
@@ -379,7 +342,7 @@ impl PhaseLS {
     fn update_parameters(
         pd: &mut PhaseData,
         phase_ibs: &PbwtPhaseIbs,
-        rng: &mut JavaRng,
+        rng: &mut BeagleRng,
     ) -> Result<()> {
         let param_est = Self::get_param_est(pd, phase_ibs, rng);
         let prev_p_mismatch = pd.p_mismatch();
@@ -401,42 +364,53 @@ impl PhaseLS {
     fn get_param_est(
         pd: &PhaseData,
         phase_ibs: &PbwtPhaseIbs,
-        rng: &mut JavaRng,
+        rng: &mut BeagleRng,
     ) -> ParamEstimates {
-        let param_est = ParamEstimates::new();
+        const EM_SAMPLE_CHUNK: usize = 64;
+        const MAX_SWITCH_SUM: f64 = 20_000.0;
+        const MIN_SAMPLES: usize = 50;
+
         let sample_indices = Self::samples_to_analyze(pd, rng);
         if sample_indices.is_empty() {
-            return param_est;
+            return ParamEstimates::new();
         }
-        let n_threads = rayon::current_num_threads()
-            .min(pd.fpd().config.nthreads.max(1))
-            .min(sample_indices.len())
-            .max(1);
-        let max_sum = 20_000.0 / (n_threads as f64);
-        let min_indices = 50usize;
-        let counter = AtomicUsize::new(0);
         let p_recomb = pd.p_recomb();
         let p_mismatch = pd.p_mismatch();
 
-        rayon::scope(|s| {
-            for _ in 0..n_threads {
-                s.spawn(|_| {
-                    let mut hpd = HmmParamData::new(phase_ibs, p_recomb, p_mismatch);
-                    let mut index = counter.fetch_add(1, Ordering::Relaxed);
-                    while (hpd.sum_switch_probs() < max_sum || index < min_indices)
-                        && index < sample_indices.len()
-                    {
-                        hpd.update(sample_indices[index]);
-                        index = counter.fetch_add(1, Ordering::Relaxed);
-                        hpd.add_estimation_data(&param_est);
-                    }
-                });
+        let chunks: Vec<Vec<(usize, f64, f64, f64)>> = sample_indices
+            .par_chunks(EM_SAMPLE_CHUNK)
+            .map_init(
+                || HmmParamData::new(phase_ibs, p_recomb, p_mismatch),
+                |hpd, chunk| {
+                    chunk
+                        .iter()
+                        .map(|&sample| {
+                            hpd.update(sample);
+                            hpd.take_estimation_sample()
+                        })
+                        .collect()
+                },
+            )
+            .collect();
+
+        let mut merged = ParamEstimates::new();
+        let mut total_switch_sum = 0.0f64;
+        let mut processed = 0usize;
+        for chunk in chunks {
+            for (mismatch_cnt, sum_mismatch_prob, sum_gen_dist, sum_switch_prob) in chunk {
+                merged.add_mismatch_data(mismatch_cnt, sum_mismatch_prob);
+                merged.add_switch_data(sum_gen_dist, sum_switch_prob);
+                total_switch_sum += sum_switch_prob;
+                processed += 1;
+                if total_switch_sum >= MAX_SWITCH_SUM && processed >= MIN_SAMPLES {
+                    return merged;
+                }
             }
-        });
-        param_est
+        }
+        merged
     }
 
-    fn samples_to_analyze(pd: &PhaseData, rng: &mut JavaRng) -> Vec<usize> {
+    fn samples_to_analyze(pd: &PhaseData, rng: &mut BeagleRng) -> Vec<usize> {
         let max_samples = 500usize;
         let n_targ_samples = pd.fpd().targ_gt.n_samples();
         let mut ia: Vec<usize> = (0..n_targ_samples).collect();
@@ -451,11 +425,115 @@ impl PhaseLS {
     pub fn run_stage2(pd: &PhaseData) -> Result<Stage2Haps> {
         let n_samples = pd.fpd().targ_gt.n_samples();
         let phase_ibs = LowFreqPhaseIbs::new(pd)?;
-        let stage2_haps = Stage2Haps::new(pd);
-        (0..n_samples).into_par_iter().for_each_init(
-            || Stage2Baum::new(&phase_ibs, pd, &stage2_haps),
-            |baum, s| baum.phase(s),
-        );
+        let mut stage2_haps = Stage2Haps::new(pd);
+        let per_worker: Vec<Vec<(usize, u32)>> = (0..n_samples)
+            .into_par_iter()
+            .fold(
+                || (Stage2Baum::new(&phase_ibs, pd, &stage2_haps), Vec::new()),
+                |(mut baum, mut local_carriers), s| {
+                    baum.phase(s, &mut local_carriers);
+                    (baum, local_carriers)
+                },
+            )
+            .map(|(_, local_carriers)| local_carriers)
+            .collect();
+        for entries in &per_worker {
+            stage2_haps.apply_carrier_entries(entries);
+        }
         Ok(stage2_haps)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{
+        BitArray, Config, GeneticMap, MarkerIndices, MarkerTable, Pedigree, SampleTable, TargetGT,
+        Window,
+    };
+    use crate::phase::pbwt::PbwtPhaser;
+    use crate::phase::fixed_phase_data::FixedPhaseData;
+    use std::sync::Arc;
+
+    #[test]
+    fn pbwt_init_and_em_are_thread_invariant() {
+        let n_markers = 60usize;
+        let n_samples = 80usize;
+        let mut mt = MarkerTable::new();
+        for m in 0..n_markers {
+            mt.push(0, ((m + 1) * 50_000) as u32, -1, &format!("m{m}"), "A", &["G"], None)
+                .unwrap();
+        }
+        let markers = Arc::new(mt);
+        let sample_ids: Vec<String> = (0..n_samples).map(|i| format!("S{i}")).collect();
+        let samples = Arc::new(SampleTable::all_diploid(sample_ids).unwrap());
+
+        let mut rng = BeagleRng::new(2026);
+        let mut alleles = vec![0i16; n_markers * n_samples * 2];
+        let mut phased = BitArray::new(n_markers * n_samples);
+        for m in 0..n_markers {
+            for s in 0..n_samples {
+                let h = s * 2;
+                let a1 = if rng.next_int(4) == 0 { 1 } else { 0 };
+                let a2 = if rng.next_int(4) == 0 { 1 } else { 0 };
+                alleles[m * n_samples * 2 + h] = a1;
+                alleles[m * n_samples * 2 + h + 1] = a2;
+                if a1 == a2 || rng.next_int(3) == 0 {
+                    phased.set(m * n_samples + s);
+                }
+            }
+        }
+        let targ_gt = TargetGT::new(markers, samples, alleles, phased).unwrap();
+        let mi = MarkerIndices::new(&vec![true; n_markers], 0, n_markers).unwrap();
+        let window = Window::new(
+            Arc::new(GeneticMap::default()),
+            0,
+            true,
+            mi,
+            Some(targ_gt),
+            None,
+            None,
+        )
+        .unwrap();
+        let ped = Pedigree::unrelated(n_samples);
+
+        let run_for_threads = |nthreads: usize| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(nthreads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let cfg = Config {
+                    nthreads,
+                    burnin: 2,
+                    iterations: 4,
+                    em: true,
+                    buffer: 10.0,
+                    step_scale: 1.0,
+                    ..Config::default()
+                };
+                let fpd = Arc::new(FixedPhaseData::new(&cfg, &ped, &window, None).unwrap());
+                let init = PbwtPhaser::init_phase(&fpd, 12345);
+                let init_bits: Vec<(Vec<u64>, Vec<u64>)> = init
+                    .iter()
+                    .map(|sp| (sp.hap1().words().to_vec(), sp.hap2().words().to_vec()))
+                    .collect();
+                let pd = PhaseData::new(fpd, 777).unwrap();
+                let coded = CodedSteps::new(&pd).unwrap();
+                let phase_ibs = PbwtPhaseIbs::new(&pd, &coded, false);
+                let est = PhaseLS::get_param_est(&pd, &phase_ibs, &mut BeagleRng::new(999));
+                (
+                    init_bits,
+                    est.p_mismatch().map(f32::to_bits),
+                    est.recomb_intensity().map(f32::to_bits),
+                )
+            })
+        };
+
+        let r1 = run_for_threads(1);
+        let r16 = run_for_threads(16);
+        assert_eq!(r1.0, r16.0, "PbwtPhaser::init_phase differs across thread counts");
+        assert_eq!(r1.1, r16.1, "EM p_mismatch differs across thread counts");
+        assert_eq!(r1.2, r16.2, "EM recomb_intensity differs across thread counts");
     }
 }

@@ -95,8 +95,15 @@ fn hmm_updater_fwd_bwd_matches_naive_quadratic_transition() {
         naive_sum += *nf_j;
     }
 
+    let mut mm_bits = [0u64; 1];
+    for (j, &m) in mismatch.iter().enumerate() {
+        if m != 0 {
+            mm_bits[0] |= 1u64 << j;
+        }
+    }
+
     let mut fast_fwd = init.to_vec();
-    let fast_sum = hmm::fwd_update(&mut fast_fwd, 1.0, p_switch, &p_mismatch, &mismatch, n_states);
+    let fast_sum = hmm::fwd_update_bits(&mut fast_fwd, 1.0, p_switch, &p_mismatch, &mm_bits, n_states);
     assert!((fast_sum - naive_sum).abs() < 1e-6);
     for (a, b) in fast_fwd.iter().zip(&naive_fwd) {
         assert!((a - b).abs() < 1e-6);
@@ -117,7 +124,7 @@ fn hmm_updater_fwd_bwd_matches_naive_quadratic_transition() {
     let naive_bwd_sum: f32 = naive_bwd.iter().sum();
 
     let mut fast_bwd = bwd_init.to_vec();
-    hmm::bwd_update(&mut fast_bwd, p_switch, &p_mismatch, &mismatch, n_states);
+    hmm::bwd_update_bits(&mut fast_bwd, p_switch, &p_mismatch, &mm_bits, n_states);
     let fast_bwd_sum: f32 = fast_bwd.iter().sum();
     for (a, b) in fast_bwd.iter().zip(&naive_bwd) {
         assert!((a / fast_bwd_sum - b / naive_bwd_sum).abs() < 1e-6);
@@ -228,7 +235,7 @@ fn ibs2_detects_shared_segment_and_respects_hom_mismatch() {
 
 #[test]
 fn param_estimates_and_swap_rate() {
-    let pe = ParamEstimates::new();
+    let mut pe = ParamEstimates::new();
     pe.add_mismatch_data(100, 0.25);
     pe.add_mismatch_data(300, 0.75);
     assert!((pe.p_mismatch().unwrap() - 0.0025).abs() < 1e-6);
@@ -237,7 +244,7 @@ fn param_estimates_and_swap_rate() {
     pe.add_switch_data(30.0, 7.5);
     assert!((pe.recomb_intensity().unwrap() - 0.25).abs() < 1e-6);
 
-    let sr = SwapRate::new();
+    let mut sr = SwapRate::new();
     sr.increment(200, 1);
     assert!((sr.get_and_reset() - 0.005).abs() < 1e-9);
     assert_eq!(sr.get_and_reset(), 0.0);

@@ -7,14 +7,16 @@ use crate::phase::fixed_phase_data::FixedPhaseData;
 use crate::phase::pbwt::PbwtDivUpdater;
 use crate::phase::phase_data::{EstPhase, PhaseData};
 use crate::phase::phase_ibs::{CodedSteps, PbwtIbsData};
-use crate::phase::phase_states::CompHapSegment;
+use crate::phase::phase_states::{CompHapSegment, update_comp_heap_head};
 use anyhow::Result;
 use crate::core::{
-    BitArray, CarrierList, HaplotypeMatrix, JavaMinHeap, JavaRng, RefPanel, Steps, TargetGT,
+    BeagleRng, BitArray, CarrierList, HaplotypeMatrix, RefPanel, Steps, TargetGT,
 };
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use std::sync::{Arc, Mutex};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::sync::Arc;
 
 /// Low-frequency-enriched forward and backward PBWT IBS haplotype pairs
 /// (`beagle5/phase/LowFreqPhaseIbs.java`).
@@ -49,9 +51,9 @@ impl LowFreqPhaseIbs {
             .into_par_iter()
             .map(|b| {
                 if use_bwd {
-                    Self::bwd_ibs_haps(fpd, seed, coded_steps, &data, b)
+                    Self::ibs_haps::<false>(fpd, seed, coded_steps, &data, b)
                 } else {
-                    Self::fwd_ibs_haps(fpd, seed, coded_steps, &data, b)
+                    Self::ibs_haps::<true>(fpd, seed, coded_steps, &data, b)
                 }
             })
             .collect();
@@ -62,7 +64,7 @@ impl LowFreqPhaseIbs {
         out
     }
 
-    fn bwd_ibs_haps(
+    fn ibs_haps<const FWD: bool>(
         fpd: &FixedPhaseData,
         seed: i64,
         coded_steps: &CodedSteps,
@@ -71,105 +73,88 @@ impl LowFreqPhaseIbs {
     ) -> Vec<Vec<i32>> {
         let start_step = data.start_step(batch);
         let end_step = data.end_step(batch);
-        let buffer_end_step = data.buffer_end_step(end_step);
 
         let mut ibs_haps = vec![Vec::new(); end_step - start_step];
         let n_haps = data.n_haps;
         let mut pbwt = PbwtDivUpdater::new(n_haps);
         let mut a: Vec<u32> = (0..n_haps as u32).collect();
-        let mut d: Vec<i32> = vec![(buffer_end_step as i32) - 1; n_haps + 1];
+        let d_init = if FWD {
+            data.buffer_start_step(start_step) as i32
+        } else {
+            (data.buffer_end_step(end_step) as i32) - 1
+        };
+        let mut d: Vec<i32> = vec![d_init; n_haps + 1];
         let mut a_inv = vec![0usize; n_haps];
         let mut i_to_prev_i = vec![i32::MIN; n_haps];
         let mut i_to_next_i = vec![i32::MAX; n_haps];
         let mut idx_scratch = Vec::new();
 
-        for j in (end_step..buffer_end_step).rev() {
-            coded_steps
-                .get(j)
-                .bwd_update(&mut pbwt, j as i32, &mut a, &mut d);
-        }
-        for j in (start_step..end_step).rev() {
-            coded_steps
-                .get(j)
-                .bwd_update(&mut pbwt, j as i32, &mut a, &mut d);
-            set_inv(&a, &mut a_inv);
-            set_i_to_prev_next_i(
-                fpd,
-                j,
-                &a_inv,
-                &mut i_to_prev_i,
-                &mut i_to_next_i,
-                &mut idx_scratch,
-            );
-            ibs_haps[j - start_step] = Self::select_bwd(
-                fpd,
-                seed,
-                j,
-                &a,
-                &mut d,
-                &i_to_prev_i,
-                &i_to_next_i,
-                data,
-            );
-        }
-        ibs_haps
-    }
+        let step_step = |j: usize,
+                         pbwt: &mut PbwtDivUpdater,
+                         a: &mut [u32],
+                         d: &mut [i32],
+                         a_inv: &mut [usize],
+                         i_to_prev_i: &mut [i32],
+                         i_to_next_i: &mut [i32],
+                         idx_scratch: &mut Vec<usize>,
+                         ibs_haps: &mut [Vec<i32>]| {
+            if FWD {
+                coded_steps.get(j).fwd_update(pbwt, j as i32, a, d);
+            } else {
+                coded_steps.get(j).bwd_update(pbwt, j as i32, a, d);
+            }
+            set_inv(a, a_inv);
+            set_i_to_prev_next_i(fpd, j, a_inv, i_to_prev_i, i_to_next_i, idx_scratch);
+            ibs_haps[j - start_step] =
+                Self::select::<FWD>(fpd, seed, j, a, d, i_to_prev_i, i_to_next_i, data);
+        };
 
-    fn fwd_ibs_haps(
-        fpd: &FixedPhaseData,
-        seed: i64,
-        coded_steps: &CodedSteps,
-        data: &PbwtIbsData,
-        batch: usize,
-    ) -> Vec<Vec<i32>> {
-        let start_step = data.start_step(batch);
-        let end_step = data.end_step(batch);
-        let buffer_start_step = data.buffer_start_step(start_step);
-
-        let mut ibs_haps = Vec::with_capacity(end_step - start_step);
-        let n_haps = data.n_haps;
-        let mut pbwt = PbwtDivUpdater::new(n_haps);
-        let mut a: Vec<u32> = (0..n_haps as u32).collect();
-        let mut d: Vec<i32> = vec![buffer_start_step as i32; n_haps + 1];
-        let mut a_inv = vec![0usize; n_haps];
-        let mut i_to_prev_i = vec![i32::MIN; n_haps];
-        let mut i_to_next_i = vec![i32::MAX; n_haps];
-        let mut idx_scratch = Vec::new();
-
-        for j in buffer_start_step..start_step {
-            coded_steps
-                .get(j)
-                .fwd_update(&mut pbwt, j as i32, &mut a, &mut d);
-        }
-        for j in start_step..end_step {
-            coded_steps
-                .get(j)
-                .fwd_update(&mut pbwt, j as i32, &mut a, &mut d);
-            set_inv(&a, &mut a_inv);
-            set_i_to_prev_next_i(
-                fpd,
-                j,
-                &a_inv,
-                &mut i_to_prev_i,
-                &mut i_to_next_i,
-                &mut idx_scratch,
-            );
-            ibs_haps.push(Self::select_fwd(
-                fpd,
-                seed,
-                j,
-                &a,
-                &mut d,
-                &i_to_prev_i,
-                &i_to_next_i,
-                data,
-            ));
+        if FWD {
+            let buf_start = data.buffer_start_step(start_step);
+            for j in buf_start..start_step {
+                coded_steps
+                    .get(j)
+                    .fwd_update(&mut pbwt, j as i32, &mut a, &mut d);
+            }
+            for j in start_step..end_step {
+                step_step(
+                    j,
+                    &mut pbwt,
+                    &mut a,
+                    &mut d,
+                    &mut a_inv,
+                    &mut i_to_prev_i,
+                    &mut i_to_next_i,
+                    &mut idx_scratch,
+                    &mut ibs_haps,
+                );
+            }
+        } else {
+            let buf_end = data.buffer_end_step(end_step);
+            for j in (end_step..buf_end).rev() {
+                coded_steps
+                    .get(j)
+                    .bwd_update(&mut pbwt, j as i32, &mut a, &mut d);
+            }
+            for j in (start_step..end_step).rev() {
+                step_step(
+                    j,
+                    &mut pbwt,
+                    &mut a,
+                    &mut d,
+                    &mut a_inv,
+                    &mut i_to_prev_i,
+                    &mut i_to_next_i,
+                    &mut idx_scratch,
+                    &mut ibs_haps,
+                );
+            }
         }
         ibs_haps
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn select_bwd(
+    fn select<const FWD: bool>(
         fpd: &FixedPhaseData,
         seed: i64,
         step: usize,
@@ -179,48 +164,42 @@ impl LowFreqPhaseIbs {
         i_to_next_i: &[i32],
         data: &PbwtIbsData,
     ) -> Vec<i32> {
-        let mut rng = JavaRng::new(seed.wrapping_add(step as i64));
-        let steps = &fpd.stage1_steps;
-        let m_start = steps.start(step);
-        let m_incl_end = steps.end(step) - 1;
+        let mut rng = BeagleRng::new(seed.wrapping_add(step as i64));
         let mut selected = vec![-1i32; data.n_targ_haps];
         let step_i32 = step as i32;
-        d[a.len()] = step_i32 - 1;
+        d[a.len()] = if FWD { step_i32 + 1 } else { step_i32 - 1 };
 
         for i in 0..a.len() {
             let hap = a[i] as usize;
             if hap < data.n_targ_haps {
-                let best_i = Self::best_bwd_stage2_index(
+                if let Some(best_i) = Self::best_stage2_index::<FWD>(
                     fpd,
                     step,
-                    m_start,
-                    m_incl_end,
                     i,
                     a,
                     d,
                     i_to_prev_i,
                     i_to_next_i,
                     data,
-                );
-                if best_i >= 0 {
-                    selected[hap] = a[best_i as usize] as i32;
+                ) {
+                    selected[hap] = a[best_i] as i32;
                 } else {
                     let mut u = i;
                     let mut v = i + 1;
-                    let mut u_next_end = d[u];
-                    let mut v_next_end = d[v];
-                    while (v - u) < data.n_candidates
-                        && (step_i32 <= u_next_end || step_i32 <= v_next_end)
-                    {
-                        if u_next_end <= v_next_end {
+                    let mut u_ext = d[u];
+                    let mut v_ext = d[v];
+                    let in_step = |val: i32| if FWD { val <= step_i32 } else { val >= step_i32 };
+                    while (v - u) < data.n_candidates && (in_step(u_ext) || in_step(v_ext)) {
+                        let go_right = if FWD { v_ext <= u_ext } else { u_ext <= v_ext };
+                        if go_right {
                             v += 1;
-                            v_next_end = d[v].min(v_next_end);
+                            v_ext = if FWD { d[v].max(v_ext) } else { d[v].min(v_ext) };
                         } else {
                             u -= 1;
-                            u_next_end = d[u].min(u_next_end);
+                            u_ext = if FWD { d[u].max(u_ext) } else { d[u].min(u_ext) };
                         }
                     }
-                    selected[hap] = Self::get_match(fpd, m_start, m_incl_end, i, u, v, a, &mut rng);
+                    selected[hap] = Self::get_match(fpd, step, i, u, v, a, &mut rng);
                 }
             }
         }
@@ -228,94 +207,44 @@ impl LowFreqPhaseIbs {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn select_fwd(
-        fpd: &FixedPhaseData,
-        seed: i64,
-        step: usize,
-        a: &[u32],
-        d: &mut [i32],
-        i_to_prev_i: &[i32],
-        i_to_next_i: &[i32],
-        data: &PbwtIbsData,
-    ) -> Vec<i32> {
-        let mut rng = JavaRng::new(seed.wrapping_add(step as i64));
-        let steps = &fpd.stage1_steps;
-        let m_start = steps.start(step);
-        let m_incl_end = steps.end(step) - 1;
-        let mut selected = vec![-1i32; data.n_targ_haps];
-        let step_i32 = step as i32;
-        d[a.len()] = step_i32 + 1;
-
-        for i in 0..a.len() {
-            let hap = a[i] as usize;
-            if hap < data.n_targ_haps {
-                let best_i = Self::best_fwd_stage2_index(
-                    fpd,
-                    step,
-                    m_start,
-                    m_incl_end,
-                    i,
-                    a,
-                    d,
-                    i_to_prev_i,
-                    i_to_next_i,
-                    data,
-                );
-                if best_i >= 0 {
-                    selected[hap] = a[best_i as usize] as i32;
-                } else {
-                    let mut u = i;
-                    let mut v = i + 1;
-                    let mut u_next_start = d[u];
-                    let mut v_next_start = d[v];
-                    while (v - u) < data.n_candidates
-                        && (u_next_start <= step_i32 || v_next_start <= step_i32)
-                    {
-                        if v_next_start <= u_next_start {
-                            v += 1;
-                            v_next_start = d[v].max(v_next_start);
-                        } else {
-                            u -= 1;
-                            u_next_start = d[u].max(u_next_start);
-                        }
-                    }
-                    selected[hap] = Self::get_match(fpd, m_start, m_incl_end, i, u, v, a, &mut rng);
-                }
-            }
-        }
-        selected
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn best_fwd_stage2_index(
+    fn best_stage2_index<const FWD: bool>(
         fpd: &FixedPhaseData,
         step: usize,
-        m_start: usize,
-        m_incl_end: usize,
         i: usize,
         a: &[u32],
         d: &[i32],
         i_to_prev_i: &[i32],
         i_to_next_i: &[i32],
         data: &PbwtIbsData,
-    ) -> i32 {
+    ) -> Option<usize> {
         let ibs2 = &fpd.stage1_ibs2;
-        let mut best_prev_match = -1i32;
-        let mut best_next_match = -1i32;
-        let mut prev_match_start = 0i32;
-        let mut next_match_start = 0i32;
+        let init_ext = if FWD { 0i32 } else { (data.n_steps as i32) - 1 };
+        let mut best_prev_match = None;
+        let mut best_next_match = None;
+        let mut prev_ext = init_ext;
+        let mut next_ext = init_ext;
 
-        let min_match_start = if i + 1 < a.len() {
-            d[i].min(d[i + 1])
+        let seed_ext = if i + 1 < a.len() {
+            if FWD {
+                d[i].min(d[i + 1])
+            } else {
+                d[i].max(d[i + 1])
+            }
         } else {
             d[i]
         };
-        let d_max = (min_match_start + (data.max_backoff_steps as i32)).min(step as i32);
+        let d_bound = if FWD {
+            (seed_ext + (data.max_backoff_steps as i32)).min(step as i32)
+        } else {
+            (seed_ext - (data.max_backoff_steps as i32)).max(step as i32)
+        };
+        let in_bound = |dv: i32| if FWD { dv <= d_bound } else { dv >= d_bound };
+        let extend = |cur: i32, dv: i32| if FWD { cur.max(dv) } else { cur.min(dv) };
 
         let s1 = (a[i] as usize) >> 1;
         let mut prev_i = i_to_prev_i[i];
         while prev_i > i32::MIN
-            && ibs2.are_ibs2_range(s1, (a[prev_i as usize] as usize) >> 1, m_start, m_incl_end)
+            && ibs2.are_ibs2_step(s1, (a[prev_i as usize] as usize) >> 1, step)
         {
             prev_i = i_to_prev_i[prev_i as usize];
         }
@@ -323,19 +252,19 @@ impl LowFreqPhaseIbs {
             let p_usize = prev_i as usize;
             debug_assert!(p_usize < i);
             let mut u = i;
-            while u - 1 != p_usize && d[u] <= d_max {
-                prev_match_start = prev_match_start.max(d[u]);
+            while u - 1 != p_usize && in_bound(d[u]) {
+                prev_ext = extend(prev_ext, d[u]);
                 u -= 1;
             }
-            if u - 1 == p_usize && d[u] <= d_max {
-                prev_match_start = prev_match_start.max(d[u]);
-                best_prev_match = prev_i;
+            if u - 1 == p_usize && in_bound(d[u]) {
+                prev_ext = extend(prev_ext, d[u]);
+                best_prev_match = Some(p_usize);
             }
         }
 
         let mut next_i = i_to_next_i[i];
         while next_i < i32::MAX
-            && ibs2.are_ibs2_range(s1, (a[next_i as usize] as usize) >> 1, m_start, m_incl_end)
+            && ibs2.are_ibs2_step(s1, (a[next_i as usize] as usize) >> 1, step)
         {
             next_i = i_to_next_i[next_i as usize];
         }
@@ -343,94 +272,23 @@ impl LowFreqPhaseIbs {
             let n_usize = next_i as usize;
             debug_assert!(i < n_usize);
             let mut v = i;
-            while v + 1 != n_usize && d[v + 1] <= d_max {
+            while v + 1 != n_usize && in_bound(d[v + 1]) {
                 v += 1;
-                next_match_start = next_match_start.max(d[v]);
+                next_ext = extend(next_ext, d[v]);
             }
-            if v + 1 == n_usize && d[v + 1] <= d_max {
+            if v + 1 == n_usize && in_bound(d[v + 1]) {
                 v += 1;
-                next_match_start = next_match_start.max(d[v]);
-                best_next_match = next_i;
+                next_ext = extend(next_ext, d[v]);
+                best_next_match = Some(n_usize);
             }
         }
 
-        if prev_match_start < next_match_start && best_prev_match != -1 {
-            best_prev_match
+        let pick_prev = if FWD {
+            prev_ext < next_ext
         } else {
-            best_next_match
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn best_bwd_stage2_index(
-        fpd: &FixedPhaseData,
-        step: usize,
-        m_start: usize,
-        m_incl_end: usize,
-        i: usize,
-        a: &[u32],
-        d: &[i32],
-        i_to_prev_i: &[i32],
-        i_to_next_i: &[i32],
-        data: &PbwtIbsData,
-    ) -> i32 {
-        let ibs2 = &fpd.stage1_ibs2;
-        let n_steps_m1 = (data.n_steps as i32) - 1;
-        let mut best_prev_match = -1i32;
-        let mut best_next_match = -1i32;
-        let mut prev_match_incl_end = n_steps_m1;
-        let mut next_match_incl_end = n_steps_m1;
-
-        let max_match_start = if i + 1 < a.len() {
-            d[i].max(d[i + 1])
-        } else {
-            d[i]
+            prev_ext > next_ext
         };
-        let d_min = (max_match_start - (data.max_backoff_steps as i32)).max(step as i32);
-
-        let s1 = (a[i] as usize) >> 1;
-        let mut prev_i = i_to_prev_i[i];
-        while prev_i > i32::MIN
-            && ibs2.are_ibs2_range(s1, (a[prev_i as usize] as usize) >> 1, m_start, m_incl_end)
-        {
-            prev_i = i_to_prev_i[prev_i as usize];
-        }
-        if prev_i > i32::MIN {
-            let p_usize = prev_i as usize;
-            debug_assert!(p_usize < i);
-            let mut u = i;
-            while u - 1 != p_usize && d[u] >= d_min {
-                prev_match_incl_end = prev_match_incl_end.min(d[u]);
-                u -= 1;
-            }
-            if u - 1 == p_usize && d[u] >= d_min {
-                prev_match_incl_end = prev_match_incl_end.min(d[u]);
-                best_prev_match = prev_i;
-            }
-        }
-
-        let mut next_i = i_to_next_i[i];
-        while next_i < i32::MAX
-            && ibs2.are_ibs2_range(s1, (a[next_i as usize] as usize) >> 1, m_start, m_incl_end)
-        {
-            next_i = i_to_next_i[next_i as usize];
-        }
-        if next_i < i32::MAX {
-            let n_usize = next_i as usize;
-            debug_assert!(i < n_usize);
-            let mut v = i;
-            while v + 1 != n_usize && d[v + 1] >= d_min {
-                v += 1;
-                next_match_incl_end = next_match_incl_end.min(d[v]);
-            }
-            if v + 1 == n_usize && d[v + 1] >= d_min {
-                v += 1;
-                next_match_incl_end = next_match_incl_end.min(d[v]);
-                best_next_match = next_i;
-            }
-        }
-
-        if prev_match_incl_end > next_match_incl_end && best_prev_match != -1 {
+        if pick_prev && best_prev_match.is_some() {
             best_prev_match
         } else {
             best_next_match
@@ -440,13 +298,12 @@ impl LowFreqPhaseIbs {
     #[allow(clippy::too_many_arguments)]
     fn get_match(
         fpd: &FixedPhaseData,
-        m_start: usize,
-        m_incl_end: usize,
+        step: usize,
         i: usize,
         i_start: usize,
         i_end: usize,
         a: &[u32],
-        rng: &mut JavaRng,
+        rng: &mut BeagleRng,
     ) -> i32 {
         let i_len = i_end - i_start;
         if i_len <= 1 {
@@ -454,10 +311,10 @@ impl LowFreqPhaseIbs {
         }
         let s1 = (a[i] as usize) >> 1;
         let ibs2 = &fpd.stage1_ibs2;
-        let mut index = i_start + (rng.next_int(i_len as i32) as usize);
+        let mut index = i_start + rng.next_usize(i_len);
         for _ in 0..i_len {
             let cand = a[index] as usize;
-            if !ibs2.are_ibs2_range(s1, cand >> 1, m_start, m_incl_end) {
+            if !ibs2.are_ibs2_step(s1, cand >> 1, step) {
                 return cand as i32;
             }
             index += 1;
@@ -556,7 +413,7 @@ pub struct LowFreqPhaseStates<'a> {
     max_states: usize,
     min_steps: usize,
     hap_to_last_ibs_step: FxHashMap<usize, usize>,
-    q: JavaMinHeap<CompHapSegment>,
+    q: BinaryHeap<Reverse<CompHapSegment>>,
     comp_hap_hap: Vec<Vec<usize>>,
     comp_hap_end: Vec<Vec<usize>>,
     segment_index: Vec<usize>,
@@ -588,7 +445,7 @@ impl<'a> LowFreqPhaseStates<'a> {
                 max_states * 2,
                 Default::default(),
             ),
-            q: JavaMinHeap::with_capacity(max_states),
+            q: BinaryHeap::with_capacity(max_states),
             comp_hap_hap: vec![Vec::new(); max_states],
             comp_hap_end: vec![Vec::new(); max_states],
             segment_index: vec![0; max_states],
@@ -615,21 +472,6 @@ impl<'a> LowFreqPhaseStates<'a> {
         let n_comp_haps = self.set_comp_ref_haps(targ_hap);
         if n_comp_haps > 0 {
             self.copy_data_bits(targ_hap, n_comp_haps, haps, n_mismatches_bits, val_stride, bit_stride);
-        }
-        n_comp_haps
-    }
-
-    /// Populates flat `[n_markers * stride + state]` `haps` and `n_mismatches`.
-    pub fn ibs_states(
-        &mut self,
-        targ_hap: usize,
-        haps: &mut [u32],
-        n_mismatches: &mut [u8],
-        stride: usize,
-    ) -> usize {
-        let n_comp_haps = self.set_comp_ref_haps(targ_hap);
-        if n_comp_haps > 0 {
-            self.copy_data(targ_hap, n_comp_haps, haps, n_mismatches, stride);
         }
         n_comp_haps
     }
@@ -664,13 +506,13 @@ impl<'a> LowFreqPhaseStates<'a> {
                 || self
                     .q
                     .peek()
-                    .is_some_and(|head| step.saturating_sub(head.last_ibs_step) >= self.min_steps);
+                    .is_some_and(|head| step.saturating_sub(head.0.last_ibs_step) >= self.min_steps);
 
             if should_evict {
-                let mut head = self.q.poll().unwrap();
+                let mut head = self.q.pop().unwrap().0;
                 let index = head.comp_hap_index;
                 let prev_hap = head.hap;
-                let next_start = self.steps.start((head.last_ibs_step + step) >> 1);
+                let next_start = self.steps.start(head.last_ibs_step.midpoint(step));
                 self.hap_to_last_ibs_step.remove(&prev_hap);
                 self.comp_hap_hap[index].push(ibs_hap);
                 self.comp_hap_end[index].push(next_start);
@@ -678,39 +520,31 @@ impl<'a> LowFreqPhaseStates<'a> {
                 head.hap = ibs_hap;
                 head.start_marker = next_start;
                 head.last_ibs_step = step;
-                self.q.offer(head);
+                self.q.push(Reverse(head));
             } else {
                 let index = self.q.len();
                 self.comp_hap_hap[index].push(ibs_hap);
-                self.q.offer(CompHapSegment {
+                self.q.push(Reverse(CompHapSegment {
                     hap: ibs_hap,
                     start_marker: 0,
                     last_ibs_step: step,
                     comp_hap_index: index,
-                });
+                }));
             }
         }
         self.hap_to_last_ibs_step.insert(ibs_hap, step);
     }
 
     fn update_head_of_q(&mut self) {
-        while let Some(&head) = self.q.peek() {
-            let last_ibs_step = *self
-                .hap_to_last_ibs_step
-                .get(&head.hap)
-                .expect("heap hap missing from map");
-            if head.last_ibs_step == last_ibs_step {
-                break;
-            }
-            let mut popped = self.q.poll().unwrap();
-            popped.last_ibs_step = last_ibs_step;
-            self.q.offer(popped);
-        }
+        let map = &self.hap_to_last_ibs_step;
+        update_comp_heap_head(&mut self.q, |hap| {
+            *map.get(&hap).expect("heap hap missing from map")
+        });
     }
 
     fn set_final_ref_segs(&mut self) -> usize {
         let n_comp_haps = self.q.len();
-        while let Some(head) = self.q.poll() {
+        while let Some(Reverse(head)) = self.q.pop() {
             let comp_hap = head.comp_hap_index;
             self.comp_hap_end[comp_hap].push(self.n_markers);
             self.segment_index[comp_hap] = 0;
@@ -718,31 +552,6 @@ impl<'a> LowFreqPhaseStates<'a> {
             self.comp_hap_to_end[comp_hap] = self.comp_hap_end[comp_hap][0];
         }
         n_comp_haps
-    }
-
-    fn copy_data(
-        &mut self,
-        targ_hap: usize,
-        n_comp_haps: usize,
-        haps: &mut [u32],
-        n_mismatches: &mut [u8],
-        stride: usize,
-    ) {
-        for m in 0..self.n_markers {
-            let obs_allele = self.all_haps.allele(m, targ_hap);
-            let row_off = m * stride;
-            for j in 0..n_comp_haps {
-                if m == self.comp_hap_to_end[j] {
-                    self.segment_index[j] += 1;
-                    let si = self.segment_index[j];
-                    self.comp_hap_to_hap[j] = self.comp_hap_hap[j][si];
-                    self.comp_hap_to_end[j] = self.comp_hap_end[j][si];
-                }
-                let ref_hap = self.comp_hap_to_hap[j];
-                haps[row_off + j] = ref_hap as u32;
-                n_mismatches[row_off + j] = u8::from(self.all_haps.allele(m, ref_hap) != obs_allele);
-            }
-        }
     }
 
     fn copy_data_bits(
@@ -786,21 +595,23 @@ impl<'a> LowFreqPhaseStates<'a> {
             return;
         }
         let n_states = (n_haps - 2).min(self.max_states);
-        let mut rng = JavaRng::new(self.seed.wrapping_add(hap as i64));
+        let mut rng = BeagleRng::new(self.seed.wrapping_add(hap as i64));
         let sample = hap >> 1;
-        for j in 0..n_states {
-            let mut h = rng.next_int(n_haps as i32) as usize;
+        for _ in 0..n_states {
+            let mut h = rng.next_usize(n_haps);
             while (h >> 1) == sample {
-                h = rng.next_int(n_haps as i32) as usize;
+                h = rng.next_usize(n_haps);
             }
-            let idx = self.q.len();
-            self.comp_hap_hap[idx].push(h);
-            self.q.offer(CompHapSegment {
-                hap: h,
-                start_marker: 0,
-                last_ibs_step: 0,
-                comp_hap_index: j,
-            });
+            if self.hap_to_last_ibs_step.insert(h, 0).is_none() {
+                let idx = self.q.len();
+                self.comp_hap_hap[idx].push(h);
+                self.q.push(Reverse(CompHapSegment {
+                    hap: h,
+                    start_marker: 0,
+                    last_ibs_step: 0,
+                    comp_hap_index: idx,
+                }));
+            }
         }
     }
 }
@@ -809,7 +620,6 @@ impl<'a> LowFreqPhaseStates<'a> {
 /// (`beagle5/phase/HmmStateProbs.java`).
 pub struct HmmStateProbs<'a> {
     n_markers: usize,
-    exact: bool,
     bit_stride: usize,
     states: LowFreqPhaseStates<'a>,
     p_recomb: &'a [f32],
@@ -828,7 +638,6 @@ impl<'a> HmmStateProbs<'a> {
         let p_miss = phase_data.p_mismatch();
         Self {
             n_markers,
-            exact: fpd.config.exact,
             bit_stride,
             states,
             p_recomb: phase_data.p_recomb(),
@@ -858,100 +667,36 @@ impl<'a> HmmStateProbs<'a> {
             self.bit_stride,
         );
         if n_states > 0 {
-            if self.exact {
-                self.run_fwd_exact(state_probs, n_states, stride);
-                self.run_bwd_exact(state_probs, n_states, stride);
-            } else {
-                crate::phase::hmm::stage2_run_fwd_bits(
-                    state_probs,
-                    &self.mismatch_bits,
-                    self.p_recomb,
-                    &self.p_mismatch,
-                    self.n_markers,
-                    n_states,
-                    stride,
-                    self.bit_stride,
-                );
-                crate::phase::hmm::stage2_run_bwd_bits(
-                    state_probs,
-                    &mut self.bwd,
-                    &self.mismatch_bits,
-                    self.p_recomb,
-                    &self.p_mismatch,
-                    self.n_markers,
-                    n_states,
-                    stride,
-                    self.bit_stride,
-                );
-            }
+            crate::phase::hmm::stage2_run_fwd_bits(
+                state_probs,
+                &self.mismatch_bits,
+                self.p_recomb,
+                &self.p_mismatch,
+                self.n_markers,
+                n_states,
+                stride,
+                self.bit_stride,
+            );
+            crate::phase::hmm::stage2_run_bwd_bits(
+                state_probs,
+                &mut self.bwd,
+                &self.mismatch_bits,
+                self.p_recomb,
+                &self.p_mismatch,
+                self.n_markers,
+                n_states,
+                stride,
+                self.bit_stride,
+            );
         }
         n_states
     }
-
-    fn run_fwd_exact(&self, probs: &mut [f32], n_states: usize, stride: usize) {
-        let pm0 = self.p_mismatch[0];
-        let pm1 = self.p_mismatch[1];
-        let mut last_sum = 0.0f32;
-        for j in 0..n_states {
-            let mm = (self.mismatch_bits[j >> 6] >> (j & 63)) & 1;
-            let v = if mm == 0 { pm0 } else { pm1 };
-            probs[j] = v;
-            last_sum += v;
-        }
-        for m in 1..self.n_markers {
-            let prev_off = (m - 1) * stride;
-            let cur_off = m * stride;
-            let bit_off = m * self.bit_stride;
-            let p_rec = self.p_recomb[m];
-            let shift = p_rec / (n_states as f32);
-            let scale = (1.0f32 - p_rec) / last_sum;
-            last_sum = 0.0f32;
-            for j in 0..n_states {
-                let mm = (self.mismatch_bits[bit_off + (j >> 6)] >> (j & 63)) & 1;
-                let em = if mm == 0 { pm0 } else { pm1 };
-                let v = em * (scale * probs[prev_off + j] + shift);
-                probs[cur_off + j] = v;
-                last_sum += v;
-            }
-        }
-    }
-
-    fn run_bwd_exact(&mut self, probs: &mut [f32], n_states: usize, stride: usize) {
-        let pm0 = self.p_mismatch[0];
-        let pm1 = self.p_mismatch[1];
-        let incl_end = self.n_markers - 1;
-        self.bwd[..n_states].fill(1.0f32 / (n_states as f32));
-        for m in (0..incl_end).rev() {
-            let m_p1 = m + 1;
-            let p1_bit_off = m_p1 * self.bit_stride;
-            let cur_off = m * stride;
-            let mut sum = 0.0f32;
-            for j in 0..n_states {
-                let mm = (self.mismatch_bits[p1_bit_off + (j >> 6)] >> (j & 63)) & 1;
-                let em = if mm == 0 { pm0 } else { pm1 };
-                self.bwd[j] *= em;
-                sum += self.bwd[j];
-            }
-            let p_rec = self.p_recomb[m_p1];
-            let scale = (1.0f32 - p_rec) / sum;
-            let shift = p_rec / (n_states as f32);
-            sum = 0.0f32;
-            for j in 0..n_states {
-                self.bwd[j] = scale * self.bwd[j] + shift;
-                probs[cur_off + j] *= self.bwd[j];
-                sum += probs[cur_off + j];
-            }
-            for j in 0..n_states {
-                probs[cur_off + j] /= sum;
-            }
-        }
-    }
 }
 
-/// Thread-safe accumulator of Stage 1 + Stage 2 phased haplotypes (`beagle5/phase/Stage2Haps.java`).
+/// Stage 1 + Stage 2 phased haplotype carrier table (`beagle5/phase/Stage2Haps.java`).
 pub struct Stage2Haps {
     fpd: Arc<FixedPhaseData>,
-    rare_carriers: Vec<Option<Mutex<Vec<u32>>>>,
+    rare_carriers: Vec<Option<Vec<u32>>>,
 }
 
 impl Stage2Haps {
@@ -959,8 +704,7 @@ impl Stage2Haps {
         let fpd = phase_data.est_phase().fpd_arc().clone();
         let markers = fpd.targ_gt.markers();
         let total_alleles = markers.total_alleles() as usize;
-        let mut rare_carriers: Vec<Option<Mutex<Vec<u32>>>> =
-            (0..total_alleles).map(|_| None).collect();
+        let mut rare_carriers: Vec<Option<Vec<u32>>> = vec![None; total_alleles];
 
         let stage1_to_2 = &fpd.stage1_to_2;
         for index in 0..=stage1_to_2.len() {
@@ -982,11 +726,10 @@ impl Stage2Haps {
                     match cl {
                         CarrierList::HighFreq => {}
                         CarrierList::ZeroFreq => {
-                            rare_carriers[offset + al] = Some(Mutex::new(Vec::new()));
+                            rare_carriers[offset + al] = Some(Vec::new());
                         }
                         CarrierList::Carriers(c) => {
-                            rare_carriers[offset + al] =
-                                Some(Mutex::new(Vec::with_capacity(c.len())));
+                            rare_carriers[offset + al] = Some(Vec::with_capacity(c.len()));
                         }
                     }
                 }
@@ -996,13 +739,16 @@ impl Stage2Haps {
         Self { fpd, rare_carriers }
     }
 
-    pub fn set_phased_gt(&self, marker: usize, sample: usize, a1: usize, a2: usize) {
-        let offset = self.fpd.targ_gt.markers().cum_alleles(marker) as usize;
-        if let Some(ref lock) = self.rare_carriers[offset + a1] {
-            lock.lock().unwrap().push((sample << 1) as u32);
-        }
-        if let Some(ref lock) = self.rare_carriers[offset + a2] {
-            lock.lock().unwrap().push(((sample << 1) | 1) as u32);
+    #[inline]
+    pub fn is_rare_slot(&self, slot: usize) -> bool {
+        self.rare_carriers[slot].is_some()
+    }
+
+    pub fn apply_carrier_entries(&mut self, entries: &[(usize, u32)]) {
+        for &(slot, hap) in entries {
+            if let Some(ref mut vec) = self.rare_carriers[slot] {
+                vec.push(hap);
+            }
         }
     }
 
@@ -1012,7 +758,6 @@ impl Stage2Haps {
         let markers = self.fpd.targ_gt.markers_arc().clone();
         let samples = self.fpd.targ_gt.samples_arc().clone();
         let n_samples = samples.len();
-        let n_haps = n_samples * 2;
         let total_bits = markers.total_hap_bits() as usize;
         let stage1_to_2 = &self.fpd.stage1_to_2;
 
@@ -1069,18 +814,14 @@ impl Stage2Haps {
                     }
                 }
                 let maj = major_allele.unwrap_or_else(|| {
-                    let mut best = 0usize;
-                    let mut best_len = 0usize;
-                    for al in 0..n_al {
-                        if let Some(ref lock) = self.rare_carriers[al_start + al] {
-                            let len = lock.lock().unwrap().len();
-                            if len > best_len {
-                                best_len = len;
-                                best = al;
-                            }
-                        }
-                    }
-                    best
+                    (0..n_al)
+                        .filter_map(|al| {
+                            self.rare_carriers[al_start + al]
+                                .as_ref()
+                                .map(|v| (v.len(), al))
+                        })
+                        .max_by_key(|&(len, _)| len)
+                        .map_or(0, |(_, al)| al)
                 });
 
                 if maj != 0 {
@@ -1094,9 +835,8 @@ impl Stage2Haps {
                     if al == maj {
                         continue;
                     }
-                    if let Some(ref lock) = self.rare_carriers[al_start + al] {
-                        let guard = lock.lock().unwrap();
-                        for &h in guard.iter() {
+                    if let Some(ref vec) = self.rare_carriers[al_start + al] {
+                        for &h in vec {
                             let ba = &mut haps[h as usize];
                             for bit in 0..bpa {
                                 ba.set_to(start_bit + bit, ((al >> bit) & 1) == 1);
@@ -1104,7 +844,6 @@ impl Stage2Haps {
                         }
                     }
                 }
-                let _ = n_haps;
             }
         }
 
@@ -1159,8 +898,8 @@ impl<'a> Stage2Baum<'a> {
         }
     }
 
-    pub fn phase(&mut self, targ_sample: usize) {
-        let mut rng = JavaRng::new(self.seed.wrapping_add(targ_sample as i64));
+    pub fn phase(&mut self, targ_sample: usize, out_carriers: &mut Vec<(usize, u32)>) {
+        let mut rng = BeagleRng::new(self.seed.wrapping_add(targ_sample as i64));
         let h1 = targ_sample << 1;
         let h2 = h1 | 1;
         self.n_states[0] = self
@@ -1173,13 +912,26 @@ impl<'a> Stage2Baum<'a> {
         let mut start = 0usize;
         for j in 0..self.n_stage1_markers {
             let end = self.stage1_to_2[j];
-            self.impute_interval(targ_sample, start, end, &mut rng);
+            self.impute_interval(targ_sample, start, end, &mut rng, out_carriers);
             start = end + 1;
         }
-        self.impute_interval(targ_sample, start, self.unph_targ_gt.n_markers(), &mut rng);
+        self.impute_interval(
+            targ_sample,
+            start,
+            self.unph_targ_gt.n_markers(),
+            &mut rng,
+            out_carriers,
+        );
     }
 
-    fn impute_interval(&mut self, sample: usize, start: usize, end: usize, rng: &mut JavaRng) {
+    fn impute_interval(
+        &mut self,
+        sample: usize,
+        start: usize,
+        end: usize,
+        rng: &mut BeagleRng,
+        out_carriers: &mut Vec<(usize, u32)>,
+    ) {
         let hap1 = sample << 1;
         let hap2 = hap1 | 1;
         for m in start..end {
@@ -1235,8 +987,15 @@ impl<'a> Stage2Baum<'a> {
                 a1 = self.impute_allele(m, 0) as i16;
                 a2 = self.impute_allele(m, 1) as i16;
             }
-            self.stage2_haps
-                .set_phased_gt(m, sample, a1 as usize, a2 as usize);
+            let offset = self.fpd.targ_gt.markers().cum_alleles(m) as usize;
+            let slot1 = offset + a1 as usize;
+            if self.stage2_haps.is_rare_slot(slot1) {
+                out_carriers.push((slot1, (sample << 1) as u32));
+            }
+            let slot2 = offset + a2 as usize;
+            if self.stage2_haps.is_rare_slot(slot2) {
+                out_carriers.push((slot2, ((sample << 1) | 1) as u32));
+            }
         }
     }
 
@@ -1258,12 +1017,7 @@ impl<'a> Stage2Baum<'a> {
     ) {
         let rare1 = fpd.is_low_freq(m, a1);
         let rare2 = fpd.is_low_freq(m, a2);
-        let mkr_a = fpd.prev_stage1_marker[m];
-        let mkr_b = (mkr_a + 1).min(n_stage1_markers - 1);
-        let off_a = mkr_a * stride;
-        let off_b = mkr_b * stride;
-        let wt = fpd.prev_stage1_wt[m];
-        let one_m_wt = 1.0f32 - wt;
+        let (off_a, off_b, wt, one_m_wt) = stage1_interp_params(fpd, n_stage1_markers, stride, m);
 
         for j in 0..n_st {
             let hap = states_arr[off_a + j] as usize;
@@ -1294,14 +1048,7 @@ impl<'a> Stage2Baum<'a> {
         let n_al = self.unph_targ_gt.markers().n_alleles(m) as usize;
         self.al_probs_1.clear();
         self.al_probs_1.resize(n_al, 0.0f32);
-        let stride = self.state_probs.max_states();
-        let mkr_a = self.fpd.prev_stage1_marker[m];
-        let mkr_b = (mkr_a + 1).min(self.n_stage1_markers - 1);
-        let off_a = mkr_a * stride;
-        let off_b = mkr_b * stride;
-        let wt = self.fpd.prev_stage1_wt[m];
-        let one_m_wt = 1.0f32 - wt;
-
+        let (off_a, off_b, wt, one_m_wt) = self.stage1_interp_params(m);
         for j in 0..self.n_states[hap_bit] {
             let prob =
                 wt * self.probs[hap_bit][off_a + j] + one_m_wt * self.probs[hap_bit][off_b + j];
@@ -1323,30 +1070,13 @@ impl<'a> Stage2Baum<'a> {
                     let is_rare1 = self.fpd.is_low_freq(m, ub1);
                     let is_rare2 = self.fpd.is_low_freq(m, ub2);
                     if is_rare1 ^ is_rare2 {
-                        if self.fpd.config.exact {
-                            if is_rare1 {
-                                self.al_probs_1[ub1] =
-                                    ((self.al_probs_1[ub1] as f64) + 0.55_f64 * (prob as f64)) as f32;
-                                self.al_probs_1[ub2] =
-                                    ((self.al_probs_1[ub2] as f64) + 0.45_f64 * (prob as f64)) as f32;
-                            } else {
-                                self.al_probs_1[ub1] =
-                                    ((self.al_probs_1[ub1] as f64) + 0.45_f64 * (prob as f64)) as f32;
-                                self.al_probs_1[ub2] =
-                                    ((self.al_probs_1[ub2] as f64) + 0.55_f64 * (prob as f64)) as f32;
-                            }
-                        } else if is_rare1 {
+                        if is_rare1 {
                             self.al_probs_1[ub1] += 0.55 * prob;
                             self.al_probs_1[ub2] += 0.45 * prob;
                         } else {
                             self.al_probs_1[ub1] += 0.45 * prob;
                             self.al_probs_1[ub2] += 0.55 * prob;
                         }
-                    } else if self.fpd.config.exact {
-                        self.al_probs_1[ub1] =
-                            ((self.al_probs_1[ub1] as f64) + 0.5_f64 * (prob as f64)) as f32;
-                        self.al_probs_1[ub2] =
-                            ((self.al_probs_1[ub2] as f64) + 0.5_f64 * (prob as f64)) as f32;
                     } else {
                         self.al_probs_1[ub1] += 0.5 * prob;
                         self.al_probs_1[ub2] += 0.5 * prob;
@@ -1362,6 +1092,29 @@ impl<'a> Stage2Baum<'a> {
         }
         max_idx
     }
+
+    #[inline]
+    fn stage1_interp_params(&self, m: usize) -> (usize, usize, f32, f32) {
+        stage1_interp_params(
+            self.fpd,
+            self.n_stage1_markers,
+            self.state_probs.max_states(),
+            m,
+        )
+    }
+}
+
+#[inline]
+fn stage1_interp_params(
+    fpd: &FixedPhaseData,
+    n_stage1_markers: usize,
+    stride: usize,
+    m: usize,
+) -> (usize, usize, f32, f32) {
+    let mkr_a = fpd.prev_stage1_marker[m];
+    let mkr_b = (mkr_a + 1).min(n_stage1_markers - 1);
+    let wt = fpd.prev_stage1_wt[m];
+    (mkr_a * stride, mkr_b * stride, wt, 1.0f32 - wt)
 }
 
 #[inline]

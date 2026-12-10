@@ -308,26 +308,7 @@ impl<'a> HaplotypeCoder<'a> {
 }
 
 fn is_hap_coded(ref_panel: &RefPanel, start: usize, end: usize) -> bool {
-    let RefRecord::SeqCoded {
-        block_id: b0,
-        hap_to_seq: h0,
-        ..
-    } = ref_panel.record(start)
-    else {
-        return false;
-    };
-    for m in (start + 1)..end {
-        let RefRecord::SeqCoded {
-            block_id: bm,
-            hap_to_seq: hm,
-            ..
-        } = ref_panel.record(m)
-        else {
-            return false;
-        };
-        if bm != b0 || (!Arc::ptr_eq(h0, hm) && h0.as_ref() != hm.as_ref()) {
-            return false;
-        }
-    }
-    true
+    let first = ref_panel.record(start);
+    matches!(first, RefRecord::SeqCoded { .. })
+        && ((start + 1)..end).all(|m| first.same_seq_block(ref_panel.record(m)))
 }

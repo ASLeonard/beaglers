@@ -158,7 +158,7 @@ pub fn n_genotypes(n_alleles: u16) -> u32 {
     (n * (n + 1)) >> 1
 }
 
-/// Structure-of-Arrays marker table with a single contiguous `Vec<u8>` string arena.
+/// Structure-of-Arrays marker table with a single contiguous UTF-8 string arena.
 ///
 /// Within `str_arena`, each marker `m` stores:
 /// - `id` bytes at `id_offsets[m] .. allele_offsets[m]`
@@ -166,7 +166,7 @@ pub fn n_genotypes(n_alleles: u16) -> u32 {
 /// - optional `QUAL\tFILTER\tINFO` bytes at `meta_offsets[m] .. id_offsets[m + 1]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarkerTable {
-    str_arena: Vec<u8>,
+    str_arena: String,
     chrom_idx: Vec<u16>,
     pos: Vec<u32>,
     end_pos: Vec<i32>,
@@ -191,7 +191,7 @@ impl MarkerTable {
     /// Creates an empty `MarkerTable`.
     pub fn new() -> Self {
         Self {
-            str_arena: Vec::new(),
+            str_arena: String::new(),
             chrom_idx: Vec::new(),
             pos: Vec::new(),
             end_pos: Vec::new(),
@@ -218,7 +218,7 @@ impl MarkerTable {
         let mut id_offsets = Vec::with_capacity(capacity + 1);
         id_offsets.push(0);
         Self {
-            str_arena: Vec::with_capacity(capacity * 16),
+            str_arena: String::with_capacity(capacity * 16),
             chrom_idx: Vec::with_capacity(capacity),
             pos: Vec::with_capacity(capacity),
             end_pos: Vec::with_capacity(capacity),
@@ -320,17 +320,17 @@ impl MarkerTable {
         let bpa = bits_per_allele(n_alleles);
         let ngt = n_genotypes(n_alleles);
 
-        let id_bytes = if id.is_empty() { b"." } else { id.as_bytes() };
-        self.str_arena.extend_from_slice(id_bytes);
+        let id_str = if id.is_empty() { "." } else { id };
+        self.str_arena.push_str(id_str);
         let allele_off = u32::try_from(self.str_arena.len())
             .map_err(|_| anyhow::anyhow!("marker string arena exceeded 4 GiB"))?;
 
-        self.str_arena.extend_from_slice(alleles.as_bytes());
+        self.str_arena.push_str(alleles);
         let meta_off = u32::try_from(self.str_arena.len())
             .map_err(|_| anyhow::anyhow!("marker string arena exceeded 4 GiB"))?;
 
         if let Some(m) = meta {
-            self.str_arena.extend_from_slice(m.as_bytes());
+            self.str_arena.push_str(m);
         }
         let next_id_off = u32::try_from(self.str_arena.len())
             .map_err(|_| anyhow::anyhow!("marker string arena exceeded 4 GiB"))?;
@@ -444,38 +444,26 @@ impl MarkerTable {
 
     #[inline]
     pub fn id(&self, m: usize) -> &str {
-        let s = self.id_offsets[m] as usize;
-        let e = self.allele_offsets[m] as usize;
-        // SAFETY: pushed from valid &str slices.
-        unsafe { std::str::from_utf8_unchecked(&self.str_arena[s..e]) }
+        &self.str_arena[self.id_offsets[m] as usize..self.allele_offsets[m] as usize]
     }
 
     /// Returns tab-separated `REF\tALT1,ALT2` string matching `Marker.alleles()`.
     #[inline]
     pub fn alleles_raw(&self, m: usize) -> &str {
-        let s = self.allele_offsets[m] as usize;
-        let e = self.meta_offsets[m] as usize;
-        unsafe { std::str::from_utf8_unchecked(&self.str_arena[s..e]) }
+        &self.str_arena[self.allele_offsets[m] as usize..self.meta_offsets[m] as usize]
     }
 
     /// Returns the REF allele for marker `m`.
     #[inline]
     pub fn ref_allele(&self, m: usize) -> &str {
         let raw = self.alleles_raw(m);
-        match raw.find('\t') {
-            Some(i) => &raw[..i],
-            None => raw,
-        }
+        raw.split_once('\t').map_or(raw, |(r, _)| r)
     }
 
     /// Returns the ALT field (comma-separated, or `"."` if monomorphic).
     #[inline]
     pub fn alt_raw(&self, m: usize) -> &str {
-        let raw = self.alleles_raw(m);
-        match raw.find('\t') {
-            Some(i) => &raw[i + 1..],
-            None => ".",
-        }
+        self.alleles_raw(m).split_once('\t').map_or(".", |(_, a)| a)
     }
 
     /// Returns the `allele_idx`-th allele string (`0` = REF, `1..` = ALT).
@@ -495,11 +483,7 @@ impl MarkerTable {
     pub fn meta_raw(&self, m: usize) -> Option<&str> {
         let s = self.meta_offsets[m] as usize;
         let e = self.id_offsets[m + 1] as usize;
-        if s == e {
-            None
-        } else {
-            Some(unsafe { std::str::from_utf8_unchecked(&self.str_arena[s..e]) })
-        }
+        (s != e).then(|| &self.str_arena[s..e])
     }
 
     /// Returns the contiguous marker range for `chrom_idx`.

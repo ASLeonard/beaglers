@@ -33,7 +33,7 @@ impl MarkerIndices {
             );
         }
         let prev_splice = overlap_end >> 1;
-        let next_splice = (n_markers + overlap_start) >> 1;
+        let next_splice = n_markers.midpoint(overlap_start);
 
         let mut targ_to_marker = Vec::new();
         let mut marker_to_targ = vec![-1i32; n_markers];
@@ -72,7 +72,7 @@ impl MarkerIndices {
             );
         }
         let prev_splice = overlap_end >> 1;
-        let next_splice = (n_markers + overlap_start) >> 1;
+        let next_splice = n_markers.midpoint(overlap_start);
         let targ_to_marker: Vec<usize> = (0..n_markers).collect();
         let marker_to_targ: Vec<i32> = (0..n_markers).map(|i| i as i32).collect();
 

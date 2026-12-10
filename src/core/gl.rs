@@ -23,7 +23,6 @@ pub static PL_TO_LIKE_LUT: [f32; 256] = {
     let mut lut = [0.0f32; 256];
     let mut i = 0usize;
     while i < 255 {
-        // Compute 10^(-i/10) at compile time or via const Taylor? Use const helper below.
         lut[i] = const_pow10_neg_tenth(i);
         i += 1;
     }
@@ -80,22 +79,138 @@ pub fn quantize_likelihoods(raw_likes: &[f64], maxlr: f32, out_pls: &mut [u8]) {
     }
 }
 
+fn quantize_with_likes<T: Copy>(
+    vals: &[T],
+    maxlr: f32,
+    out_pls: &mut [u8],
+    to_like: impl Fn(T) -> f64,
+) {
+    if vals.len() <= 16 {
+        let mut likes = [0.0f64; 16];
+        for (dst, &v) in likes.iter_mut().zip(vals.iter()) {
+            *dst = to_like(v);
+        }
+        quantize_likelihoods(&likes[..vals.len()], maxlr, out_pls);
+    } else {
+        let likes: Vec<f64> = vals.iter().map(|&v| to_like(v)).collect();
+        quantize_likelihoods(&likes, maxlr, out_pls);
+    }
+}
+
 /// Converts log10 genotype likelihoods (`GL` tag) to quantized `u8` Phred scores.
 pub fn quantize_gl_values(gl_vals: &[f64], maxlr: f32, out_pls: &mut [u8]) {
-    let mut likes = vec![0.0f64; gl_vals.len()];
-    for (i, &g) in gl_vals.iter().enumerate() {
-        likes[i] = 10.0_f64.powf(g);
-    }
-    quantize_likelihoods(&likes, maxlr, out_pls);
+    quantize_with_likes(gl_vals, maxlr, out_pls, |g| 10.0_f64.powf(g));
 }
 
 /// Converts integer Phred-scaled likelihoods (`PL` tag) to quantized `u8` Phred scores.
 pub fn quantize_pl_values(pl_vals: &[i32], maxlr: f32, out_pls: &mut [u8]) {
-    let mut likes = vec![0.0f64; pl_vals.len()];
-    for (i, &p) in pl_vals.iter().enumerate() {
-        likes[i] = 10.0_f64.powf(-(p as f64) / 10.0);
+    quantize_with_likes(pl_vals, maxlr, out_pls, |p| {
+        10.0_f64.powf(-(p as f64) / 10.0)
+    });
+}
+
+/// Precomputed table/log-difference quantizer avoiding `powf`/`log10` calls in hot `PL`/`GL` loops.
+#[derive(Debug, Clone)]
+pub struct PlQuantizer {
+    maxlr: f32,
+    max_diff_log10: f64,
+    min_lr: f64,
+    diff_lut: [u8; 512],
+}
+
+impl PlQuantizer {
+    pub fn new(maxlr: f32) -> Self {
+        let min_lr = 1.0_f64 / (maxlr as f64);
+        let max_diff_log10 = (maxlr as f64).log10();
+        let diff_lut = std::array::from_fn(|d| {
+            let norm = 10.0_f64.powf(-(d as f64) / 10.0);
+            if norm < min_lr || norm <= 0.0 || !norm.is_finite() {
+                255
+            } else {
+                (-10.0 * norm.log10()).round().clamp(0.0, 254.0) as u8
+            }
+        });
+        Self {
+            maxlr,
+            max_diff_log10,
+            min_lr,
+            diff_lut,
+        }
     }
-    quantize_likelihoods(&likes, maxlr, out_pls);
+
+    /// Quantizes integer Phred-scaled `PL` values equivalently to `quantize_pl_values`.
+    #[inline]
+    pub fn quantize_pls(&self, pls: &[i32], out_pls: &mut [u8]) {
+        debug_assert_eq!(pls.len(), out_pls.len());
+        if pls.is_empty() {
+            return;
+        }
+        let min_p = pls.iter().copied().min().unwrap_or(0);
+        if (-3000..=3000).contains(&min_p) {
+            for (dst, &p) in out_pls.iter_mut().zip(pls.iter()) {
+                let diff = (p as i64) - (min_p as i64);
+                if diff < self.diff_lut.len() as i64 {
+                    *dst = self.diff_lut[diff.max(0) as usize];
+                } else if self.min_lr >= 1e-50 {
+                    *dst = 255;
+                } else {
+                    quantize_pl_values(pls, self.maxlr, out_pls);
+                    return;
+                }
+            }
+        } else {
+            quantize_pl_values(pls, self.maxlr, out_pls);
+        }
+    }
+
+    /// Quantizes log10 `GL` values equivalently to `quantize_gl_values`.
+    #[inline]
+    pub fn quantize_gls(&self, gls: &[f64], out_pls: &mut [u8]) {
+        debug_assert_eq!(gls.len(), out_pls.len());
+        if gls.is_empty() {
+            return;
+        }
+        let mut max_g = f64::NEG_INFINITY;
+        for &g in gls {
+            if g.is_nan() || g == f64::INFINITY {
+                quantize_gl_values(gls, self.maxlr, out_pls);
+                return;
+            }
+            if g > max_g {
+                max_g = g;
+            }
+        }
+        if !(-300.0..=300.0).contains(&max_g) {
+            quantize_gl_values(gls, self.maxlr, out_pls);
+            return;
+        }
+        for (dst, &g) in out_pls.iter_mut().zip(gls.iter()) {
+            if !g.is_finite() {
+                *dst = 255;
+                continue;
+            }
+            let diff = max_g - g;
+            if diff > self.max_diff_log10 + 1e-12 {
+                *dst = 255;
+            } else if diff < self.max_diff_log10 - 1e-12 {
+                *dst = (10.0 * diff).round().clamp(0.0, 254.0) as u8;
+            } else {
+                let norm = 10.0_f64.powf(-diff);
+                if norm < self.min_lr || norm <= 0.0 || !norm.is_finite() {
+                    *dst = 255;
+                } else {
+                    *dst = (-10.0 * norm.log10()).round().clamp(0.0, 254.0) as u8;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarkerSlot {
+    GtOnly,
+    Biallelic(usize),
+    Sidecar(usize),
 }
 
 /// Quantized genotype likelihood matrix (`GlMatrix`) supporting biallelic inline storage
@@ -104,9 +219,7 @@ pub fn quantize_pl_values(pl_vals: &[i32], maxlr: f32, out_pls: &mut [u8]) {
 pub struct GlMatrix {
     markers: Arc<MarkerTable>,
     samples: Arc<SampleTable>,
-    /// For marker `m`: if `>= 0`, index into `biallelic_pls` (in units of `3 * n_samples`);
-    /// if `< 0`, `(-slot - 1)` is starting byte offset into `sidecar_pls`.
-    marker_slots: Vec<i64>,
+    marker_slots: Vec<MarkerSlot>,
     biallelic_pls: Vec<u8>,
     sidecar_pls: Vec<u8>,
     /// Optional known GT for `gtgl=` mode: `(a1, a2)` per `(marker, sample)`, `-1` if missing.
@@ -237,7 +350,7 @@ impl GlMatrix {
                 return if ok { 1.0 } else { 0.0 };
             }
             // If no PLs stored for this marker (GT-only mode) and partially/fully missing:
-            if self.marker_slots[marker] == i64::MIN {
+            if matches!(self.marker_slots[marker], MarkerSlot::GtOnly) {
                 if obs_a1 < 0 && obs_a2 < 0 {
                     return 1.0;
                 }
@@ -256,16 +369,40 @@ impl GlMatrix {
         }
 
         let gt_idx = genotype_index(a1, a2);
-        let slot = self.marker_slots[marker];
-        let pl = if slot >= 0 {
-            let base = (slot as usize) * 3 * self.samples.len() + sample * 3;
-            self.biallelic_pls[base + gt_idx]
-        } else {
-            let n_gt = self.markers.n_genotypes(marker) as usize;
-            let base = ((-slot - 1) as usize) + sample * n_gt;
-            self.sidecar_pls[base + gt_idx]
+        let pl = match self.marker_slots[marker] {
+            MarkerSlot::Biallelic(slot) => {
+                let base = slot * 3 * self.samples.len() + sample * 3;
+                self.biallelic_pls[base + gt_idx]
+            }
+            MarkerSlot::Sidecar(off) => {
+                let n_gt = self.markers.n_genotypes(marker) as usize;
+                let base = off + sample * n_gt;
+                self.sidecar_pls[base + gt_idx]
+            }
+            MarkerSlot::GtOnly => {
+                unreachable!("GtOnly marker missing gt_alleles or uncalled unphased/missing path")
+            }
         };
         PL_TO_LIKE_LUT[pl as usize]
+    }
+
+    /// Fast path returning `[gl(0,0), gl(0,1), gl(1,0), gl(1,1)]` for dense biallelic
+    /// `PL` markers without `gt_alleles`.
+    #[inline]
+    pub fn biallelic_gl_4(&self, marker: usize, sample: usize) -> Option<[f32; 4]> {
+        if self.gt_alleles.is_some() {
+            return None;
+        }
+        if let MarkerSlot::Biallelic(slot) = self.marker_slots[marker] {
+            let base = slot * 3 * self.samples.len() + sample * 3;
+            let pls = &self.biallelic_pls[base..base + 3];
+            let g00 = PL_TO_LIKE_LUT[pls[0] as usize];
+            let g01 = PL_TO_LIKE_LUT[pls[1] as usize];
+            let g11 = PL_TO_LIKE_LUT[pls[2] as usize];
+            Some([g00, g01, g01, g11])
+        } else {
+            None
+        }
     }
 }
 
@@ -273,7 +410,7 @@ impl GlMatrix {
 pub struct GlMatrixBuilder {
     markers: Arc<MarkerTable>,
     samples: Arc<SampleTable>,
-    marker_slots: Vec<i64>,
+    marker_slots: Vec<MarkerSlot>,
     biallelic_pls: Vec<u8>,
     sidecar_pls: Vec<u8>,
     gt_alleles: Option<Vec<(i16, i16)>>,
@@ -281,6 +418,12 @@ pub struct GlMatrixBuilder {
 }
 
 impl GlMatrixBuilder {
+    /// Pre-allocates biallelic and multiallelic sidecar PL buffers.
+    pub fn reserve_pls(&mut self, biallelic_bytes: usize, sidecar_bytes: usize) {
+        self.biallelic_pls.reserve(biallelic_bytes);
+        self.sidecar_pls.reserve(sidecar_bytes);
+    }
+
     /// Pushes quantized PL bytes for the next marker (`n_samples * n_genotypes` bytes).
     /// Pass `None` if this marker is GT-only (requires `with_gt == true`).
     pub fn push_marker_pls(&mut self, pls: Option<&[u8]>) -> Result<()> {
@@ -295,7 +438,7 @@ impl GlMatrixBuilder {
                 if self.gt_alleles.is_none() {
                     bail!("GT-only marker requires GlMatrix with_gt=true");
                 }
-                self.marker_slots.push(i64::MIN);
+                self.marker_slots.push(MarkerSlot::GtOnly);
             }
             Some(bytes) => {
                 if bytes.len() != n_samples * n_gt {
@@ -306,13 +449,17 @@ impl GlMatrixBuilder {
                     );
                 }
                 if self.markers.n_alleles(m) == 2 {
-                    let slot = (self.biallelic_pls.len() / (3 * n_samples)) as i64;
+                    let slot = if n_samples == 0 {
+                        0
+                    } else {
+                        self.biallelic_pls.len() / (3 * n_samples)
+                    };
                     self.biallelic_pls.extend_from_slice(bytes);
-                    self.marker_slots.push(slot);
+                    self.marker_slots.push(MarkerSlot::Biallelic(slot));
                 } else {
-                    let off = self.sidecar_pls.len() as i64;
+                    let off = self.sidecar_pls.len();
                     self.sidecar_pls.extend_from_slice(bytes);
-                    self.marker_slots.push(-off - 1);
+                    self.marker_slots.push(MarkerSlot::Sidecar(off));
                 }
             }
         }
@@ -358,81 +505,6 @@ impl GlMatrixBuilder {
     }
 }
 
-/// View over a `GlMatrix` masking genotype emission probabilities outside `[start, end)`
-/// (`beagle4/vcf/MaskedEndsGL.java`).
-#[derive(Debug, Clone)]
-pub struct MaskedEndsGL<'a> {
-    gl: &'a GlMatrix,
-    start: usize,
-    end: usize,
-}
-
-impl<'a> MaskedEndsGL<'a> {
-    pub fn new(gl: &'a GlMatrix, start: usize, end: usize) -> Result<Self> {
-        if start > end || end > gl.n_markers() {
-            bail!(
-                "invalid MaskedEndsGL range {start}..{end} (n_markers={})",
-                gl.n_markers()
-            );
-        }
-        Ok(Self { gl, start, end })
-    }
-
-    #[inline]
-    pub fn is_ref_data(&self) -> bool {
-        if (self.start > 0 || self.end < self.gl.n_markers()) && self.start < self.end {
-            false
-        } else {
-            self.gl.is_ref_data()
-        }
-    }
-
-    #[inline]
-    pub fn gl(&self, marker: usize, sample: usize, a1: usize, a2: usize) -> f32 {
-        if marker < self.start || marker >= self.end {
-            1.0
-        } else {
-            self.gl.gl(marker, sample, a1, a2)
-        }
-    }
-
-    #[inline]
-    pub fn is_phased(&self, marker: usize, sample: usize) -> bool {
-        if marker < self.start || marker >= self.end {
-            false
-        } else {
-            self.gl.is_phased(marker, sample)
-        }
-    }
-
-    #[inline]
-    pub fn allele1(&self, marker: usize, sample: usize) -> i16 {
-        if marker < self.start || marker >= self.end {
-            -1
-        } else {
-            self.gl.allele1(marker, sample)
-        }
-    }
-
-    #[inline]
-    pub fn allele2(&self, marker: usize, sample: usize) -> i16 {
-        if marker < self.start || marker >= self.end {
-            -1
-        } else {
-            self.gl.allele2(marker, sample)
-        }
-    }
-
-    #[inline]
-    pub fn allele(&self, marker: usize, hap: usize) -> i16 {
-        if marker < self.start || marker >= self.end {
-            -1
-        } else {
-            self.gl.allele(marker, hap)
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,7 +523,7 @@ mod tests {
     }
 
     #[test]
-    fn gl_matrix_quantization_maxlr_gtgl_and_masked_ends() {
+    fn gl_matrix_quantization_and_gtgl() {
         let mut mt = MarkerTable::new();
         mt.push(0, 100, -1, "g0", "A", &["G"], None).unwrap(); // biallelic
         mt.push(0, 200, -1, "g1", "C", &["T", "A"], None).unwrap(); // triallelic
@@ -483,11 +555,6 @@ mod tests {
         assert!((mat.gl(1, 0, 0, 2) - 1.0).abs() < 1e-6);
         assert!((mat.gl(1, 0, 0, 1) - 10f32.powf(-0.3)).abs() < 0.01);
         assert_eq!(mat.gl(1, 0, 2, 2), 0.0); // 10^-5 clamped
-
-        let masked = MaskedEndsGL::new(&mat, 1, 2).unwrap();
-        assert_eq!(masked.gl(0, 0, 0, 0), 1.0);
-        assert_eq!(masked.allele1(0, 0), -1);
-        assert!((masked.gl(1, 0, 0, 2) - 1.0).abs() < 1e-6);
     }
 
     #[test]
@@ -508,5 +575,38 @@ mod tests {
         assert_eq!(mat.gl(0, 0, 1, 0), 1.0);
         assert_eq!(mat.gl(0, 0, 1, 1), 1.0);
         assert_eq!(mat.gl(0, 1, 0, 0), 1.0);
+    }
+
+    #[test]
+    fn pl_quantizer_matches_reference_functions() {
+        let q = PlQuantizer::new(5000.0);
+        let pl_cases = [
+            vec![0, 10, 50],
+            vec![25, 30, 80],
+            vec![0, 3, 37, 38, 100, 300],
+            vec![4000, 4010, 4050],
+        ];
+        for pls in &pl_cases {
+            let mut expected = vec![0u8; pls.len()];
+            let mut got = vec![0u8; pls.len()];
+            quantize_pl_values(pls, 5000.0, &mut expected);
+            q.quantize_pls(pls, &mut got);
+            assert_eq!(got, expected, "PL mismatch for {pls:?}");
+        }
+
+        let gl_cases = [
+            vec![-2.0, -0.3, -1.0, 0.0, -3.0, -5.0],
+            vec![-4.2, -4.2, -7.898970004336019],
+            vec![-1.0, f64::NEG_INFINITY, -1.5],
+            vec![f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
+            vec![-400.0, -400.3, -405.0],
+        ];
+        for gls in &gl_cases {
+            let mut expected = vec![0u8; gls.len()];
+            let mut got = vec![0u8; gls.len()];
+            quantize_gl_values(gls, 5000.0, &mut expected);
+            q.quantize_gls(gls, &mut got);
+            assert_eq!(got, expected, "GL mismatch for {gls:?}");
+        }
     }
 }

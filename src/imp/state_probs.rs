@@ -8,11 +8,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 pub const WINDOW_BUCKET_CLUSTERS: usize = 64;
 
-const PRIMARY_COMPACT_THRESHOLD: f32 = 0.005;
+pub(crate) const PRIMARY_COMPACT_THRESHOLD: f32 = 0.005;
 const INV_65535: f32 = 1.0_f32 / 65535.0_f32;
 
 #[inline(always)]
-fn encode_q16(p: f32) -> u16 {
+pub(crate) fn encode_q16(p: f32) -> u16 {
     (p.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16
 }
 
@@ -22,7 +22,7 @@ fn decode_q16(q: u16) -> f32 {
 }
 
 #[inline]
-fn select_top_k_slots(candidates: &mut Vec<(u32, f32)>, cap: usize) {
+pub(crate) fn select_top_k_slots(candidates: &mut Vec<(u32, f32)>, cap: usize) {
     if candidates.len() > cap {
         candidates.select_nth_unstable_by(cap - 1, |a, b| {
             b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
@@ -32,166 +32,48 @@ fn select_top_k_slots(candidates: &mut Vec<(u32, f32)>, cap: usize) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
-unsafe fn collect_simd_above_avx512(
-    row_m: &[f32],
-    row_p1: &[f32],
-    cut: f32,
-    candidates: &mut Vec<(u32, f32)>,
-) {
-    use std::arch::x86_64::*;
-    let n = row_m.len();
-    let cut_v = _mm512_set1_ps(cut);
-    let mut j = 0usize;
-    let m_ptr = row_m.as_ptr();
-    let p1_ptr = row_p1.as_ptr();
-    while j + 16 <= n {
-        let vm = unsafe { _mm512_loadu_ps(m_ptr.add(j)) };
-        let vp1 = unsafe { _mm512_loadu_ps(p1_ptr.add(j)) };
-        let vmax = _mm512_max_ps(vm, vp1);
-        let mut mask = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(vmax, cut_v) as u32;
-        if mask != 0 {
-            let mut arr = [0.0_f32; 16];
-            unsafe { _mm512_storeu_ps(arr.as_mut_ptr(), vmax) };
-            while mask != 0 {
-                let lane = mask.trailing_zeros() as usize;
-                candidates.push(((j + lane) as u32, arr[lane]));
-                mask &= mask - 1;
+macro_rules! impl_collect_simd_above {
+    ($mod_name:ident, $simd_path:path $(, #[$tf:meta])?) => {
+        mod $mod_name {
+            use $simd_path as S;
+
+            $(#[$tf])?
+            pub fn collect_simd_above(
+                row_m: &[f32],
+                row_p1: &[f32],
+                cut: f32,
+                candidates: &mut Vec<(u32, f32)>,
+            ) {
+                let cut_v = S::splat(cut);
+                let (m_chunks, m_tail) = row_m.as_chunks::<{ S::LANES }>();
+                let (p1_chunks, p1_tail) = row_p1.as_chunks::<{ S::LANES }>();
+                let mut arr = [0.0_f32; 16];
+                for (c_idx, (cm, cp1)) in m_chunks.iter().zip(p1_chunks.iter()).enumerate() {
+                    let vmax = S::max(S::load(cm), S::load(cp1));
+                    let mut mask = S::gt_bitmask(vmax, cut_v);
+                    if mask != 0 {
+                        S::store_lanes(vmax, &mut arr);
+                        let base = c_idx * S::LANES;
+                        while mask != 0 {
+                            let lane = mask.trailing_zeros() as usize;
+                            candidates.push(((base + lane) as u32, arr[lane]));
+                            mask &= mask - 1;
+                        }
+                    }
+                }
+                let base = m_chunks.len() * S::LANES;
+                for (off, (&m, &p1)) in m_tail.iter().zip(p1_tail.iter()).enumerate() {
+                    let s = m.max(p1);
+                    if s > cut {
+                        candidates.push(((base + off) as u32, s));
+                    }
+                }
             }
         }
-        j += 16;
-    }
-    while j < n {
-        let s = row_m[j].max(row_p1[j]);
-        if s > cut {
-            candidates.push((j as u32, s));
-        }
-        j += 1;
-    }
+    };
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn collect_simd_above_avx2(
-    row_m: &[f32],
-    row_p1: &[f32],
-    cut: f32,
-    candidates: &mut Vec<(u32, f32)>,
-) {
-    use std::arch::x86_64::*;
-    let n = row_m.len();
-    let cut_v = _mm256_set1_ps(cut);
-    let mut j = 0usize;
-    let m_ptr = row_m.as_ptr();
-    let p1_ptr = row_p1.as_ptr();
-    while j + 8 <= n {
-        let vm = unsafe { _mm256_loadu_ps(m_ptr.add(j)) };
-        let vp1 = unsafe { _mm256_loadu_ps(p1_ptr.add(j)) };
-        let vmax = _mm256_max_ps(vm, vp1);
-        let mut mask = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(vmax, cut_v)) as u32;
-        if mask != 0 {
-            let mut arr = [0.0_f32; 8];
-            unsafe { _mm256_storeu_ps(arr.as_mut_ptr(), vmax) };
-            while mask != 0 {
-                let lane = mask.trailing_zeros() as usize;
-                candidates.push(((j + lane) as u32, arr[lane]));
-                mask &= mask - 1;
-            }
-        }
-        j += 8;
-    }
-    while j < n {
-        let s = row_m[j].max(row_p1[j]);
-        if s > cut {
-            candidates.push((j as u32, s));
-        }
-        j += 1;
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn collect_simd_above_neon(
-    row_m: &[f32],
-    row_p1: &[f32],
-    cut: f32,
-    candidates: &mut Vec<(u32, f32)>,
-) {
-    use std::arch::aarch64::*;
-    let n = row_m.len();
-    let cut_v = vdupq_n_f32(cut);
-    // SAFETY: 4 x u32 matches 128-bit `uint32x4_t` bit layout.
-    let bit_v: uint32x4_t = unsafe { std::mem::transmute([1u32, 2, 4, 8]) };
-    let mut j = 0usize;
-    let m_ptr = row_m.as_ptr();
-    let p1_ptr = row_p1.as_ptr();
-    while j + 8 <= n {
-        let vm0 = unsafe { vld1q_f32(m_ptr.add(j)) };
-        let vp0 = unsafe { vld1q_f32(p1_ptr.add(j)) };
-        let vm1 = unsafe { vld1q_f32(m_ptr.add(j + 4)) };
-        let vp1 = unsafe { vld1q_f32(p1_ptr.add(j + 4)) };
-        let xmax0 = vmaxq_f32(vm0, vp0);
-        let xmax1 = vmaxq_f32(vm1, vp1);
-        let m0 = vaddvq_u32(vandq_u32(vcgtq_f32(xmax0, cut_v), bit_v));
-        let m1 = vaddvq_u32(vandq_u32(vcgtq_f32(xmax1, cut_v), bit_v));
-        let mut mask = m0 | (m1 << 4);
-        if mask != 0 {
-            let mut arr = [0.0_f32; 8];
-            unsafe {
-                vst1q_f32(arr.as_mut_ptr(), xmax0);
-                vst1q_f32(arr.as_mut_ptr().add(4), xmax1);
-            }
-            while mask != 0 {
-                let lane = mask.trailing_zeros() as usize;
-                candidates.push(((j + lane) as u32, arr[lane]));
-                mask &= mask - 1;
-            }
-        }
-        j += 8;
-    }
-    while j < n {
-        let s = row_m[j].max(row_p1[j]);
-        if s > cut {
-            candidates.push((j as u32, s));
-        }
-        j += 1;
-    }
-}
-
-#[cfg(any(not(target_arch = "aarch64"), test))]
-#[inline]
-fn collect_simd_above_wide(
-    row_m: &[f32],
-    row_p1: &[f32],
-    cut: f32,
-    candidates: &mut Vec<(u32, f32)>,
-) {
-    use wide::f32x8;
-    let cut_v = f32x8::splat(cut);
-    let (m_chunks, m_tail) = row_m.as_chunks::<8>();
-    let (p1_chunks, p1_tail) = row_p1.as_chunks::<8>();
-    for (chunk_idx, (&mc, &p1c)) in m_chunks.iter().zip(p1_chunks.iter()).enumerate() {
-        let vmax = f32x8::new(mc).max(f32x8::new(p1c));
-        let mut mask = vmax.simd_gt(cut_v).to_bitmask();
-        if mask != 0 {
-            let base_j = chunk_idx * 8;
-            let scores = vmax.to_array();
-            while mask != 0 {
-                let lane = mask.trailing_zeros() as usize;
-                candidates.push(((base_j + lane) as u32, scores[lane]));
-                mask &= mask - 1;
-            }
-        }
-    }
-    let tail_base = m_chunks.len() * 8;
-    for (off, (&p, &p1)) in m_tail.iter().zip(p1_tail.iter()).enumerate() {
-        let s = p.max(p1);
-        if s > cut {
-            candidates.push(((tail_base + off) as u32, s));
-        }
-    }
-}
+crate::core::simd::instantiate_f32_simd!(impl_collect_simd_above);
 
 #[inline]
 fn collect_simd_above(
@@ -200,34 +82,15 @@ fn collect_simd_above(
     cut: f32,
     candidates: &mut Vec<(u32, f32)>,
 ) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::is_x86_feature_detected!("avx512f") {
-            // SAFETY: runtime AVX-512F feature check verified and slices equal len.
-            unsafe { collect_simd_above_avx512(row_m, row_p1, cut, candidates) };
-            return;
-        }
-        if std::is_x86_feature_detected!("avx2") {
-            // SAFETY: runtime AVX2 feature check verified and slices equal len.
-            unsafe { collect_simd_above_avx2(row_m, row_p1, cut, candidates) };
-            return;
-        }
-        collect_simd_above_wide(row_m, row_p1, cut, candidates);
-        return;
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on aarch64 and slices equal len.
-        unsafe { collect_simd_above_neon(row_m, row_p1, cut, candidates) };
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        collect_simd_above_wide(row_m, row_p1, cut, candidates);
-    }
+    assert_eq!(row_m.len(), row_p1.len());
+    crate::core::simd::dispatch_f32_simd!(
+        crate::core::simd::has_avx512(),
+        collect_simd_above(row_m, row_p1, cut, candidates)
+    );
 }
 
-/// Vectorized `!exact` candidate selection for one cluster row pair `(row_m, row_p1)`.
-fn select_compact_candidates(
+/// Vectorized candidate selection for one cluster row pair `(row_m, row_p1)`.
+pub(crate) fn select_compact_candidates(
     row_m: &[f32],
     row_p1: &[f32],
     threshold: f32,
@@ -268,8 +131,27 @@ fn select_compact_candidates(
     candidates.push((best_j as u32, best_score));
 }
 
-/// Storage backend for retained reference haplotype indices (`u16` when `n_ref_haps <= 65536`
-/// in `!exact` mode, `u32` otherwise).
+#[inline]
+fn shrink_if_excess<T>(v: &mut Vec<T>) {
+    if v.capacity() > v.len().saturating_mul(2) {
+        v.shrink_to_fit();
+    }
+}
+
+fn collect_set_bits(words: &[u64], out: &mut Vec<u32>) {
+    for (w_idx, &word_val) in words.iter().enumerate() {
+        let mut w = word_val;
+        let base = (w_idx << 6) as u32;
+        while w != 0 {
+            let tz = w.trailing_zeros();
+            out.push(base + tz);
+            w &= w - 1;
+        }
+    }
+}
+
+/// Storage backend for retained reference haplotype indices (`u16` when `n_ref_haps <= 65536`,
+/// `u32` otherwise).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StateHapIndices {
     U16(Vec<u16>),
@@ -277,6 +159,14 @@ pub enum StateHapIndices {
 }
 
 impl StateHapIndices {
+    fn with_capacity(use_u16: bool, cap: usize) -> Self {
+        if use_u16 {
+            Self::U16(Vec::with_capacity(cap))
+        } else {
+            Self::U32(Vec::with_capacity(cap))
+        }
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         match self {
@@ -308,9 +198,8 @@ impl StateHapIndices {
 
     fn shrink_if_excess(&mut self) {
         match self {
-            Self::U16(v) if v.capacity() > v.len().saturating_mul(2) => v.shrink_to_fit(),
-            Self::U32(v) if v.capacity() > v.len().saturating_mul(2) => v.shrink_to_fit(),
-            _ => {}
+            Self::U16(v) => shrink_if_excess(v),
+            Self::U32(v) => shrink_if_excess(v),
         }
     }
 }
@@ -352,67 +241,45 @@ impl<'a> ClusterHapSlice<'a> {
     }
 }
 
-/// Storage backend for `CsrStateProbs`: exact `f32` (`--exact`) or bounded `u16` quantized (default).
-#[derive(Debug, Clone, PartialEq)]
-pub enum StateProbValues {
-    Exact {
-        probs: Vec<f32>,
-        probs_p1: Vec<f32>,
-    },
-    CompactQ16 {
-        probs_q16: Vec<u16>,
-        probs_p1_q16: Vec<u16>,
-    },
-}
-
-/// Borrowed per-cluster probability slice view across `Exact` and `CompactQ16` modes.
+/// Borrowed per-cluster `u16`-quantized probability slice view.
 #[derive(Debug, Clone, Copy)]
-pub enum ClusterProbSlice<'a> {
-    Exact(&'a [f32]),
-    CompactQ16(&'a [u16]),
-}
+#[repr(transparent)]
+pub struct ClusterProbSlice<'a>(pub &'a [u16]);
 
 impl<'a> ClusterProbSlice<'a> {
     #[inline]
     pub fn len(&self) -> usize {
-        match self {
-            Self::Exact(s) => s.len(),
-            Self::CompactQ16(s) => s.len(),
-        }
+        self.0.len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.0.is_empty()
     }
 
     #[inline]
     pub fn get(&self, index: usize) -> f32 {
-        match self {
-            Self::Exact(s) => s[index],
-            Self::CompactQ16(s) => decode_q16(s[index]),
-        }
+        decode_q16(self.0[index])
     }
 }
 
 /// CSR-flattened posterior HMM state probabilities across target clusters
 /// for a single target haplotype.
 ///
-/// In `--exact` mode, retains all states where `prob[m][j] > threshold || prob[m + 1][j] > threshold`
-/// (with `threshold = min(0.005, 0.9999 / n_states)`) in `f32` with `u32` hap indices.
-/// In default compact mode (`!exact`), retains all states passing `threshold(n_states)` (or top
-/// `cap` if `--max-state-probs <cap>` is set) in `u16`-quantized probabilities, and stores `u16`
-/// hap indices when `n_ref_haps <= 65536`.
+/// Retains all states passing `threshold(n_states)` (or top `cap` if `--max-state-probs <cap>` is
+/// set) in `u16`-quantized probabilities, and stores `u16` hap indices when `n_ref_haps <= 65536`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CsrStateProbs {
     pub targ_hap: usize,
     pub n_targ_markers: usize,
-    /// Cluster boundary offsets into `haps` and `values` (`len == n_targ_markers + 1`).
+    /// Cluster boundary offsets into `haps` and probability arrays (`len == n_targ_markers + 1`).
     pub offsets: Vec<u32>,
     /// Retained reference haplotype indices per cluster (`u16` or `u32`).
     pub haps: StateHapIndices,
-    /// Posterior state probabilities at cluster `m` and `m + 1` (or `m` at last cluster).
-    pub values: StateProbValues,
+    /// Quantized posterior state probabilities at cluster `m`.
+    pub probs_q16: Vec<u16>,
+    /// Quantized posterior state probabilities at cluster `m + 1` (or `m` at last cluster).
+    pub probs_p1_q16: Vec<u16>,
 }
 
 impl CsrStateProbs {
@@ -423,7 +290,7 @@ impl CsrStateProbs {
     }
 
     /// Compacts rectangular `(n_targ_markers * n_states)` Baum forward/posterior buffers
-    /// into exact `f32` CSR layout using `threshold(n_states)` with no state cap.
+    /// into uncapped `u16`-quantized CSR layout using `threshold(n_states)`.
     pub fn from_baum_buffers(
         targ_hap: usize,
         n_targ_markers: usize,
@@ -431,64 +298,26 @@ impl CsrStateProbs {
         hap_indices: &[u32],
         state_probs: &[f32],
     ) -> Self {
-        let mut scratch = Vec::new();
-        Self::from_baum_buffers_with_scratch(
-            targ_hap,
-            n_targ_markers,
-            n_states,
-            hap_indices,
-            state_probs,
-            true,
-            None,
-            &mut scratch,
-        )
+        Self::from_baum_buffers_capped(targ_hap, n_targ_markers, n_states, hap_indices, state_probs, None)
     }
 
     /// Compacts rectangular `(n_targ_markers * n_states)` Baum forward/posterior buffers
-    /// in either exact (`exact = true`) or uncapped `u16`-quantized (`exact = false`) mode.
-    pub fn from_baum_buffers_mode(
-        targ_hap: usize,
-        n_targ_markers: usize,
-        n_states: usize,
-        hap_indices: &[u32],
-        state_probs: &[f32],
-        exact: bool,
-    ) -> Self {
-        Self::from_baum_buffers_capped(
-            targ_hap,
-            n_targ_markers,
-            n_states,
-            hap_indices,
-            state_probs,
-            exact,
-            None,
-        )
-    }
-
-    /// Compacts rectangular `(n_targ_markers * n_states)` Baum forward/posterior buffers
-    /// in either exact (`exact = true`) or `CompactQ16` (`exact = false`) mode with an optional
-    /// per-cluster state cap.
+    /// with an optional per-cluster state cap.
     pub fn from_baum_buffers_capped(
         targ_hap: usize,
         n_targ_markers: usize,
         n_states: usize,
         hap_indices: &[u32],
         state_probs: &[f32],
-        exact: bool,
         max_state_probs: Option<usize>,
     ) -> Self {
-        let mut scratch = if exact {
-            Vec::new()
-        } else {
-            Vec::with_capacity(n_states.min(128))
-        };
+        let mut scratch = Vec::with_capacity(n_states.min(128));
         Self::from_baum_buffers_with_scratch(
             targ_hap,
             n_targ_markers,
             n_states,
             hap_indices,
             state_probs,
-            exact,
             max_state_probs,
             &mut scratch,
         )
@@ -502,7 +331,6 @@ impl CsrStateProbs {
         n_states: usize,
         hap_indices: &[u32],
         state_probs: &[f32],
-        exact: bool,
         max_state_probs: Option<usize>,
         candidates_scratch: &mut Vec<(u32, f32)>,
     ) -> Self {
@@ -517,25 +345,23 @@ impl CsrStateProbs {
             n_states,
             false,
             state_probs,
-            exact,
             max_state_probs,
             candidates_scratch,
-            |m, j| hap_indices[m * n_states + j],
-            |_| {},
+            HapRowSource::Flat(hap_indices),
         )
     }
 
     /// Compacts Baum posterior probabilities directly from `ImpStates`'s compact mosaic
     /// segments, eliminating the `(n_clusters * n_states)` `hap_indices` buffer.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    pub fn from_imp_states_and_baum(
+    pub(crate) fn from_imp_states_and_baum(
         targ_hap: usize,
         n_targ_markers: usize,
         n_states: usize,
         n_ref_haps: usize,
         states: &mut ImpStates,
         state_probs: &[f32],
-        exact: bool,
         max_state_probs: Option<usize>,
         candidates_scratch: &mut Vec<(u32, f32)>,
     ) -> Self {
@@ -543,119 +369,57 @@ impl CsrStateProbs {
         assert!(n_states > 0, "n_states must be positive");
         assert_eq!(state_probs.len(), n_targ_markers * n_states);
 
-        let use_u16_haps = !exact && n_ref_haps <= (u16::MAX as usize) + 1;
-        states.reset_segment_cursor(n_states);
-
-        let threshold = Self::threshold(n_states);
-        let n_targ_markers_m1 = n_targ_markers - 1;
-        let mut offsets = Vec::with_capacity(n_targ_markers + 1);
-        offsets.push(0);
-
-        if exact {
-            let est_cap = n_targ_markers * n_states.min(16);
-            let mut haps = Vec::with_capacity(est_cap);
-            let mut probs = Vec::with_capacity(est_cap);
-            let mut probs_p1 = Vec::with_capacity(est_cap);
-
-            for m in 0..n_targ_markers {
-                states.advance_to_cluster(m, n_states);
-                let active_haps = states.active_haps(n_states);
-                let m_p1 = if m < n_targ_markers_m1 { m + 1 } else { m };
-                let row_m = &state_probs[m * n_states..(m + 1) * n_states];
-                let row_p1 = &state_probs[m_p1 * n_states..(m_p1 + 1) * n_states];
-                for j in 0..n_states {
-                    let p = row_m[j];
-                    let p1 = row_p1[j];
-                    if p > threshold || p1 > threshold {
-                        haps.push(active_haps[j]);
-                        probs.push(p);
-                        probs_p1.push(p1);
-                    }
-                }
-                offsets.push(haps.len() as u32);
-            }
-
-            return Self {
-                targ_hap,
-                n_targ_markers,
-                offsets,
-                haps: StateHapIndices::U32(haps),
-                values: StateProbValues::Exact { probs, probs_p1 },
-            };
-        }
-
-        let est_cap = n_targ_markers * n_states.min(16);
-        let mut probs_q16 = Vec::with_capacity(est_cap);
-        let mut probs_p1_q16 = Vec::with_capacity(est_cap);
-        let haps = if use_u16_haps {
-            let mut haps_u16 = Vec::with_capacity(est_cap);
-            for m in 0..n_targ_markers {
-                states.advance_to_cluster(m, n_states);
-                let active_haps = states.active_haps(n_states);
-                let m_p1 = if m < n_targ_markers_m1 { m + 1 } else { m };
-                let row_m = &state_probs[m * n_states..(m + 1) * n_states];
-                let row_p1 = &state_probs[m_p1 * n_states..(m_p1 + 1) * n_states];
-                select_compact_candidates(
-                    row_m,
-                    row_p1,
-                    threshold,
-                    max_state_probs,
-                    candidates_scratch,
-                );
-                for &(j_u32, _) in candidates_scratch.iter() {
-                    let j = j_u32 as usize;
-                    haps_u16.push(active_haps[j] as u16);
-                    probs_q16.push(encode_q16(row_m[j]));
-                    probs_p1_q16.push(encode_q16(row_p1[j]));
-                }
-                offsets.push(haps_u16.len() as u32);
-            }
-            StateHapIndices::U16(haps_u16)
-        } else {
-            let mut haps_u32 = Vec::with_capacity(est_cap);
-            for m in 0..n_targ_markers {
-                states.advance_to_cluster(m, n_states);
-                let active_haps = states.active_haps(n_states);
-                let m_p1 = if m < n_targ_markers_m1 { m + 1 } else { m };
-                let row_m = &state_probs[m * n_states..(m + 1) * n_states];
-                let row_p1 = &state_probs[m_p1 * n_states..(m_p1 + 1) * n_states];
-                select_compact_candidates(
-                    row_m,
-                    row_p1,
-                    threshold,
-                    max_state_probs,
-                    candidates_scratch,
-                );
-                for &(j_u32, _) in candidates_scratch.iter() {
-                    let j = j_u32 as usize;
-                    haps_u32.push(active_haps[j]);
-                    probs_q16.push(encode_q16(row_m[j]));
-                    probs_p1_q16.push(encode_q16(row_p1[j]));
-                }
-                offsets.push(haps_u32.len() as u32);
-            }
-            StateHapIndices::U32(haps_u32)
-        };
-
-        let mut out_haps = haps;
-        out_haps.shrink_if_excess();
-        if probs_q16.capacity() > probs_q16.len().saturating_mul(2) {
-            probs_q16.shrink_to_fit();
-        }
-        if probs_p1_q16.capacity() > probs_p1_q16.len().saturating_mul(2) {
-            probs_p1_q16.shrink_to_fit();
-        }
-
-        Self {
+        let use_u16_haps = n_ref_haps <= (u16::MAX as usize) + 1;
+        Self::build_compact(
             targ_hap,
             n_targ_markers,
-            offsets,
-            haps: out_haps,
-            values: StateProbValues::CompactQ16 {
-                probs_q16,
-                probs_p1_q16,
-            },
+            n_states,
+            use_u16_haps,
+            state_probs,
+            max_state_probs,
+            candidates_scratch,
+            HapRowSource::States(states),
+        )
+    }
+
+    /// Builds `CsrStateProbs` from preselected `(j_slot, q_m, q_p1)` candidates and per-cluster
+    /// `(start, count)` spans by resolving `j_slot -> ref_hap` once via `ImpStates`'s forward cursor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_imp_states_and_preselected(
+        targ_hap: usize,
+        n_targ_markers: usize,
+        n_states: usize,
+        n_ref_haps: usize,
+        states: &mut ImpStates,
+        cluster_spans: &[(u32, u32)],
+        cand_q16: &[(u32, u16, u16)],
+    ) -> Self {
+        assert!(n_targ_markers > 0, "n_targ_markers must be positive");
+        assert!(n_states > 0, "n_states must be positive");
+        assert_eq!(cluster_spans.len(), n_targ_markers);
+
+        let use_u16_haps = n_ref_haps <= (u16::MAX as usize) + 1;
+        states.reset_segment_cursor(n_states);
+
+        let est_cap = cand_q16.len();
+        let mut offsets = Vec::with_capacity(n_targ_markers + 1);
+        offsets.push(0);
+        let mut haps = StateHapIndices::with_capacity(use_u16_haps, est_cap);
+        let mut probs_q16 = Vec::with_capacity(est_cap);
+        let mut probs_p1_q16 = Vec::with_capacity(est_cap);
+
+        for (m, &(start, cnt)) in cluster_spans.iter().enumerate() {
+            states.advance_to_cluster(m, n_states);
+            let active_haps = states.active_haps(n_states);
+            for &(j_u32, qm, qp1) in &cand_q16[start as usize..(start + cnt) as usize] {
+                haps.push_u32(active_haps[j_u32 as usize]);
+                probs_q16.push(qm);
+                probs_p1_q16.push(qp1);
+            }
+            offsets.push(haps.len() as u32);
         }
+
+        Self::finalize_compact(targ_hap, n_targ_markers, offsets, haps, probs_q16, probs_p1_q16)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -665,61 +429,32 @@ impl CsrStateProbs {
         n_states: usize,
         use_u16_haps: bool,
         state_probs: &[f32],
-        exact: bool,
         max_state_probs: Option<usize>,
         candidates_scratch: &mut Vec<(u32, f32)>,
-        mut hap_at: impl FnMut(usize, usize) -> u32,
-        mut on_cluster: impl FnMut(usize),
+        mut source: HapRowSource<'_>,
     ) -> Self {
+        if let HapRowSource::States(ref mut states) = source {
+            states.reset_segment_cursor(n_states);
+        }
         let threshold = Self::threshold(n_states);
         let n_targ_markers_m1 = n_targ_markers - 1;
 
         let mut offsets = Vec::with_capacity(n_targ_markers + 1);
         offsets.push(0);
 
-        if exact {
-            let est_cap = n_targ_markers * n_states.min(16);
-            let mut haps = Vec::with_capacity(est_cap);
-            let mut probs = Vec::with_capacity(est_cap);
-            let mut probs_p1 = Vec::with_capacity(est_cap);
-
-            for m in 0..n_targ_markers {
-                on_cluster(m);
-                let m_p1 = if m < n_targ_markers_m1 { m + 1 } else { m };
-                let row_m = &state_probs[m * n_states..(m + 1) * n_states];
-                let row_p1 = &state_probs[m_p1 * n_states..(m_p1 + 1) * n_states];
-                for j in 0..n_states {
-                    let p = row_m[j];
-                    let p1 = row_p1[j];
-                    if p > threshold || p1 > threshold {
-                        haps.push(hap_at(m, j));
-                        probs.push(p);
-                        probs_p1.push(p1);
-                    }
-                }
-                offsets.push(haps.len() as u32);
-            }
-
-            return Self {
-                targ_hap,
-                n_targ_markers,
-                offsets,
-                haps: StateHapIndices::U32(haps),
-                values: StateProbValues::Exact { probs, probs_p1 },
-            };
-        }
-
         let est_cap = n_targ_markers * n_states.min(16);
-        let mut haps = if use_u16_haps {
-            StateHapIndices::U16(Vec::with_capacity(est_cap))
-        } else {
-            StateHapIndices::U32(Vec::with_capacity(est_cap))
-        };
+        let mut haps = StateHapIndices::with_capacity(use_u16_haps, est_cap);
         let mut probs_q16 = Vec::with_capacity(est_cap);
         let mut probs_p1_q16 = Vec::with_capacity(est_cap);
 
         for m in 0..n_targ_markers {
-            on_cluster(m);
+            let active_haps = match source {
+                HapRowSource::Flat(flat) => &flat[m * n_states..(m + 1) * n_states],
+                HapRowSource::States(ref mut states) => {
+                    states.advance_to_cluster(m, n_states);
+                    states.active_haps(n_states)
+                }
+            };
             let m_p1 = if m < n_targ_markers_m1 { m + 1 } else { m };
             let row_m = &state_probs[m * n_states..(m + 1) * n_states];
             let row_p1 = &state_probs[m_p1 * n_states..(m_p1 + 1) * n_states];
@@ -734,36 +469,35 @@ impl CsrStateProbs {
 
             for &(j_u32, _) in candidates_scratch.iter() {
                 let j = j_u32 as usize;
-                haps.push_u32(hap_at(m, j));
+                haps.push_u32(active_haps[j]);
                 probs_q16.push(encode_q16(row_m[j]));
                 probs_p1_q16.push(encode_q16(row_p1[j]));
             }
             offsets.push(haps.len() as u32);
         }
 
-        haps.shrink_if_excess();
-        if probs_q16.capacity() > probs_q16.len().saturating_mul(2) {
-            probs_q16.shrink_to_fit();
-        }
-        if probs_p1_q16.capacity() > probs_p1_q16.len().saturating_mul(2) {
-            probs_p1_q16.shrink_to_fit();
-        }
+        Self::finalize_compact(targ_hap, n_targ_markers, offsets, haps, probs_q16, probs_p1_q16)
+    }
 
+    fn finalize_compact(
+        targ_hap: usize,
+        n_targ_markers: usize,
+        offsets: Vec<u32>,
+        mut haps: StateHapIndices,
+        mut probs_q16: Vec<u16>,
+        mut probs_p1_q16: Vec<u16>,
+    ) -> Self {
+        haps.shrink_if_excess();
+        shrink_if_excess(&mut probs_q16);
+        shrink_if_excess(&mut probs_p1_q16);
         Self {
             targ_hap,
             n_targ_markers,
             offsets,
             haps,
-            values: StateProbValues::CompactQ16 {
-                probs_q16,
-                probs_p1_q16,
-            },
+            probs_q16,
+            probs_p1_q16,
         }
-    }
-
-    #[inline]
-    pub fn is_exact(&self) -> bool {
-        matches!(self.values, StateProbValues::Exact { .. })
     }
 
     #[inline]
@@ -790,19 +524,13 @@ impl CsrStateProbs {
     #[inline]
     pub fn probs(&self, targ_marker: usize, index: usize) -> f32 {
         let idx = self.offsets[targ_marker] as usize + index;
-        match &self.values {
-            StateProbValues::Exact { probs, .. } => probs[idx],
-            StateProbValues::CompactQ16 { probs_q16, .. } => decode_q16(probs_q16[idx]),
-        }
+        decode_q16(self.probs_q16[idx])
     }
 
     #[inline]
     pub fn probs_p1(&self, targ_marker: usize, index: usize) -> f32 {
         let idx = self.offsets[targ_marker] as usize + index;
-        match &self.values {
-            StateProbValues::Exact { probs_p1, .. } => probs_p1[idx],
-            StateProbValues::CompactQ16 { probs_p1_q16, .. } => decode_q16(probs_p1_q16[idx]),
-        }
+        decode_q16(self.probs_p1_q16[idx])
     }
 
     /// Returns borrowed retained reference haplotype indices for `targ_marker`.
@@ -824,22 +552,11 @@ impl CsrStateProbs {
     ) -> (ClusterHapSlice<'_>, ClusterProbSlice<'_>, ClusterProbSlice<'_>) {
         let s = self.offsets[targ_marker] as usize;
         let e = self.offsets[targ_marker + 1] as usize;
-        let haps = self.cluster_haps(targ_marker);
-        match &self.values {
-            StateProbValues::Exact { probs, probs_p1 } => (
-                haps,
-                ClusterProbSlice::Exact(&probs[s..e]),
-                ClusterProbSlice::Exact(&probs_p1[s..e]),
-            ),
-            StateProbValues::CompactQ16 {
-                probs_q16,
-                probs_p1_q16,
-            } => (
-                haps,
-                ClusterProbSlice::CompactQ16(&probs_q16[s..e]),
-                ClusterProbSlice::CompactQ16(&probs_p1_q16[s..e]),
-            ),
-        }
+        (
+            self.cluster_haps(targ_marker),
+            ClusterProbSlice(&self.probs_q16[s..e]),
+            ClusterProbSlice(&self.probs_p1_q16[s..e]),
+        )
     }
 
     /// Iterates retained reference haplotype indices at `targ_marker` without per-state branching.
@@ -866,51 +583,21 @@ impl CsrStateProbs {
     pub fn for_each_state(&self, targ_marker: usize, mut f: impl FnMut(u32, f32, f32)) {
         let s = self.offsets[targ_marker] as usize;
         let e = self.offsets[targ_marker + 1] as usize;
-        match (&self.haps, &self.values) {
-            (StateHapIndices::U32(haps), StateProbValues::Exact { probs, probs_p1 }) => {
-                for ((&hap, &p), &p1) in haps[s..e]
-                    .iter()
-                    .zip(&probs[s..e])
-                    .zip(&probs_p1[s..e])
-                {
-                    f(hap, p, p1);
-                }
-            }
-            (StateHapIndices::U16(haps), StateProbValues::Exact { probs, probs_p1 }) => {
-                for ((&hap, &p), &p1) in haps[s..e]
-                    .iter()
-                    .zip(&probs[s..e])
-                    .zip(&probs_p1[s..e])
-                {
-                    f(hap as u32, p, p1);
-                }
-            }
-            (
-                StateHapIndices::U16(haps),
-                StateProbValues::CompactQ16 {
-                    probs_q16,
-                    probs_p1_q16,
-                },
-            ) => {
+        match &self.haps {
+            StateHapIndices::U16(haps) => {
                 for ((&hap, &q), &q1) in haps[s..e]
                     .iter()
-                    .zip(&probs_q16[s..e])
-                    .zip(&probs_p1_q16[s..e])
+                    .zip(&self.probs_q16[s..e])
+                    .zip(&self.probs_p1_q16[s..e])
                 {
                     f(hap as u32, decode_q16(q), decode_q16(q1));
                 }
             }
-            (
-                StateHapIndices::U32(haps),
-                StateProbValues::CompactQ16 {
-                    probs_q16,
-                    probs_p1_q16,
-                },
-            ) => {
+            StateHapIndices::U32(haps) => {
                 for ((&hap, &q), &q1) in haps[s..e]
                     .iter()
-                    .zip(&probs_q16[s..e])
-                    .zip(&probs_p1_q16[s..e])
+                    .zip(&self.probs_q16[s..e])
+                    .zip(&self.probs_p1_q16[s..e])
                 {
                     f(hap, decode_q16(q), decode_q16(q1));
                 }
@@ -920,13 +607,14 @@ impl CsrStateProbs {
 }
 
 /// Interleaved AoS entry buffer for a cluster-major [`BucketBrick`].
+#[derive(Debug, PartialEq)]
 pub enum BrickEntries {
     U16Q16(Box<[[u16; 3]]>),
     U32Q16(Box<[(u32, u16, u16)]>),
-    ExactF32(Box<[(u32, f32, f32)]>),
 }
 
 /// One `(64-cluster x hap_block_size)` cluster-major tile inside [`ClusterBucket`].
+#[derive(Debug, PartialEq)]
 pub struct BucketBrick {
     pub(crate) block_haps: usize,
     pub(crate) offsets: Box<[u32]>,
@@ -948,12 +636,18 @@ impl ClusterBucket {
         targ_cluster: usize,
         hap: usize,
         hap_block_size: usize,
+        hap_block_shift: u8,
         mut f: impl FnMut(u32, f32, f32),
     ) {
         let local_c = targ_cluster - self.active_start_cluster;
         assert!(local_c < self.local_cluster_count);
-        let b_idx = hap / hap_block_size;
-        let lh = hap - b_idx * hap_block_size;
+        let (b_idx, lh) = if hap_block_shift < 64 {
+            let shift = hap_block_shift as usize;
+            (hap >> shift, hap & ((1usize << shift) - 1))
+        } else {
+            let b = hap / hap_block_size;
+            (b, hap - b * hap_block_size)
+        };
         let brick = &self.bricks[b_idx];
         let slot = local_c * brick.block_haps + lh;
         let s = brick.offsets[slot] as usize;
@@ -967,11 +661,6 @@ impl ClusterBucket {
             BrickEntries::U32Q16(v) => {
                 for &(h, q, q1) in &v[s..e] {
                     f(h, decode_q16(q), decode_q16(q1));
-                }
-            }
-            BrickEntries::ExactF32(v) => {
-                for &(h, p, p1) in &v[s..e] {
-                    f(h, p, p1);
                 }
             }
         }
@@ -1007,25 +696,11 @@ impl ClusterBucket {
                             seen_words[hu >> 6] |= 1u64 << (hu & 63);
                         }
                     }
-                    BrickEntries::ExactF32(v) => {
-                        for &(h, _, _) in &v[s..e] {
-                            let hu = h as usize;
-                            seen_words[hu >> 6] |= 1u64 << (hu & 63);
-                        }
-                    }
                 }
             }
             let count: usize = seen_words.iter().map(|w| w.count_ones() as usize).sum();
             let mut out = Vec::with_capacity(count);
-            for (w_idx, &word_val) in seen_words.iter().enumerate() {
-                let mut w = word_val;
-                let base = (w_idx << 6) as u32;
-                while w != 0 {
-                    let tz = w.trailing_zeros();
-                    out.push(base + tz);
-                    w &= w - 1;
-                }
-            }
+            collect_set_bits(seen_words, &mut out);
             out.into_boxed_slice()
         })
     }
@@ -1041,6 +716,7 @@ pub enum ClusterHandle<'a> {
         bucket: Arc<ClusterBucket>,
         targ_cluster: usize,
         hap_block_size: usize,
+        hap_block_shift: u8,
     },
 }
 
@@ -1056,51 +732,8 @@ impl<'a> ClusterHandle<'a> {
                 bucket,
                 targ_cluster,
                 hap_block_size,
-            } => bucket.for_each_state(*targ_cluster, targ_hap, *hap_block_size, f),
-        }
-    }
-
-    #[inline]
-    pub fn for_each_hap_in_cluster(&self, mut f: impl FnMut(u32)) {
-        match self {
-            Self::CsrSlice {
-                slice,
-                targ_cluster,
-            } => {
-                for sp in *slice {
-                    sp.for_each_hap(*targ_cluster, &mut f);
-                }
-            }
-            Self::Bucket {
-                bucket,
-                targ_cluster,
-                ..
-            } => {
-                let local_c = *targ_cluster - bucket.active_start_cluster;
-                assert!(local_c < bucket.local_cluster_count);
-                for brick in &bucket.bricks {
-                    let base_slot = local_c * brick.block_haps;
-                    let s = brick.offsets[base_slot] as usize;
-                    let e = brick.offsets[base_slot + brick.block_haps] as usize;
-                    match &brick.entries {
-                        BrickEntries::U16Q16(v) => {
-                            for &[h, _, _] in &v[s..e] {
-                                f(h as u32);
-                            }
-                        }
-                        BrickEntries::U32Q16(v) => {
-                            for &(h, _, _) in &v[s..e] {
-                                f(h);
-                            }
-                        }
-                        BrickEntries::ExactF32(v) => {
-                            for &(h, _, _) in &v[s..e] {
-                                f(h);
-                            }
-                        }
-                    }
-                }
-            }
+                hap_block_shift,
+            } => bucket.for_each_state(*targ_cluster, targ_hap, *hap_block_size, *hap_block_shift, f),
         }
     }
 
@@ -1127,15 +760,7 @@ impl<'a> ClusterHandle<'a> {
                         seen_words[h >> 6] |= 1u64 << (h & 63);
                     });
                 }
-                for (w_idx, &word_val) in seen_words.iter().enumerate() {
-                    let mut w = word_val;
-                    let base = (w_idx << 6) as u32;
-                    while w != 0 {
-                        let tz = w.trailing_zeros();
-                        out_i2hap.push(base + tz);
-                        w &= w - 1;
-                    }
-                }
+                collect_set_bits(seen_words, out_i2hap);
             }
             Self::Bucket {
                 bucket,
@@ -1156,6 +781,7 @@ pub struct WindowStateProbs {
     n_clusters: usize,
     active_clusters: Range<usize>,
     hap_block_size: usize,
+    hap_block_shift: u8,
     buckets: Vec<Mutex<Option<Arc<ClusterBucket>>>>,
     bucket_task_refs: Vec<AtomicUsize>,
     refcounts_armed: AtomicBool,
@@ -1166,7 +792,6 @@ pub struct BlockStateStaging {
     counts: Vec<u32>,
     u16_tmp: Vec<[u16; 3]>,
     u32_tmp: Vec<(u32, u16, u16)>,
-    f32_tmp: Vec<(u32, f32, f32)>,
     hap_cursors: Vec<u32>,
 }
 
@@ -1176,7 +801,6 @@ impl BlockStateStaging {
             counts: Vec::new(),
             u16_tmp: Vec::new(),
             u32_tmp: Vec::new(),
-            f32_tmp: Vec::new(),
             hap_cursors: Vec::new(),
         }
     }
@@ -1186,40 +810,58 @@ impl BlockStateStaging {
         self.counts.resize(active_len * block_haps, 0);
         self.u16_tmp.clear();
         self.u32_tmp.clear();
-        self.f32_tmp.clear();
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn compact_hap_active(
+    pub fn append_hap_preselected(
         &mut self,
         lh: usize,
         active_clusters: Range<usize>,
         n_states: usize,
         n_ref_haps: usize,
         states: &mut ImpStates,
-        state_probs: &[f32],
-        exact: bool,
-        max_state_probs: Option<usize>,
-        candidates_scratch: &mut Vec<(u32, f32)>,
+        cluster_spans: &[(u32, u32)],
+        cand_q16: &[(u32, u16, u16)],
     ) {
-        let total_clusters = state_probs.len() / n_states;
-        self.compact_hap_subwindow(
-            lh,
-            0..total_clusters,
-            active_clusters,
-            total_clusters,
-            n_states,
-            n_ref_haps,
-            states,
-            state_probs,
-            exact,
-            max_state_probs,
-            candidates_scratch,
-        );
+        let active_start = active_clusters.start;
+        let active_end = active_clusters.end;
+        let active_len = active_end.saturating_sub(active_start);
+        if active_len == 0 {
+            return;
+        }
+        debug_assert_eq!(cluster_spans.len(), active_len);
+        let use_u16_haps = n_ref_haps <= (u16::MAX as usize) + 1;
+
+        states.reset_segment_cursor(n_states);
+        for m in 0..active_start {
+            states.advance_to_cluster(m, n_states);
+        }
+
+        for lc in 0..active_len {
+            let m = active_start + lc;
+            states.advance_to_cluster(m, n_states);
+            let active_haps = states.active_haps(n_states);
+            let (start, cnt) = cluster_spans[lc];
+            self.counts[lh * active_len + lc] = cnt;
+            let slice = &cand_q16[start as usize..(start + cnt) as usize];
+            if use_u16_haps {
+                self.u16_tmp.reserve(slice.len());
+                for &(j_u32, qm, qp1) in slice {
+                    self.u16_tmp
+                        .push([active_haps[j_u32 as usize] as u16, qm, qp1]);
+                }
+            } else {
+                self.u32_tmp.reserve(slice.len());
+                for &(j_u32, qm, qp1) in slice {
+                    self.u32_tmp.push((active_haps[j_u32 as usize], qm, qp1));
+                }
+            }
+        }
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    pub fn compact_hap_subwindow(
+    pub(crate) fn compact_hap_subwindow(
         &mut self,
         lh: usize,
         hmm_range: Range<usize>,
@@ -1229,7 +871,6 @@ impl BlockStateStaging {
         n_ref_haps: usize,
         states: &mut ImpStates,
         state_probs: &[f32],
-        exact: bool,
         max_state_probs: Option<usize>,
         candidates_scratch: &mut Vec<(u32, f32)>,
     ) {
@@ -1251,7 +892,7 @@ impl BlockStateStaging {
         debug_assert_eq!(state_probs.len(), hmm_len * n_states);
         let hmm_m1 = hmm_len - 1;
         let threshold = CsrStateProbs::threshold(n_states);
-        let use_u16_haps = !exact && n_ref_haps <= (u16::MAX as usize) + 1;
+        let use_u16_haps = n_ref_haps <= (u16::MAX as usize) + 1;
 
         states.reset_segment_cursor(n_states);
         for m in 0..active_start {
@@ -1268,43 +909,31 @@ impl BlockStateStaging {
             let lc_abs = m - active_start;
             let count_slot = &mut self.counts[lh * active_len + lc_abs];
 
-            if exact {
-                let before = self.f32_tmp.len();
-                for j in 0..n_states {
-                    let p = row_m[j];
-                    let p1 = row_p1[j];
-                    if p > threshold || p1 > threshold {
-                        self.f32_tmp.push((active_haps[j], p, p1));
-                    }
+            select_compact_candidates(
+                row_m,
+                row_p1,
+                threshold,
+                max_state_probs,
+                candidates_scratch,
+            );
+            *count_slot = candidates_scratch.len() as u32;
+            if use_u16_haps {
+                for &(j_u32, _) in candidates_scratch.iter() {
+                    let j = j_u32 as usize;
+                    self.u16_tmp.push([
+                        active_haps[j] as u16,
+                        encode_q16(row_m[j]),
+                        encode_q16(row_p1[j]),
+                    ]);
                 }
-                *count_slot = (self.f32_tmp.len() - before) as u32;
             } else {
-                select_compact_candidates(
-                    row_m,
-                    row_p1,
-                    threshold,
-                    max_state_probs,
-                    candidates_scratch,
-                );
-                *count_slot = candidates_scratch.len() as u32;
-                if use_u16_haps {
-                    for &(j_u32, _) in candidates_scratch.iter() {
-                        let j = j_u32 as usize;
-                        self.u16_tmp.push([
-                            active_haps[j] as u16,
-                            encode_q16(row_m[j]),
-                            encode_q16(row_p1[j]),
-                        ]);
-                    }
-                } else {
-                    for &(j_u32, _) in candidates_scratch.iter() {
-                        let j = j_u32 as usize;
-                        self.u32_tmp.push((
-                            active_haps[j],
-                            encode_q16(row_m[j]),
-                            encode_q16(row_p1[j]),
-                        ));
-                    }
+                for &(j_u32, _) in candidates_scratch.iter() {
+                    let j = j_u32 as usize;
+                    self.u32_tmp.push((
+                        active_haps[j],
+                        encode_q16(row_m[j]),
+                        encode_q16(row_p1[j]),
+                    ));
                 }
             }
         }
@@ -1315,13 +944,12 @@ impl BlockStateStaging {
         block_haps: usize,
         active_len: usize,
         n_ref_haps: usize,
-        exact: bool,
     ) -> Vec<BucketBrick> {
         let n_buckets = active_len.div_ceil(WINDOW_BUCKET_CLUSTERS);
         if n_buckets == 0 {
             return Vec::new();
         }
-        let use_u16_haps = !exact && n_ref_haps <= (u16::MAX as usize) + 1;
+        let use_u16_haps = n_ref_haps <= (u16::MAX as usize) + 1;
 
         self.hap_cursors.clear();
         let mut running = 0u32;
@@ -1348,18 +976,7 @@ impl BlockStateStaging {
             }
             offsets.push(total_entries as u32);
 
-            let entries = if exact {
-                let mut vec = Vec::with_capacity(total_entries);
-                for lc in c0..c1 {
-                    for lh in 0..block_haps {
-                        let cnt = self.counts[lh * active_len + lc] as usize;
-                        let start = self.hap_cursors[lh] as usize;
-                        vec.extend_from_slice(&self.f32_tmp[start..start + cnt]);
-                        self.hap_cursors[lh] += cnt as u32;
-                    }
-                }
-                BrickEntries::ExactF32(vec.into_boxed_slice())
-            } else if use_u16_haps {
+            let entries = if use_u16_haps {
                 let mut vec = Vec::with_capacity(total_entries);
                 for lc in c0..c1 {
                     for lh in 0..block_haps {
@@ -1439,11 +1056,17 @@ impl WindowStateProbs {
             bucket_task_refs.push(AtomicUsize::new(0));
         }
 
+        let hap_block_shift = if hap_block_size.is_power_of_two() {
+            hap_block_size.trailing_zeros() as u8
+        } else {
+            u8::MAX
+        };
         Self {
             n_targ_haps,
             n_clusters,
             active_clusters,
             hap_block_size,
+            hap_block_shift,
             buckets,
             bucket_task_refs,
             refcounts_armed: AtomicBool::new(false),
@@ -1500,22 +1123,29 @@ impl StateProbsAccess for [CsrStateProbs] {
 impl StateProbsAccess for Vec<CsrStateProbs> {
     #[inline]
     fn n_targ_haps(&self) -> usize {
-        self.len()
+        self.as_slice().n_targ_haps()
     }
 
     #[inline]
     fn acquire_cluster(&self, targ_cluster: usize) -> ClusterHandle<'_> {
-        ClusterHandle::CsrSlice {
-            slice: self.as_slice(),
-            targ_cluster,
-        }
+        self.as_slice().acquire_cluster(targ_cluster)
     }
 
     #[inline]
-    fn prepare_task_refcounts(&self, _cluster_task_counts: &[usize]) {}
+    fn prepare_task_refcounts(&self, cluster_task_counts: &[usize]) {
+        self.as_slice().prepare_task_refcounts(cluster_task_counts);
+    }
 
     #[inline]
-    fn complete_cluster_task(&self, _targ_cluster: usize) {}
+    fn complete_cluster_task(&self, targ_cluster: usize) {
+        self.as_slice().complete_cluster_task(targ_cluster);
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+enum HapRowSource<'a> {
+    Flat(&'a [u32]),
+    States(&'a mut ImpStates),
 }
 
 impl StateProbsAccess for WindowStateProbs {
@@ -1544,6 +1174,7 @@ impl StateProbsAccess for WindowStateProbs {
             bucket,
             targ_cluster,
             hap_block_size: self.hap_block_size,
+            hap_block_shift: self.hap_block_shift,
         }
     }
 
@@ -1636,7 +1267,6 @@ mod tests {
             65_536,
             &mut states,
             &probs,
-            false,
             None,
             &mut scratch,
         );
@@ -1649,15 +1279,12 @@ mod tests {
             65_537,
             &mut states,
             &probs,
-            false,
             None,
             &mut scratch,
         );
         assert!(matches!(csr_u32.haps, StateHapIndices::U32(_)));
 
-        let csr_ref = CsrStateProbs::from_baum_buffers_mode(
-            1, n_clusters, n_states, &flat_haps, &probs, false,
-        );
+        let csr_ref = CsrStateProbs::from_baum_buffers(1, n_clusters, n_states, &flat_haps, &probs);
         assert_eq!(csr_u16.offsets, csr_ref.offsets);
         assert_eq!(csr_u32, csr_ref);
         for m in 0..n_clusters {
@@ -1684,11 +1311,9 @@ mod tests {
             n_states,
             &haps,
             &probs,
-            false,
             None,
             &mut scratch,
         );
-        assert!(!uncapped.is_exact());
         assert_eq!(uncapped.n_states(0), n_states);
         for i in 0..n_states {
             assert!((uncapped.probs(0, i) - 0.004).abs() < 1e-4);
@@ -1700,7 +1325,6 @@ mod tests {
             n_states,
             &haps,
             &probs,
-            false,
             Some(64),
         );
         assert_eq!(capped.n_states(0), 64);
@@ -1731,7 +1355,7 @@ mod tests {
             let mut got = Vec::new();
             let mut want = Vec::new();
             collect_simd_above(&row_m, &row_p1, cut, &mut got);
-            collect_simd_above_wide(&row_m, &row_p1, cut, &mut want);
+            portable::collect_simd_above(&row_m, &row_p1, cut, &mut want);
             assert_eq!(got, want, "mismatch at len={len}");
         }
     }

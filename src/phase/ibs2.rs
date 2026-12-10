@@ -1,11 +1,11 @@
 //! IBS2 segment discovery and homozygosity-mismatch constraints,
 //! matching `beagle5/phase/{Ibs2,Ibs2Markers,Ibs2Sets,SampleSeg}.java`.
 
-use crate::core::{MarkerMap, TargetGT, TargetRow};
+use crate::core::{MarkerMap, Steps, TargetGT, TargetRow};
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 
 const BED_MISSING_HAPS_LUT: [u8; 256] = {
     let mut lut = [0u8; 256];
@@ -484,7 +484,6 @@ impl BiallelicGenotypePlanes {
         let fill_block = |(block_idx, (b0_blk, b1_blk)): (usize, (&mut [u64], &mut [u64]))| {
             let s_start = block_idx * SAMPLE_BLOCK;
             let block_samples = b0_blk.len() / words_per_sample;
-            let s_end = s_start + block_samples;
             let mut w_b0 = [0u64; SAMPLE_BLOCK];
             let mut w_b1 = [0u64; SAMPLE_BLOCK];
 
@@ -561,7 +560,6 @@ impl BiallelicGenotypePlanes {
                     }
                 }
 
-                let _ = s_end;
                 for ls in 0..block_samples {
                     let dst = ls * words_per_sample + w;
                     b0_blk[dst] = w_b0[ls];
@@ -643,21 +641,20 @@ impl BiallelicGenotypePlanes {
     }
 }
 
-const COMPACT_SAMPLE_BITS: u32 = 17;
+const COMPACT_SAMPLE_BITS: u32 = 18;
 const COMPACT_MAX_SAMPLES: usize = 1 << COMPACT_SAMPLE_BITS;
-const COMPACT_MARKER_BITS: u32 = 14;
+const COMPACT_MARKER_BITS: u32 = 13;
 const COMPACT_MAX_MARKERS: usize = 1 << COMPACT_MARKER_BITS;
 const COMPACT_KEY_MASK: u64 = (1u64 << (COMPACT_SAMPLE_BITS * 2)) - 1;
 const COMPACT_MARKER_MASK: u64 = (1u64 << COMPACT_MARKER_BITS) - 1;
-const COMPACT_OV_OFF_BITS: u32 = 23;
+const COMPACT_OV_OFF_BITS: u32 = 27;
 const COMPACT_MAX_OV_LEN: usize = 1 << COMPACT_OV_OFF_BITS;
 const COMPACT_OV_OFF_MASK: u64 = (1u64 << COMPACT_OV_OFF_BITS) - 1;
-const COMPACT_MAX_MULTI_LEN: usize = 1 << 6;
-const COMPACT_OV_LEN_MASK: u64 = (COMPACT_MAX_MULTI_LEN as u64) - 1;
 const COMPACT_OV_FLAG: u64 = 1u64 << 63;
 
 const WIDE_VAL_MASK: u64 = 0x7FFF_FFFF;
 const WIDE_OV_FLAG: u64 = 1u64 << 31;
+const OV_LAST_FLAG: u64 = 1u64 << 63;
 
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy)]
@@ -712,6 +709,67 @@ enum Ibs2Table {
     Wide16(Vec<WideBucket>),
 }
 
+static EMPTY_TABLE: Ibs2Table = Ibs2Table::Empty;
+
+/// Hoisted per-step view of `Ibs2` that resolves the epoch slice once per PBWT step,
+/// eliminating integer divisions from the inner haplotype query loop.
+#[derive(Clone, Copy)]
+pub struct Ibs2StepView<'a> {
+    seg_counts: &'a [u32],
+    epoch_has_segs: Option<&'a [u64]>,
+    table: &'a Ibs2Table,
+    overflow: &'a [u64],
+    local_step: u32,
+    n_targ: usize,
+}
+
+impl<'a> Ibs2StepView<'a> {
+    #[inline(always)]
+    pub fn has_segments(&self, targ_sample: usize) -> bool {
+        if let Some(bits) = self.epoch_has_segs {
+            !bits.is_empty() && ((bits[targ_sample >> 6] >> (targ_sample & 63)) & 1) != 0
+        } else {
+            self.seg_counts[targ_sample] > 0
+        }
+    }
+
+    #[inline(always)]
+    pub fn prefetch_pair(&self, s1: usize, s2: usize) {
+        if s1 == s2 || s1 >= self.n_targ || s2 >= self.n_targ {
+            return;
+        }
+        let (lo, hi) = if s1 < s2 {
+            (s1 as u32, s2 as u32)
+        } else {
+            (s2 as u32, s1 as u32)
+        };
+        prefetch_table(self.table, lo, hi);
+    }
+
+    #[inline(always)]
+    pub fn are_ibs2(&self, s1: usize, s2: usize) -> bool {
+        if s1 == s2 {
+            return true;
+        }
+        if s2 >= self.n_targ {
+            return false;
+        }
+        let (lo, hi) = if s1 < s2 {
+            (s1 as u32, s2 as u32)
+        } else {
+            (s2 as u32, s1 as u32)
+        };
+        query_table_range(
+            self.table,
+            self.overflow,
+            lo,
+            hi,
+            self.local_step,
+            self.local_step,
+        )
+    }
+}
+
 #[inline(always)]
 fn hash_pair(lo: u32, hi: u32) -> u64 {
     let mut x = ((lo as u64) << 32) | (hi as u64);
@@ -728,20 +786,119 @@ fn fast_range(h: u64, n: usize) -> usize {
 }
 
 #[inline(always)]
-fn pack_span(start: u32, incl_end: u32) -> u64 {
-    (start as u64) | ((incl_end as u64) << 32)
+fn pack_span(start: u32, incl_end: u32, is_last: bool) -> u64 {
+    (start as u64) | ((incl_end as u64) << 32) | if is_last { OV_LAST_FLAG } else { 0 }
 }
 
 #[inline(always)]
-fn check_overflow(slice: &[u64], start_u32: u32, incl_end_u32: u32) -> bool {
-    for &packed in slice {
+fn check_overflow_until_last(
+    slice: &[u64],
+    ov_off: usize,
+    start_u32: u32,
+    incl_end_u32: u32,
+) -> bool {
+    let mut i = ov_off;
+    loop {
+        let packed = slice[i];
         let seg_start = packed as u32;
-        let seg_end = (packed >> 32) as u32;
+        let seg_end = ((packed >> 32) & WIDE_VAL_MASK) as u32;
         if start_u32 <= seg_end && seg_start <= incl_end_u32 {
             return true;
         }
+        if (packed & OV_LAST_FLAG) != 0 {
+            return false;
+        }
+        i += 1;
     }
-    false
+}
+
+#[inline(always)]
+fn prefetch_table(table: &Ibs2Table, lo: u32, hi: u32) {
+    let h = hash_pair(lo, hi);
+    match table {
+        Ibs2Table::Empty => {}
+        Ibs2Table::Compact8(buckets) => {
+            let b = fast_range(h, buckets.len());
+            prefetch_read(&buckets[b]);
+        }
+        Ibs2Table::Wide16(buckets) => {
+            let b = fast_range(h, buckets.len());
+            prefetch_read(&buckets[b]);
+        }
+    }
+}
+
+#[inline(always)]
+fn query_table_range(
+    table: &Ibs2Table,
+    overflow: &[u64],
+    lo: u32,
+    hi: u32,
+    start_u32: u32,
+    incl_end_u32: u32,
+) -> bool {
+    let h = hash_pair(lo, hi);
+    match table {
+        Ibs2Table::Empty => false,
+        Ibs2Table::Compact8(buckets) => {
+            let n_buckets = buckets.len();
+            let mut b = fast_range(h, n_buckets);
+            let pair_key = ((lo as u64) << COMPACT_SAMPLE_BITS) | (hi as u64);
+            loop {
+                for &slot in &buckets[b].slots {
+                    if slot == 0 {
+                        return false;
+                    }
+                    if (slot & COMPACT_KEY_MASK) == pair_key {
+                        if (slot & COMPACT_OV_FLAG) == 0 {
+                            let seg_start =
+                                ((slot >> (COMPACT_SAMPLE_BITS * 2)) & COMPACT_MARKER_MASK) as u32;
+                            let seg_end = ((slot
+                                >> (COMPACT_SAMPLE_BITS * 2 + COMPACT_MARKER_BITS))
+                                & COMPACT_MARKER_MASK)
+                                as u32;
+                            return start_u32 <= seg_end && seg_start <= incl_end_u32;
+                        }
+                        let ov_off =
+                            ((slot >> (COMPACT_SAMPLE_BITS * 2)) & COMPACT_OV_OFF_MASK) as usize;
+                        return check_overflow_until_last(overflow, ov_off, start_u32, incl_end_u32);
+                    }
+                }
+                b += 1;
+                if b == n_buckets {
+                    b = 0;
+                }
+            }
+        }
+        Ibs2Table::Wide16(buckets) => {
+            let n_buckets = buckets.len();
+            let mut b = fast_range(h, n_buckets);
+            let pair_key = ((lo as u64) << 32) | (hi as u64);
+            loop {
+                let bucket = &buckets[b];
+                for k in 0..4 {
+                    let key = bucket.keys[k];
+                    if key == 0 {
+                        return false;
+                    }
+                    if key == pair_key {
+                        let span = bucket.spans[k];
+                        if (span & WIDE_OV_FLAG) == 0 {
+                            let seg_start = (span & WIDE_VAL_MASK) as u32;
+                            let seg_end = (span >> 32) as u32;
+                            return start_u32 <= seg_end && seg_start <= incl_end_u32;
+                        }
+                        let ov_off = (span & WIDE_VAL_MASK) as usize;
+                        return check_overflow_until_last(overflow, ov_off, start_u32, incl_end_u32);
+                    }
+                }
+                b += 1;
+                if b == n_buckets {
+                    b = 0;
+                }
+            }
+        }
+    }
 }
 
 #[inline(always)]
@@ -764,6 +921,26 @@ fn prefetch_read<T>(ptr: *const T) {
     let _ = ptr;
 }
 
+#[derive(Debug, Clone)]
+struct EpochTable {
+    has_segs: Vec<u64>,
+    table: Ibs2Table,
+    overflow: Vec<u64>,
+}
+
+#[derive(Debug, Clone)]
+enum Ibs2Storage {
+    Empty,
+    Single {
+        table: Ibs2Table,
+        overflow: Vec<u64>,
+    },
+    Epoched {
+        epoch_len: usize,
+        epochs: Vec<EpochTable>,
+    },
+}
+
 /// Immutable IBS2 segments shared between pairs of target samples
 /// (`beagle5/phase/Ibs2.java`), stored in a canonical `(lo < hi)` 64-byte
 /// cache-line-bucketed open-addressed hash table.
@@ -771,26 +948,101 @@ fn prefetch_read<T>(ptr: *const T) {
 pub struct Ibs2 {
     n_markers: usize,
     seg_counts: Vec<u32>,
-    table: Ibs2Table,
-    overflow: Vec<u64>,
+    storage: Ibs2Storage,
+}
+
+#[inline]
+fn linear_probe_insert(n_buckets: usize, lo: u32, hi: u32, mut try_claim: impl FnMut(usize) -> bool) {
+    let mut b = fast_range(hash_pair(lo, hi), n_buckets);
+    while !try_claim(b) {
+        b += 1;
+        if b == n_buckets {
+            b = 0;
+        }
+    }
 }
 
 impl Ibs2 {
-    pub fn new(targ_gt: &TargetGT, map: &MarkerMap, maf: &[f32]) -> Self {
-        let _prof = crate::core::profiler::guard_ibs2_build();
+    fn build_upper_segs(targ_gt: &TargetGT, map: &MarkerMap, maf: &[f32]) -> Vec<Vec<SampleSeg>> {
         let ibs2_markers = Ibs2Markers::new(targ_gt, map, maf);
         let ibs2_sets = Ibs2Sets::new(targ_gt, &ibs2_markers);
         let gen_pos = map.gen_pos();
-        let n_markers = targ_gt.n_markers();
         let n_samples = targ_gt.n_samples();
         let planes = BiallelicGenotypePlanes::try_build(targ_gt);
-
-        let upper_segs: Vec<Vec<SampleSeg>> = (0..n_samples)
+        (0..n_samples)
             .into_par_iter()
             .map(|s| Self::ibs2_upper_segments(targ_gt, gen_pos, &ibs2_sets, planes.as_ref(), s))
-            .collect();
+            .collect()
+    }
 
-        let (ibs2, total_directed_segs) = Self::from_upper_segs_impl(n_markers, n_samples, &upper_segs, false);
+    pub fn new(targ_gt: &TargetGT, map: &MarkerMap, maf: &[f32]) -> Self {
+        let _prof = crate::core::profiler::guard_ibs2_build();
+        let n_markers = targ_gt.n_markers();
+        let n_samples = targ_gt.n_samples();
+        let upper_segs = Self::build_upper_segs(targ_gt, map, maf);
+
+        let (ibs2, total_directed_segs) =
+            Self::from_upper_segs_impl(n_markers, n_samples, &upper_segs, false);
+        crate::core::profiler::record_ibs2_stats(ibs2.n_targ_samples(), total_directed_segs);
+        ibs2
+    }
+
+    /// Builds an IBS2 lookup table indexed directly by PBWT `Steps` coordinates
+    /// instead of raw marker indices, shrinking coordinate ranges ~3x for `Compact8`.
+    pub fn new_for_steps(targ_gt: &TargetGT, map: &MarkerMap, maf: &[f32], steps: &Steps) -> Self {
+        let _prof = crate::core::profiler::guard_ibs2_build();
+        let n_markers = targ_gt.n_markers();
+        let n_samples = targ_gt.n_samples();
+        let mut upper_segs = Self::build_upper_segs(targ_gt, map, maf);
+
+        let total_directed_segs = upper_segs.iter().map(|v| v.len()).sum::<usize>() * 2;
+        if steps.is_empty() {
+            let ibs2 = Self {
+                n_markers: 0,
+                seg_counts: vec![0u32; n_samples],
+                storage: Ibs2Storage::Empty,
+            };
+            crate::core::profiler::record_ibs2_stats(ibs2.n_targ_samples(), total_directed_segs);
+            return ibs2;
+        }
+
+        let mut marker_to_step = vec![0u32; n_markers];
+        for (step, step_u32) in (0..steps.len()).map(|s| (s, s as u32)) {
+            marker_to_step[steps.start(step)..steps.end(step)].fill(step_u32);
+        }
+
+        upper_segs.par_iter_mut().for_each(|segs| {
+            if segs.is_empty() {
+                return;
+            }
+            let mut write = 0usize;
+            for read in 0..segs.len() {
+                let ss = segs[read];
+                let mapped_start = marker_to_step[ss.start as usize];
+                let mapped_end = marker_to_step[ss.incl_end as usize];
+                if write > 0 {
+                    let prev = &mut segs[write - 1];
+                    if prev.sample == ss.sample && mapped_start <= prev.incl_end + 1 {
+                        if mapped_end > prev.incl_end {
+                            prev.incl_end = mapped_end;
+                        }
+                        continue;
+                    }
+                }
+                segs[write] = SampleSeg {
+                    sample: ss.sample,
+                    start: mapped_start,
+                    incl_end: mapped_end,
+                };
+                write += 1;
+            }
+            segs.truncate(write);
+            if segs.capacity() > segs.len() + 32 {
+                segs.shrink_to_fit();
+            }
+        });
+
+        let (ibs2, _) = Self::from_upper_segs_impl(steps.len(), n_samples, &upper_segs, false);
         crate::core::profiler::record_ibs2_stats(ibs2.n_targ_samples(), total_directed_segs);
         ibs2
     }
@@ -800,83 +1052,53 @@ impl Ibs2 {
         Self::from_upper_segs_impl(n_markers, n_samples, upper_segs, false).0
     }
 
-    fn from_upper_segs_impl(
-        n_markers: usize,
+    fn build_table_from_upper_segs(
+        n_coords: usize,
         n_samples: usize,
         upper_segs: &[Vec<SampleSeg>],
         force_wide: bool,
-    ) -> (Self, usize) {
-        let mut seg_counts = vec![0u32; n_samples];
-        let mut total_upper_segs = 0usize;
-        for (lo, segs) in upper_segs.iter().enumerate() {
-            seg_counts[lo] += segs.len() as u32;
-            total_upper_segs += segs.len();
-            for ss in segs {
-                seg_counts[ss.sample as usize] += 1;
-            }
-        }
-
-        let total_directed_segs = total_upper_segs * 2;
-        if total_upper_segs == 0 {
-            return (
-                Self {
-                    n_markers,
-                    seg_counts,
-                    table: Ibs2Table::Empty,
-                    overflow: Vec::new(),
-                },
-                0,
-            );
-        }
-
-        let per_lo: Vec<(usize, usize, Vec<u64>)> = upper_segs
+        track_has_segs: bool,
+    ) -> (Ibs2Table, Vec<u64>, Vec<u64>) {
+        let per_lo: Vec<(usize, usize)> = upper_segs
             .par_iter()
             .map(|segs| {
                 let mut n_pairs = 0usize;
-                let mut max_multi_len = 0usize;
-                let mut lo_ov = Vec::new();
-                let mut idx = 0usize;
-                while idx < segs.len() {
-                    let hi = segs[idx].sample;
-                    let start = idx;
-                    idx += 1;
-                    while idx < segs.len() && segs[idx].sample == hi {
-                        idx += 1;
-                    }
-                    let run_len = idx - start;
+                let mut ov_len = 0usize;
+                for run in segs.chunk_by(|a, b| a.sample == b.sample) {
+                    let run_len = run.len();
                     n_pairs += 1;
                     if run_len >= 2 {
-                        max_multi_len = max_multi_len.max(run_len);
-                        for ss in &segs[start..idx] {
-                            lo_ov.push(pack_span(ss.start, ss.incl_end));
-                        }
+                        ov_len += run_len;
                     }
                 }
-                (n_pairs, max_multi_len, lo_ov)
+                (n_pairs, ov_len)
             })
             .collect();
 
         let mut n_unique_pairs = 0usize;
-        let mut max_multi_len = 0usize;
         let mut total_ov = 0usize;
         let mut ov_base = Vec::with_capacity(n_samples);
-        for (n_pairs, local_max, lo_ov) in &per_lo {
+        for &(n_pairs, ov_len) in &per_lo {
             ov_base.push(total_ov);
             n_unique_pairs += n_pairs;
-            max_multi_len = max_multi_len.max(*local_max);
-            total_ov += lo_ov.len();
+            total_ov += ov_len;
         }
 
-        let mut overflow = Vec::with_capacity(total_ov);
-        for (_, _, lo_ov) in per_lo {
-            overflow.extend(lo_ov);
+        if n_unique_pairs == 0 {
+            return (Ibs2Table::Empty, Vec::new(), Vec::new());
         }
+
+        let mut overflow = vec![0u64; total_ov];
+        let mut has_segs = if track_has_segs {
+            vec![0u64; n_samples.div_ceil(64)]
+        } else {
+            Vec::new()
+        };
 
         let use_compact = !force_wide
             && n_samples <= COMPACT_MAX_SAMPLES
-            && n_markers <= COMPACT_MAX_MARKERS
-            && overflow.len() < COMPACT_MAX_OV_LEN
-            && max_multi_len < COMPACT_MAX_MULTI_LEN;
+            && n_coords <= COMPACT_MAX_MARKERS
+            && total_ov < COMPACT_MAX_OV_LEN;
 
         let table = if use_compact {
             let n_buckets = (n_unique_pairs / 4) + 1;
@@ -884,149 +1106,348 @@ impl Ibs2 {
             {
                 // SAFETY: `buckets` is uniquely borrowed here, `CompactBucket` and
                 // `AtomicCompactBucket` share identical 64-byte C layout (`u64` / `AtomicU64`),
-                // and every `hi > lo` pair across all `lo` is unique.
+                // `overflow` slots in `ov_base[lo]..ov_base[lo] + per_lo[lo].1` are disjoint
+                // per `lo`, and every `(lo, hi)` pair is unique.
                 let atomic_buckets = unsafe {
                     std::slice::from_raw_parts(
                         buckets.as_mut_ptr().cast::<AtomicCompactBucket>(),
                         n_buckets,
                     )
                 };
-                upper_segs
-                    .par_iter()
-                    .enumerate()
-                    .for_each(|(lo, segs)| {
-                        let lo_u32 = lo as u32;
-                        let mut ov_cursor = ov_base[lo];
-                        let mut idx = 0usize;
-                        while idx < segs.len() {
-                            let hi = segs[idx].sample;
-                            let start = idx;
-                            idx += 1;
-                            while idx < segs.len() && segs[idx].sample == hi {
-                                idx += 1;
-                            }
-                            let run_len = idx - start;
-                            let pair_key =
-                                ((lo_u32 as u64) << COMPACT_SAMPLE_BITS) | (hi as u64);
-                            let slot_val = if run_len == 1 {
-                                let ss = segs[start];
-                                pair_key
-                                    | ((ss.start as u64) << (COMPACT_SAMPLE_BITS * 2))
-                                    | ((ss.incl_end as u64)
-                                        << (COMPACT_SAMPLE_BITS * 2 + COMPACT_MARKER_BITS))
-                            } else {
-                                let ov_off = ov_cursor;
-                                ov_cursor += run_len;
-                                COMPACT_OV_FLAG
-                                    | pair_key
-                                    | ((ov_off as u64) << (COMPACT_SAMPLE_BITS * 2))
-                                    | ((run_len as u64)
-                                        << (COMPACT_SAMPLE_BITS * 2 + COMPACT_OV_OFF_BITS))
-                            };
-                            let mut b = fast_range(hash_pair(lo_u32, hi), n_buckets);
-                            'insert_compact: loop {
-                                for slot in &atomic_buckets[b].slots {
-                                    if slot
-                                        .compare_exchange(
-                                            0,
-                                            slot_val,
-                                            AtomicOrdering::Relaxed,
-                                            AtomicOrdering::Relaxed,
-                                        )
-                                        .is_ok()
-                                    {
-                                        break 'insert_compact;
-                                    }
-                                }
-                                b += 1;
-                                if b == n_buckets {
-                                    b = 0;
-                                }
-                            }
+                let atomic_ov = unsafe {
+                    std::slice::from_raw_parts(overflow.as_mut_ptr().cast::<AtomicU64>(), total_ov)
+                };
+                let atomic_has = if track_has_segs {
+                    Some(unsafe {
+                        std::slice::from_raw_parts(
+                            has_segs.as_mut_ptr().cast::<AtomicU64>(),
+                            has_segs.len(),
+                        )
+                    })
+                } else {
+                    None
+                };
+                upper_segs.par_iter().enumerate().for_each(|(lo, segs)| {
+                    if segs.is_empty() {
+                        return;
+                    }
+                    if let Some(bits) = atomic_has {
+                        bits[lo >> 6].fetch_or(1u64 << (lo & 63), AtomicOrdering::Relaxed);
+                    }
+                    let lo_u32 = lo as u32;
+                    let mut ov_cursor = ov_base[lo];
+                    for run in segs.chunk_by(|a, b| a.sample == b.sample) {
+                        let hi = run[0].sample;
+                        if let Some(bits) = atomic_has {
+                            let h = hi as usize;
+                            bits[h >> 6].fetch_or(1u64 << (h & 63), AtomicOrdering::Relaxed);
                         }
-                    });
+                        let run_len = run.len();
+                        let pair_key = ((lo_u32 as u64) << COMPACT_SAMPLE_BITS) | (hi as u64);
+                        let slot_val = if run_len == 1 {
+                            let ss = run[0];
+                            pair_key
+                                | ((ss.start as u64) << (COMPACT_SAMPLE_BITS * 2))
+                                | ((ss.incl_end as u64)
+                                    << (COMPACT_SAMPLE_BITS * 2 + COMPACT_MARKER_BITS))
+                        } else {
+                            let ov_off = ov_cursor;
+                            for (idx, ss) in run.iter().enumerate() {
+                                atomic_ov[ov_cursor].store(
+                                    pack_span(ss.start, ss.incl_end, idx + 1 == run_len),
+                                    AtomicOrdering::Relaxed,
+                                );
+                                ov_cursor += 1;
+                            }
+                            COMPACT_OV_FLAG
+                                | pair_key
+                                | ((ov_off as u64) << (COMPACT_SAMPLE_BITS * 2))
+                        };
+                        linear_probe_insert(n_buckets, lo_u32, hi, |b| {
+                            atomic_buckets[b].slots.iter().any(|slot| {
+                                slot.compare_exchange(
+                                    0,
+                                    slot_val,
+                                    AtomicOrdering::Relaxed,
+                                    AtomicOrdering::Relaxed,
+                                )
+                                .is_ok()
+                            })
+                        });
+                    }
+                });
             }
             Ibs2Table::Compact8(buckets)
         } else {
             assert!(
-                n_markers <= WIDE_VAL_MASK as usize,
-                "Ibs2 Wide16 marker count {n_markers} exceeds 31-bit limit"
+                n_coords <= WIDE_VAL_MASK as usize,
+                "Ibs2 Wide16 marker count {n_coords} exceeds 31-bit limit"
             );
             assert!(
-                overflow.len() <= WIDE_VAL_MASK as usize,
-                "Ibs2 Wide16 overflow length {} exceeds 31-bit limit",
-                overflow.len()
+                total_ov <= WIDE_VAL_MASK as usize,
+                "Ibs2 Wide16 overflow length {total_ov} exceeds 31-bit limit"
             );
             let n_buckets = (n_unique_pairs / 2) + 1;
             let mut buckets = vec![WideBucket::ZERO; n_buckets];
             {
                 // SAFETY: `buckets` is uniquely borrowed here, `WideBucket` and
                 // `AtomicWideBucket` share identical 64-byte C layout (`u64` / `AtomicU64`),
-                // and every thread writes `spans[k]` only for the `keys[k]` slot it claimed.
+                // `overflow` slots per `lo` are disjoint, and every thread writes `spans[k]`
+                // only for the `keys[k]` slot it claimed.
                 let atomic_buckets = unsafe {
                     std::slice::from_raw_parts(
                         buckets.as_mut_ptr().cast::<AtomicWideBucket>(),
                         n_buckets,
                     )
                 };
-                upper_segs
-                    .par_iter()
-                    .enumerate()
-                    .for_each(|(lo, segs)| {
-                        let lo_u32 = lo as u32;
-                        let mut ov_cursor = ov_base[lo];
-                        let mut idx = 0usize;
-                        while idx < segs.len() {
-                            let hi = segs[idx].sample;
-                            let start = idx;
-                            idx += 1;
-                            while idx < segs.len() && segs[idx].sample == hi {
-                                idx += 1;
-                            }
-                            let run_len = idx - start;
-                            let pair_key = ((lo_u32 as u64) << 32) | (hi as u64);
-                            let span_val = if run_len == 1 {
-                                let ss = segs[start];
-                                pack_span(ss.start, ss.incl_end)
-                            } else {
-                                let ov_off = ov_cursor;
-                                ov_cursor += run_len;
-                                (ov_off as u64) | WIDE_OV_FLAG | ((run_len as u64) << 32)
-                            };
-                            let mut b = fast_range(hash_pair(lo_u32, hi), n_buckets);
-                            'insert_wide: loop {
-                                for k in 0..4 {
-                                    if atomic_buckets[b].keys[k]
-                                        .compare_exchange(
-                                            0,
-                                            pair_key,
-                                            AtomicOrdering::Relaxed,
-                                            AtomicOrdering::Relaxed,
-                                        )
-                                        .is_ok()
-                                    {
-                                        atomic_buckets[b].spans[k]
-                                            .store(span_val, AtomicOrdering::Relaxed);
-                                        break 'insert_wide;
-                                    }
-                                }
-                                b += 1;
-                                if b == n_buckets {
-                                    b = 0;
-                                }
-                            }
+                let atomic_ov = unsafe {
+                    std::slice::from_raw_parts(overflow.as_mut_ptr().cast::<AtomicU64>(), total_ov)
+                };
+                let atomic_has = if track_has_segs {
+                    Some(unsafe {
+                        std::slice::from_raw_parts(
+                            has_segs.as_mut_ptr().cast::<AtomicU64>(),
+                            has_segs.len(),
+                        )
+                    })
+                } else {
+                    None
+                };
+                upper_segs.par_iter().enumerate().for_each(|(lo, segs)| {
+                    if segs.is_empty() {
+                        return;
+                    }
+                    if let Some(bits) = atomic_has {
+                        bits[lo >> 6].fetch_or(1u64 << (lo & 63), AtomicOrdering::Relaxed);
+                    }
+                    let lo_u32 = lo as u32;
+                    let mut ov_cursor = ov_base[lo];
+                    for run in segs.chunk_by(|a, b| a.sample == b.sample) {
+                        let hi = run[0].sample;
+                        if let Some(bits) = atomic_has {
+                            let h = hi as usize;
+                            bits[h >> 6].fetch_or(1u64 << (h & 63), AtomicOrdering::Relaxed);
                         }
-                    });
+                        let run_len = run.len();
+                        let pair_key = ((lo_u32 as u64) << 32) | (hi as u64);
+                        let span_val = if run_len == 1 {
+                            let ss = run[0];
+                            pack_span(ss.start, ss.incl_end, true) & !(OV_LAST_FLAG)
+                        } else {
+                            let ov_off = ov_cursor;
+                            for (idx, ss) in run.iter().enumerate() {
+                                atomic_ov[ov_cursor].store(
+                                    pack_span(ss.start, ss.incl_end, idx + 1 == run_len),
+                                    AtomicOrdering::Relaxed,
+                                );
+                                ov_cursor += 1;
+                            }
+                            (ov_off as u64) | WIDE_OV_FLAG
+                        };
+                        linear_probe_insert(n_buckets, lo_u32, hi, |b| {
+                            for k in 0..4 {
+                                if atomic_buckets[b].keys[k]
+                                    .compare_exchange(
+                                        0,
+                                        pair_key,
+                                        AtomicOrdering::Relaxed,
+                                        AtomicOrdering::Relaxed,
+                                    )
+                                    .is_ok()
+                                {
+                                    atomic_buckets[b].spans[k]
+                                        .store(span_val, AtomicOrdering::Relaxed);
+                                    return true;
+                                }
+                            }
+                            false
+                        });
+                    }
+                });
             }
             Ibs2Table::Wide16(buckets)
+        };
+        (table, overflow, has_segs)
+    }
+
+    fn choose_epoch_count(
+        n_markers: usize,
+        upper_segs: &[Vec<SampleSeg>],
+        n_unique_pairs: usize,
+    ) -> usize {
+        if n_markers < 128 || n_unique_pairs == 0 {
+            return 1;
+        }
+        let len2 = n_markers.div_ceil(2);
+        let len4 = n_markers.div_ceil(4);
+        let len8 = n_markers.div_ceil(8);
+        let check4 = n_markers >= 64 * 4;
+        let check8 = n_markers >= 64 * 8;
+        let (e2, e4, e8) = upper_segs
+            .par_iter()
+            .map(|segs| {
+                let mut c2 = 0usize;
+                let mut c4 = 0usize;
+                let mut c8 = 0usize;
+                for run in segs.chunk_by(|a, b| a.sample == b.sample) {
+                    let mut m2 = 0u8;
+                    let mut m4 = 0u8;
+                    let mut m8 = 0u8;
+                    for ss in run {
+                        let s = ss.start as usize;
+                        let e = ss.incl_end as usize;
+                        let a2 = s / len2;
+                        let b2 = e / len2;
+                        m2 |= ((1u8 << (b2 - a2 + 1)) - 1) << a2;
+                        if check4 {
+                            let a4 = s / len4;
+                            let b4 = e / len4;
+                            m4 |= ((1u8 << (b4 - a4 + 1)) - 1) << a4;
+                        }
+                        if check8 {
+                            let a8 = s / len8;
+                            let b8 = e / len8;
+                            m8 |= (((1u16 << (b8 - a8 + 1)) - 1) << a8) as u8;
+                        }
+                    }
+                    c2 += m2.count_ones() as usize;
+                    c4 += m4.count_ones() as usize;
+                    c8 += m8.count_ones() as usize;
+                }
+                (c2, c4, c8)
+            })
+            .reduce(|| (0, 0, 0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
+
+        let limit = (n_unique_pairs * 3) / 2;
+        if check8 && e8 <= limit {
+            8
+        } else if check4 && e4 <= limit {
+            4
+        } else if e2 <= limit {
+            2
+        } else {
+            1
+        }
+    }
+
+    fn from_upper_segs_impl(
+        n_markers: usize,
+        n_samples: usize,
+        upper_segs: &[Vec<SampleSeg>],
+        force_wide: bool,
+    ) -> (Self, usize) {
+        Self::from_upper_segs_with_epochs(n_markers, n_samples, upper_segs, force_wide, None)
+    }
+
+    fn from_upper_segs_with_epochs(
+        n_markers: usize,
+        n_samples: usize,
+        upper_segs: &[Vec<SampleSeg>],
+        force_wide: bool,
+        epoch_override: Option<usize>,
+    ) -> (Self, usize) {
+        let mut seg_counts = vec![0u32; n_samples];
+        let (total_upper_segs, n_unique_pairs) = {
+            // SAFETY: `seg_counts` has unique ownership here and `AtomicU32` has identical
+            // size and alignment to `u32`.
+            let atomic_counts = unsafe {
+                std::slice::from_raw_parts(
+                    seg_counts.as_mut_ptr().cast::<AtomicU32>(),
+                    n_samples,
+                )
+            };
+            upper_segs
+                .par_iter()
+                .enumerate()
+                .map(|(lo, segs)| {
+                    if segs.is_empty() {
+                        return (0usize, 0usize);
+                    }
+                    atomic_counts[lo].fetch_add(segs.len() as u32, AtomicOrdering::Relaxed);
+                    let mut pairs = 0usize;
+                    for run in segs.chunk_by(|a, b| a.sample == b.sample) {
+                        pairs += 1;
+                        atomic_counts[run[0].sample as usize]
+                            .fetch_add(run.len() as u32, AtomicOrdering::Relaxed);
+                    }
+                    (segs.len(), pairs)
+                })
+                .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+        };
+
+        let total_directed_segs = total_upper_segs * 2;
+        if total_upper_segs == 0 {
+            return (
+                Self {
+                    n_markers,
+                    seg_counts,
+                    storage: Ibs2Storage::Empty,
+                },
+                0,
+            );
+        }
+
+        let n_epochs = epoch_override.unwrap_or_else(|| {
+            if force_wide {
+                1
+            } else {
+                Self::choose_epoch_count(n_markers, upper_segs, n_unique_pairs)
+            }
+        });
+
+        let storage = if n_epochs <= 1 {
+            let (table, overflow, _) =
+                Self::build_table_from_upper_segs(n_markers, n_samples, upper_segs, force_wide, false);
+            Ibs2Storage::Single { table, overflow }
+        } else {
+            let epoch_len = n_markers.div_ceil(n_epochs);
+            let epochs: Vec<EpochTable> = (0..n_epochs)
+                .map(|e| {
+                    let e_start = e * epoch_len;
+                    let e_end = ((e + 1) * epoch_len).min(n_markers);
+                    let e_len = e_end - e_start;
+                    let e_incl_end = (e_end - 1) as u32;
+                    let e_start_u32 = e_start as u32;
+                    let epoch_upper: Vec<Vec<SampleSeg>> = upper_segs
+                        .par_iter()
+                        .map(|segs| {
+                            let mut out = Vec::new();
+                            for &ss in segs {
+                                if ss.incl_end >= e_start_u32 && ss.start <= e_incl_end {
+                                    let ls = ss.start.max(e_start_u32) - e_start_u32;
+                                    let le = ss.incl_end.min(e_incl_end) - e_start_u32;
+                                    out.push(SampleSeg {
+                                        sample: ss.sample,
+                                        start: ls,
+                                        incl_end: le,
+                                    });
+                                }
+                            }
+                            out
+                        })
+                        .collect();
+                    let (table, overflow, has_segs) = Self::build_table_from_upper_segs(
+                        e_len,
+                        n_samples,
+                        &epoch_upper,
+                        force_wide,
+                        true,
+                    );
+                    EpochTable {
+                        has_segs,
+                        table,
+                        overflow,
+                    }
+                })
+                .collect();
+            Ibs2Storage::Epoched { epoch_len, epochs }
         };
 
         (
             Self {
                 n_markers,
                 seg_counts,
-                table,
-                overflow,
+                storage,
             },
             total_directed_segs,
         )
@@ -1040,7 +1461,7 @@ impl Ibs2 {
         sample: usize,
     ) -> Vec<SampleSeg> {
         let mut seg_list = ibs2_sets.seg_list_upper(sample);
-        seg_list.sort_by(SampleSeg::cmp_by_sample);
+        seg_list.sort_unstable_by(SampleSeg::cmp_by_sample);
         seg_list = Self::merge_segments(seg_list, gen_pos);
         if let Some(p) = planes {
             for ss in &mut seg_list {
@@ -1054,6 +1475,9 @@ impl Ibs2 {
         seg_list = Self::merge_segments(seg_list, gen_pos);
         seg_list
             .retain(|ss| (gen_pos[ss.incl_end as usize] - gen_pos[ss.start as usize]) >= MIN_IBS2_CM);
+        if seg_list.capacity() > seg_list.len() + 32 {
+            seg_list.shrink_to_fit();
+        }
         seg_list
     }
 
@@ -1132,7 +1556,91 @@ impl Ibs2 {
     }
 
     #[inline]
+    pub fn step_view(&self, step: usize) -> Ibs2StepView<'_> {
+        let n_targ = self.seg_counts.len();
+        let Ok(step_u32) = u32::try_from(step) else {
+            return Ibs2StepView {
+                seg_counts: &self.seg_counts,
+                epoch_has_segs: Some(&[]),
+                table: &EMPTY_TABLE,
+                overflow: &[],
+                local_step: 0,
+                n_targ,
+            };
+        };
+        match &self.storage {
+            Ibs2Storage::Empty => Ibs2StepView {
+                seg_counts: &self.seg_counts,
+                epoch_has_segs: Some(&[]),
+                table: &EMPTY_TABLE,
+                overflow: &[],
+                local_step: 0,
+                n_targ,
+            },
+            Ibs2Storage::Single { table, overflow } => Ibs2StepView {
+                seg_counts: &self.seg_counts,
+                epoch_has_segs: None,
+                table,
+                overflow,
+                local_step: step_u32,
+                n_targ,
+            },
+            Ibs2Storage::Epoched { epoch_len, epochs } => {
+                if step >= self.n_markers {
+                    return Ibs2StepView {
+                        seg_counts: &self.seg_counts,
+                        epoch_has_segs: Some(&[]),
+                        table: &EMPTY_TABLE,
+                        overflow: &[],
+                        local_step: 0,
+                        n_targ,
+                    };
+                }
+                let e = step / epoch_len;
+                let ep = &epochs[e];
+                let local_step = (step - e * epoch_len) as u32;
+                Ibs2StepView {
+                    seg_counts: &self.seg_counts,
+                    epoch_has_segs: Some(&ep.has_segs),
+                    table: &ep.table,
+                    overflow: &ep.overflow,
+                    local_step,
+                    n_targ,
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn has_segments_at_step(&self, targ_sample: usize, step: usize) -> bool {
+        if self.seg_counts[targ_sample] == 0 {
+            return false;
+        }
+        match &self.storage {
+            Ibs2Storage::Empty => false,
+            Ibs2Storage::Single { .. } => true,
+            Ibs2Storage::Epoched { epoch_len, epochs } => {
+                let e = step / epoch_len;
+                if let Some(ep) = epochs.get(e) {
+                    if ep.has_segs.is_empty() {
+                        false
+                    } else {
+                        ((ep.has_segs[targ_sample >> 6] >> (targ_sample & 63)) & 1) != 0
+                    }
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    #[inline]
     pub fn prefetch_pair(&self, s1: usize, s2: usize) {
+        self.prefetch_pair_step(s1, s2, 0);
+    }
+
+    #[inline]
+    pub fn prefetch_pair_step(&self, s1: usize, s2: usize, step: usize) {
         let n_targ = self.seg_counts.len();
         if s1 == s2 || s1 >= n_targ || s2 >= n_targ {
             return;
@@ -1142,16 +1650,13 @@ impl Ibs2 {
         } else {
             (s2 as u32, s1 as u32)
         };
-        let h = hash_pair(lo, hi);
-        match &self.table {
-            Ibs2Table::Empty => {}
-            Ibs2Table::Compact8(buckets) => {
-                let b = fast_range(h, buckets.len());
-                prefetch_read(&buckets[b]);
-            }
-            Ibs2Table::Wide16(buckets) => {
-                let b = fast_range(h, buckets.len());
-                prefetch_read(&buckets[b]);
+        match &self.storage {
+            Ibs2Storage::Empty => {}
+            Ibs2Storage::Single { table, .. } => prefetch_table(table, lo, hi),
+            Ibs2Storage::Epoched { epoch_len, epochs } => {
+                if let Some(ep) = epochs.get(step / epoch_len) {
+                    prefetch_table(&ep.table, lo, hi);
+                }
             }
         }
     }
@@ -1168,6 +1673,17 @@ impl Ibs2 {
             return false;
         }
         self.are_ibs2_range_unchecked(targ_sample, other_sample, marker, marker)
+    }
+
+    #[inline]
+    pub fn are_ibs2_step(&self, targ_sample: usize, other_sample: usize, step: usize) -> bool {
+        if targ_sample == other_sample {
+            return true;
+        }
+        if other_sample >= self.n_targ_samples() {
+            return false;
+        }
+        self.are_ibs2_range_unchecked(targ_sample, other_sample, step, step)
     }
 
     #[inline]
@@ -1205,82 +1721,28 @@ impl Ibs2 {
         } else {
             (s2 as u32, s1 as u32)
         };
-        let h = hash_pair(lo, hi);
 
-        match &self.table {
-            Ibs2Table::Empty => false,
-            Ibs2Table::Compact8(buckets) => {
-                let n_buckets = buckets.len();
-                let mut b = fast_range(h, n_buckets);
-                let pair_key = ((lo as u64) << COMPACT_SAMPLE_BITS) | (hi as u64);
-                loop {
-                    for &slot in &buckets[b].slots {
-                        if slot == 0 {
-                            return false;
-                        }
-                        if (slot & COMPACT_KEY_MASK) == pair_key {
-                            if (slot & COMPACT_OV_FLAG) == 0 {
-                                let seg_start = ((slot >> (COMPACT_SAMPLE_BITS * 2))
-                                    & COMPACT_MARKER_MASK)
-                                    as u32;
-                                let seg_end = ((slot
-                                    >> (COMPACT_SAMPLE_BITS * 2 + COMPACT_MARKER_BITS))
-                                    & COMPACT_MARKER_MASK)
-                                    as u32;
-                                return start_u32 <= seg_end && seg_start <= incl_end_u32;
-                            }
-                            let ov_off = ((slot >> (COMPACT_SAMPLE_BITS * 2))
-                                & COMPACT_OV_OFF_MASK)
-                                as usize;
-                            let ov_len = ((slot
-                                >> (COMPACT_SAMPLE_BITS * 2 + COMPACT_OV_OFF_BITS))
-                                & COMPACT_OV_LEN_MASK)
-                                as usize;
-                            return check_overflow(
-                                &self.overflow[ov_off..ov_off + ov_len],
-                                start_u32,
-                                incl_end_u32,
-                            );
-                        }
-                    }
-                    b += 1;
-                    if b == n_buckets {
-                        b = 0;
-                    }
-                }
+        match &self.storage {
+            Ibs2Storage::Empty => false,
+            Ibs2Storage::Single { table, overflow } => {
+                query_table_range(table, overflow, lo, hi, start_u32, incl_end_u32)
             }
-            Ibs2Table::Wide16(buckets) => {
-                let n_buckets = buckets.len();
-                let mut b = fast_range(h, n_buckets);
-                let pair_key = ((lo as u64) << 32) | (hi as u64);
-                loop {
-                    let bucket = &buckets[b];
-                    for k in 0..4 {
-                        let key = bucket.keys[k];
-                        if key == 0 {
-                            return false;
-                        }
-                        if key == pair_key {
-                            let span = bucket.spans[k];
-                            if (span & WIDE_OV_FLAG) == 0 {
-                                let seg_start = (span & WIDE_VAL_MASK) as u32;
-                                let seg_end = (span >> 32) as u32;
-                                return start_u32 <= seg_end && seg_start <= incl_end_u32;
-                            }
-                            let ov_off = (span & WIDE_VAL_MASK) as usize;
-                            let ov_len = (span >> 32) as usize;
-                            return check_overflow(
-                                &self.overflow[ov_off..ov_off + ov_len],
-                                start_u32,
-                                incl_end_u32,
-                            );
-                        }
-                    }
-                    b += 1;
-                    if b == n_buckets {
-                        b = 0;
+            Ibs2Storage::Epoched { epoch_len, epochs } => {
+                if start >= self.n_markers {
+                    return false;
+                }
+                let capped_end = incl_end.min(self.n_markers - 1);
+                let e_start = start / epoch_len;
+                let e_end = capped_end / epoch_len;
+                for (e, ep) in epochs.iter().enumerate().take(e_end + 1).skip(e_start) {
+                    let base = e * epoch_len;
+                    let local_s = start.saturating_sub(base) as u32;
+                    let local_e = (capped_end - base).min(epoch_len - 1) as u32;
+                    if query_table_range(&ep.table, &ep.overflow, lo, hi, local_s, local_e) {
+                        return true;
                     }
                 }
+                false
             }
         }
     }
@@ -1600,12 +2062,24 @@ mod tests {
         }
 
         let (compact, total_dir_c) =
-            Ibs2::from_upper_segs_impl(n_markers, n_samples, &upper_segs, false);
+            Ibs2::from_upper_segs_with_epochs(n_markers, n_samples, &upper_segs, false, Some(1));
         let (wide, total_dir_w) =
-            Ibs2::from_upper_segs_impl(n_markers, n_samples, &upper_segs, true);
+            Ibs2::from_upper_segs_with_epochs(n_markers, n_samples, &upper_segs, true, Some(1));
         assert_eq!(total_dir_c, total_dir_w);
-        assert!(matches!(compact.table, Ibs2Table::Compact8(_)));
-        assert!(matches!(wide.table, Ibs2Table::Wide16(_)));
+        assert!(matches!(
+            compact.storage,
+            Ibs2Storage::Single {
+                table: Ibs2Table::Compact8(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            wide.storage,
+            Ibs2Storage::Single {
+                table: Ibs2Table::Wide16(_),
+                ..
+            }
+        ));
 
         for s in 0..n_samples {
             assert_eq!(compact.n_ibs2_segments(s), wide.n_ibs2_segments(s));
@@ -1641,5 +2115,179 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ibs2_step_indexed_matches_marker_range_queries() {
+        let mut chrom_ids = ChromIds::new();
+        let c0 = chrom_ids.get_or_insert("1").unwrap();
+        let n_markers = 600usize;
+        let n_samples = 18usize;
+
+        let mut mt = MarkerTable::new();
+        for m in 0..n_markers {
+            mt.push(
+                c0,
+                (m as u32 + 1) * 50_000,
+                -1,
+                &format!("m{m}"),
+                "A",
+                &["G"],
+                None,
+            )
+            .unwrap();
+        }
+        let mt = Arc::new(mt);
+        let map = MarkerMap::create(&GeneticMap::default(), &mt).unwrap();
+        let steps = Steps::new(map.clone(), 0.14).unwrap();
+        let sample_ids: Vec<String> = (0..n_samples).map(|i| format!("S{i}")).collect();
+        let samples = Arc::new(SampleTable::all_diploid(sample_ids).unwrap());
+
+        // Construct multi-segment IBS2 pairs across the 30 cM window (0.05 cM/marker).
+        let mut alleles = vec![0i16; n_markers * n_samples * 2];
+        for m in 0..n_markers {
+            let base = m * n_samples * 2;
+            // S0 and S1 match on [0, 120] and [280, 420] and [500, 599] (broken at 121..279 and 421..499)
+            alleles[base] = 0;
+            alleles[base + 1] = 1;
+            let s1_alt = if (121..=279).contains(&m) || (421..=499).contains(&m) {
+                0
+            } else {
+                1
+            };
+            alleles[base + 2] = 0;
+            alleles[base + 3] = s1_alt;
+            // S2 matches S0 only on [200, 350]
+            let s2_alt = if (200..=350).contains(&m) { 1 } else { 0 };
+            alleles[base + 4] = 0;
+            alleles[base + 5] = s2_alt;
+            for s in 3..n_samples {
+                let a = if (s + m) % 2 == 0 { 0 } else { 1 };
+                alleles[base + 2 * s] = a;
+                alleles[base + 2 * s + 1] = a;
+            }
+        }
+
+        let targ_gt =
+            TargetGT::new(mt, samples, alleles, BitArray::new(n_markers * n_samples)).unwrap();
+        let maf = vec![0.4f32; n_markers];
+        let ibs2_mkr = Ibs2::new(&targ_gt, &map, &maf);
+        let ibs2_step = Ibs2::new_for_steps(&targ_gt, &map, &maf, &steps);
+
+        for s1 in 0..n_samples {
+            for s2 in 0..n_samples {
+                for step in 0..steps.len() {
+                    let expected =
+                        ibs2_mkr.are_ibs2_range(s1, s2, steps.start(step), steps.end(step) - 1);
+                    let actual = ibs2_step.are_ibs2_step(s1, s2, step);
+                    assert_eq!(
+                        actual, expected,
+                        "mismatch at s1={s1} s2={s2} step={step} (m={}..{})",
+                        steps.start(step),
+                        steps.end(step)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ibs2_epoched_and_compact8_unbounded_overflow_match_wide16() {
+        let n_samples = 32usize;
+        let n_markers = 600usize;
+        let mut upper_segs: Vec<Vec<SampleSeg>> = vec![Vec::new(); n_samples];
+        // Pair (0, 3) has 25 disjoint segments (> old 4-bit max of 17).
+        for k in 0..25 {
+            let s = k * 20;
+            upper_segs[0].push(SampleSeg::new(3, s, s + 8));
+        }
+        // Pair (1, 7) spans across epoch boundaries.
+        upper_segs[1].push(SampleSeg::new(7, 40, 190));
+        upper_segs[1].push(SampleSeg::new(7, 310, 520));
+        // Local pair only in middle epoch
+        upper_segs[4].push(SampleSeg::new(9, 250, 290));
+
+        let (single, dir_s) =
+            Ibs2::from_upper_segs_with_epochs(n_markers, n_samples, &upper_segs, false, Some(1));
+        assert!(matches!(
+            single.storage,
+            Ibs2Storage::Single {
+                table: Ibs2Table::Compact8(_),
+                ..
+            }
+        ));
+        let (wide, dir_w) =
+            Ibs2::from_upper_segs_with_epochs(n_markers, n_samples, &upper_segs, true, Some(1));
+        assert_eq!(dir_s, dir_w);
+
+        for e in [2usize, 4, 8] {
+            let (epoched, dir_e) =
+                Ibs2::from_upper_segs_with_epochs(n_markers, n_samples, &upper_segs, false, Some(e));
+            assert_eq!(dir_e, dir_s);
+            assert!(matches!(
+                epoched.storage,
+                Ibs2Storage::Epoched { ref epochs, .. } if epochs.len() == e
+            ));
+            // Sample 4 only has a segment overlapping step 250..=290.
+            assert!(epoched.has_segments_at_step(4, 260));
+            assert!(epoched.step_view(260).has_segments(4));
+            if e >= 4 {
+                assert!(!epoched.has_segments_at_step(4, 0));
+                assert!(!epoched.step_view(0).has_segments(4));
+                assert!(!epoched.has_segments_at_step(4, 590));
+                assert!(!epoched.step_view(590).has_segments(4));
+            }
+            for step in (0..n_markers).step_by(17) {
+                let view_e = epoched.step_view(step);
+                let view_s = single.step_view(step);
+                for s1 in 0..10 {
+                    assert_eq!(view_e.has_segments(s1), epoched.has_segments_at_step(s1, step));
+                    assert_eq!(view_s.has_segments(s1), single.has_segments(s1));
+                    for s2 in 0..10 {
+                        view_e.prefetch_pair(s1, s2);
+                        view_s.prefetch_pair(s1, s2);
+                        assert_eq!(
+                            view_e.are_ibs2(s1, s2),
+                            wide.are_ibs2_step(s1, s2, step),
+                            "step_view epoch={e} s1={s1} s2={s2} step={step}"
+                        );
+                        assert_eq!(
+                            view_s.are_ibs2(s1, s2),
+                            wide.are_ibs2_step(s1, s2, step),
+                            "step_view single s1={s1} s2={s2} step={step}"
+                        );
+                    }
+                }
+            }
+            for s1 in 0..10 {
+                for s2 in 0..10 {
+                    epoched.prefetch_pair_step(s1, s2, 260);
+                    for step in (0..n_markers).step_by(17) {
+                        assert_eq!(
+                            epoched.are_ibs2_step(s1, s2, step),
+                            wide.are_ibs2_step(s1, s2, step),
+                            "epoch={e} s1={s1} s2={s2} step={step}"
+                        );
+                    }
+                    for &(a, b) in &[(0, 60), (50, 200), (140, 320), (240, 599), (0, 599)] {
+                        assert_eq!(
+                            epoched.are_ibs2_range(s1, s2, a, b),
+                            wide.are_ibs2_range(s1, s2, a, b),
+                            "epoch={e} s1={s1} s2={s2} [{a},{b}]"
+                        );
+                    }
+                    assert_eq!(
+                        single.are_ibs2_range(s1, s2, 0, n_markers - 1),
+                        wide.are_ibs2_range(s1, s2, 0, n_markers - 1)
+                    );
+                }
+            }
+        }
+        let empty = Ibs2::from_upper_segs(100, 12, &vec![Vec::new(); 12]);
+        let ev = empty.step_view(10);
+        assert!(!ev.has_segments(0));
+        ev.prefetch_pair(0, 1);
+        assert!(ev.are_ibs2(0, 0));
+        assert!(!ev.are_ibs2(0, 1));
     }
 }

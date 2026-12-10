@@ -1763,10 +1763,7 @@ fn vcf_auto_upgrades_tbi_to_csi_above_512mbp_and_multi_contig_bcf_bgzf_blocks() 
 }
 
 #[test]
-fn imp_state_mem_gb_subwindow_streaming_matches_single_pass_and_exact_unchanged() {
-    use beaglers::io::bgzip::open_maybe_gzip;
-    use std::io::Read;
-
+fn imp_state_mem_gb_subwindow_streaming_matches_single_pass() {
     let tmp = TempDir::new().unwrap();
     let gt = fixture("targ_chr22_phased.vcf.gz");
     let bref = fixture("ref_chr22.bref3");
@@ -1864,45 +1861,6 @@ fn imp_state_mem_gb_subwindow_streaming_matches_single_pass_and_exact_unchanged(
             assert_eq!(bcf_gt.allele(m, h), vcf_gt.allele(m, h));
         }
     }
-
-    // 2. --exact + --imp-state-mem-gb 0.00005 must remain 100% single-pass & byte-identical to --exact
-    let exact_a = tmp.path().join("exact_a");
-    let exact_b = tmp.path().join("exact_b");
-    for (out, extra) in [(&exact_a, None), (&exact_b, Some("0.00005"))] {
-        let mut args = vec![
-            "--gt",
-            gt.to_str().unwrap(),
-            "--ref",
-            bref.to_str().unwrap(),
-            "--map",
-            map.to_str().unwrap(),
-            "--out",
-            out.to_str().unwrap(),
-            "--exact",
-            "--threads",
-            "2",
-        ];
-        if let Some(v) = extra {
-            args.push("--imp-state-mem-gb");
-            args.push(v);
-        }
-        let res = run_beaglers(&args);
-        assert!(res.status.success());
-    }
-    let mut exact_a_bytes = Vec::new();
-    let mut exact_b_bytes = Vec::new();
-    open_maybe_gzip(&tmp.path().join("exact_a.vcf.gz"))
-        .unwrap()
-        .read_to_end(&mut exact_a_bytes)
-        .unwrap();
-    open_maybe_gzip(&tmp.path().join("exact_b.vcf.gz"))
-        .unwrap()
-        .read_to_end(&mut exact_b_bytes)
-        .unwrap();
-    assert_eq!(
-        exact_a_bytes, exact_b_bytes,
-        "--exact must ignore sub-window splitting and stay byte-identical"
-    );
 }
 
 #[test]

@@ -2,7 +2,8 @@
 //! parallel positional I/O primitives, avoiding page-cache / `mmap` I/O storms at HPC scale.
 
 use anyhow::{Context, Result, bail};
-use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
+use rayon::prelude::*;
+use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
@@ -105,8 +106,8 @@ impl AlignedBuf {
         let alloc_len = len.max(align).next_multiple_of(align);
         let layout =
             Layout::from_size_align(alloc_len, align).expect("valid page-aligned Layout");
-        // SAFETY: `alloc_len >= DIRECT_ALIGN > 0`.
-        let raw = unsafe { alloc(layout) };
+        // SAFETY: `alloc_len >= DIRECT_ALIGN > 0`. Zero-initialized so slice views are always valid.
+        let raw = unsafe { alloc_zeroed(layout) };
         let Some(ptr) = NonNull::new(raw) else {
             handle_alloc_error(layout);
         };
@@ -124,13 +125,13 @@ impl AlignedBuf {
 
     #[inline]
     fn as_slice(&self) -> &[u8] {
-        // SAFETY: `ptr` is valid for `self.len` bytes; callers track initialized prefix.
+        // SAFETY: `ptr` is zero-initialized and valid for `self.len` bytes.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 
     #[inline]
     fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `ptr` is uniquely owned and valid for `self.len` bytes.
+        // SAFETY: `ptr` is uniquely owned, zero-initialized, and valid for `self.len` bytes.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
 }
@@ -614,37 +615,29 @@ impl DirectPositionalReader {
         let file = &self.file;
         let chunk_bytes = self.chunk_bytes;
         let slab_slice = &mut self.slab.as_mut_slice()[..target_len];
-        let mut saw_unsupported = false;
-        let mut first_err: Option<io::Error> = None;
-
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(n_chunks);
-            for (idx, chunk) in slab_slice.chunks_mut(chunk_bytes).enumerate() {
+        let results: Vec<io::Result<()>> = slab_slice
+            .par_chunks_mut(chunk_bytes)
+            .enumerate()
+            .map(|(idx, chunk)| {
                 let rel_start = idx * chunk_bytes;
                 let expected = valid_total.saturating_sub(rel_start).min(chunk.len());
                 let chunk_off = aligned_off + rel_start as u64;
-                handles
-                    .push(scope.spawn(move || pread_exact_or_eof(file, chunk, chunk_off, expected)));
-            }
-            for h in handles {
-                match h.join() {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        if is_direct_unsupported(&e) {
-                            saw_unsupported = true;
-                        }
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
-                    }
-                    Err(_) => {
-                        if first_err.is_none() {
-                            first_err = Some(io::Error::other("parallel pread worker panicked"));
-                        }
-                    }
+                pread_exact_or_eof(file, chunk, chunk_off, expected)
+            })
+            .collect();
+
+        let mut saw_unsupported = false;
+        let mut first_err: Option<io::Error> = None;
+        for res in results {
+            if let Err(e) = res {
+                if is_direct_unsupported(&e) {
+                    saw_unsupported = true;
+                }
+                if first_err.is_none() {
+                    first_err = Some(e);
                 }
             }
-        });
+        }
 
         if saw_unsupported && self.active_direct {
             log::warn!(

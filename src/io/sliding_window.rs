@@ -1,4 +1,4 @@
-//! Bounded-channel (`crossbeam_channel::bounded(1)`) sliding windows matching
+//! Bounded-channel (`crossbeam_channel::bounded(0)`) sliding windows matching
 //! `beagle5/vcf/{TargSlidingWindow,RefTargSlidingWindow}.java` and `beagle4/vcf/VcfWindow.java`.
 
 use crate::io::bref3::find_overlap_start_pos;
@@ -15,19 +15,94 @@ use crossbeam_channel::{Receiver, bounded};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
+pub(crate) fn validate_cm_window_params(
+    window_cm: f32,
+    overlap_cm: f32,
+    window_markers: usize,
+) -> Result<()> {
+    if window_cm <= 0.0 || !window_cm.is_finite() {
+        bail!("invalid window_cm: {window_cm}");
+    }
+    if overlap_cm < 0.0 || !overlap_cm.is_finite() {
+        bail!("invalid overlap_cm: {overlap_cm}");
+    }
+    if window_markers == 0 {
+        bail!("window_markers must be > 0");
+    }
+    Ok(())
+}
+
+pub(crate) struct WindowChannel<R = ()> {
+    rx: Option<Receiver<Result<Window>>>,
+    handle: Option<JoinHandle<R>>,
+    finished: bool,
+}
+
+impl<R> WindowChannel<R> {
+    pub(crate) fn new(rx: Receiver<Result<Window>>, handle: JoinHandle<R>) -> Self {
+        Self {
+            rx: Some(rx),
+            handle: Some(handle),
+            finished: false,
+        }
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    pub(crate) fn recv_next(&mut self) -> Result<Option<Window>> {
+        let _prof = profiler::guard_window_read();
+        if self.finished {
+            return Ok(None);
+        }
+        let Some(rx) = self.rx.as_ref() else {
+            self.finished = true;
+            return Ok(None);
+        };
+        match rx.recv() {
+            Ok(Ok(w)) => {
+                if w.last_window {
+                    self.finished = true;
+                }
+                Ok(Some(w))
+            }
+            Ok(Err(e)) => {
+                self.finished = true;
+                Err(e)
+            }
+            Err(_) => {
+                self.finished = true;
+                Ok(None)
+            }
+        }
+    }
+
+    pub(crate) fn join_result(&mut self) -> Option<R> {
+        self.handle.take().and_then(|h| h.join().ok())
+    }
+}
+
+impl<R> Drop for WindowChannel<R> {
+    fn drop(&mut self) {
+        self.rx.take();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 /// Sliding window over target hard-called genotypes (`TargSlidingWindow.java`).
 pub struct TargSlidingWindow {
     samples: Arc<SampleTable>,
     pedigree: Pedigree,
     gen_map: Arc<GeneticMap>,
-    rx: Receiver<Result<Window>>,
+    channel: WindowChannel,
     cum_targ_markers: usize,
-    no_more_windows: bool,
-    handle: Option<JoinHandle<()>>,
 }
 
 impl TargSlidingWindow {
-    /// Spawns a background reader thread pushing `Window`s into a bounded(1) channel.
+    /// Spawns a background reader thread pushing `Window`s into a bounded(0) channel.
     pub fn new<T: TargetRecordIter + 'static>(
         mut targ_it: T,
         gen_map: Arc<GeneticMap>,
@@ -36,20 +111,12 @@ impl TargSlidingWindow {
         window_markers: usize,
         overlap_cm: f32,
     ) -> Result<Self> {
-        if window_cm <= 0.0 || !window_cm.is_finite() {
-            bail!("invalid window_cm: {window_cm}");
-        }
-        if overlap_cm < 0.0 || !overlap_cm.is_finite() {
-            bail!("invalid overlap_cm: {overlap_cm}");
-        }
-        if window_markers == 0 {
-            bail!("window_markers must be > 0");
-        }
+        validate_cm_window_params(window_cm, overlap_cm, window_markers)?;
         let samples = Arc::clone(targ_it.samples());
         let pedigree = ped
             .or_else(|| targ_it.pedigree().cloned())
             .unwrap_or_else(|| Pedigree::unrelated(samples.len()));
-        let (tx, rx) = bounded::<Result<Window>>(1);
+        let (tx, rx) = bounded::<Result<Window>>(0);
         let gm = Arc::clone(&gen_map);
         let s_clone = Arc::clone(&samples);
 
@@ -74,10 +141,8 @@ impl TargSlidingWindow {
             samples,
             pedigree,
             gen_map,
-            rx,
+            channel: WindowChannel::new(rx, handle),
             cum_targ_markers: 0,
-            no_more_windows: false,
-            handle: Some(handle),
         })
     }
 
@@ -106,40 +171,251 @@ impl TargSlidingWindow {
     }
 
     pub fn next_window(&mut self) -> Result<Option<Window>> {
-        let _prof = profiler::guard_window_read();
-        if self.no_more_windows {
-            return Ok(None);
-        }
-        match self.rx.recv() {
-            Ok(Ok(w)) => {
-                if w.last_window {
-                    self.no_more_windows = true;
-                }
-                self.cum_targ_markers += w.indices.n_targ_markers() - w.indices.targ_overlap_end;
-                Ok(Some(w))
-            }
-            Ok(Err(e)) => {
-                self.no_more_windows = true;
-                Err(e)
-            }
-            Err(_) => {
-                self.no_more_windows = true;
-                Ok(None)
-            }
+        if let Some(w) = self.channel.recv_next()? {
+            self.cum_targ_markers += w.indices.n_targ_markers() - w.indices.targ_overlap_end;
+            Ok(Some(w))
+        } else {
+            Ok(None)
         }
     }
 }
 
-impl Drop for TargSlidingWindow {
-    fn drop(&mut self) {
-        // Drain/drop receiver first so sender unblocks if still active
-        let (_, dummy_rx) = bounded(0);
-        let old_rx = std::mem::replace(&mut self.rx, dummy_rx);
-        drop(old_rx);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
+#[inline]
+fn compute_cm_overlap_start<T>(
+    recs: &[T],
+    pos_fn: impl Fn(&T) -> u32,
+    gen_map: &GeneticMap,
+    (chrom_idx, ref_cm_pos, overlap_cm): (u16, u32, f32),
+    overlap_markers: usize,
+    overlap_end: usize,
+) -> Result<usize> {
+    let end_gen_pos = gen_map.gen_pos(chrom_idx, ref_cm_pos)?;
+    let start_gen_pos = end_gen_pos - overlap_cm as f64;
+    let key = gen_map.base_pos(chrom_idx, start_gen_pos)? as i64;
+    let mut ov = find_overlap_start_pos(recs, pos_fn, key, overlap_markers);
+    if ov <= overlap_end && recs.len() > overlap_end {
+        ov = (overlap_end + 1).min(recs.len());
     }
+    Ok(ov)
+}
+
+pub(crate) trait HasMarkerMeta {
+    fn marker(&self) -> &crate::io::MarkerMeta;
+}
+
+impl HasMarkerMeta for TargetRecord {
+    #[inline]
+    fn marker(&self) -> &crate::io::MarkerMeta {
+        &self.marker
+    }
+}
+
+impl HasMarkerMeta for GlMarkerRecord {
+    #[inline]
+    fn marker(&self) -> &crate::io::MarkerMeta {
+        &self.marker
+    }
+}
+
+/// Synchronized reference + target/GL sliding-window driver shared by `RefTargSlidingWindow` and
+/// `RefGlSlidingWindow`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_ref_synced_loop<R, TRec, Ctx>(
+    ref_it: &mut R,
+    mut next_targ_rec: impl FnMut() -> Result<Option<TRec>>,
+    gen_map: &Arc<GeneticMap>,
+    window_cm: f32,
+    window_markers: usize,
+    overlap_cm: f32,
+    impute: bool,
+    missing_msg: &str,
+    tx: &crossbeam_channel::Sender<Result<Window>>,
+    ctx: &mut Ctx,
+    mut try_match: impl FnMut(&mut Ctx, &RefMarkerRecord, &TRec) -> Option<TRec>,
+    mut on_missing_ref: impl FnMut(&mut Ctx, usize),
+    mut on_unmatched_targs: impl FnMut(&mut Ctx, &[TRec], &[bool]),
+    mut build_window: impl FnMut(
+        usize,
+        bool,
+        MarkerIndices,
+        &[TRec],
+        &[RefMarkerRecord],
+    ) -> Result<Window>,
+) -> Result<()>
+where
+    R: RefRecordIter,
+    TRec: HasMarkerMeta,
+{
+    let overlap_markers = (window_markers >> 2).max(1);
+    let mut next_targ = next_targ_rec()?;
+    let mut next_ref = ref_it.next_record()?;
+    if next_targ.is_none() || next_ref.is_none() {
+        bail!("{missing_msg}");
+    }
+
+    let mut targ_overlap: Vec<TRec> = Vec::new();
+    let mut ref_overlap: Vec<RefMarkerRecord> = Vec::new();
+    let mut in_targ_overlap: Vec<bool> = Vec::new();
+
+    let mut targ_recs: Vec<TRec> = Vec::with_capacity(1024);
+    let mut ref_recs: Vec<RefMarkerRecord> = Vec::with_capacity(4096);
+    let mut in_targ: Vec<bool> = Vec::with_capacity(4096);
+
+    let mut pos_ref_buf: Vec<RefMarkerRecord> = Vec::new();
+    let mut pos_targ_buf: Vec<TRec> = Vec::new();
+    let mut window_index = 0usize;
+
+    while let Some(ref nt) = next_targ {
+        let chrom_idx = nt.marker().chrom_idx;
+        while let Some(ref nr) = next_ref
+            && nr.marker.chrom_idx != chrom_idx
+        {
+            next_ref = ref_it.next_record()?;
+        }
+        let Some(ref nr) = next_ref else {
+            break;
+        };
+
+        let next_cm = gen_map.gen_pos(chrom_idx, nr.marker.pos)?;
+        let end_cm = if ref_overlap.is_empty() {
+            next_cm + window_cm as f64
+        } else {
+            next_cm + (window_cm - overlap_cm) as f64
+        };
+        let end_pos = gen_map.base_pos(chrom_idx, end_cm)? as i64;
+
+        let ref_overlap_end = ref_overlap.len();
+        targ_recs.clear();
+        ref_recs.clear();
+        in_targ.clear();
+        targ_recs.append(&mut targ_overlap);
+        ref_recs.append(&mut ref_overlap);
+        in_targ.append(&mut in_targ_overlap);
+
+        while let Some(ref cur_t) = next_targ
+            && cur_t.marker().chrom_idx == chrom_idx
+            && (cur_t.marker().pos as i64) < end_pos
+            && ref_recs.len() < window_markers
+        {
+            let targ_pos = cur_t.marker().pos;
+
+            pos_targ_buf.clear();
+            while let Some(ref ct) = next_targ
+                && ct.marker().chrom_idx == chrom_idx
+                && ct.marker().pos == targ_pos
+            {
+                pos_targ_buf.push(next_targ.take().unwrap());
+                next_targ = next_targ_rec()?;
+            }
+
+            while let Some(ref cr) = next_ref
+                && cr.marker.chrom_idx == chrom_idx
+                && cr.marker.pos < targ_pos
+            {
+                let r = next_ref.take().unwrap();
+                next_ref = ref_it.next_record()?;
+                if impute {
+                    ref_recs.push(r);
+                    in_targ.push(false);
+                }
+            }
+
+            pos_ref_buf.clear();
+            while let Some(ref cr) = next_ref
+                && cr.marker.chrom_idx == chrom_idx
+                && cr.marker.pos == targ_pos
+            {
+                pos_ref_buf.push(next_ref.take().unwrap());
+                next_ref = ref_it.next_record()?;
+            }
+
+            if pos_ref_buf.is_empty() {
+                on_missing_ref(ctx, pos_targ_buf.len());
+                continue;
+            }
+
+            let mut targ_used = vec![false; pos_targ_buf.len()];
+            for r_rec in pos_ref_buf.drain(..) {
+                let mut matched = false;
+                for (ti, t_rec) in pos_targ_buf.iter().enumerate() {
+                    if !targ_used[ti]
+                        && let Some(adj_t) = try_match(ctx, &r_rec, t_rec)
+                    {
+                        targ_used[ti] = true;
+                        targ_recs.push(adj_t);
+                        matched = true;
+                        break;
+                    }
+                }
+                if matched {
+                    ref_recs.push(r_rec);
+                    in_targ.push(true);
+                } else if impute {
+                    ref_recs.push(r_rec);
+                    in_targ.push(false);
+                }
+            }
+            on_unmatched_targs(ctx, &pos_targ_buf, &targ_used);
+        }
+
+        if impute {
+            while let Some(ref cr) = next_ref
+                && cr.marker.chrom_idx == chrom_idx
+                && (cr.marker.pos as i64) < end_pos
+                && ref_recs.len() < window_markers
+            {
+                let r = next_ref.take().unwrap();
+                next_ref = ref_it.next_record()?;
+                ref_recs.push(r);
+                in_targ.push(false);
+            }
+        }
+
+        if targ_recs.is_empty() || ref_recs.is_empty() {
+            bail!(
+                "empty synchronized window at chrom_idx={chrom_idx}, end_pos={end_pos}: ref_recs={}, targ_recs={}",
+                ref_recs.len(),
+                targ_recs.len()
+            );
+        }
+
+        window_index += 1;
+        let last_window = next_targ.is_none() || next_ref.is_none();
+        let chrom_end = last_window
+            || next_ref
+                .as_ref()
+                .is_none_or(|nr| nr.marker.chrom_idx != chrom_idx);
+        let ref_overlap_start = if chrom_end {
+            ref_recs.len()
+        } else {
+            let end_ref_pos = (end_pos - 1).max(0) as u32;
+            let last_pos = ref_recs.last().unwrap().marker.pos;
+            compute_cm_overlap_start(
+                &ref_recs,
+                |r| r.marker.pos,
+                gen_map,
+                (chrom_idx, end_ref_pos.min(last_pos), overlap_cm),
+                overlap_markers,
+                ref_overlap_end,
+            )?
+        };
+
+        let indices = MarkerIndices::new(&in_targ, ref_overlap_end, ref_overlap_start)?;
+        let window = build_window(window_index, last_window, indices, &targ_recs, &ref_recs)?;
+        let targ_ov_start = window.indices.targ_overlap_start;
+        let ref_ov_start = window.indices.overlap_start;
+        if tx.send(Ok(window)).is_err() {
+            return Ok(());
+        }
+        targ_overlap.extend(targ_recs.drain(targ_ov_start..));
+        targ_recs.clear();
+        ref_overlap.extend(ref_recs.drain(ref_ov_start..));
+        ref_recs.clear();
+        in_targ_overlap.extend(in_targ.drain(ref_ov_start..));
+        in_targ.clear();
+    }
+
+    Ok(())
 }
 
 fn run_targ_loop<T: TargetRecordIter>(
@@ -175,13 +451,11 @@ fn run_targ_loop<T: TargetRecordIter>(
         recs.clear();
         recs.append(&mut overlap);
 
-        while let Some(ref c) = next_rec {
-            if c.marker.chrom_idx != chrom_idx
-                || (c.marker.pos as i64) >= end_pos
-                || recs.len() >= window_markers
-            {
-                break;
-            }
+        while let Some(ref c) = next_rec
+            && c.marker.chrom_idx == chrom_idx
+            && (c.marker.pos as i64) < end_pos
+            && recs.len() < window_markers
+        {
             recs.push(next_rec.take().unwrap());
             next_rec = targ_it.next_record()?;
         }
@@ -194,15 +468,15 @@ fn run_targ_loop<T: TargetRecordIter>(
         let overlap_start = if chrom_end {
             recs.len()
         } else {
-            let last_m = recs.len() - 1;
-            let end_gen_pos = gen_map.gen_pos(chrom_idx, recs[last_m].marker.pos)?;
-            let start_gen_pos = end_gen_pos - overlap_cm as f64;
-            let key = gen_map.base_pos(chrom_idx, start_gen_pos)? as i64;
-            let mut ov = find_overlap_start_pos(&recs, |r| r.marker.pos, key, overlap_markers);
-            if ov <= overlap_end && recs.len() > overlap_end {
-                ov = (overlap_end + 1).min(recs.len());
-            }
-            ov
+            let last_pos = recs.last().unwrap().marker.pos;
+            compute_cm_overlap_start(
+                &recs,
+                |r| r.marker.pos,
+                gen_map,
+                (chrom_idx, last_pos, overlap_cm),
+                overlap_markers,
+                overlap_end,
+            )?
         };
 
         let targ_gt = build_target_gt(&recs, Arc::clone(samples))?;
@@ -232,12 +506,10 @@ pub struct RefTargSlidingWindow {
     ref_samples: Arc<SampleTable>,
     pedigree: Pedigree,
     gen_map: Arc<GeneticMap>,
-    rx: Receiver<Result<Window>>,
+    channel: WindowChannel<Option<ReconcileStats>>,
     cum_targ_markers: usize,
     cum_ref_markers: usize,
-    no_more_windows: bool,
     reconcile_stats: Option<ReconcileStats>,
-    handle: Option<JoinHandle<Option<ReconcileStats>>>,
 }
 
 impl RefTargSlidingWindow {
@@ -254,21 +526,13 @@ impl RefTargSlidingWindow {
         impute: bool,
         allow_strand_flip: bool,
     ) -> Result<Self> {
-        if window_cm <= 0.0 || !window_cm.is_finite() {
-            bail!("invalid window_cm: {window_cm}");
-        }
-        if overlap_cm < 0.0 || !overlap_cm.is_finite() {
-            bail!("invalid overlap_cm: {overlap_cm}");
-        }
-        if window_markers == 0 {
-            bail!("window_markers must be > 0");
-        }
+        validate_cm_window_params(window_cm, overlap_cm, window_markers)?;
         let samples = Arc::clone(targ_it.samples());
         let ref_samples = Arc::clone(ref_it.samples());
         let pedigree = ped
             .or_else(|| targ_it.pedigree().cloned())
             .unwrap_or_else(|| Pedigree::unrelated(samples.len()));
-        let (tx, rx) = bounded::<Result<Window>>(1);
+        let (tx, rx) = bounded::<Result<Window>>(0);
         let gm = Arc::clone(&gen_map);
         let targ_s = Arc::clone(&samples);
         let ref_s = Arc::clone(&ref_samples);
@@ -302,12 +566,10 @@ impl RefTargSlidingWindow {
             ref_samples,
             pedigree,
             gen_map,
-            rx,
+            channel: WindowChannel::new(rx, handle),
             cum_targ_markers: 0,
             cum_ref_markers: 0,
-            no_more_windows: false,
             reconcile_stats: None,
-            handle: Some(handle),
         })
     }
 
@@ -344,49 +606,24 @@ impl RefTargSlidingWindow {
     }
 
     fn finish_reconcile_logging(&mut self) {
-        if let Some(h) = self.handle.take()
-            && let Ok(Some(stats)) = h.join()
-        {
+        if let Some(stats) = self.channel.join_result().flatten() {
             self.reconcile_stats = Some(stats);
             stats.log_summary();
         }
     }
 
     pub fn next_window(&mut self) -> Result<Option<Window>> {
-        let _prof = profiler::guard_window_read();
-        if self.no_more_windows {
+        if self.channel.is_finished() {
             self.finish_reconcile_logging();
             return Ok(None);
         }
-        match self.rx.recv() {
-            Ok(Ok(w)) => {
-                if w.last_window {
-                    self.no_more_windows = true;
-                }
-                self.cum_targ_markers += w.indices.n_targ_markers() - w.indices.targ_overlap_end;
-                self.cum_ref_markers += w.indices.n_markers() - w.indices.overlap_end;
-                Ok(Some(w))
-            }
-            Ok(Err(e)) => {
-                self.no_more_windows = true;
-                Err(e)
-            }
-            Err(_) => {
-                self.no_more_windows = true;
-                self.finish_reconcile_logging();
-                Ok(None)
-            }
-        }
-    }
-}
-
-impl Drop for RefTargSlidingWindow {
-    fn drop(&mut self) {
-        let (_, dummy_rx) = bounded(0);
-        let old_rx = std::mem::replace(&mut self.rx, dummy_rx);
-        drop(old_rx);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        if let Some(w) = self.channel.recv_next()? {
+            self.cum_targ_markers += w.indices.n_targ_markers() - w.indices.targ_overlap_end;
+            self.cum_ref_markers += w.indices.n_markers() - w.indices.overlap_end;
+            Ok(Some(w))
+        } else {
+            self.finish_reconcile_logging();
+            Ok(None)
         }
     }
 }
@@ -405,155 +642,56 @@ fn run_ref_targ_loop<R: RefRecordIter, T: TargetRecordIter>(
     allow_strand_flip: bool,
     tx: &crossbeam_channel::Sender<Result<Window>>,
 ) -> Result<Option<ReconcileStats>> {
-    let overlap_markers = (window_markers >> 2).max(1);
     let is_plink = targ_it.is_plink_bed();
-    let mut next_targ = targ_it.next_record()?;
-    let mut next_ref = ref_it.next_record()?;
-    if next_targ.is_none() || next_ref.is_none() {
-        bail!("missing reference or target genotype records");
-    }
-
-    let mut targ_overlap: Vec<TargetRecord> = Vec::new();
-    let mut ref_overlap: Vec<RefMarkerRecord> = Vec::new();
-    let mut in_targ_overlap: Vec<bool> = Vec::new();
-
-    let mut targ_recs: Vec<TargetRecord> = Vec::with_capacity(1024);
-    let mut ref_recs: Vec<RefMarkerRecord> = Vec::with_capacity(4096);
-    let mut in_targ: Vec<bool> = Vec::with_capacity(4096);
-
-    let mut pos_ref_buf: Vec<RefMarkerRecord> = Vec::new();
-    let mut pos_targ_buf: Vec<TargetRecord> = Vec::new();
     let mut stats = ReconcileStats::default();
-    let mut window_index = 0usize;
+    let n_targ_samples = targ_samples.len();
 
-    while let Some(ref nt) = next_targ {
-        let chrom_idx = nt.marker.chrom_idx;
-        // Advance ref iterator to target chromosome
-        while let Some(ref nr) = next_ref {
-            if nr.marker.chrom_idx == chrom_idx {
-                break;
-            }
-            next_ref = ref_it.next_record()?;
-        }
-        let Some(ref nr) = next_ref else {
-            break;
-        };
-
-        let next_cm = gen_map.gen_pos(chrom_idx, nr.marker.pos)?;
-        let end_cm = if ref_overlap.is_empty() {
-            next_cm + window_cm as f64
-        } else {
-            next_cm + (window_cm - overlap_cm) as f64
-        };
-        let end_pos = gen_map.base_pos(chrom_idx, end_cm)? as i64;
-
-        let ref_overlap_end = ref_overlap.len();
-        targ_recs.clear();
-        ref_recs.clear();
-        in_targ.clear();
-        targ_recs.append(&mut targ_overlap);
-        ref_recs.append(&mut ref_overlap);
-        in_targ.append(&mut in_targ_overlap);
-
-        while let Some(ref cur_t) = next_targ {
-            if cur_t.marker.chrom_idx != chrom_idx
-                || (cur_t.marker.pos as i64) >= end_pos
-                || ref_recs.len() >= window_markers
-            {
-                break;
-            }
-            let targ_pos = cur_t.marker.pos;
-
-            // Gather all target records at targ_pos
-            pos_targ_buf.clear();
-            while let Some(ref ct) = next_targ {
-                if ct.marker.chrom_idx == chrom_idx && ct.marker.pos == targ_pos {
-                    pos_targ_buf.push(next_targ.take().unwrap());
-                    next_targ = targ_it.next_record()?;
-                } else {
-                    break;
+    run_ref_synced_loop(
+        ref_it,
+        || targ_it.next_record(),
+        gen_map,
+        window_cm,
+        window_markers,
+        overlap_cm,
+        impute,
+        "missing reference or target genotype records",
+        tx,
+        &mut stats,
+        |stats, r_ref, t_rec| {
+            if is_plink {
+                if r_ref.marker.n_alleles != 2 || t_rec.marker.n_alleles != 2 {
+                    return None;
                 }
-            }
-
-            // Advance ref records strictly before targ_pos
-            while let Some(ref cr) = next_ref {
-                if cr.marker.chrom_idx == chrom_idx && cr.marker.pos < targ_pos {
-                    let r = next_ref.take().unwrap();
-                    next_ref = ref_it.next_record()?;
-                    if impute {
-                        ref_recs.push(r);
-                        in_targ.push(false);
+                let m_res = reconcile_biallelic_alleles(
+                    t_rec.marker.alt_raw(),
+                    t_rec.marker.ref_allele(),
+                    r_ref.marker.ref_allele(),
+                    r_ref.marker.alt_raw(),
+                    allow_strand_flip,
+                );
+                if m_res.is_kept() {
+                    stats.record(m_res);
+                    let mut adj_t = t_rec.clone();
+                    adj_t.marker = r_ref.marker.clone();
+                    if m_res.needs_dosage_flip() {
+                        adj_t.row = Arc::new(t_rec.row.flip_biallelic(n_targ_samples));
                     }
+                    Some(adj_t)
                 } else {
-                    break;
+                    None
                 }
+            } else if r_ref.marker.same_marker(&t_rec.marker) {
+                Some(t_rec.clone())
+            } else {
+                None
             }
-
-            // Gather all ref records at targ_pos
-            pos_ref_buf.clear();
-            while let Some(ref cr) = next_ref {
-                if cr.marker.chrom_idx == chrom_idx && cr.marker.pos == targ_pos {
-                    pos_ref_buf.push(next_ref.take().unwrap());
-                    next_ref = ref_it.next_record()?;
-                } else {
-                    break;
-                }
+        },
+        |stats, missing_cnt| {
+            if is_plink {
+                stats.dropped_not_in_ref += missing_cnt;
             }
-
-            if pos_ref_buf.is_empty() {
-                if is_plink {
-                    stats.dropped_not_in_ref += pos_targ_buf.len();
-                }
-                continue;
-            }
-
-            // Match each ref record at targ_pos against available target records
-            let mut targ_used = vec![false; pos_targ_buf.len()];
-            for r_rec in pos_ref_buf.drain(..) {
-                let mut matched = false;
-                for (ti, t_rec) in pos_targ_buf.iter().enumerate() {
-                    if targ_used[ti] {
-                        continue;
-                    }
-                    if is_plink {
-                        if r_rec.marker.n_alleles != 2 || t_rec.marker.n_alleles != 2 {
-                            continue;
-                        }
-                        let m_res = reconcile_biallelic_alleles(
-                            t_rec.marker.alt_raw(), // .bim A1
-                            t_rec.marker.ref_allele(), // .bim A2
-                            r_rec.marker.ref_allele(),
-                            r_rec.marker.alt_raw(),
-                            allow_strand_flip,
-                        );
-                        if m_res.is_kept() {
-                            stats.record(m_res);
-                            targ_used[ti] = true;
-                            let mut adj_t = t_rec.clone();
-                            adj_t.marker = r_rec.marker.clone();
-                            if m_res.needs_dosage_flip() {
-                                adj_t.row = Arc::new(t_rec.row.flip_biallelic(targ_samples.len()));
-                            }
-                            targ_recs.push(adj_t);
-                            ref_recs.push(r_rec.clone());
-                            in_targ.push(true);
-                            matched = true;
-                            break;
-                        }
-                    } else if r_rec.marker.same_marker(&t_rec.marker) {
-                        targ_used[ti] = true;
-                        targ_recs.push(t_rec.clone());
-                        ref_recs.push(r_rec.clone());
-                        in_targ.push(true);
-                        matched = true;
-                        break;
-                    }
-                }
-                if !matched && impute {
-                    ref_recs.push(r_rec);
-                    in_targ.push(false);
-                }
-            }
+        },
+        |stats, pos_targ_buf, targ_used| {
             if is_plink {
                 for (ti, &used) in targ_used.iter().enumerate() {
                     if !used {
@@ -571,93 +709,33 @@ fn run_ref_targ_loop<R: RefRecordIter, T: TargetRecordIter>(
                     }
                 }
             }
-        }
+        },
+        |window_index, last_window, indices, targ_recs, ref_recs| {
+            let ref_panel = build_ref_panel(ref_recs, Arc::clone(ref_samples))?;
+            let targ_gt = build_target_gt(targ_recs, Arc::clone(targ_samples))?;
+            Window::new(
+                Arc::clone(gen_map),
+                window_index,
+                last_window,
+                indices,
+                Some(targ_gt),
+                None,
+                Some(ref_panel),
+            )
+        },
+    )?;
 
-        if impute {
-            while let Some(ref cr) = next_ref {
-                if cr.marker.chrom_idx != chrom_idx
-                    || (cr.marker.pos as i64) >= end_pos
-                    || ref_recs.len() >= window_markers
-                {
-                    break;
-                }
-                let r = next_ref.take().unwrap();
-                next_ref = ref_it.next_record()?;
-                ref_recs.push(r);
-                in_targ.push(false);
-            }
-        }
-
-        if targ_recs.is_empty() || ref_recs.is_empty() {
-            bail!(
-                "empty window at chrom_idx={chrom_idx}, end_pos={end_pos}: ref_recs={}, targ_recs={}",
-                ref_recs.len(),
-                targ_recs.len()
-            );
-        }
-
-        window_index += 1;
-        let last_window = next_targ.is_none() || next_ref.is_none();
-        let chrom_end = last_window
-            || next_ref
-                .as_ref()
-                .is_none_or(|nr| nr.marker.chrom_idx != chrom_idx);
-        let ref_overlap_start = if chrom_end {
-            ref_recs.len()
-        } else {
-            let end_ref_pos = (end_pos - 1).max(0) as u32;
-            let last_pos = ref_recs.last().unwrap().marker.pos;
-            let ref_cm_pos = end_ref_pos.min(last_pos);
-            let end_gen_pos = gen_map.gen_pos(chrom_idx, ref_cm_pos)?;
-            let start_gen_pos = end_gen_pos - overlap_cm as f64;
-            let key = gen_map.base_pos(chrom_idx, start_gen_pos)? as i64;
-            let mut ov =
-                find_overlap_start_pos(&ref_recs, |r| r.marker.pos, key, overlap_markers);
-            if ov <= ref_overlap_end && ref_recs.len() > ref_overlap_end {
-                ov = (ref_overlap_end + 1).min(ref_recs.len());
-            }
-            ov
-        };
-
-        let indices = MarkerIndices::new(&in_targ, ref_overlap_end, ref_overlap_start)?;
-        let ref_panel = build_ref_panel(&ref_recs, Arc::clone(ref_samples))?;
-        let targ_gt = build_target_gt(&targ_recs, Arc::clone(targ_samples))?;
-        let window = Window::new(
-            Arc::clone(gen_map),
-            window_index,
-            last_window,
-            indices,
-            Some(targ_gt),
-            None,
-            Some(ref_panel),
-        )?;
-
-        let targ_ov_start = window.indices.targ_overlap_start;
-        let ref_ov_start = window.indices.overlap_start;
-        targ_overlap.extend(targ_recs.drain(targ_ov_start..));
-        targ_recs.clear();
-        ref_overlap.extend(ref_recs.drain(ref_ov_start..));
-        ref_recs.clear();
-        in_targ_overlap.extend(in_targ.drain(ref_ov_start..));
-        in_targ.clear();
-        if tx.send(Ok(window)).is_err() {
-            return Ok(None);
-        }
-    }
-
-    Ok(if is_plink { Some(stats) } else { None })
+    Ok(is_plink.then_some(stats))
 }
 
 /// Sliding window over genotype likelihoods (`beagle4/vcf/VcfWindow.java` marker-count mode
-/// or Beagle 5 cM mode via `crossbeam_channel::bounded(1)`).
+/// or Beagle 5 cM mode via `crossbeam_channel::bounded(0)`).
 pub struct GlSlidingWindow {
     samples: Arc<SampleTable>,
     pedigree: Pedigree,
     gen_map: Arc<GeneticMap>,
-    rx: Receiver<Result<Window>>,
+    channel: WindowChannel,
     cum_markers: usize,
-    no_more_windows: bool,
-    handle: Option<JoinHandle<()>>,
 }
 
 impl GlSlidingWindow {
@@ -677,7 +755,7 @@ impl GlSlidingWindow {
         let pedigree = ped
             .or_else(|| gl_it.pedigree().cloned())
             .unwrap_or_else(|| Pedigree::unrelated(samples.len()));
-        let (tx, rx) = bounded::<Result<Window>>(1);
+        let (tx, rx) = bounded::<Result<Window>>(0);
         let gm = Arc::clone(&gen_map);
         let s_clone = Arc::clone(&samples);
 
@@ -701,64 +779,8 @@ impl GlSlidingWindow {
             samples,
             pedigree,
             gen_map,
-            rx,
+            channel: WindowChannel::new(rx, handle),
             cum_markers: 0,
-            no_more_windows: false,
-            handle: Some(handle),
-        })
-    }
-
-    /// Creates a `GlSlidingWindow` using cM `window_cm`, `window_markers`, and `overlap_cm`.
-    pub fn new_cm<G: GlRecordIter + 'static>(
-        mut gl_it: G,
-        gen_map: Arc<GeneticMap>,
-        ped: Option<Pedigree>,
-        window_cm: f32,
-        window_markers: usize,
-        overlap_cm: f32,
-    ) -> Result<Self> {
-        if window_cm <= 0.0 || !window_cm.is_finite() {
-            bail!("invalid window_cm: {window_cm}");
-        }
-        if overlap_cm < 0.0 || !overlap_cm.is_finite() {
-            bail!("invalid overlap_cm: {overlap_cm}");
-        }
-        if window_markers == 0 {
-            bail!("window_markers must be > 0");
-        }
-        let samples = Arc::clone(gl_it.samples());
-        let pedigree = ped
-            .or_else(|| gl_it.pedigree().cloned())
-            .unwrap_or_else(|| Pedigree::unrelated(samples.len()));
-        let (tx, rx) = bounded::<Result<Window>>(1);
-        let gm = Arc::clone(&gen_map);
-        let s_clone = Arc::clone(&samples);
-
-        let handle = thread::Builder::new()
-            .name("gl-sliding-window-cm".into())
-            .spawn(move || {
-                let res = run_gl_cm_loop(
-                    &mut gl_it,
-                    &s_clone,
-                    &gm,
-                    window_cm,
-                    window_markers,
-                    overlap_cm,
-                    &tx,
-                );
-                if let Err(e) = res {
-                    let _ = tx.send(Err(e));
-                }
-            })?;
-
-        Ok(Self {
-            samples,
-            pedigree,
-            gen_map,
-            rx,
-            cum_markers: 0,
-            no_more_windows: false,
-            handle: Some(handle),
         })
     }
 
@@ -783,37 +805,11 @@ impl GlSlidingWindow {
     }
 
     pub fn next_window(&mut self) -> Result<Option<Window>> {
-        let _prof = profiler::guard_window_read();
-        if self.no_more_windows {
-            return Ok(None);
-        }
-        match self.rx.recv() {
-            Ok(Ok(w)) => {
-                if w.last_window {
-                    self.no_more_windows = true;
-                }
-                self.cum_markers += w.indices.n_targ_markers() - w.indices.targ_overlap_end;
-                Ok(Some(w))
-            }
-            Ok(Err(e)) => {
-                self.no_more_windows = true;
-                Err(e)
-            }
-            Err(_) => {
-                self.no_more_windows = true;
-                Ok(None)
-            }
-        }
-    }
-}
-
-impl Drop for GlSlidingWindow {
-    fn drop(&mut self) {
-        let (_, dummy_rx) = bounded(0);
-        let old_rx = std::mem::replace(&mut self.rx, dummy_rx);
-        drop(old_rx);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        if let Some(w) = self.channel.recv_next()? {
+            self.cum_markers += w.indices.n_targ_markers() - w.indices.targ_overlap_end;
+            Ok(Some(w))
+        } else {
+            Ok(None)
         }
     }
 }
@@ -845,22 +841,21 @@ fn run_gl_marker_loop<G: GlRecordIter>(
         recs.clear();
         recs.append(&mut overlap);
 
-        while let Some(ref c) = next_rec {
-            if recs.len() >= max_markers || c.marker.chrom_idx != chrom_idx {
-                break;
-            }
+        while let Some(ref c) = next_rec
+            && recs.len() < max_markers
+            && c.marker.chrom_idx == chrom_idx
+        {
             recs.push(next_rec.take().unwrap());
             next_rec = gl_it.next_record()?;
         }
         if let Some(last) = recs.last() {
             let last_pos = last.marker.pos;
-            while let Some(ref c) = next_rec {
-                if c.marker.chrom_idx == chrom_idx && c.marker.pos == last_pos {
-                    recs.push(next_rec.take().unwrap());
-                    next_rec = gl_it.next_record()?;
-                } else {
-                    break;
-                }
+            while let Some(ref c) = next_rec
+                && c.marker.chrom_idx == chrom_idx
+                && c.marker.pos == last_pos
+            {
+                recs.push(next_rec.take().unwrap());
+                next_rec = gl_it.next_record()?;
             }
         }
 
@@ -904,90 +899,6 @@ fn run_gl_marker_loop<G: GlRecordIter>(
         }
         if last_window {
             break;
-        }
-    }
-    Ok(())
-}
-
-fn run_gl_cm_loop<G: GlRecordIter>(
-    gl_it: &mut G,
-    samples: &Arc<SampleTable>,
-    gen_map: &Arc<GeneticMap>,
-    window_cm: f32,
-    window_markers: usize,
-    overlap_cm: f32,
-    tx: &crossbeam_channel::Sender<Result<Window>>,
-) -> Result<()> {
-    let with_gt = gl_it.has_gt();
-    let overlap_markers = (window_markers >> 2).max(1);
-    let mut next_rec = gl_it.next_record()?;
-    if next_rec.is_none() {
-        bail!("no GL/PL records found");
-    }
-    let mut overlap: Vec<GlMarkerRecord> = Vec::new();
-    let mut recs: Vec<GlMarkerRecord> = Vec::with_capacity(1024);
-    let mut window_index = 0usize;
-
-    while let Some(ref cur) = next_rec {
-        let chrom_idx = cur.marker.chrom_idx;
-        let next_cm = gen_map.gen_pos(chrom_idx, cur.marker.pos)?;
-        let end_cm = if overlap.is_empty() {
-            next_cm + window_cm as f64
-        } else {
-            next_cm + (window_cm - overlap_cm) as f64
-        };
-        let end_pos = gen_map.base_pos(chrom_idx, end_cm)? as i64;
-
-        let overlap_end = overlap.len();
-        recs.clear();
-        recs.append(&mut overlap);
-
-        while let Some(ref c) = next_rec {
-            if c.marker.chrom_idx != chrom_idx
-                || (c.marker.pos as i64) >= end_pos
-                || recs.len() >= window_markers
-            {
-                break;
-            }
-            recs.push(next_rec.take().unwrap());
-            next_rec = gl_it.next_record()?;
-        }
-
-        window_index += 1;
-        let last_window = next_rec.is_none();
-        let chrom_end = next_rec
-            .as_ref()
-            .is_none_or(|n| n.marker.chrom_idx != chrom_idx);
-        let overlap_start = if chrom_end {
-            recs.len()
-        } else {
-            let last_m = recs.len() - 1;
-            let end_gen_pos = gen_map.gen_pos(chrom_idx, recs[last_m].marker.pos)?;
-            let start_gen_pos = end_gen_pos - overlap_cm as f64;
-            let key = gen_map.base_pos(chrom_idx, start_gen_pos)? as i64;
-            let mut ov = find_overlap_start_pos(&recs, |r| r.marker.pos, key, overlap_markers);
-            if ov <= overlap_end && recs.len() > overlap_end {
-                ov = (overlap_end + 1).min(recs.len());
-            }
-            ov
-        };
-
-        let gl_mat = build_gl_matrix(&recs, Arc::clone(samples), with_gt)?;
-        let indices = MarkerIndices::target_only(overlap_end, overlap_start, recs.len())?;
-        let window = Window::new(
-            Arc::clone(gen_map),
-            window_index,
-            last_window,
-            indices,
-            None,
-            Some(gl_mat),
-            None,
-        )?;
-
-        overlap.extend(recs.drain(overlap_start..));
-        recs.clear();
-        if tx.send(Ok(window)).is_err() {
-            return Ok(());
         }
     }
     Ok(())

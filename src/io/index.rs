@@ -4,10 +4,10 @@
 use anyhow::{Context, Result};
 use crate::core::ChromIds;
 use crate::io::bgzip::{
-    AsyncStreamWriter, BGZF_MAX_BLOCK_SIZE, BgzipWriter, append_slice_as_bgzf, flush_stage_as_bgzf,
+    AsyncStreamWriter, BGZF_MAX_BLOCK_SIZE, BgzfCompressor, BgzfLevel, BgzipWriter,
+    append_slice_as_bgzf, flush_stage_as_bgzf, new_bgzf_compressor,
 };
 use crate::io::direct_io::{DirectBufWriter, IoOptions};
-use libdeflater::{CompressionLvl, Compressor};
 use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -354,7 +354,7 @@ impl StreamingIndexBuilder {
         mut self,
         out_data_path: &Path,
         eof_block_coffset: u64,
-        bgzf_level: i32,
+        bgzf_level: u8,
     ) -> Result<Option<PathBuf>> {
         if self.disabled_unsorted {
             return Ok(None);
@@ -538,10 +538,10 @@ pub struct BatchSiteIndex {
 enum SinkMode {
     Bgzip {
         writer: AsyncStreamWriter,
-        level: CompressionLvl,
-        bgzf_level: i32,
+        level: BgzfLevel,
+        bgzf_level: u8,
         single_stage: Vec<u8>,
-        single_comp: Compressor,
+        single_comp: Box<BgzfCompressor>,
         disk_coffset: u64,
     },
     Plain {
@@ -564,20 +564,19 @@ impl IndexedStreamSink {
         out_path: &Path,
         io_opts: IoOptions,
         is_bgzip: bool,
-        bgzf_level: i32,
+        bgzf_level: u8,
         index_cfg: Option<(IndexFormat, usize)>,
         chrom_ids: ChromIds,
     ) -> Result<Self> {
         let bw = DirectBufWriter::create(out_path, io_opts)?;
         let mode = if is_bgzip {
-            let lvl_i32 = bgzf_level.clamp(1, 12);
-            let level = CompressionLvl::new(lvl_i32).unwrap_or_default();
+            let level = crate::io::bgzip::bgzf_level(bgzf_level);
             SinkMode::Bgzip {
                 writer: AsyncStreamWriter::create(bw, true)?,
                 level,
-                bgzf_level: lvl_i32,
+                bgzf_level,
                 single_stage: Vec::with_capacity(BGZF_MAX_BLOCK_SIZE),
-                single_comp: Compressor::new(level),
+                single_comp: Box::new(new_bgzf_compressor(level)),
                 disk_coffset: 0,
             }
         } else {
@@ -605,10 +604,10 @@ impl IndexedStreamSink {
     }
 
     #[inline]
-    pub fn compression_level(&self) -> CompressionLvl {
+    pub fn compression_level(&self) -> BgzfLevel {
         match &self.mode {
             SinkMode::Bgzip { level, .. } => *level,
-            SinkMode::Plain { .. } => CompressionLvl::default(),
+            SinkMode::Plain { .. } => BgzfLevel::default(),
         }
     }
 
@@ -877,7 +876,7 @@ mod tests {
         idx.push_site(1, "chr2", 500, 3, (0x200 << 16) | 10);
         let p = idx.finish(&tbi_base, 0x300, 3).unwrap().unwrap();
         assert_eq!(p, dir.path().join("normal.vcf.gz.tbi"));
-        let mut dec = flate2::read::MultiGzDecoder::new(File::open(&p).unwrap());
+        let mut dec = crate::io::bgzip::MultiGzReader::new(File::open(&p).unwrap());
         let mut raw = Vec::new();
         dec.read_to_end(&mut raw).unwrap();
         assert_eq!(&raw[..4], b"TBI\x01");
@@ -888,7 +887,7 @@ mod tests {
         idx_big.push_site(0, "chr1", (1u32 << 29) + 500, 1, 0x100 << 16);
         let p_big = idx_big.finish(&big_base, 0x200, 3).unwrap().unwrap();
         assert_eq!(p_big, dir.path().join("big.vcf.gz.csi"));
-        let mut dec_big = flate2::read::MultiGzDecoder::new(File::open(&p_big).unwrap());
+        let mut dec_big = crate::io::bgzip::MultiGzReader::new(File::open(&p_big).unwrap());
         let mut raw_big = Vec::new();
         dec_big.read_to_end(&mut raw_big).unwrap();
         assert_eq!(&raw_big[..4], b"CSI\x01");

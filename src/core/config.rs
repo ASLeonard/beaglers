@@ -1,5 +1,5 @@
 //! Pure configuration domain types (`Config`, `OutFormat`, `BedMultiallelic`)
-//! for `beaglers`. CLI flag parsing lives in `beaglers-cli`.
+//! for `beaglers`. CLI flag parsing lives in `crate::cli`.
 
 use crate::core::marker::ChromInterval;
 use anyhow::{Result, bail};
@@ -18,8 +18,10 @@ pub enum OutFormat {
     PgenDosage,
 }
 
-impl OutFormat {
-    pub fn parse(s: &str) -> Result<Self> {
+impl std::str::FromStr for OutFormat {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
         match s.to_ascii_lowercase().as_str() {
             "vcf" | "vcf.gz" => Ok(Self::Vcf),
             "bcf" => Ok(Self::Bcf),
@@ -39,8 +41,10 @@ pub enum BedMultiallelic {
     Split,
 }
 
-impl BedMultiallelic {
-    pub fn parse(s: &str) -> Result<Self> {
+impl std::str::FromStr for BedMultiallelic {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
         match s.to_ascii_lowercase().as_str() {
             "skip" => Ok(Self::Skip),
             "split" => Ok(Self::Split),
@@ -52,9 +56,6 @@ impl BedMultiallelic {
 /// Unified Beagle 5.5 + Beagle 4.1 GL + `beaglers` configuration parameters.
 #[derive(Debug, Clone)]
 pub struct Config {
-    pub raw_args: Vec<String>,
-    pub no_nthreads: bool,
-
     // Data input/output parameters
     pub gt: Option<PathBuf>,
     pub bed: Option<PathBuf>,
@@ -104,7 +105,6 @@ pub struct Config {
 
     // Beagle 4.1 GL parameters
     pub maxlr: f32,
-    pub lowmem: bool,
     pub gl_burnin_its: usize,
     pub gl_phase_its: usize,
     pub gl_niterations: usize,
@@ -134,13 +134,8 @@ pub struct Config {
     pub bgzf_level: u8,
     pub write_index: bool,
     pub csi_index: bool,
-    pub java_rng: bool,
-    pub exact: bool,
     pub profile: bool,
 }
-
-/// Alias matching Beagle Java's `Par` class name.
-pub type Par = Config;
 
 impl Default for Config {
     fn default() -> Self {
@@ -148,8 +143,6 @@ impl Default for Config {
             .map(|n| n.get())
             .unwrap_or(1);
         Self {
-            raw_args: Vec::new(),
-            no_nthreads: true,
             gt: None,
             bed: None,
             gl: None,
@@ -193,7 +186,6 @@ impl Default for Config {
 
             // Exact Beagle 4.1 GL defaults
             maxlr: 5000.0,
-            lowmem: true,
             gl_burnin_its: 5,
             gl_phase_its: 5,
             gl_niterations: 5,
@@ -203,7 +195,7 @@ impl Default for Config {
             gl_err: 0.0001,
             gprobs: false,
             mapscale: 1.0,
-            gl_window: 50_000,
+            gl_window: 100_000,
             gl_overlap: 3_000,
 
             // beaglers extensions
@@ -220,11 +212,9 @@ impl Default for Config {
             pgen_dosages: false,
             direct_io: false,
             io_buffer_mb: 4,
-            bgzf_level: 3,
+            bgzf_level: 4,
             write_index: true,
             csi_index: false,
-            java_rng: true,
-            exact: false,
             profile: false,
         }
     }
@@ -278,7 +268,7 @@ mod tests {
         assert_eq!(cfg.seed, -99999);
 
         assert_eq!(cfg.maxlr, 5000.0);
-        assert!(cfg.lowmem);
+        assert_eq!(cfg.gl_window, 100_000);
         assert_eq!(cfg.gl_burnin_its, 5);
         assert_eq!(cfg.gl_phase_its, 5);
         assert_eq!(cfg.gl_niterations, 5);
@@ -287,9 +277,7 @@ mod tests {
         assert_eq!(cfg.gl_ne, 1_000_000.0);
         assert_eq!(cfg.gl_err, 0.0001);
         assert_eq!(cfg.bed_multiallelic, BedMultiallelic::Skip);
-        assert!(cfg.java_rng);
-        assert!(!cfg.exact);
-        assert_eq!(cfg.bgzf_level, 3);
+        assert_eq!(cfg.bgzf_level, 4);
         assert!(cfg.write_index);
         assert!(!cfg.csi_index);
         assert_eq!(cfg.sample_chunk, Some(DEFAULT_SAMPLE_CHUNK));

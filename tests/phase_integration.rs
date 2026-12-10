@@ -1,5 +1,5 @@
 use beaglers::core::{
-    BitArray, Config, GeneticMap, HaplotypeMatrix, JavaRng, MarkerIndices, MarkerTable, Pedigree,
+    BeagleRng, BitArray, Config, GeneticMap, HaplotypeMatrix, MarkerIndices, MarkerTable, Pedigree,
     RefPanel, RefRecord, SampleTable, TargetGT, Window,
 };
 use beaglers::phase::phase_window;
@@ -21,7 +21,7 @@ fn simulate_mosaic_cohort(
     rare_mod: usize,
     missing_pct: usize,
 ) -> SimCohort {
-    let mut rng = JavaRng::new(seed);
+    let mut rng = BeagleRng::new(seed);
 
     let mut mt = MarkerTable::new();
     for m in 0..n_markers {
@@ -474,7 +474,7 @@ fn multiallelic_markers_phase_accurately() {
     let n_markers = 160;
     let n_samples = 80;
     let n_founders = 8;
-    let mut rng = JavaRng::new(998877);
+    let mut rng = BeagleRng::new(998877);
 
     let mut mt = MarkerTable::new();
     for m in 0..n_markers {

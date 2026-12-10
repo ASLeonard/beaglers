@@ -2,8 +2,8 @@
 //! matching `beagle5/vcf/{GeneticMap,PlinkGenMap,PositionMap,MarkerMap,Steps}.java`.
 
 use crate::core::marker::{ChromIds, MarkerTable};
-use anyhow::{Result, bail};
-use flate2::read::MultiGzDecoder;
+use anyhow::{Result, bail, ensure};
+use crate::io::bgzip::MultiGzReader;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -73,7 +73,7 @@ impl PlinkGenMap {
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("gz"));
         if is_gz {
-            let reader = BufReader::new(MultiGzDecoder::new(file));
+            let reader = BufReader::new(MultiGzReader::new(file));
             Self::from_reader(reader, chrom_ids, chrom_filter)
         } else {
             let reader = BufReader::new(file);
@@ -97,28 +97,33 @@ impl PlinkGenMap {
             if trimmed.is_empty() {
                 continue;
             }
-            let fields: Vec<&str> = trimmed.split_whitespace().collect();
-            if fields.len() != 4 {
+            let mut fields = trimmed.split_whitespace();
+            let (Some(chrom), Some(_id), Some(cm_str), Some(bp_str), None) = (
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+            ) else {
                 bail!(
                     "PLINK map line {} format error (expected 4 fields): {}",
                     line_no + 1,
                     trimmed
                 );
-            }
-            let chrom = fields[0];
+            };
             if let Some(cf) = filter_trimmed
                 && cf != chrom
             {
                 continue;
             }
-            let cm: f64 = fields[2].parse().map_err(|_| {
-                anyhow::anyhow!("invalid cM on map line {}: {}", line_no + 1, fields[2])
+            let cm: f64 = cm_str.parse().map_err(|_| {
+                anyhow::anyhow!("invalid cM on map line {}: {cm_str}", line_no + 1)
             })?;
             if !cm.is_finite() {
                 bail!("non-finite map position: {cm}");
             }
-            let bp: i32 = fields[3].parse().map_err(|_| {
-                anyhow::anyhow!("invalid bp on map line {}: {}", line_no + 1, fields[3])
+            let bp: i32 = bp_str.parse().map_err(|_| {
+                anyhow::anyhow!("invalid bp on map line {}: {bp_str}", line_no + 1)
             })?;
             let cidx = chrom_ids.get_or_insert(chrom)? as usize;
             if cidx >= base_pos.len() {
@@ -152,6 +157,51 @@ impl PlinkGenMap {
         Ok(Self { base_pos, gen_pos })
     }
 
+    /// Constructs a `PlinkGenMap` directly from pre-grouped per-chromosome `(bp, cM)` vectors,
+    /// validating finiteness, strictly ascending base positions, non-decreasing genetic
+    /// positions, and non-constant cM span per non-empty chromosome.
+    pub fn from_chrom_maps(base_pos: Vec<Vec<i32>>, gen_pos: Vec<Vec<f64>>) -> Result<Self> {
+        if base_pos.len() != gen_pos.len() {
+            bail!(
+                "chrom map length mismatch: {} vs {}",
+                base_pos.len(),
+                gen_pos.len()
+            );
+        }
+        for (cidx, (bps, cms)) in base_pos.iter().zip(gen_pos.iter()).enumerate() {
+            if bps.len() != cms.len() {
+                bail!(
+                    "chrom {cidx} length mismatch: {} bps vs {} cms",
+                    bps.len(),
+                    cms.len()
+                );
+            }
+            if bps.is_empty() {
+                continue;
+            }
+            for [c0, c1] in cms.array_windows::<2>() {
+                if !c0.is_finite() || !c1.is_finite() || c1 < c0 {
+                    bail!("invalid genetic map order on chrom index {cidx}");
+                }
+            }
+            if !cms[0].is_finite() {
+                bail!("non-finite map position on chrom index {cidx}");
+            }
+            for [b0, b1] in bps.array_windows::<2>() {
+                if b1 <= b0 {
+                    bail!("base positions not strictly ascending on chrom index {cidx}");
+                }
+            }
+            if cms[0] == cms[cms.len() - 1] {
+                bail!(
+                    "all loci on chromosome index {cidx} have identical genetic position {}",
+                    cms[0]
+                );
+            }
+        }
+        Ok(Self { base_pos, gen_pos })
+    }
+
     fn check_chrom(&self, chrom_idx: u16) -> Result<usize> {
         let c = chrom_idx as usize;
         if c >= self.base_pos.len() || self.base_pos[c].len() < 2 {
@@ -166,26 +216,6 @@ impl PlinkGenMap {
         Ok(self.base_pos[c].len())
     }
 
-    /// Returns the map index closest to `base_position` (`PlinkGenMap.closestIndex`).
-    pub fn closest_index(&self, chrom_idx: u16, base_position: i32) -> Result<usize> {
-        let c = self.check_chrom(chrom_idx)?;
-        let bps = &self.base_pos[c];
-        match bps.binary_search(&base_position) {
-            Ok(idx) => Ok(idx),
-            Err(ins) => {
-                if ins == 0 {
-                    Ok(0)
-                } else if ins == bps.len() {
-                    Ok(bps.len() - 1)
-                } else {
-                    let d_hi = bps[ins] - base_position;
-                    let d_lo = base_position - bps[ins - 1];
-                    Ok(if d_hi <= d_lo { ins } else { ins - 1 })
-                }
-            }
-        }
-    }
-
     /// Piecewise-linear interpolation (with 5.0 cM boundary-slope extrapolation)
     /// matching `PlinkGenMap.genPos(int chrom, int basePosition)`.
     pub fn gen_pos(&self, chrom_idx: u16, base_position: u32) -> Result<f64> {
@@ -193,34 +223,15 @@ impl PlinkGenMap {
         let bps = &self.base_pos[c];
         let cms = &self.gen_pos[c];
         let bp = base_position as i32;
-        let map_size_m1 = bps.len() - 1;
         let min_end_cm_dist = 5.0_f64;
 
         match bps.binary_search(&bp) {
             Ok(idx) => Ok(cms[idx]),
             Err(ins_pt) => {
-                let mut a_index = ins_pt as isize - 1;
-                let mut b_index = ins_pt;
-                if a_index == map_size_m1 as isize {
-                    let target = cms[map_size_m1] - min_end_cm_dist;
-                    let mut p = binary_search_f64(cms, target);
-                    if p < 0 {
-                        p = -p - 2;
-                    }
-                    a_index = p.max(0);
-                    b_index = map_size_m1;
-                } else if b_index == 0 {
-                    let target = cms[0] + min_end_cm_dist;
-                    let mut p = binary_search_f64(cms, target);
-                    if p < 0 {
-                        p = -p - 1;
-                    }
-                    a_index = 0;
-                    b_index = (p as usize).min(map_size_m1);
-                }
-                let a = bps[a_index as usize] as f64;
+                let (a_index, b_index) = interp_indices(cms, ins_pt, min_end_cm_dist);
+                let a = bps[a_index] as f64;
                 let b = bps[b_index] as f64;
-                let fa = cms[a_index as usize];
+                let fa = cms[a_index];
                 let fb = cms[b_index];
                 Ok(fa + (((bp as f64) - a) / (b - a)) * (fb - fa))
             }
@@ -229,65 +240,53 @@ impl PlinkGenMap {
 
     /// Inverse piecewise-linear interpolation (`PlinkGenMap.basePos`).
     pub fn base_pos(&self, chrom_idx: u16, genetic_position: f64) -> Result<i32> {
+        ensure!(
+            genetic_position.is_finite(),
+            "genetic position must be finite: {genetic_position}"
+        );
         let c = self.check_chrom(chrom_idx)?;
         let bps = &self.base_pos[c];
         let cms = &self.gen_pos[c];
-        let map_size_m1 = cms.len() - 1;
-        let min_end_cm_dist = 5.0_f64;
 
-        let bs = binary_search_f64(cms, genetic_position);
-        if bs >= 0 {
-            return Ok(bps[bs as usize]);
-        }
-        let ins_pt = (-bs - 1) as usize;
-        let mut a_index = ins_pt as isize - 1;
-        let mut b_index = ins_pt;
-        if a_index == map_size_m1 as isize {
-            let target = cms[map_size_m1] - min_end_cm_dist;
-            let mut p = binary_search_f64(cms, target);
-            if p < 0 {
-                p = -p - 2;
+        match cms.binary_search_by(|v| v.total_cmp(&genetic_position)) {
+            Ok(idx) => Ok(bps[idx]),
+            Err(ins_pt) => {
+                let (a_index, b_index) = interp_indices(cms, ins_pt, 5.0_f64);
+                let a = cms[a_index];
+                let b = cms[b_index];
+                let fa = bps[a_index] as f64;
+                let fb = bps[b_index] as f64;
+                let interp = fa + ((genetic_position - a) / (b - a)) * (fb - fa);
+                ensure!(
+                    interp.is_finite(),
+                    "estimated base position is non-finite: {interp}"
+                );
+                Ok(interp.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32)
             }
-            a_index = p.max(0);
-            b_index = map_size_m1;
-        } else if b_index == 0 {
-            let target = cms[0] + min_end_cm_dist;
-            let mut p = binary_search_f64(cms, target);
-            if p < 0 {
-                p = -p - 1;
-            }
-            a_index = 0;
-            b_index = (p as usize).min(map_size_m1);
         }
-        let a = cms[a_index as usize];
-        let b = cms[b_index];
-        let fa = bps[a_index as usize] as f64;
-        let fb = bps[b_index] as f64;
-        let interp = fa + ((genetic_position - a) / (b - a)) * (fb - fa);
-        if !interp.is_finite() {
-            bail!("estimated base position is non-finite: {interp}");
-        }
-        Ok(interp.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32)
     }
 }
 
-/// Java `Arrays.binarySearch(double[], double)` equivalent: returns index >= 0 if found,
-/// or `-(insertion_point) - 1` if not found.
-fn binary_search_f64(slice: &[f64], key: f64) -> isize {
-    let mut low: isize = 0;
-    let mut high: isize = (slice.len() as isize) - 1;
-    while low <= high {
-        let mid = ((low + high) as usize) >> 1;
-        let mid_val = slice[mid];
-        if mid_val < key {
-            low = (mid as isize) + 1;
-        } else if mid_val > key {
-            high = (mid as isize) - 1;
-        } else {
-            return mid as isize;
-        }
+#[inline]
+fn interp_indices(cms: &[f64], ins_pt: usize, min_end_cm_dist: f64) -> (usize, usize) {
+    let map_size_m1 = cms.len() - 1;
+    if ins_pt > map_size_m1 {
+        let target = cms[map_size_m1] - min_end_cm_dist;
+        let a_index = match cms.binary_search_by(|v| v.total_cmp(&target)) {
+            Ok(idx) => idx,
+            Err(ins) => ins.saturating_sub(1),
+        };
+        (a_index, map_size_m1)
+    } else if ins_pt == 0 {
+        let target = cms[0] + min_end_cm_dist;
+        let b_index = cms
+            .binary_search_by(|v| v.total_cmp(&target))
+            .unwrap_or_else(|e| e)
+            .min(map_size_m1);
+        (0, b_index)
+    } else {
+        (ins_pt - 1, ins_pt)
     }
-    -(low + 1)
 }
 
 /// Unified genetic map: either a `PlinkGenMap` or a `PositionMap` fallback (`1e-6` cM/bp).
@@ -433,13 +432,25 @@ impl MarkerMap {
         if indices.is_empty() {
             return Self::from_gen_pos(Vec::new());
         }
+        ensure!(
+            indices[0] < self.gen_pos.len(),
+            "restrict index {} out of bounds (len={})",
+            indices[0],
+            self.gen_pos.len()
+        );
         let mut gpos = Vec::with_capacity(indices.len());
         gpos.push(self.gen_pos[indices[0]]);
-        for w in indices.windows(2) {
-            if w[1] <= w[0] {
+        for &[prev, next] in indices.array_windows::<2>() {
+            if next <= prev {
                 bail!("restrict indices must be strictly increasing");
             }
-            gpos.push(self.gen_pos[w[1]]);
+            ensure!(
+                next < self.gen_pos.len(),
+                "restrict index {} out of bounds (len={})",
+                next,
+                self.gen_pos.len()
+            );
+            gpos.push(self.gen_pos[next]);
         }
         Self::from_gen_pos(gpos)
     }

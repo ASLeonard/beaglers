@@ -7,7 +7,6 @@ use anyhow::Result;
 use crate::core::{BitArray, Config, HaplotypeMatrix, MarkerMap, MarkerTable};
 use rayon::prelude::*;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_CLUSTER_CM: f64 = 0.005;
 
@@ -143,11 +142,6 @@ impl SamplePhase {
     }
 
     #[inline]
-    pub fn n_hom_clusters(&self) -> usize {
-        self.clust_type_cnt[ClustType::HomozygousGt as usize]
-    }
-
-    #[inline]
     pub fn hap1(&self) -> &BitArray {
         &self.hap1
     }
@@ -155,16 +149,6 @@ impl SamplePhase {
     #[inline]
     pub fn hap2(&self) -> &BitArray {
         &self.hap2
-    }
-
-    pub fn clust_ends(&self) -> Vec<usize> {
-        let mut ends = Vec::with_capacity(self.clust_size.len());
-        let mut cum = 0usize;
-        for &sz in &self.clust_size {
-            cum += sz as usize;
-            ends.push(cum);
-        }
-        ends
     }
 
     /// Masks trailing unphased heterozygotes in maximal runs of size 2 or 3 spanning <= 3000 bp.
@@ -227,25 +211,23 @@ impl SamplePhase {
         }
     }
 
+    fn transition_cluster(&mut self, cluster: usize, from: ClustType, to: ClustType) {
+        assert_eq!(self.clust_type[cluster], from);
+        self.clust_type[cluster] = to;
+        self.clust_type_cnt[from as usize] -= 1;
+        self.clust_type_cnt[to as usize] += 1;
+    }
+
     pub fn mask_het_cluster(&mut self, cluster: usize) {
-        assert_eq!(self.clust_type[cluster], ClustType::UnphasedHet);
-        self.clust_type[cluster] = ClustType::MaskedHet;
-        self.clust_type_cnt[ClustType::UnphasedHet as usize] -= 1;
-        self.clust_type_cnt[ClustType::MaskedHet as usize] += 1;
+        self.transition_cluster(cluster, ClustType::UnphasedHet, ClustType::MaskedHet);
     }
 
     pub fn mark_unphased_het_cluster_as_phased(&mut self, cluster: usize) {
-        assert_eq!(self.clust_type[cluster], ClustType::UnphasedHet);
-        self.clust_type[cluster] = ClustType::PhasedHet;
-        self.clust_type_cnt[ClustType::UnphasedHet as usize] -= 1;
-        self.clust_type_cnt[ClustType::PhasedHet as usize] += 1;
+        self.transition_cluster(cluster, ClustType::UnphasedHet, ClustType::PhasedHet);
     }
 
     pub fn mark_masked_het_cluster_as_phased(&mut self, cluster: usize) {
-        assert_eq!(self.clust_type[cluster], ClustType::MaskedHet);
-        self.clust_type[cluster] = ClustType::PhasedHet;
-        self.clust_type_cnt[ClustType::MaskedHet as usize] -= 1;
-        self.clust_type_cnt[ClustType::PhasedHet as usize] += 1;
+        self.transition_cluster(cluster, ClustType::MaskedHet, ClustType::PhasedHet);
     }
 
     #[inline]
@@ -273,6 +255,11 @@ impl SamplePhase {
         let end_bit = self.markers.cum_hap_bits(end) as usize;
         BitArray::swap_bits(&mut self.hap1, &mut self.hap2, start_bit, end_bit)
             .expect("valid swap_haps range");
+    }
+
+    #[inline]
+    pub fn into_haps(self) -> (BitArray, BitArray) {
+        (self.hap1, self.hap2)
     }
 }
 
@@ -399,30 +386,46 @@ pub struct MarkerCluster {
 }
 
 impl MarkerCluster {
-    pub fn new(sample_phase: &SamplePhase, map_p_recomb: &[f32]) -> Self {
-        let cluster_to_end = sample_phase.clust_ends();
-        let n_clusters = cluster_to_end.len();
-        let mut unph_het_clusters = Vec::with_capacity(sample_phase.n_unphased());
-        for c in 0..n_clusters {
-            if sample_phase.clust_type(c) == ClustType::UnphasedHet {
-                unph_het_clusters.push(c);
-            }
-        }
-        let mut p_recomb = vec![0.0f32; n_clusters];
-        let mut start = cluster_to_end[0];
-        for j in 1..n_clusters {
-            let end = cluster_to_end[j];
-            let mut p_no_recomb = 1.0f32;
-            for &pr in &map_p_recomb[start..end] {
-                p_no_recomb *= 1.0f32 - pr;
-            }
-            p_recomb[j] = 1.0f32 - p_no_recomb;
-            start = end;
-        }
+    pub fn empty() -> Self {
         Self {
-            cluster_to_end,
-            unph_het_clusters,
-            p_recomb,
+            cluster_to_end: Vec::new(),
+            unph_het_clusters: Vec::new(),
+            p_recomb: Vec::new(),
+        }
+    }
+
+    pub fn new(sample_phase: &SamplePhase, map_p_recomb: &[f32]) -> Self {
+        let mut mc = Self::empty();
+        mc.reset_from(sample_phase, map_p_recomb);
+        mc
+    }
+
+    pub fn reset_from(&mut self, sample_phase: &SamplePhase, map_p_recomb: &[f32]) {
+        let n_clusters = sample_phase.n_clusters();
+        self.cluster_to_end.clear();
+        self.cluster_to_end.reserve(n_clusters);
+        self.unph_het_clusters.clear();
+        let mut cum = 0usize;
+        for c in 0..n_clusters {
+            cum += sample_phase.clust_size(c);
+            self.cluster_to_end.push(cum);
+            if sample_phase.clust_type(c) == ClustType::UnphasedHet {
+                self.unph_het_clusters.push(c);
+            }
+        }
+        self.p_recomb.resize(n_clusters, 0.0f32);
+        if n_clusters > 0 {
+            self.p_recomb[0] = 0.0f32;
+            let mut start = self.cluster_to_end[0];
+            for j in 1..n_clusters {
+                let end = self.cluster_to_end[j];
+                let mut p_no_recomb = 1.0f32;
+                for &pr in &map_p_recomb[start..end] {
+                    p_no_recomb *= 1.0f32 - pr;
+                }
+                self.p_recomb[j] = 1.0f32 - p_no_recomb;
+                start = end;
+            }
         }
     }
 
@@ -456,11 +459,11 @@ impl MarkerCluster {
     }
 }
 
-/// Thread-safe swap-rate accumulator (`beagle5/phase/SwapRate.java`).
+/// Swap-rate accumulator (`beagle5/phase/SwapRate.java`).
 #[derive(Debug, Default)]
 pub struct SwapRate {
-    n_swaps: AtomicU64,
-    n_unph_hets: AtomicU64,
+    n_swaps: u64,
+    n_unph_hets: u64,
 }
 
 impl SwapRate {
@@ -469,15 +472,14 @@ impl SwapRate {
     }
 
     #[inline]
-    pub fn increment(&self, n_unph_hets: usize, n_swaps: usize) {
-        self.n_swaps.fetch_add(n_swaps as u64, Ordering::Relaxed);
-        self.n_unph_hets
-            .fetch_add(n_unph_hets as u64, Ordering::Relaxed);
+    pub fn increment(&mut self, n_unph_hets: usize, n_swaps: usize) {
+        self.n_swaps += n_swaps as u64;
+        self.n_unph_hets += n_unph_hets as u64;
     }
 
-    pub fn get_and_reset(&self) -> f64 {
-        let swaps = self.n_swaps.swap(0, Ordering::SeqCst);
-        let unph = self.n_unph_hets.swap(0, Ordering::SeqCst);
+    pub fn get_and_reset(&mut self) -> f64 {
+        let swaps = std::mem::take(&mut self.n_swaps);
+        let unph = std::mem::take(&mut self.n_unph_hets);
         if unph == 0 {
             0.0
         } else {
@@ -530,25 +532,27 @@ impl EstPhase {
         &mut self.samples
     }
 
-    pub fn phased_haps(&self) -> Result<HaplotypeMatrix> {
+    pub fn into_phased_haps(self) -> Result<HaplotypeMatrix> {
+        let markers = self.fpd.stage1_targ_gt.markers_arc().clone();
+        let samples = self.fpd.stage1_targ_gt.samples_arc().clone();
         let haps: Vec<BitArray> = if self.samples.len() >= 1024 {
             self.samples
-                .par_iter()
-                .flat_map_iter(|sp| [sp.hap1().clone(), sp.hap2().clone()])
+                .into_par_iter()
+                .flat_map_iter(|sp| {
+                    let (h1, h2) = sp.into_haps();
+                    [h1, h2]
+                })
                 .collect()
         } else {
             let mut haps = Vec::with_capacity(self.samples.len() * 2);
-            for sp in &self.samples {
-                haps.push(sp.hap1().clone());
-                haps.push(sp.hap2().clone());
+            for sp in self.samples {
+                let (h1, h2) = sp.into_haps();
+                haps.push(h1);
+                haps.push(h2);
             }
             haps
         };
-        HaplotypeMatrix::from_haps(
-            self.fpd.stage1_targ_gt.markers_arc().clone(),
-            self.fpd.stage1_targ_gt.samples_arc().clone(),
-            haps,
-        )
+        HaplotypeMatrix::from_haps(markers, samples, haps)
     }
 
     pub fn phased_haps_with_ref(&self) -> Result<HaplotypeMatrix> {
@@ -725,13 +729,18 @@ impl PhaseData {
     }
 
     #[inline]
-    pub fn split_for_baum(&mut self) -> (&mut [SamplePhase], &SwapRate, &[f32], f32, f32) {
+    pub fn split_for_baum(&mut self) -> (&mut [SamplePhase], &mut SwapRate, &[f32], f32, f32) {
         (
             self.est_phase.samples_mut(),
-            &self.swap_rate,
+            &mut self.swap_rate,
             &self.p_recomb,
             self.p_mismatch,
             self.lr_threshold,
         )
+    }
+
+    #[inline]
+    pub fn into_phased_haps(self) -> Result<HaplotypeMatrix> {
+        self.est_phase.into_phased_haps()
     }
 }

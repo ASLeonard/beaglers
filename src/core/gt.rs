@@ -31,6 +31,16 @@ impl BitArray {
         }
     }
 
+    /// Constructs a `BitArray` with all `size` bits initialized to `1`.
+    pub fn new_all_set(size: usize) -> Self {
+        let n_words = size.div_ceil(64);
+        let mut words = vec![u64::MAX; n_words];
+        if let Some(last) = words.last_mut() {
+            *last = end_mask(size);
+        }
+        Self { words, size }
+    }
+
     /// Constructs a `BitArray` from pre-populated words and bit length `size`.
     pub fn from_words(words: Vec<u64>, size: usize) -> Result<Self> {
         let n_words = size.div_ceil(64);
@@ -104,6 +114,40 @@ impl BitArray {
     #[inline]
     pub fn clear_all(&mut self) {
         self.words.fill(0);
+    }
+
+    /// Reads 8 consecutive bits starting at `bit_start` as a little-endian `u8`.
+    #[inline]
+    pub fn read_u8(&self, bit_start: usize) -> u8 {
+        debug_assert!(bit_start + 8 <= self.size);
+        let word_idx = bit_start >> LOG2_BITS_PER_WORD;
+        let bit_off = bit_start & BIT_INDEX_MASK;
+        if bit_off <= 56 {
+            ((self.words[word_idx] >> bit_off) & 0xFF) as u8
+        } else {
+            let lo = self.words[word_idx] >> bit_off;
+            let hi = self.words[word_idx + 1] << (64 - bit_off);
+            ((lo | hi) & 0xFF) as u8
+        }
+    }
+
+    /// Overwrites 8 consecutive bits starting at `bit_start` from a little-endian `u8`.
+    #[inline]
+    pub fn write_u8(&mut self, bit_start: usize, byte: u8) {
+        debug_assert!(bit_start + 8 <= self.size);
+        let word_idx = bit_start >> LOG2_BITS_PER_WORD;
+        let bit_off = bit_start & BIT_INDEX_MASK;
+        let val = u64::from(byte);
+        if bit_off <= 56 {
+            let mask = 0xFFu64 << bit_off;
+            self.words[word_idx] = (self.words[word_idx] & !mask) | (val << bit_off);
+        } else {
+            let lo_mask = u64::MAX << bit_off;
+            let lo_bits = 64 - bit_off;
+            let hi_mask = (1u64 << (8 - lo_bits)) - 1;
+            self.words[word_idx] = (self.words[word_idx] & !lo_mask) | (val << bit_off);
+            self.words[word_idx + 1] = (self.words[word_idx + 1] & !hi_mask) | (val >> lo_bits);
+        }
     }
 
     /// Returns `true` if every bit in `0..self.size` is `1`.
@@ -211,85 +255,21 @@ impl BitArray {
             let diff_start = (a.words[start_word] ^ b.words[start_word]) & start_word_mask;
             a.words[start_word] ^= diff_start;
             b.words[start_word] ^= diff_start;
-            for j in (start_word + 1)..end_word {
-                std::mem::swap(&mut a.words[j], &mut b.words[j]);
-            }
+            a.words[start_word + 1..end_word]
+                .swap_with_slice(&mut b.words[start_word + 1..end_word]);
             let diff_end = (a.words[end_word] ^ b.words[end_word]) & end_word_mask;
             a.words[end_word] ^= diff_end;
             b.words[end_word] ^= diff_end;
         }
         Ok(())
     }
+}
 
-    /// Word-level equality check on bit range `[from, to)`, matching `BitArray.equal(other, from, to)`.
-    pub fn words_equal_in_bit_range(&self, other: &Self, from: usize, to: usize) -> bool {
-        assert!(from <= to && to <= self.size && to <= other.size);
-        if from == to {
-            return true;
-        }
-        let start_word = from >> LOG2_BITS_PER_WORD;
-        let end_word = (to - 1) >> LOG2_BITS_PER_WORD;
-        let start_word_mask = u64::MAX << (from & BIT_INDEX_MASK);
-        let end_word_mask = end_mask(to);
-        if start_word == end_word {
-            let mask = start_word_mask & end_word_mask;
-            ((self.words[start_word] ^ other.words[start_word]) & mask) == 0
-        } else {
-            if ((self.words[start_word] ^ other.words[start_word]) & start_word_mask) != 0 {
-                return false;
-            }
-            if self.words[start_word + 1..end_word] != other.words[start_word + 1..end_word] {
-                return false;
-            }
-            ((self.words[end_word] ^ other.words[end_word]) & end_word_mask) == 0
-        }
-    }
-
-    /// Hash code over bits `[from, to)` matching `BitArray.hash(from, to)` (XOR-fold + `Long.hashCode`).
-    pub fn hash_range(&self, from: usize, to: usize) -> i32 {
-        assert!(from <= to && to <= self.size);
-        if from == to {
-            return 0;
-        }
-        let start_word = from >> LOG2_BITS_PER_WORD;
-        let end_word = (to - 1) >> LOG2_BITS_PER_WORD;
-        let start_word_mask = u64::MAX << (from & BIT_INDEX_MASK);
-        let end_word_mask = end_mask(to);
-        let long_hash = if start_word == end_word {
-            let mask = start_word_mask & end_word_mask;
-            self.words[start_word] & mask
-        } else {
-            let mut h = self.words[start_word] & start_word_mask;
-            for &w in &self.words[start_word + 1..end_word] {
-                h ^= w;
-            }
-            h ^ (self.words[end_word] & end_word_mask)
-        };
-        (long_hash ^ (long_hash >> 32)) as i32
-    }
-
-    /// Order-sensitive 64-bit polynomial hash over masked words in bit range `[from, to)`
-    /// for `XRefGT` / `RefHapHash` sequence deduplication.
-    pub fn poly_hash_range(&self, from: usize, to: usize) -> u64 {
-        assert!(from <= to && to <= self.size);
-        if from == to {
-            return 0;
-        }
-        const MUL: u64 = 0x9E37_79B9_7F4A_7C15;
-        let start_word = from >> LOG2_BITS_PER_WORD;
-        let end_word = (to - 1) >> LOG2_BITS_PER_WORD;
-        let start_word_mask = u64::MAX << (from & BIT_INDEX_MASK);
-        let end_word_mask = end_mask(to);
-        if start_word == end_word {
-            let w = self.words[start_word] & (start_word_mask & end_word_mask);
-            w.wrapping_mul(MUL)
-        } else {
-            let mut h = (self.words[start_word] & start_word_mask).wrapping_mul(MUL);
-            for &w in &self.words[start_word + 1..end_word] {
-                h = h.wrapping_mul(MUL).wrapping_add(w);
-            }
-            let last = self.words[end_word] & end_word_mask;
-            h.wrapping_mul(MUL).wrapping_add(last)
+#[inline]
+fn set_allele_bits(dst: &mut BitArray, start_bit: usize, bpa: usize, al: u32) {
+    for bit in 0..bpa {
+        if ((al >> bit) & 1) == 1 {
+            dst.set(start_bit + bit);
         }
     }
 }
@@ -414,12 +394,7 @@ impl HaplotypeMatrix {
                             if a < 0 {
                                 bail!("cannot pack missing allele at marker {m}, hap {h}");
                             }
-                            let au = a as u16;
-                            for bit in 0..bpa {
-                                if ((au >> bit) & 1) == 1 {
-                                    ba.set(start_bit + bit);
-                                }
-                            }
+                            set_allele_bits(ba, start_bit, bpa, a as u32);
                         }
                     }
                     TargetRow::Dense { alleles, .. } => {
@@ -448,12 +423,7 @@ impl HaplotypeMatrix {
                                         h0 + local_h
                                     );
                                 }
-                                let au = a as u16;
-                                for bit in 0..bpa {
-                                    if ((au >> bit) & 1) == 1 {
-                                        ba.set(start_bit + bit);
-                                    }
-                                }
+                                set_allele_bits(ba, start_bit, bpa, a as u32);
                             }
                         }
                     }
@@ -494,18 +464,42 @@ impl HaplotypeMatrix {
             );
         }
         let total_bits = markers.total_hap_bits() as usize;
-        let mut haps = vec![BitArray::new(total_bits); n_haps];
-        for m in 0..n_markers {
-            let start_bit = markers.cum_hap_bits(m) as usize;
-            let bpa = markers.bits_per_allele(m) as usize;
-            let row = &marker_major_alleles[m * n_haps..(m + 1) * n_haps];
-            for (h, &al) in row.iter().enumerate() {
-                for bit in 0..bpa {
-                    if ((al >> bit) & 1) == 1 {
-                        haps[h].set(start_bit + bit);
+        let mut haps = if n_haps >= 1024 {
+            (0..n_haps)
+                .into_par_iter()
+                .map(|_| BitArray::new(total_bits))
+                .collect()
+        } else {
+            vec![BitArray::new(total_bits); n_haps]
+        };
+        let fill_hap_chunk = |h0: usize, hap_chunk: &mut [BitArray]| {
+            for m in 0..n_markers {
+                let start_bit = markers.cum_hap_bits(m) as usize;
+                let bpa = markers.bits_per_allele(m) as usize;
+                if bpa == 0 {
+                    continue;
+                }
+                let row = &marker_major_alleles[m * n_haps..(m + 1) * n_haps];
+                if bpa == 1 {
+                    for (local_h, ba) in hap_chunk.iter_mut().enumerate() {
+                        if (row[h0 + local_h] & 1) == 1 {
+                            ba.set(start_bit);
+                        }
+                    }
+                } else {
+                    for (local_h, ba) in hap_chunk.iter_mut().enumerate() {
+                        set_allele_bits(ba, start_bit, bpa, u32::from(row[h0 + local_h]));
                     }
                 }
             }
+        };
+        const H_BLOCK: usize = 64;
+        if n_markers.saturating_mul(n_haps) >= 65_536 && n_haps > H_BLOCK {
+            haps.par_chunks_mut(H_BLOCK)
+                .enumerate()
+                .for_each(|(chunk_idx, hap_chunk)| fill_hap_chunk(chunk_idx * H_BLOCK, hap_chunk));
+        } else if !haps.is_empty() {
+            fill_hap_chunk(0, &mut haps);
         }
         Ok(Self {
             markers,
@@ -575,31 +569,17 @@ impl HaplotypeMatrix {
         allele
     }
 
-    #[inline]
-    pub fn hash(&self, hap: usize, start_marker: usize, end_marker: usize) -> i32 {
-        let start_bit = self.markers.cum_hap_bits(start_marker) as usize;
-        let end_bit = self.markers.cum_hap_bits(end_marker) as usize;
-        self.haps[hap].hash_range(start_bit, end_bit)
-    }
-
-    #[inline]
-    pub fn poly_hash(&self, hap: usize, start_marker: usize, end_marker: usize) -> u64 {
-        let start_bit = self.markers.cum_hap_bits(start_marker) as usize;
-        let end_bit = self.markers.cum_hap_bits(end_marker) as usize;
-        self.haps[hap].poly_hash_range(start_bit, end_bit)
-    }
-
-    #[inline]
-    pub fn words_equal(
-        &self,
-        hap1: usize,
-        hap2: usize,
-        start_marker: usize,
-        end_marker: usize,
-    ) -> bool {
-        let start_bit = self.markers.cum_hap_bits(start_marker) as usize;
-        let end_bit = self.markers.cum_hap_bits(end_marker) as usize;
-        self.haps[hap1].words_equal_in_bit_range(&self.haps[hap2], start_bit, end_bit)
+    /// Slices a contiguous sample range `start..end` directly from haplotype-major `BitArray`s.
+    pub fn slice_samples(&self, start: usize, end: usize) -> Result<Self> {
+        if start > end || end > self.n_samples() {
+            bail!(
+                "invalid sample slice {start}..{end} for {} samples",
+                self.n_samples()
+            );
+        }
+        let sub_samples = Arc::new(self.samples.restrict_range(start..end)?);
+        let sub_haps = self.haps[(start * 2)..(end * 2)].to_vec();
+        Self::from_haps(self.markers.clone(), sub_samples, sub_haps)
     }
 
     /// Restricts markers to a contiguous range `start..end` (`XRefGT.restrict(start, end)`).
@@ -635,11 +615,7 @@ impl HaplotypeMatrix {
             let bpa = restrict_markers.bits_per_allele(new_m) as usize;
             for (h, dst) in restrict_haps.iter_mut().enumerate() {
                 let al = self.allele(old_m, h);
-                for bit in 0..bpa {
-                    if ((al >> bit) & 1) == 1 {
-                        dst.set(new_start + bit);
-                    }
-                }
+                set_allele_bits(dst, new_start, bpa, u32::from(al));
             }
         }
         Ok(Self {
@@ -864,11 +840,7 @@ impl TargetRow {
                 for b in &mut flipped {
                     *b = !*b;
                 }
-                let rem = n_samples & 3;
-                if rem > 0 && !flipped.is_empty() {
-                    let mask = (1u8 << (rem << 1)) - 1;
-                    *flipped.last_mut().unwrap() &= mask;
-                }
+                mask_2bit_tail(&mut flipped, n_samples);
                 Self::PhasedBiallelic(flipped.into_boxed_slice())
             }
             Self::Biallelic4Bit {
@@ -896,11 +868,7 @@ impl TargetRow {
             }
             Self::PackedBed(bytes) => {
                 let mut flipped: Vec<u8> = bytes.iter().map(|&b| BED_ROW_FLIP_LUT[b as usize]).collect();
-                let rem = n_samples & 3;
-                if rem > 0 && !flipped.is_empty() {
-                    let mask = (1u8 << (rem << 1)) - 1;
-                    *flipped.last_mut().unwrap() &= mask;
-                }
+                mask_2bit_tail(&mut flipped, n_samples);
                 Self::PackedBed(flipped.into_boxed_slice())
             }
             Self::Dense {
@@ -928,23 +896,7 @@ impl TargetRow {
         let chunk_n = end - start;
         match self {
             Self::PhasedBiallelic(bytes) => {
-                let out_len = chunk_n.div_ceil(4);
-                let mut out = vec![0u8; out_len];
-                if out_len > 0 {
-                    let rem = chunk_n & 3;
-                    let tail_mask = if rem == 0 { 0xFFu8 } else { (1u8 << (rem << 1)) - 1 };
-                    if (start & 3) == 0 {
-                        let b0 = start >> 2;
-                        out.copy_from_slice(&bytes[b0..b0 + out_len]);
-                    } else {
-                        for (local_s, s) in (start..end).enumerate() {
-                            let code = (bytes[s >> 2] >> ((s & 3) << 1)) & 0b11;
-                            out[local_s >> 2] |= code << ((local_s & 3) << 1);
-                        }
-                    }
-                    out[out_len - 1] &= tail_mask;
-                }
-                Self::PhasedBiallelic(out.into_boxed_slice())
+                Self::PhasedBiallelic(slice_2bit_samples(bytes, start, end))
             }
             Self::Biallelic4Bit { data, .. } => {
                 let out_len = chunk_n.div_ceil(2);
@@ -967,30 +919,55 @@ impl TargetRow {
                     has_missing,
                 }
             }
-            Self::PackedBed(bytes) => {
-                let out_len = chunk_n.div_ceil(4);
-                let mut out = vec![0u8; out_len];
-                if out_len > 0 {
-                    let rem = chunk_n & 3;
-                    let tail_mask = if rem == 0 { 0xFFu8 } else { (1u8 << (rem << 1)) - 1 };
-                    if (start & 3) == 0 {
-                        let b0 = start >> 2;
-                        out.copy_from_slice(&bytes[b0..b0 + out_len]);
-                    } else {
-                        for (local_s, s) in (start..end).enumerate() {
-                            let code = (bytes[s >> 2] >> ((s & 3) << 1)) & 0b11;
-                            out[local_s >> 2] |= code << ((local_s & 3) << 1);
-                        }
-                    }
-                    out[out_len - 1] &= tail_mask;
-                }
-                Self::PackedBed(out.into_boxed_slice())
-            }
+            Self::PackedBed(bytes) => Self::PackedBed(slice_2bit_samples(bytes, start, end)),
             Self::Dense { alleles, phased, .. } => {
                 let sub_alleles = alleles[2 * start..2 * end].to_vec();
                 let sub_phased = phased.restrict(start, end).expect("valid sample slice");
                 Self::dense(sub_alleles, sub_phased)
             }
+        }
+    }
+}
+
+#[inline]
+fn mask_2bit_tail(bytes: &mut [u8], n_samples: usize) {
+    let rem = n_samples & 3;
+    if rem > 0
+        && let Some(last) = bytes.last_mut()
+    {
+        *last &= (1u8 << (rem << 1)) - 1;
+    }
+}
+
+fn slice_2bit_samples(bytes: &[u8], start: usize, end: usize) -> Box<[u8]> {
+    let chunk_n = end - start;
+    let out_len = chunk_n.div_ceil(4);
+    let mut out = vec![0u8; out_len];
+    if out_len > 0 {
+        if (start & 3) == 0 {
+            let b0 = start >> 2;
+            out.copy_from_slice(&bytes[b0..b0 + out_len]);
+        } else {
+            for (local_s, s) in (start..end).enumerate() {
+                let code = (bytes[s >> 2] >> ((s & 3) << 1)) & 0b11;
+                out[local_s >> 2] |= code << ((local_s & 3) << 1);
+            }
+        }
+        mask_2bit_tail(&mut out, chunk_n);
+    }
+    out.into_boxed_slice()
+}
+
+#[inline]
+fn encode_4bit_gt(a1: i16, a2: i16, is_phased: bool) -> (u8, bool, bool) {
+    if a1 < 0 || a2 < 0 {
+        (8u8, false, true)
+    } else {
+        let c = ((a1 as u8) & 1) | (((a2 as u8) & 1) << 1);
+        if is_phased {
+            (c, true, false)
+        } else {
+            (4 | c, false, false)
         }
     }
 }
@@ -1036,12 +1013,7 @@ impl BiallelicRowBuilder {
                     let c = (bytes[s >> 2] >> ((s & 3) << 1)) & 0b11;
                     data[s >> 1] |= c << ((s & 1) << 2);
                 }
-                let (code, all_phased, has_missing) = if a1 < 0 || a2 < 0 {
-                    (8u8, false, true)
-                } else {
-                    let c = ((a1 as u8) & 1) | (((a2 as u8) & 1) << 1);
-                    if is_phased { (c, true, false) } else { (4 | c, false, false) }
-                };
+                let (code, all_phased, has_missing) = encode_4bit_gt(a1, a2, is_phased);
                 data[sample >> 1] |= code << ((sample & 1) << 2);
                 self.storage = BiallelicBuilderState::General4Bit {
                     data,
@@ -1054,19 +1026,9 @@ impl BiallelicRowBuilder {
                 ref mut all_phased,
                 ref mut has_missing,
             } => {
-                let code = if a1 < 0 || a2 < 0 {
-                    *all_phased = false;
-                    *has_missing = true;
-                    8u8
-                } else {
-                    let c = ((a1 as u8) & 1) | (((a2 as u8) & 1) << 1);
-                    if is_phased {
-                        c
-                    } else {
-                        *all_phased = false;
-                        4 | c
-                    }
-                };
+                let (code, phased, missing) = encode_4bit_gt(a1, a2, is_phased);
+                *all_phased &= phased;
+                *has_missing |= missing;
                 data[sample >> 1] |= code << ((sample & 1) << 2);
             }
         }
@@ -1157,13 +1119,8 @@ impl TargetGT {
             let a_row = &alleles[m * n_haps..(m + 1) * n_haps];
             if markers.n_alleles(m) <= 2 {
                 let mut builder = BiallelicRowBuilder::new(n_samples);
-                for s in 0..n_samples {
-                    builder.push(
-                        s,
-                        a_row[2 * s],
-                        a_row[2 * s + 1],
-                        phased.get(m * n_samples + s),
-                    );
+                for (s, &[a1, a2]) in a_row.as_chunks::<2>().0.iter().enumerate() {
+                    builder.push(s, a1, a2, phased.get(m * n_samples + s));
                 }
                 rows.push(Arc::new(builder.finish()));
             } else {
@@ -1352,10 +1309,7 @@ impl TargetGT {
                     for h in 0..n_haps {
                         ov_alleles.push(sp.phased_overlap.allele(old_m, h) as i16);
                     }
-                    let mut phased = BitArray::new(n_samples);
-                    for s in 0..n_samples {
-                        phased.set(s);
-                    }
+                    let phased = BitArray::new_all_set(n_samples);
                     ov_rows.push(Arc::new(TargetRow::dense(ov_alleles, phased)));
                 }
             }
@@ -1377,8 +1331,13 @@ impl TargetGT {
 
     /// Slices a contiguous sample range `start..end`, preserving compact per-marker representations.
     pub fn slice_samples(&self, start: usize, end: usize) -> Result<Self> {
-        let indices: Vec<usize> = (start..end).collect();
-        let sub_samples = Arc::new(self.samples.restrict(&indices)?);
+        if start > end || end > self.n_samples() {
+            bail!(
+                "invalid sample slice {start}..{end} for n_samples={}",
+                self.n_samples()
+            );
+        }
+        let sub_samples = Arc::new(self.samples.restrict_range(start..end)?);
         let n_markers = self.n_markers();
         let chunk_n = end - start;
 
@@ -1395,19 +1354,10 @@ impl TargetGT {
         };
         let mut out = Self::from_rows(self.markers.clone(), sub_samples, sub_rows)?;
         if let Some(ref sp) = self.spliced {
-            let n_ov_m = sp.overlap_markers;
-            let mut ov_alleles = Vec::with_capacity(n_ov_m * chunk_n * 2);
-            for m in 0..n_ov_m {
-                for h in (start * 2)..(end * 2) {
-                    ov_alleles.push(sp.phased_overlap.allele(m, h));
-                }
+            let mut ov_hm = sp.phased_overlap.slice_samples(start, end)?;
+            if sp.overlap_markers < ov_hm.n_markers() {
+                ov_hm = ov_hm.restrict_markers(0..sp.overlap_markers)?;
             }
-            let ov_samples = Arc::new(sp.phased_overlap.samples().restrict(&indices)?);
-            let ov_hm = HaplotypeMatrix::from_phased_alleles(
-                sp.phased_overlap.markers_arc().clone(),
-                ov_samples,
-                &ov_alleles,
-            )?;
             out = out.with_spliced_overlap(Arc::new(ov_hm))?;
         }
         Ok(out)
@@ -1465,10 +1415,12 @@ impl TargetGT {
                 && let TargetRow::PackedBed(bytes) = self.rows[m].as_ref()
             {
                 let full_bytes = n_targ_samples >> 2;
-                for (byte_idx, &b) in bytes[..full_bytes].iter().enumerate() {
+                let rem = n_targ_samples & 3;
+                for (byte_idx, &b) in bytes.iter().enumerate() {
+                    let count = if byte_idx < full_bytes { 4 } else { rem };
                     let base_s = (byte_idx << 2) as u32;
                     let mut raw = b;
-                    for k in 0..4u32 {
+                    for k in 0..(count as u32) {
                         let code = raw & 0b11;
                         let s = base_s + k;
                         match code {
@@ -1480,38 +1432,13 @@ impl TargetGT {
                             0b11 => push_carrier(&mut lists, 0, s, max_carriers, &mut hi_freq_alleles),
                             _ => {}
                         }
+                        if hi_freq_alleles == 2 {
+                            break;
+                        }
                         raw >>= 2;
                     }
                     if hi_freq_alleles == 2 {
                         break;
-                    }
-                }
-                if hi_freq_alleles < 2 {
-                    let rem = n_targ_samples & 3;
-                    if rem > 0 {
-                        let base_s = (full_bytes << 2) as u32;
-                        let mut raw = bytes[full_bytes];
-                        for k in 0..(rem as u32) {
-                            let code = raw & 0b11;
-                            let s = base_s + k;
-                            match code {
-                                0b00 => {
-                                    push_carrier(&mut lists, 1, s, max_carriers, &mut hi_freq_alleles)
-                                }
-                                0b10 => {
-                                    push_carrier(&mut lists, 0, s, max_carriers, &mut hi_freq_alleles);
-                                    push_carrier(&mut lists, 1, s, max_carriers, &mut hi_freq_alleles);
-                                }
-                                0b11 => {
-                                    push_carrier(&mut lists, 0, s, max_carriers, &mut hi_freq_alleles)
-                                }
-                                _ => {}
-                            }
-                            if hi_freq_alleles == 2 {
-                                break;
-                            }
-                            raw >>= 2;
-                        }
                     }
                 }
             } else if n_alleles > 0 {
@@ -1629,6 +1556,26 @@ impl RefRecord {
         }
     }
 
+    /// Returns `true` when both records are `SeqCoded` and share the same haplotype-to-sequence mapping.
+    #[inline]
+    pub fn same_seq_block(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::SeqCoded {
+                    block_id: b0,
+                    hap_to_seq: h0,
+                    ..
+                },
+                Self::SeqCoded {
+                    block_id: b1,
+                    hap_to_seq: h1,
+                    ..
+                },
+            ) => *b0 == *b1 && (Arc::ptr_eq(h0, h1) || h0.as_ref() == h1.as_ref()),
+            _ => false,
+        }
+    }
+
     /// Returns the allele carried by `hap` at this marker.
     #[inline]
     pub fn allele(&self, hap: usize) -> u8 {
@@ -1674,6 +1621,58 @@ impl RefRecord {
                     let lo = words[word_idx] >> bit_off;
                     let hi = words[word_idx + 1] << (64 - bit_off);
                     ((lo | hi) & mask) as u8
+                }
+            }
+        }
+    }
+
+    /// Unpacks all haplotype alleles for this marker into `out` (`len == n_haps`).
+    pub fn fill_alleles(&self, out: &mut [u8]) {
+        match self {
+            RefRecord::SeqCoded {
+                hap_to_seq,
+                seq_to_allele,
+                ..
+            } => {
+                assert_eq!(out.len(), hap_to_seq.len());
+                for (dst, &seq) in out.iter_mut().zip(hap_to_seq.iter()) {
+                    *dst = seq_to_allele[seq as usize];
+                }
+            }
+            RefRecord::AlleleCoded {
+                major_allele,
+                minor_haps,
+            } => {
+                let maj = *major_allele;
+                out.fill(maj);
+                for (al, haps) in minor_haps.iter().enumerate() {
+                    if al != (maj as usize) {
+                        let a_u8 = al as u8;
+                        for &h in haps {
+                            out[h as usize] = a_u8;
+                        }
+                    }
+                }
+            }
+            RefRecord::DenseBits {
+                bits_per_allele,
+                words,
+            } => {
+                let bpa = *bits_per_allele as usize;
+                if bpa == 0 {
+                    out.fill(0);
+                } else if bpa == 1 {
+                    for (chunk_idx, dst_chunk) in out.chunks_mut(64).enumerate() {
+                        let mut w = words[chunk_idx];
+                        for dst in dst_chunk {
+                            *dst = (w & 1) as u8;
+                            w >>= 1;
+                        }
+                    }
+                } else {
+                    for (h, dst) in out.iter_mut().enumerate() {
+                        *dst = self.allele(h);
+                    }
                 }
             }
         }
@@ -1753,6 +1752,12 @@ impl RefPanel {
         self.records[marker].allele(hap)
     }
 
+    /// Unpacks all haplotype alleles at `marker` into `out` (`len == n_haps`).
+    #[inline]
+    pub fn fill_marker_alleles(&self, marker: usize, out: &mut [u8]) {
+        self.records[marker].fill_alleles(out);
+    }
+
     /// Returns a restricted `RefPanel` using caller-supplied restricted `MarkerTable`
     /// and strictly increasing marker `indices`, matching `RefGT.restrict(Markers, int[])`.
     pub fn restrict(&self, restricted_markers: Arc<MarkerTable>, indices: &[usize]) -> Result<Self> {
@@ -1817,10 +1822,6 @@ mod tests {
         assert!(b.get(63));
         assert!(b.get(128));
         assert!(!b.get(149));
-        assert!(a.words_equal_in_bit_range(&b, 63, 129));
-        assert!(!a.words_equal_in_bit_range(&b, 0, 150));
-        assert_eq!(a.hash_range(63, 129), b.hash_range(63, 129));
-        assert_eq!(a.poly_hash_range(63, 129), b.poly_hash_range(63, 129));
 
         // Word-aligned restrict
         let sub_aligned = a.restrict(64, 129).unwrap();
@@ -1975,11 +1976,9 @@ mod tests {
         let tgt1 = TargetGT::new(markers.clone(), s1, vec![0, 1, 1, 0], p1).unwrap();
         let hm1 = HaplotypeMatrix::from_unphased_or_phased(&tgt1).unwrap();
         let hm2 = HaplotypeMatrix::from_phased_alleles(markers, s2, &[0, 1, 1, 0]).unwrap();
-        assert!(hm1.words_equal(0, 1, 0, 0));
         let combined = hm1.combine(&hm2).unwrap();
         assert_eq!(combined.n_samples(), 2);
         assert_eq!(combined.n_haps(), 4);
-        assert!(combined.words_equal(0, 2, 0, 2));
         let r_idx = combined.restrict_marker_indices(&[1]).unwrap();
         assert_eq!(r_idx.n_markers(), 1);
         assert_eq!(r_idx.allele(0, 0), 1);
@@ -2278,5 +2277,98 @@ mod tests {
         assert_eq!(tgt.carriers(3, None), naive(3, None));
         assert_eq!(tgt.carriers(3, Some(&ref_panel)), naive(3, Some(&ref_panel)));
         assert_eq!(tgt.carriers(1, Some(&ref_panel)), naive(1, Some(&ref_panel)));
+    }
+
+    #[test]
+    fn haplotype_matrix_and_target_gt_slice_samples_preserve_overlap_alleles() {
+        let mut markers = MarkerTable::new();
+        for m in 0..4u32 {
+            markers
+                .push(0, (m + 1) * 1000, -1, &format!("rs{m}"), "A", &["G"], None)
+                .unwrap();
+        }
+        let markers = Arc::new(markers);
+        let sample_ids: Vec<String> = (0..5).map(|i| format!("S{i}")).collect();
+        let samples = Arc::new(SampleTable::all_diploid(sample_ids).unwrap());
+
+        let mut alleles = Vec::with_capacity(4 * 10);
+        for m in 0..4 {
+            for h in 0..10 {
+                alleles.push(((m + h) & 1) as u8);
+            }
+        }
+        let hm = HaplotypeMatrix::from_phased_alleles(markers.clone(), samples.clone(), &alleles)
+            .unwrap();
+        let hm_sub = hm.slice_samples(1, 4).unwrap();
+        assert_eq!(hm_sub.n_samples(), 3);
+        for m in 0..4 {
+            for h in 0..6 {
+                assert_eq!(hm_sub.allele(m, h), hm.allele(m, 2 + h));
+            }
+        }
+
+        let ov_hm = hm.restrict_markers(0..2).unwrap();
+        let mut tgt_alleles = Vec::with_capacity(4 * 10);
+        for m in 0..4 {
+            for h in 0..10 {
+                tgt_alleles.push((((m * 3) + h) & 1) as i16);
+            }
+        }
+        let tgt = TargetGT::new(markers, samples, tgt_alleles, BitArray::new(4 * 5))
+            .unwrap()
+            .with_spliced_overlap(Arc::new(ov_hm))
+            .unwrap();
+        let tgt_sub = tgt.slice_samples(1, 4).unwrap();
+        assert_eq!(tgt_sub.n_samples(), 3);
+        for m in 0..4 {
+            for h in 0..6 {
+                assert_eq!(tgt_sub.allele(m, h), tgt.allele(m, 2 + h));
+            }
+        }
+    }
+
+    #[test]
+    fn ref_record_fill_alleles_matches_per_hap_lookup() {
+        let n_haps = 135;
+        let alleles_bi: Vec<u8> = (0..n_haps).map(|h| ((h * 7 + 3) % 11 == 0) as u8).collect();
+        let alleles_tri: Vec<u8> = (0..n_haps).map(|h| ((h * 5 + 1) % 3) as u8).collect();
+
+        let rec_dense1 = RefRecord::dense_from_alleles(2, &alleles_bi);
+        let rec_dense2 = RefRecord::dense_from_alleles(3, &alleles_tri);
+        let mut minor_bi = vec![Vec::new(), Vec::new()];
+        for (h, &a) in alleles_bi.iter().enumerate() {
+            if a == 1 {
+                minor_bi[1].push(h as u32);
+            }
+        }
+        let rec_allele = RefRecord::AlleleCoded {
+            major_allele: 0,
+            minor_haps: minor_bi.into_iter().map(Vec::into_boxed_slice).collect(),
+        };
+        let rec_seq = RefRecord::SeqCoded {
+            block_id: 0,
+            hap_to_seq: Arc::from(
+                alleles_tri
+                    .iter()
+                    .map(|&a| a as u16)
+                    .collect::<Vec<u16>>()
+                    .into_boxed_slice(),
+            ),
+            seq_to_allele: Box::from([0u8, 1, 2]),
+        };
+
+        let mut buf = vec![0u8; n_haps];
+        for (rec, expected) in [
+            (&rec_dense1, &alleles_bi),
+            (&rec_dense2, &alleles_tri),
+            (&rec_allele, &alleles_bi),
+            (&rec_seq, &alleles_tri),
+        ] {
+            rec.fill_alleles(&mut buf);
+            for (h, &got) in buf.iter().enumerate() {
+                assert_eq!(got, rec.allele(h));
+                assert_eq!(got, expected[h]);
+            }
+        }
     }
 }

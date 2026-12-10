@@ -3,8 +3,9 @@
 
 use crate::phase::phase_data::{ClustType, MarkerCluster, SamplePhase};
 use crate::phase::phase_ibs::PbwtPhaseIbs;
-use crate::core::{BitArray, HaplotypeMatrix, JavaMinHeap, JavaRng, MarkerTable, Steps};
-use std::cmp::Ordering;
+use crate::core::{BeagleRng, BitArray, HaplotypeMatrix, MarkerTable, Steps};
+use std::cmp::{Ordering, Reverse};
+use std::collections::BinaryHeap;
 
 /// Composite haplotype segment entry in the min-heap (`beagle5/beagleutil/CompHapSegment.java`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,10 +17,14 @@ pub struct CompHapSegment {
 }
 
 impl Ord for CompHapSegment {
-    /// Ascending ordering on `last_ibs_step` for `JavaMinHeap` (matching `CompHapSegment.java`).
+    /// Ascending ordering on `last_ibs_step`.
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        self.last_ibs_step.cmp(&other.last_ibs_step)
+        self.last_ibs_step
+            .cmp(&other.last_ibs_step)
+            .then_with(|| self.comp_hap_index.cmp(&other.comp_hap_index))
+            .then_with(|| self.hap.cmp(&other.hap))
+            .then_with(|| self.start_marker.cmp(&other.start_marker))
     }
 }
 
@@ -27,6 +32,21 @@ impl PartialOrd for CompHapSegment {
     #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
+    }
+}
+
+/// Refreshes stale min-heap priorities in place via `BinaryHeap::peek_mut()`.
+#[inline]
+pub(crate) fn update_comp_heap_head(
+    q: &mut BinaryHeap<Reverse<CompHapSegment>>,
+    mut lookup_step: impl FnMut(usize) -> usize,
+) {
+    while let Some(mut head) = q.peek_mut() {
+        let last_ibs_step = lookup_step(head.0.hap);
+        if head.0.last_ibs_step == last_ibs_step {
+            break;
+        }
+        head.0.last_ibs_step = last_ibs_step;
     }
 }
 
@@ -43,9 +63,8 @@ pub struct BasicPhaseStates<'a> {
     max_states: usize,
     min_steps: usize,
     cur_gen: u32,
-    hap_gen: Vec<u32>,
-    hap_last_step: Vec<u32>,
-    q: JavaMinHeap<CompHapSegment>,
+    hap_state: Vec<(u32, u32)>,
+    q: BinaryHeap<Reverse<CompHapSegment>>,
     comp_haps: Vec<BitArray>,
     comp_planes: Vec<u64>,
 }
@@ -75,9 +94,8 @@ impl<'a> BasicPhaseStates<'a> {
             max_states,
             min_steps,
             cur_gen: 1,
-            hap_gen: vec![0u32; n_haps],
-            hap_last_step: vec![0u32; n_haps],
-            q: JavaMinHeap::with_capacity(max_states),
+            hap_state: vec![(0u32, 0u32); n_haps],
+            q: BinaryHeap::with_capacity(max_states),
             comp_haps,
             comp_planes: Vec::with_capacity(n_bits * max_plane_words),
         }
@@ -96,7 +114,7 @@ impl<'a> BasicPhaseStates<'a> {
         &mut self,
         mc: &MarkerCluster,
         sample_phase: &SamplePhase,
-        ref_at_missing_gt: &mut [Vec<u8>],
+        ref_at_missing_gt: &mut Vec<u8>,
         mismatches_0_bits: &mut [u64],
         mismatches_1_bits: &mut [u64],
         mismatches_2_bits: &mut [u64],
@@ -104,6 +122,8 @@ impl<'a> BasicPhaseStates<'a> {
         plane_stride: usize,
     ) -> usize {
         let n_comp_haps = self.set_comp_ref_haps(sample_phase.sample());
+        let n_miss = sample_phase.n_missing() + sample_phase.n_masked();
+        ref_at_missing_gt.resize(n_miss * n_comp_haps, 0);
         self.copy_data_for_baum(
             mc,
             sample_phase,
@@ -140,22 +160,27 @@ impl<'a> BasicPhaseStates<'a> {
     }
 
     fn set_comp_ref_haps(&mut self, sample: usize) -> usize {
-        let h1 = sample << 1;
-        let h2 = h1 | 1;
         self.q.clear();
         self.cur_gen = self.cur_gen.wrapping_add(1);
         if self.cur_gen == 0 {
-            self.hap_gen.fill(0);
+            for slot in &mut self.hap_state {
+                slot.0 = 0;
+            }
             self.cur_gen = 1;
         }
-        for step in 0..self.steps.len() {
-            let ibs_hap1 = self.ibs_haps.ibs_hap(h1, step);
-            if ibs_hap1 >= 0 {
-                self.add_ibs_hap(ibs_hap1 as usize, step);
-            }
-            let ibs_hap2 = self.ibs_haps.ibs_hap(h2, step);
-            if ibs_hap2 >= 0 {
-                self.add_ibs_hap(ibs_hap2 as usize, step);
+        for b in 0..self.ibs_haps.n_batches() {
+            let base_step = self.ibs_haps.batch_start_step(b);
+            let pairs = self.ibs_haps.sample_batch_pairs(b, sample);
+            for (local_step, pair) in pairs.as_chunks::<2>().0.iter().enumerate() {
+                let step = base_step + local_step;
+                let ibs_hap1 = pair[0];
+                if ibs_hap1 >= 0 {
+                    self.add_ibs_hap(ibs_hap1 as usize, step);
+                }
+                let ibs_hap2 = pair[1];
+                if ibs_hap2 >= 0 {
+                    self.add_ibs_hap(ibs_hap2 as usize, step);
+                }
             }
         }
         if self.q.is_empty() {
@@ -193,21 +218,21 @@ impl<'a> BasicPhaseStates<'a> {
 
     #[inline]
     fn add_ibs_hap(&mut self, ibs_hap: usize, step: usize) {
-        if self.hap_gen[ibs_hap] != self.cur_gen {
+        if self.hap_state[ibs_hap].0 != self.cur_gen {
             self.update_head_of_q();
             let should_evict = self.q.len() == self.max_states
                 || self
                     .q
                     .peek()
-                    .is_some_and(|head| step.saturating_sub(head.last_ibs_step) >= self.min_steps);
+                    .is_some_and(|head| step.saturating_sub(head.0.last_ibs_step) >= self.min_steps);
 
             if should_evict {
-                let mut head = self.q.poll().unwrap();
+                let mut head = self.q.pop().unwrap().0;
                 let index = head.comp_hap_index;
                 let prev_hap = head.hap;
                 let prev_start = head.start_marker;
-                let next_start = self.steps.start((head.last_ibs_step + step) >> 1);
-                self.hap_gen[prev_hap] = 0;
+                let next_start = self.steps.start(head.last_ibs_step.midpoint(step));
+                self.hap_state[prev_hap].0 = 0;
                 let start_bit = self.markers.cum_hap_bits(prev_start) as usize;
                 let end_bit = self.markers.cum_hap_bits(next_start) as usize;
                 self.comp_haps[index]
@@ -217,39 +242,35 @@ impl<'a> BasicPhaseStates<'a> {
                 head.hap = ibs_hap;
                 head.start_marker = next_start;
                 head.last_ibs_step = step;
-                self.q.offer(head);
+                self.q.push(Reverse(head));
             } else {
                 let index = self.q.len();
-                self.q.offer(CompHapSegment {
+                self.q.push(Reverse(CompHapSegment {
                     hap: ibs_hap,
                     start_marker: 0,
                     last_ibs_step: step,
                     comp_hap_index: index,
-                });
+                }));
             }
-            self.hap_gen[ibs_hap] = self.cur_gen;
+            self.hap_state[ibs_hap].0 = self.cur_gen;
         }
-        self.hap_last_step[ibs_hap] = step as u32;
+        self.hap_state[ibs_hap].1 = step as u32;
     }
 
     #[inline]
     fn update_head_of_q(&mut self) {
-        while let Some(&head) = self.q.peek() {
-            debug_assert_eq!(self.hap_gen[head.hap], self.cur_gen);
-            let last_ibs_step = self.hap_last_step[head.hap] as usize;
-            if head.last_ibs_step == last_ibs_step {
-                break;
-            }
-            let mut popped = self.q.poll().unwrap();
-            popped.last_ibs_step = last_ibs_step;
-            self.q.offer(popped);
-        }
+        let hap_state = &self.hap_state;
+        let cur_gen = self.cur_gen;
+        update_comp_heap_head(&mut self.q, |hap| {
+            debug_assert_eq!(hap_state[hap].0, cur_gen);
+            hap_state[hap].1 as usize
+        });
     }
 
     fn copy_final_ref_segs(&mut self) -> usize {
         let n_comp_haps = self.q.len();
         let end_bit = self.markers.cum_hap_bits(self.n_markers) as usize;
-        while let Some(head) = self.q.poll() {
+        while let Some(Reverse(head)) = self.q.pop() {
             let start_bit = self.markers.cum_hap_bits(head.start_marker) as usize;
             self.comp_haps[head.comp_hap_index]
                 .copy_from(self.all_haps.hap_bits(head.hap), start_bit, end_bit)
@@ -264,7 +285,7 @@ impl<'a> BasicPhaseStates<'a> {
         mc: &MarkerCluster,
         sample_phase: &SamplePhase,
         n_comp_haps: usize,
-        ref_at_missing_gt: &mut [Vec<u8>],
+        ref_at_missing_gt: &mut [u8],
         mismatches_0_bits: &mut [u64],
         mismatches_1_bits: &mut [u64],
         mismatches_2_bits: &mut [u64],
@@ -272,6 +293,11 @@ impl<'a> BasicPhaseStates<'a> {
         plane_stride: usize,
     ) {
         let n_plane_words = n_comp_haps.div_ceil(64);
+        let last_word_mask = if (n_comp_haps & 63) == 0 {
+            u64::MAX
+        } else {
+            (1u64 << (n_comp_haps & 63)) - 1
+        };
         let hap1 = sample_phase.hap1();
         let hap2 = sample_phase.hap2();
         let mut miss_index = 0usize;
@@ -291,25 +317,26 @@ impl<'a> BasicPhaseStates<'a> {
                 mm0.fill(0);
                 *chain_eq = true;
 
-                let ref_alleles = &mut ref_at_missing_gt[miss_index];
+                let ref_alleles = &mut ref_at_missing_gt
+                    [miss_index * n_comp_haps..(miss_index + 1) * n_comp_haps];
                 miss_index += 1;
                 let bit_start = self.markers.cum_hap_bits(m_start) as usize;
                 let bpa = self.markers.bits_per_allele(m_start) as usize;
                 if bpa == 0 {
-                    ref_alleles[..n_comp_haps].fill(0);
+                    ref_alleles.fill(0);
                 } else if bpa == 1 {
                     let plane = &self.comp_planes
                         [bit_start * n_plane_words..(bit_start + 1) * n_plane_words];
-                    for (j, slot) in ref_alleles[..n_comp_haps].iter_mut().enumerate() {
+                    for (j, slot) in ref_alleles.iter_mut().enumerate() {
                         *slot = ((plane[j >> 6] >> (j & 63)) & 1) as u8;
                     }
                 } else {
-                    ref_alleles[..n_comp_haps].fill(0);
+                    ref_alleles.fill(0);
                     for bit in 0..bpa {
                         let b = bit_start + bit;
                         let plane =
                             &self.comp_planes[b * n_plane_words..(b + 1) * n_plane_words];
-                        for (j, slot) in ref_alleles[..n_comp_haps].iter_mut().enumerate() {
+                        for (j, slot) in ref_alleles.iter_mut().enumerate() {
                             *slot |= (((plane[j >> 6] >> (j & 63)) & 1) as u8) << bit;
                         }
                     }
@@ -332,6 +359,9 @@ impl<'a> BasicPhaseStates<'a> {
                         for w in 0..n_plane_words {
                             mm0[w] |= plane[w] ^ mask1;
                         }
+                    }
+                    if n_plane_words > 0 {
+                        mm0[n_plane_words - 1] &= last_word_mask;
                     }
                 } else {
                     mm0.fill(0);
@@ -361,6 +391,10 @@ impl<'a> BasicPhaseStates<'a> {
                             mm1[w] |= p ^ mask1;
                             mm2[w] |= p ^ mask2;
                         }
+                    }
+                    if n_plane_words > 0 {
+                        mm1[n_plane_words - 1] &= last_word_mask;
+                        mm2[n_plane_words - 1] &= last_word_mask;
                     }
                 } else {
                     mm1.fill(0);
@@ -427,23 +461,22 @@ impl<'a> BasicPhaseStates<'a> {
             return;
         }
         let n_states = (n_haps - 2).min(self.max_states);
-        let mut rng = JavaRng::new(self.ibs_haps.seed().wrapping_add(sample as i64));
+        let mut rng = BeagleRng::new(self.ibs_haps.seed().wrapping_add(sample as i64));
         let mut comp_hap_index = 0usize;
         for _ in 0..n_states {
-            let mut h = rng.next_int(n_haps as i32) as usize;
+            let mut h = rng.next_usize(n_haps);
             while (h >> 1) == sample {
-                h = rng.next_int(n_haps as i32) as usize;
+                h = rng.next_usize(n_haps);
             }
-            if self.hap_gen[h] != self.cur_gen {
-                self.q.offer(CompHapSegment {
+            if self.hap_state[h].0 != self.cur_gen {
+                self.q.push(Reverse(CompHapSegment {
                     hap: h,
                     start_marker: 0,
                     last_ibs_step: 0,
                     comp_hap_index,
-                });
+                }));
                 comp_hap_index += 1;
-                self.hap_gen[h] = self.cur_gen;
-                self.hap_last_step[h] = 0;
+                self.hap_state[h] = (self.cur_gen, 0);
             }
         }
     }
