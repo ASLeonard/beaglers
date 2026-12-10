@@ -1026,11 +1026,14 @@ impl ImpLS {
         let n_targ_haps = imp_data.n_targ_haps();
         let n_clusters = imp_data.n_clusters();
         let max_states = imp_data.config().imp_states;
-        let n_threads = imp_data.config().nthreads.max(1);
         let hap_block_size = if n_targ_haps <= 1 {
             1
+        } else if n_targ_haps <= 256 {
+            2
+        } else if n_targ_haps <= 4096 {
+            32
         } else {
-            ((n_targ_haps / (n_threads * 8)).clamp(8, 128) & !1).max(2)
+            128
         };
         let active_len = active_clusters.len();
         if active_len == 0 || n_targ_haps == 0 {

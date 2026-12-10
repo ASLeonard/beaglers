@@ -10,7 +10,6 @@ use crate::phase::stage2::{LowFreqPhaseIbs, Stage2Baum, Stage2Haps};
 use anyhow::Result;
 use crate::core::{BeagleRng, profiler};
 use rayon::prelude::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Accumulator for EM estimates of `p_mismatch` and `recomb_intensity`
 /// (`beagle5/phase/ParamEstimates.java`).
@@ -132,13 +131,24 @@ impl<'a> HmmParamData<'a> {
         }
     }
 
-    pub fn add_estimation_data(&mut self, param_est: &mut ParamEstimates) {
-        param_est.add_mismatch_data(self.mismatch_cnt, self.sum_mismatch_prob);
-        param_est.add_switch_data(self.sum_gen_dist, self.sum_switch_prob);
+    fn take_estimation_sample(&mut self) -> (usize, f64, f64, f64) {
+        let entry = (
+            self.mismatch_cnt,
+            self.sum_mismatch_prob,
+            self.sum_gen_dist,
+            self.sum_switch_prob,
+        );
         self.mismatch_cnt = 0;
         self.sum_mismatch_prob = 0.0;
         self.sum_gen_dist = 0.0;
         self.sum_switch_prob = 0.0;
+        entry
+    }
+
+    pub fn add_estimation_data(&mut self, param_est: &mut ParamEstimates) {
+        let (cnt, m_sum, g_dist, sw_sum) = self.take_estimation_sample();
+        param_est.add_mismatch_data(cnt, m_sum);
+        param_est.add_switch_data(g_dist, sw_sum);
     }
 
     #[inline]
@@ -356,41 +366,48 @@ impl PhaseLS {
         phase_ibs: &PbwtPhaseIbs,
         rng: &mut BeagleRng,
     ) -> ParamEstimates {
+        const EM_SAMPLE_CHUNK: usize = 64;
+        const MAX_SWITCH_SUM: f64 = 20_000.0;
+        const MIN_SAMPLES: usize = 50;
+
         let sample_indices = Self::samples_to_analyze(pd, rng);
         if sample_indices.is_empty() {
             return ParamEstimates::new();
         }
-        let n_threads = rayon::current_num_threads()
-            .min(pd.fpd().config.nthreads.max(1))
-            .min(sample_indices.len())
-            .max(1);
-        let max_sum = 20_000.0 / (n_threads as f64);
-        let min_indices = 50usize;
-        let counter = AtomicUsize::new(0);
         let p_recomb = pd.p_recomb();
         let p_mismatch = pd.p_mismatch();
 
-        (0..n_threads)
-            .into_par_iter()
-            .map(|_| {
-                let mut hpd = HmmParamData::new(phase_ibs, p_recomb, p_mismatch);
-                let mut local_est = ParamEstimates::new();
-                let mut worker_switch_sum = 0.0f64;
-                let mut index = counter.fetch_add(1, Ordering::Relaxed);
-                while (worker_switch_sum < max_sum || index < min_indices)
-                    && index < sample_indices.len()
-                {
-                    hpd.update(sample_indices[index]);
-                    worker_switch_sum += hpd.sum_switch_probs();
-                    hpd.add_estimation_data(&mut local_est);
-                    index = counter.fetch_add(1, Ordering::Relaxed);
+        let chunks: Vec<Vec<(usize, f64, f64, f64)>> = sample_indices
+            .par_chunks(EM_SAMPLE_CHUNK)
+            .map_init(
+                || HmmParamData::new(phase_ibs, p_recomb, p_mismatch),
+                |hpd, chunk| {
+                    chunk
+                        .iter()
+                        .map(|&sample| {
+                            hpd.update(sample);
+                            hpd.take_estimation_sample()
+                        })
+                        .collect()
+                },
+            )
+            .collect();
+
+        let mut merged = ParamEstimates::new();
+        let mut total_switch_sum = 0.0f64;
+        let mut processed = 0usize;
+        for chunk in chunks {
+            for (mismatch_cnt, sum_mismatch_prob, sum_gen_dist, sum_switch_prob) in chunk {
+                merged.add_mismatch_data(mismatch_cnt, sum_mismatch_prob);
+                merged.add_switch_data(sum_gen_dist, sum_switch_prob);
+                total_switch_sum += sum_switch_prob;
+                processed += 1;
+                if total_switch_sum >= MAX_SWITCH_SUM && processed >= MIN_SAMPLES {
+                    return merged;
                 }
-                local_est
-            })
-            .reduce(ParamEstimates::new, |mut a, b| {
-                a.merge(b);
-                a
-            })
+            }
+        }
+        merged
     }
 
     fn samples_to_analyze(pd: &PhaseData, rng: &mut BeagleRng) -> Vec<usize> {
@@ -424,5 +441,99 @@ impl PhaseLS {
             stage2_haps.apply_carrier_entries(entries);
         }
         Ok(stage2_haps)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{
+        BitArray, Config, GeneticMap, MarkerIndices, MarkerTable, Pedigree, SampleTable, TargetGT,
+        Window,
+    };
+    use crate::phase::pbwt::PbwtPhaser;
+    use crate::phase::fixed_phase_data::FixedPhaseData;
+    use std::sync::Arc;
+
+    #[test]
+    fn pbwt_init_and_em_are_thread_invariant() {
+        let n_markers = 60usize;
+        let n_samples = 80usize;
+        let mut mt = MarkerTable::new();
+        for m in 0..n_markers {
+            mt.push(0, ((m + 1) * 50_000) as u32, -1, &format!("m{m}"), "A", &["G"], None)
+                .unwrap();
+        }
+        let markers = Arc::new(mt);
+        let sample_ids: Vec<String> = (0..n_samples).map(|i| format!("S{i}")).collect();
+        let samples = Arc::new(SampleTable::all_diploid(sample_ids).unwrap());
+
+        let mut rng = BeagleRng::new(2026);
+        let mut alleles = vec![0i16; n_markers * n_samples * 2];
+        let mut phased = BitArray::new(n_markers * n_samples);
+        for m in 0..n_markers {
+            for s in 0..n_samples {
+                let h = s * 2;
+                let a1 = if rng.next_int(4) == 0 { 1 } else { 0 };
+                let a2 = if rng.next_int(4) == 0 { 1 } else { 0 };
+                alleles[m * n_samples * 2 + h] = a1;
+                alleles[m * n_samples * 2 + h + 1] = a2;
+                if a1 == a2 || rng.next_int(3) == 0 {
+                    phased.set(m * n_samples + s);
+                }
+            }
+        }
+        let targ_gt = TargetGT::new(markers, samples, alleles, phased).unwrap();
+        let mi = MarkerIndices::new(&vec![true; n_markers], 0, n_markers).unwrap();
+        let window = Window::new(
+            Arc::new(GeneticMap::default()),
+            0,
+            true,
+            mi,
+            Some(targ_gt),
+            None,
+            None,
+        )
+        .unwrap();
+        let ped = Pedigree::unrelated(n_samples);
+
+        let run_for_threads = |nthreads: usize| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(nthreads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let cfg = Config {
+                    nthreads,
+                    burnin: 2,
+                    iterations: 4,
+                    em: true,
+                    buffer: 10.0,
+                    step_scale: 1.0,
+                    ..Config::default()
+                };
+                let fpd = Arc::new(FixedPhaseData::new(&cfg, &ped, &window, None).unwrap());
+                let init = PbwtPhaser::init_phase(&fpd, 12345);
+                let init_bits: Vec<(Vec<u64>, Vec<u64>)> = init
+                    .iter()
+                    .map(|sp| (sp.hap1().words().to_vec(), sp.hap2().words().to_vec()))
+                    .collect();
+                let pd = PhaseData::new(fpd, 777).unwrap();
+                let coded = CodedSteps::new(&pd).unwrap();
+                let phase_ibs = PbwtPhaseIbs::new(&pd, &coded, false);
+                let est = PhaseLS::get_param_est(&pd, &phase_ibs, &mut BeagleRng::new(999));
+                (
+                    init_bits,
+                    est.p_mismatch().map(f32::to_bits),
+                    est.recomb_intensity().map(f32::to_bits),
+                )
+            })
+        };
+
+        let r1 = run_for_threads(1);
+        let r16 = run_for_threads(16);
+        assert_eq!(r1.0, r16.0, "PbwtPhaser::init_phase differs across thread counts");
+        assert_eq!(r1.1, r16.1, "EM p_mismatch differs across thread counts");
+        assert_eq!(r1.2, r16.2, "EM recomb_intensity differs across thread counts");
     }
 }

@@ -636,12 +636,18 @@ impl ClusterBucket {
         targ_cluster: usize,
         hap: usize,
         hap_block_size: usize,
+        hap_block_shift: u8,
         mut f: impl FnMut(u32, f32, f32),
     ) {
         let local_c = targ_cluster - self.active_start_cluster;
         assert!(local_c < self.local_cluster_count);
-        let b_idx = hap / hap_block_size;
-        let lh = hap - b_idx * hap_block_size;
+        let (b_idx, lh) = if hap_block_shift < 64 {
+            let shift = hap_block_shift as usize;
+            (hap >> shift, hap & ((1usize << shift) - 1))
+        } else {
+            let b = hap / hap_block_size;
+            (b, hap - b * hap_block_size)
+        };
         let brick = &self.bricks[b_idx];
         let slot = local_c * brick.block_haps + lh;
         let s = brick.offsets[slot] as usize;
@@ -710,6 +716,7 @@ pub enum ClusterHandle<'a> {
         bucket: Arc<ClusterBucket>,
         targ_cluster: usize,
         hap_block_size: usize,
+        hap_block_shift: u8,
     },
 }
 
@@ -725,7 +732,8 @@ impl<'a> ClusterHandle<'a> {
                 bucket,
                 targ_cluster,
                 hap_block_size,
-            } => bucket.for_each_state(*targ_cluster, targ_hap, *hap_block_size, f),
+                hap_block_shift,
+            } => bucket.for_each_state(*targ_cluster, targ_hap, *hap_block_size, *hap_block_shift, f),
         }
     }
 
@@ -773,6 +781,7 @@ pub struct WindowStateProbs {
     n_clusters: usize,
     active_clusters: Range<usize>,
     hap_block_size: usize,
+    hap_block_shift: u8,
     buckets: Vec<Mutex<Option<Arc<ClusterBucket>>>>,
     bucket_task_refs: Vec<AtomicUsize>,
     refcounts_armed: AtomicBool,
@@ -1047,11 +1056,17 @@ impl WindowStateProbs {
             bucket_task_refs.push(AtomicUsize::new(0));
         }
 
+        let hap_block_shift = if hap_block_size.is_power_of_two() {
+            hap_block_size.trailing_zeros() as u8
+        } else {
+            u8::MAX
+        };
         Self {
             n_targ_haps,
             n_clusters,
             active_clusters,
             hap_block_size,
+            hap_block_shift,
             buckets,
             bucket_task_refs,
             refcounts_armed: AtomicBool::new(false),
@@ -1159,6 +1174,7 @@ impl StateProbsAccess for WindowStateProbs {
             bucket,
             targ_cluster,
             hap_block_size: self.hap_block_size,
+            hap_block_shift: self.hap_block_shift,
         }
     }
 

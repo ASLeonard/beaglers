@@ -48,6 +48,9 @@ pub struct ImpStates {
     comp_hap_to_end: Vec<usize>,
     next_switch_cluster: usize,
     prev_q_len: usize,
+    active_ref_seq1: Vec<u16>,
+    switched_slots: Vec<usize>,
+    cached_ref_seq_ptr: usize,
 }
 
 impl ImpStates {
@@ -65,6 +68,9 @@ impl ImpStates {
             comp_hap_to_end: vec![0; max_states],
             next_switch_cluster: usize::MAX,
             prev_q_len: 0,
+            active_ref_seq1: vec![0; max_states],
+            switched_slots: Vec::with_capacity(max_states),
+            cached_ref_seq_ptr: 0,
         }
     }
 
@@ -137,6 +143,29 @@ impl ImpStates {
                 let idx = self.comp_hap_to_list_index[j];
                 self.comp_hap_to_hap[j] = self.comp_hap_hap[j][idx];
                 self.comp_hap_to_end[j] = self.comp_hap_end[j][idx];
+            }
+            next_switch = next_switch.min(self.comp_hap_to_end[j]);
+        }
+        self.next_switch_cluster = next_switch;
+    }
+
+    /// Advances the forward mosaic segment cursor to cluster `m`, recording switched slots.
+    #[inline]
+    fn advance_to_cluster_tracking(&mut self, m: usize, n_states: usize) {
+        self.switched_slots.clear();
+        if m < self.next_switch_cluster {
+            return;
+        }
+        let mut next_switch = usize::MAX;
+        for j in 0..n_states {
+            if m >= self.comp_hap_to_end[j] {
+                while m >= self.comp_hap_to_end[j] {
+                    self.comp_hap_to_list_index[j] += 1;
+                    let idx = self.comp_hap_to_list_index[j];
+                    self.comp_hap_to_hap[j] = self.comp_hap_hap[j][idx];
+                    self.comp_hap_to_end[j] = self.comp_hap_end[j][idx];
+                }
+                self.switched_slots.push(j);
             }
             next_switch = next_switch.min(self.comp_hap_to_end[j]);
         }
@@ -221,17 +250,17 @@ impl ImpStates {
         let n_words = n_comp_haps.div_ceil(64);
         let shifted_targ_hap = imp_data.n_ref_haps() + targ_hap;
         self.reset_segment_cursor(n_comp_haps);
+        self.cached_ref_seq_ptr = 0;
 
         for m in 0..hmm_range.start {
             self.advance_to_cluster(m, n_comp_haps);
         }
 
         for m in hmm_range.clone() {
-            self.advance_to_cluster(m, n_comp_haps);
+            self.advance_to_cluster_tracking(m, n_comp_haps);
             let local_m = m - hmm_range.start;
             let h2s = imp_data.hap_to_seq(m);
             let row_bits = &mut alleles_match_bits[local_m * n_words..(local_m + 1) * n_words];
-            let active_haps = &self.comp_hap_to_hap[..n_comp_haps];
             match h2s {
                 ClusterSeqs::SeqCodedRef {
                     ref_hap_to_seq,
@@ -239,25 +268,47 @@ impl ImpStates {
                     targ_seqs,
                     ..
                 } => {
+                    let ptr = std::sync::Arc::as_ptr(ref_hap_to_seq) as *const u16 as usize;
+                    if ptr != self.cached_ref_seq_ptr {
+                        for j in 0..n_comp_haps {
+                            self.active_ref_seq1[j] =
+                                ref_hap_to_seq[self.comp_hap_to_hap[j] as usize];
+                        }
+                        self.cached_ref_seq_ptr = ptr;
+                    } else if !self.switched_slots.is_empty() {
+                        for &j in &self.switched_slots {
+                            self.active_ref_seq1[j] =
+                                ref_hap_to_seq[self.comp_hap_to_hap[j] as usize];
+                        }
+                    }
                     let targ_allele = targ_seqs.get(targ_hap) as u32;
-                    pack_match_words(active_haps, row_bits, |ref_hap| {
-                        seq1_to_seq2[ref_hap_to_seq[ref_hap] as usize] == targ_allele
+                    let active_seq1 = &self.active_ref_seq1[..n_comp_haps];
+                    pack_match_words(active_seq1, row_bits, |seq1| {
+                        seq1_to_seq2[seq1 as usize] == targ_allele
                     });
                 }
                 ClusterSeqs::Direct { seqs, .. } => {
+                    self.cached_ref_seq_ptr = 0;
+                    let active_haps = &self.comp_hap_to_hap[..n_comp_haps];
                     let targ_allele = seqs.get(shifted_targ_hap);
                     match seqs {
                         PackedSeqs::U8(d) => {
                             let ta = targ_allele as u8;
-                            pack_match_words(active_haps, row_bits, |ref_hap| d[ref_hap] == ta);
+                            pack_match_words(active_haps, row_bits, |ref_hap| {
+                                d[ref_hap as usize] == ta
+                            });
                         }
                         PackedSeqs::U16(d) => {
                             let ta = targ_allele as u16;
-                            pack_match_words(active_haps, row_bits, |ref_hap| d[ref_hap] == ta);
+                            pack_match_words(active_haps, row_bits, |ref_hap| {
+                                d[ref_hap as usize] == ta
+                            });
                         }
                         PackedSeqs::U32(d) => {
                             let ta = targ_allele as u32;
-                            pack_match_words(active_haps, row_bits, |ref_hap| d[ref_hap] == ta);
+                            pack_match_words(active_haps, row_bits, |ref_hap| {
+                                d[ref_hap as usize] == ta
+                            });
                         }
                     }
                 }
@@ -289,18 +340,18 @@ impl ImpStates {
 }
 
 #[inline(always)]
-fn pack_match_words(
-    active_haps: &[u32],
+fn pack_match_words<T: Copy>(
+    items: &[T],
     row_bits: &mut [u64],
-    mut is_match: impl FnMut(usize) -> bool,
+    mut is_match: impl FnMut(T) -> bool,
 ) {
-    let n_comp_haps = active_haps.len();
+    let n_comp_haps = items.len();
     for (w, slot) in row_bits.iter_mut().enumerate() {
         let j_start = w << 6;
         let j_end = (j_start + 64).min(n_comp_haps);
         let mut word = 0u64;
-        for (bit_idx, &ref_hap) in active_haps[j_start..j_end].iter().enumerate() {
-            word |= u64::from(is_match(ref_hap as usize)) << bit_idx;
+        for (bit_idx, &item) in items[j_start..j_end].iter().enumerate() {
+            word |= u64::from(is_match(item)) << bit_idx;
         }
         *slot = word;
     }

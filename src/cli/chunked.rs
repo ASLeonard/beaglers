@@ -32,6 +32,8 @@ use crate::cli::{
 use crate::io::RefTargSlidingWindow;
 
 const MAX_OPEN_SHARDS: usize = 256;
+const SHARD_WRITE_BUF_BYTES: usize = 8 * 1024 * 1024;
+const SHARD_READ_BUF_BYTES: usize = 1024 * 1024;
 
 /// Concrete writer wrapper supporting both unchunked streaming and chunked prebuilt-row assembly.
 pub enum ChunkAssemblyWriter {
@@ -401,49 +403,15 @@ fn prepare_gt_chunk_haps(
     Ok((chunk_window, phased_targ))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn finish_window_shards(
-    tmp_dir: &Path,
-    window: &Window,
+struct PendingWindowShards {
+    window_index: usize,
+    n_targ_markers: usize,
+    n_markers: usize,
     shard_paths: Vec<PathBuf>,
-    chunk_counts: &[usize],
+    chunk_counts: Vec<usize>,
     total_targ_haps: usize,
-    site_metas: &[WindowSiteMeta],
-    out_writer: &mut ChunkAssemblyWriter,
-    summary: &mut crate::cli::RunSummary,
-    log_prefix: Option<&str>,
-) -> Result<()> {
-    let w_stats = assemble_window_shards(
-        tmp_dir,
-        window.window_index,
-        &shard_paths,
-        chunk_counts,
-        total_targ_haps as f64,
-        site_metas,
-        out_writer,
-    )?;
-    summary.stats.merge(&w_stats);
-    match log_prefix {
-        Some(prefix) => log::info!(
-            "Processed {prefix} {}: {} target markers, {} reference markers, {} emitted / {} total sites",
-            window.window_index,
-            window.indices.n_targ_markers(),
-            window.indices.n_markers(),
-            w_stats.emitted_sites,
-            w_stats.total_sites
-        ),
-        None => log::info!(
-            "Processed target-only window {}: {} target markers, {} emitted / {} total sites",
-            window.window_index,
-            window.indices.n_targ_markers(),
-            w_stats.emitted_sites,
-            w_stats.total_sites
-        ),
-    }
-    for p in shard_paths {
-        let _ = std::fs::remove_file(p);
-    }
-    Ok(())
+    site_metas: Vec<WindowSiteMeta>,
+    log_prefix: Option<&'static str>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -461,123 +429,177 @@ fn run_gt_chunked_windows(
     let mut out_writer = ChunkAssemblyWriter::from_config(cfg, ped_owned, gen_map, false);
     let mut next_window = next_win()?;
     out_writer.write_header(full_samples, &*read_chrom_ids(chrom_ids)?)?;
+    let shard_fmt = out_writer.shard_format();
 
     let tmp_dir = create_chunk_temp_dir(cfg)?;
+    let tmp_path = tmp_dir.path().to_path_buf();
     let mut summary = crate::cli::RunSummary::default();
     let mut chunk_overlaps: Vec<Option<Arc<HaplotypeMatrix>>> = vec![None; n_chunks];
-    let log_prefix = if has_ref {
-        Some("window")
-    } else {
-        None
-    };
+    let log_prefix = if has_ref { Some("window") } else { None };
 
-    while let Some(mut window) = next_window {
-        summary.windows += 1;
-        let span = crate::cli::format_window_span(&window, &*read_chrom_ids(chrom_ids)?);
-        let label = if has_ref {
-            "window"
-        } else {
-            "target-only window"
-        };
-        log::info!("Processing {label} {} ({span})", window.window_index);
-        let do_impute = has_ref
-            && cfg.impute
-            && window.indices.n_markers() > window.indices.n_targ_markers();
-
-        let mut full_targ_gt = Some(
-            window
-                .targ_gt
-                .take()
-                .context("sliding window missing targ_gt")?,
-        );
-        let all_phased = {
-            let gt = full_targ_gt.as_ref().unwrap();
-            gt.is_all_phased() && !has_missing_alleles(gt)
-        };
-
-        let mut shard_paths = Vec::with_capacity(n_chunks);
-        let mut chunk_counts = Vec::with_capacity(n_chunks);
-        let mut site_metas: Vec<WindowSiteMeta> = Vec::new();
-
-        for (c_idx, overlap_slot) in chunk_overlaps.iter_mut().enumerate() {
-            let start = c_idx * chunk_size;
-            let end = (start + chunk_size).min(n_samples);
-            let n_c = end - start;
-            log::info!(
-                "processing chunk {}/{} (samples {}..{}, n={n_c})",
-                c_idx + 1,
-                n_chunks,
-                start,
-                end
-            );
-            chunk_counts.push(n_c);
-
-            let (mut chunk_window, phased_targ) = prepare_gt_chunk_haps(
-                cfg,
-                ped_owned,
-                &mut full_targ_gt,
-                c_idx + 1 == n_chunks,
-                start,
-                end,
-                &mut window,
-                has_ref,
-                all_phased,
-                overlap_slot,
-            )?;
-
-            let shard_tag = if has_ref { "" } else { "_targ" };
-            let shard_path = tmp_dir
-                .path()
-                .join(format!("w{}{shard_tag}_c{c_idx}.shard", window.window_index));
-            {
-                let mut shard_w =
-                    BufWriter::with_capacity(1024 * 1024, File::create(&shard_path)?);
-                let ids = read_chrom_ids(chrom_ids)?;
-                if do_impute {
-                    impute_chunk_to_shard(
-                        cfg,
-                        &chunk_window,
-                        &phased_targ,
-                        total_targ_haps,
-                        &ids,
-                        &out_writer,
-                        phased_targ.samples(),
-                        n_c,
-                        &mut site_metas,
-                        &mut shard_w,
-                    )?;
-                } else {
-                    emit_phased_chunk_to_shard(
-                        &chunk_window,
-                        &phased_targ,
-                        &ids,
-                        &out_writer,
-                        &mut site_metas,
-                        &mut shard_w,
-                    )?;
+    let asm_stats: Result<EmitStats> = std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<PendingWindowShards>(0);
+        let writer_ref = &mut out_writer;
+        let tmp_ref = &tmp_path;
+        let asm_handle = scope.spawn(move || -> Result<EmitStats> {
+            let mut total_stats = EmitStats::default();
+            while let Ok(job) = rx.recv() {
+                let w_stats = assemble_window_shards(
+                    tmp_ref,
+                    job.window_index,
+                    &job.shard_paths,
+                    &job.chunk_counts,
+                    job.total_targ_haps as f64,
+                    &job.site_metas,
+                    writer_ref,
+                )?;
+                total_stats.merge(&w_stats);
+                match job.log_prefix {
+                    Some(prefix) => log::info!(
+                        "Processed {prefix} {}: {} target markers, {} reference markers, {} emitted / {} total sites",
+                        job.window_index,
+                        job.n_targ_markers,
+                        job.n_markers,
+                        w_stats.emitted_sites,
+                        w_stats.total_sites
+                    ),
+                    None => log::info!(
+                        "Processed target-only window {}: {} target markers, {} emitted / {} total sites",
+                        job.window_index,
+                        job.n_targ_markers,
+                        w_stats.emitted_sites,
+                        w_stats.total_sites
+                    ),
                 }
-                shard_w.flush()?;
+                for p in job.shard_paths {
+                    let _ = std::fs::remove_file(p);
+                }
             }
-            if has_ref {
-                window.ref_gt = chunk_window.ref_gt.take();
-                window.restrict_ref_gt = chunk_window.restrict_ref_gt.take();
-            }
-            shard_paths.push(shard_path);
-        }
+            Ok(total_stats)
+        });
 
-        finish_window_shards(
-            tmp_dir.path(),
-            &window,
-            shard_paths,
-            &chunk_counts,
-            total_targ_haps,
-            &site_metas,
-            &mut out_writer,
-            &mut summary,
-            log_prefix,
-        )?;
-        next_window = next_win()?;
-    }
+        let compute_res: Result<()> = (|| {
+            while let Some(mut window) = next_window {
+                summary.windows += 1;
+                let span = crate::cli::format_window_span(&window, &*read_chrom_ids(chrom_ids)?);
+                let label = if has_ref {
+                    "window"
+                } else {
+                    "target-only window"
+                };
+                log::info!("Processing {label} {} ({span})", window.window_index);
+                let do_impute = has_ref
+                    && cfg.impute
+                    && window.indices.n_markers() > window.indices.n_targ_markers();
+
+                let mut full_targ_gt = Some(
+                    window
+                        .targ_gt
+                        .take()
+                        .context("sliding window missing targ_gt")?,
+                );
+                let all_phased = {
+                    let gt = full_targ_gt.as_ref().unwrap();
+                    gt.is_all_phased() && !has_missing_alleles(gt)
+                };
+
+                let mut shard_paths = Vec::with_capacity(n_chunks);
+                let mut chunk_counts = Vec::with_capacity(n_chunks);
+                let mut site_metas: Vec<WindowSiteMeta> = Vec::new();
+
+                for (c_idx, overlap_slot) in chunk_overlaps.iter_mut().enumerate() {
+                    let start = c_idx * chunk_size;
+                    let end = (start + chunk_size).min(n_samples);
+                    let n_c = end - start;
+                    log::info!(
+                        "processing chunk {}/{} (samples {}..{}, n={n_c})",
+                        c_idx + 1,
+                        n_chunks,
+                        start,
+                        end
+                    );
+                    chunk_counts.push(n_c);
+
+                    let (mut chunk_window, phased_targ) = prepare_gt_chunk_haps(
+                        cfg,
+                        ped_owned,
+                        &mut full_targ_gt,
+                        c_idx + 1 == n_chunks,
+                        start,
+                        end,
+                        &mut window,
+                        has_ref,
+                        all_phased,
+                        overlap_slot,
+                    )?;
+
+                    let shard_tag = if has_ref { "" } else { "_targ" };
+                    let shard_path = tmp_path
+                        .join(format!("w{}{shard_tag}_c{c_idx}.shard", window.window_index));
+                    {
+                        let mut shard_w = BufWriter::with_capacity(
+                            SHARD_WRITE_BUF_BYTES,
+                            File::create(&shard_path)?,
+                        );
+                        let ids = read_chrom_ids(chrom_ids)?;
+                        if do_impute {
+                            impute_chunk_to_shard(
+                                cfg,
+                                &chunk_window,
+                                &phased_targ,
+                                total_targ_haps,
+                                &ids,
+                                shard_fmt,
+                                phased_targ.samples(),
+                                n_c,
+                                &mut site_metas,
+                                &mut shard_w,
+                            )?;
+                        } else {
+                            emit_phased_chunk_to_shard(
+                                &chunk_window,
+                                &phased_targ,
+                                &ids,
+                                shard_fmt,
+                                &mut site_metas,
+                                &mut shard_w,
+                            )?;
+                        }
+                        shard_w.flush()?;
+                    }
+                    if has_ref {
+                        window.ref_gt = chunk_window.ref_gt.take();
+                        window.restrict_ref_gt = chunk_window.restrict_ref_gt.take();
+                    }
+                    shard_paths.push(shard_path);
+                }
+
+                let job = PendingWindowShards {
+                    window_index: window.window_index,
+                    n_targ_markers: window.indices.n_targ_markers(),
+                    n_markers: window.indices.n_markers(),
+                    shard_paths,
+                    chunk_counts,
+                    total_targ_haps,
+                    site_metas,
+                    log_prefix,
+                };
+                if tx.send(job).is_err() {
+                    break;
+                }
+                next_window = next_win()?;
+            }
+            Ok(())
+        })();
+
+        drop(tx);
+        let asm_res = asm_handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("background shard assembly thread panicked"))?;
+        compute_res?;
+        asm_res
+    });
+    summary.stats.merge(&asm_stats?);
 
     out_writer.finish()?;
     Ok(summary)
@@ -703,7 +725,7 @@ pub fn run_ref_gl_chunked(
                 .join(format!("w{}_gl_c{c_idx}.shard", window.window_index));
             {
                 let mut shard_w =
-                    BufWriter::with_capacity(1024 * 1024, File::create(&shard_path)?);
+                    BufWriter::with_capacity(SHARD_WRITE_BUF_BYTES, File::create(&shard_path)?);
                 let ids = read_chrom_ids(chrom_ids)?;
                 impute_chunk_to_shard(
                     cfg,
@@ -711,7 +733,7 @@ pub fn run_ref_gl_chunked(
                     &chunk_phased,
                     total_targ_haps,
                     &ids,
-                    &out_writer,
+                    out_writer.shard_format(),
                     &chunk_samples,
                     n_c,
                     &mut site_metas,
@@ -724,17 +746,27 @@ pub fn run_ref_gl_chunked(
             shard_paths.push(shard_path);
         }
 
-        finish_window_shards(
+        let gl_w_stats = assemble_window_shards(
             tmp_dir.path(),
-            &window,
-            shard_paths,
+            window.window_index,
+            &shard_paths,
             &chunk_counts,
-            total_targ_haps,
+            total_targ_haps as f64,
             &site_metas,
             &mut out_writer,
-            &mut summary,
-            Some("GL window"),
         )?;
+        summary.stats.merge(&gl_w_stats);
+        log::info!(
+            "Processed GL window {}: {} target markers, {} reference markers, {} emitted / {} total sites",
+            window.window_index,
+            window.indices.n_targ_markers(),
+            window.indices.n_markers(),
+            gl_w_stats.emitted_sites,
+            gl_w_stats.total_sites
+        );
+        for p in shard_paths {
+            let _ = std::fs::remove_file(p);
+        }
         next_window = sw.next_window()?;
     }
 
@@ -776,7 +808,7 @@ fn impute_chunk_to_shard(
     phased_targ: &HaplotypeMatrix,
     total_targ_haps: usize,
     chrom_ids: &ChromIds,
-    out_writer: &ChunkAssemblyWriter,
+    fmt: ChunkShardFormat,
     chunk_samples: &SampleTable,
     n_c: usize,
     site_metas: &mut Vec<WindowSiteMeta>,
@@ -796,7 +828,6 @@ fn impute_chunk_to_shard(
     };
     let subwindows = plan_imp_subwindows(&imp_data, &ibs_haps, active);
     let options = EmitOptions::from_config(cfg);
-    let fmt = out_writer.shard_format();
     let ref_markers = imp_data.ref_gt().markers();
     let mut site_cursor = 0usize;
 
@@ -867,7 +898,7 @@ fn emit_phased_chunk_to_shard(
     window: &Window,
     phased_targ: &HaplotypeMatrix,
     chrom_ids: &ChromIds,
-    out_writer: &ChunkAssemblyWriter,
+    fmt: ChunkShardFormat,
     site_metas: &mut Vec<WindowSiteMeta>,
     shard_w: &mut BufWriter<File>,
 ) -> Result<()> {
@@ -880,7 +911,6 @@ fn emit_phased_chunk_to_shard(
     let n_haps = phased_targ.n_haps();
     let mt = phased_targ.markers();
     let targ_samples = phased_targ.samples();
-    let fmt = out_writer.shard_format();
     let has_ap_flag = matches!(fmt, ChunkShardFormat::Vcf { write_ap: true, .. });
     let has_gp_flag = matches!(
         fmt,
@@ -1577,6 +1607,34 @@ where
     Ok(())
 }
 
+#[inline]
+fn merge_2bit_shard_row<'a>(
+    cur_gt: &'a mut [u8],
+    merged_gt: &'a mut [u8],
+    chunk_gt_lens: &[usize],
+    chunk_counts: &[usize],
+    byte_aligned: bool,
+    tail_mask: u8,
+) -> &'a [u8] {
+    if byte_aligned {
+        if tail_mask != 0xFF
+            && let Some(last) = cur_gt.last_mut()
+        {
+            *last &= tail_mask;
+        }
+        cur_gt
+    } else {
+        let mut refs: Vec<&[u8]> = Vec::with_capacity(chunk_gt_lens.len());
+        let mut off = 0usize;
+        for &c_len in chunk_gt_lens {
+            refs.push(&cur_gt[off..off + c_len]);
+            off += c_len;
+        }
+        bit_interleave_2bit_rows(&refs, chunk_counts, merged_gt);
+        merged_gt
+    }
+}
+
 fn assemble_open_shards(
     shard_paths: &[PathBuf],
     chunk_counts: &[usize],
@@ -1586,9 +1644,18 @@ fn assemble_open_shards(
 ) -> Result<EmitStats> {
     let mut readers: Vec<BufReader<File>> = shard_paths
         .iter()
-        .map(|p| Ok(BufReader::with_capacity(256 * 1024, File::open(p)?)))
+        .map(|p| Ok(BufReader::with_capacity(SHARD_READ_BUF_BYTES, File::open(p)?)))
         .collect::<Result<Vec<_>>>()?;
     let n_total_samples: usize = chunk_counts.iter().sum();
+    let byte_aligned = chunk_counts.len() <= 1
+        || chunk_counts[..chunk_counts.len() - 1]
+            .iter()
+            .all(|&n| (n & 3) == 0);
+    let tail_mask: u8 = if (n_total_samples & 3) == 0 {
+        0xFF
+    } else {
+        (1u8 << ((n_total_samples & 3) << 1)) - 1
+    };
     let mut stats = EmitStats::default();
 
     match out_writer {
@@ -1599,12 +1666,19 @@ fn assemble_open_shards(
             min_maf,
             ..
         } => {
-            let mut shard_bufs: Vec<Vec<u8>> = chunk_counts
-                .iter()
-                .map(|&n| vec![0u8; n.div_ceil(4)])
-                .collect();
-            let mut merged_row = vec![0u8; n_total_samples.div_ceil(4)];
-            let mut state = (&mut shard_bufs, &mut merged_row, writer);
+            let chunk_gt_lens: Vec<usize> =
+                chunk_counts.iter().map(|&n| n.div_ceil(4)).collect();
+            let row_shard_gt_bytes: usize = chunk_gt_lens.iter().sum();
+            let merged_gt_len = n_total_samples.div_ceil(4);
+
+            let mut cur_row_gt = vec![0u8; row_shard_gt_bytes];
+            let mut merged_gt = if byte_aligned {
+                Vec::new()
+            } else {
+                vec![0u8; merged_gt_len]
+            };
+
+            let mut state = (&mut cur_row_gt, &mut merged_gt, writer);
             assemble_2bit_shards(
                 site_metas,
                 &mut readers,
@@ -1615,15 +1689,24 @@ fn assemble_open_shards(
                 n_input_targ_haps_total,
                 &mut stats,
                 &mut state,
-                |(bufs, _, _), rds, _| {
-                    for (r, buf) in rds.iter_mut().zip(bufs.iter_mut()) {
-                        r.read_exact(buf)?;
+                |(cur_gt, _, _), rds, _| {
+                    let mut off = 0usize;
+                    for (r, &c_len) in rds.iter_mut().zip(chunk_gt_lens.iter()) {
+                        r.read_exact(&mut cur_gt[off..off + c_len])?;
+                        off += c_len;
                     }
                     Ok(())
                 },
-                |(bufs, merged, w), meta, alt, af_val, dr2_val, _| {
-                    let refs: Vec<&[u8]> = bufs.iter().map(Vec::as_slice).collect();
-                    bit_interleave_2bit_rows(&refs, chunk_counts, merged);
+                |(cur_gt, merged_gt, w), meta, alt, af_val, dr2_val, _| {
+                    debug_assert!(!byte_aligned || cur_gt.len() == merged_gt_len);
+                    let row_gt = merge_2bit_shard_row(
+                        cur_gt,
+                        merged_gt,
+                        &chunk_gt_lens,
+                        chunk_counts,
+                        byte_aligned,
+                        tail_mask,
+                    );
                     w.write_prebuilt_biallelic_row(
                         meta.chrom_idx,
                         &meta.chrom,
@@ -1634,8 +1717,9 @@ fn assemble_open_shards(
                         af_val,
                         dr2_val,
                         meta.imputed,
-                        merged,
-                    )
+                        row_gt,
+                    )?;
+                    Ok(())
                 },
             )?;
         }
@@ -1647,28 +1731,26 @@ fn assemble_open_shards(
             min_maf,
             ..
         } => {
-            let mut gt_bufs: Vec<Vec<u8>> = chunk_counts
-                .iter()
-                .map(|&n| vec![0u8; n.div_ceil(4)])
-                .collect();
-            let mut ds_bufs: Vec<Vec<u8>> = if *hardcall_only {
+            let chunk_gt_lens: Vec<usize> =
+                chunk_counts.iter().map(|&n| n.div_ceil(4)).collect();
+            let chunk_ds_lens: Vec<usize> = chunk_counts.iter().map(|&n| n * 2).collect();
+            let row_shard_gt_bytes: usize = chunk_gt_lens.iter().sum();
+            let merged_gt_len = n_total_samples.div_ceil(4);
+            let merged_ds_len = n_total_samples * 2;
+
+            let mut cur_row_gt = vec![0u8; row_shard_gt_bytes];
+            let mut cur_row_ds = if *hardcall_only {
                 Vec::new()
             } else {
-                chunk_counts.iter().map(|&n| vec![0u8; n * 2]).collect()
+                vec![0u8; merged_ds_len]
             };
-            let mut merged_gt = vec![0u8; n_total_samples.div_ceil(4)];
-            let mut merged_ds = if *hardcall_only {
+            let mut merged_gt = if byte_aligned {
                 Vec::new()
             } else {
-                vec![0u8; n_total_samples * 2]
+                vec![0u8; merged_gt_len]
             };
-            let mut state = (
-                &mut gt_bufs,
-                &mut ds_bufs,
-                &mut merged_gt,
-                &mut merged_ds,
-                writer,
-            );
+
+            let mut state = (&mut cur_row_gt, &mut cur_row_ds, &mut merged_gt, writer);
             assemble_2bit_shards(
                 site_metas,
                 &mut readers,
@@ -1679,25 +1761,36 @@ fn assemble_open_shards(
                 n_input_targ_haps_total,
                 &mut stats,
                 &mut state,
-                |(g_bufs, d_bufs, _, _, _), rds, has_ds| {
+                |(cur_gt, cur_ds, _, _), rds, has_ds| {
+                    let mut gt_off = 0usize;
+                    let mut ds_off = 0usize;
                     for (i, r) in rds.iter_mut().enumerate() {
-                        r.read_exact(&mut g_bufs[i])?;
+                        let g_len = chunk_gt_lens[i];
+                        r.read_exact(&mut cur_gt[gt_off..gt_off + g_len])?;
+                        gt_off += g_len;
                         if has_ds {
-                            r.read_exact(&mut d_bufs[i])?;
+                            let d_len = chunk_ds_lens[i];
+                            r.read_exact(&mut cur_ds[ds_off..ds_off + d_len])?;
+                            ds_off += d_len;
                         }
                     }
                     Ok(())
                 },
-                |(g_bufs, d_bufs, m_gt, m_ds, w), meta, alt, af_val, dr2_val, has_ds| {
-                    let refs: Vec<&[u8]> = g_bufs.iter().map(Vec::as_slice).collect();
-                    bit_interleave_2bit_rows(&refs, chunk_counts, m_gt);
-                    if has_ds {
-                        let mut off = 0usize;
-                        for ds in d_bufs.iter() {
-                            m_ds[off..off + ds.len()].copy_from_slice(ds);
-                            off += ds.len();
-                        }
-                    }
+                |(cur_gt, cur_ds, merged_gt, w), meta, alt, af_val, dr2_val, has_ds| {
+                    debug_assert!(!byte_aligned || cur_gt.len() == merged_gt_len);
+                    let row_gt = merge_2bit_shard_row(
+                        cur_gt,
+                        merged_gt,
+                        &chunk_gt_lens,
+                        chunk_counts,
+                        byte_aligned,
+                        tail_mask,
+                    );
+                    let ds_slice = if has_ds {
+                        Some(cur_ds.as_slice())
+                    } else {
+                        None
+                    };
                     w.write_prebuilt_biallelic_row(
                         &meta.chrom,
                         meta.pos,
@@ -1707,9 +1800,10 @@ fn assemble_open_shards(
                         af_val,
                         dr2_val,
                         meta.imputed,
-                        m_gt,
-                        if has_ds { Some(m_ds) } else { None },
-                    )
+                        row_gt,
+                        ds_slice,
+                    )?;
+                    Ok(())
                 },
             )?;
         }

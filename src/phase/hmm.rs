@@ -122,7 +122,97 @@ pub fn materialize_bwd_lazy_with_isa(
     );
 }
 
-/// Single-pass lazily scaled backward HMM update for one chain.
+/// Materializes lazily scaled values in-place (`vals[j] = scale * vals[j] + shift`).
+#[inline]
+pub fn materialize_affine_inplace_with_isa(
+    vals: &mut [f32],
+    scale: f32,
+    shift: f32,
+    n_states: usize,
+    use_avx512: bool,
+) {
+    if n_states == 0 {
+        return;
+    }
+    assert!(vals.len() >= n_states);
+    if scale == 1.0 && shift == 0.0 {
+        return;
+    }
+    if scale == 0.0 {
+        vals[..n_states].fill(shift);
+        return;
+    }
+    dispatch_f32_simd!(
+        use_avx512,
+        materialize_affine_inplace(vals, scale, shift, n_states)
+    );
+}
+
+/// Single-pass affine + emission update for one chain:
+/// `vals[j] = em[j] * (scale * vals[j] + shift)`, returning the unnormalized sum.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn affine_emit_update_bits_with_isa(
+    vals: &mut [f32],
+    scale: f32,
+    shift: f32,
+    p_mismatch: &[f32; 2],
+    mismatch_bits: &[u64],
+    n_states: usize,
+    use_avx512: bool,
+) -> f32 {
+    if n_states == 0 {
+        return 0.0;
+    }
+    assert!(vals.len() >= n_states);
+    assert!(mismatch_bits.len() >= n_states.div_ceil(64));
+
+    dispatch_f32_simd!(
+        use_avx512,
+        affine_emit_update_bits(&mut vals[..n_states], scale, shift, p_mismatch, mismatch_bits)
+    )
+}
+
+/// Fused single-pass affine + emission update for all 3 chains, returning `[sum0, sum1, sum2]`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn affine_emit_update_3chains_bits_with_isa(
+    vals: &mut [Vec<f32>; 3],
+    scales: [f32; 3],
+    shifts: [f32; 3],
+    p_mismatch: &[f32; 2],
+    mm0: &[u64],
+    mm12: Option<(&[u64], &[u64])>,
+    n_states: usize,
+    use_avx512: bool,
+) -> [f32; 3] {
+    if n_states == 0 {
+        return [0.0; 3];
+    }
+    let n_words = n_states.div_ceil(64);
+    assert!(mm0.len() >= n_words);
+    if let Some((mm1, mm2)) = mm12 {
+        assert!(mm1.len() >= n_words && mm2.len() >= n_words);
+    }
+    let [v0, v1, v2] = vals;
+    assert!(v0.len() >= n_states && v1.len() >= n_states && v2.len() >= n_states);
+
+    dispatch_f32_simd!(
+        use_avx512,
+        affine_emit_update_3chains(
+            &mut v0[..n_states],
+            &mut v1[..n_states],
+            &mut v2[..n_states],
+            scales,
+            shifts,
+            p_mismatch,
+            mm0,
+            mm12,
+        )
+    )
+}
+
+/// Single-pass lazily scaled backward HMM update for one chain, returning the raw sum.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn bwd_lazy_update_bits_with_isa(
@@ -134,9 +224,9 @@ pub fn bwd_lazy_update_bits_with_isa(
     mismatch_bits: &[u64],
     n_states: usize,
     use_avx512: bool,
-) {
+) -> f32 {
     if n_states == 0 {
-        return;
+        return 0.0;
     }
     assert!(raw.len() >= n_states);
     assert!(mismatch_bits.len() >= n_states.div_ceil(64));
@@ -161,9 +251,10 @@ pub fn bwd_lazy_update_bits_with_isa(
         *shift = 1.0f32 / (n_states as f32);
         *scale = 0.0;
     }
+    sum
 }
 
-/// Fused single-pass lazily scaled backward HMM update for all 3 diploid chains.
+/// Fused single-pass lazily scaled backward HMM update for all 3 diploid chains, returning raw sums.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn bwd_lazy_update_3chains_bits_with_isa(
@@ -176,9 +267,9 @@ pub fn bwd_lazy_update_3chains_bits_with_isa(
     mm12: Option<(&[u64], &[u64])>,
     n_states: usize,
     use_avx512: bool,
-) {
+) -> [f32; 3] {
     if n_states == 0 {
-        return;
+        return [0.0; 3];
     }
     let n_words = n_states.div_ceil(64);
     assert!(mm0.len() >= n_words);
@@ -213,6 +304,7 @@ pub fn bwd_lazy_update_3chains_bits_with_isa(
             scales[k] = 0.0;
         }
     }
+    sums
 }
 
 /// Fused single-pass forward HMM update for all 3 diploid chains.
@@ -548,6 +640,29 @@ macro_rules! impl_phase_hmm_isa {
                 }
                 for (&r, d) in r_tail.iter().zip(d_tail.iter_mut()) {
                     *d = scale.mul_add(r, shift);
+                }
+            }
+
+            $(#[$tf])?
+            pub fn materialize_affine_inplace(
+                vals: &mut [f32],
+                scale: f32,
+                shift: f32,
+                n_states: usize,
+            ) {
+                let scale_v = S::splat(scale);
+                let shift_v = S::splat(shift);
+                let (chunks, tail) = vals[..n_states].as_chunks_mut::<{ S::LANES }>();
+                let (pairs, rem) = chunks.as_chunks_mut::<2>();
+                for [c0, c1] in pairs.iter_mut() {
+                    S::store(c0, S::fmadd(scale_v, S::load(c0), shift_v));
+                    S::store(c1, S::fmadd(scale_v, S::load(c1), shift_v));
+                }
+                if let [c0] = rem {
+                    S::store(c0, S::fmadd(scale_v, S::load(c0), shift_v));
+                }
+                for v in tail {
+                    *v = scale.mul_add(*v, shift);
                 }
             }
 
@@ -1512,10 +1627,16 @@ mod tests {
                 &mut mat_w3,
                 n_states,
             );
+            let mut mat_inplace = bwd_lazy.clone();
+            materialize_affine_inplace_with_isa(&mut mat_inplace, scale_1, shift_1, n_states, use_avx512);
+            let mut mat_w_inplace = bwd_wide_lazy.clone();
+            portable::materialize_affine_inplace(&mut mat_w_inplace, w_sc, w_sh, n_states);
 
             for j in 0..n_states {
                 assert!((mat_1[j] - bwd_ref[j]).abs() < 1e-5, "n={n_states} mat_1[{j}]");
+                assert!((mat_inplace[j] - bwd_ref[j]).abs() < 1e-5, "n={n_states} mat_in[{j}]");
                 assert!((mat_w[j] - bwd_wide_ref[j]).abs() < 1e-5, "n={n_states} mat_w[{j}]");
+                assert!((mat_w_inplace[j] - bwd_wide_ref[j]).abs() < 1e-5, "n={n_states} mat_win[{j}]");
                 assert!((mat_w3[j] - bwd_wide_ref[j]).abs() < 1e-5, "n={n_states} mat_w3[{j}]");
                 for k in 0..3 {
                     assert!(

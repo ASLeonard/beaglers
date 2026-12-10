@@ -64,8 +64,10 @@ fn decompress_bgzf_block(dec: &mut Decoder, block: &[u8], dst: &mut [u8]) -> io:
 
 use crate::io::direct_io::{DirectBufReader, DirectBufWriter, IoOptions};
 
-const PARALLEL_BGZF_MAX_THREADS: usize = 8;
-const PARALLEL_BGZF_RAW_PER_THREAD: usize = 256 * 1024;
+const PARALLEL_BGZF_RAW_BYTES: usize = 4 * 1024 * 1024;
+const SINGLE_BGZF_RAW_BYTES: usize = 512 * 1024;
+const BGZF_DECOMP_BLOCKS_PER_TASK: usize = 4;
+const BGZF_WRITE_BATCH_BLOCKS: usize = 64;
 
 /// Maximum uncompressed bytes per BGZF block (`65280`, matching htslib `BGZF_MAX_BLOCK_SIZE`).
 pub const BGZF_MAX_BLOCK_SIZE: usize = 65_280;
@@ -294,17 +296,20 @@ pub struct ParallelBgzfReader<R: Read + Send> {
     uncomp_pos: usize,
     uncomp_len: usize,
     decomp: Box<Decoder>,
-    n_threads: usize,
+    parallel: bool,
     spans_scratch: Vec<BgzfBlockSpan>,
     fallback: Option<PlainGzFallback<R>>,
 }
 
 impl<R: Read + Send> ParallelBgzfReader<R> {
-    /// Wraps `inner`, batch-decompressing consecutive BGZF blocks across up to 8 threads.
+    /// Wraps `inner`, batch-decompressing consecutive BGZF blocks via Rayon when `n_threads > 1`.
     pub fn new(inner: R, n_threads: usize) -> Self {
-        let threads = n_threads.clamp(1, PARALLEL_BGZF_MAX_THREADS);
-        let target_raw_bytes = (threads * PARALLEL_BGZF_RAW_PER_THREAD)
-            .clamp(PARALLEL_BGZF_RAW_PER_THREAD, 4 * 1024 * 1024);
+        let parallel = n_threads > 1;
+        let target_raw_bytes = if parallel {
+            PARALLEL_BGZF_RAW_BYTES
+        } else {
+            SINGLE_BGZF_RAW_BYTES
+        };
         Self {
             inner: Some(inner),
             raw_buf: vec![0u8; target_raw_bytes],
@@ -316,7 +321,7 @@ impl<R: Read + Send> ParallelBgzfReader<R> {
             uncomp_pos: 0,
             uncomp_len: 0,
             decomp: new_gzip_decoder(),
-            n_threads: threads,
+            parallel,
             spans_scratch: Vec::with_capacity(128),
             fallback: None,
         }
@@ -379,7 +384,7 @@ impl<R: Read + Send> ParallelBgzfReader<R> {
                 }
                 let raw_slice = &self.raw_buf[..consumed];
                 let dst = &mut self.uncomp_buf[..total_uncomp];
-                if self.spans_scratch.len() == 1 || self.n_threads <= 1 {
+                if self.spans_scratch.len() == 1 || !self.parallel {
                     let mut off = 0usize;
                     for span in &self.spans_scratch {
                         let n = decompress_bgzf_block(
@@ -391,7 +396,7 @@ impl<R: Read + Send> ParallelBgzfReader<R> {
                     }
                 } else {
                     let spans = &self.spans_scratch;
-                    let chunk_size = spans.len().div_ceil(self.n_threads).max(2);
+                    let chunk_size = BGZF_DECOMP_BLOCKS_PER_TASK;
                     let mut slices: Vec<(usize, usize, &mut [u8])> =
                         Vec::with_capacity(spans.len().div_ceil(chunk_size));
                     let mut rest = dst;
@@ -590,7 +595,7 @@ pub fn decompress_bgzf_batch(
     let mut out = vec![0u8; prefix.len() + total_uncomp];
     out[..prefix.len()].copy_from_slice(prefix);
 
-    let chunk_size = (spans.len() / rayon::current_num_threads().max(1)).clamp(4, 32);
+    let chunk_size = BGZF_DECOMP_BLOCKS_PER_TASK;
     let mut slices: Vec<(usize, &mut [u8])> = Vec::new();
     let mut rest = &mut out[prefix.len()..];
     for (idx, span_chunk) in spans.chunks(chunk_size).enumerate() {
@@ -918,7 +923,7 @@ pub struct BgzipWriter<W: Write + Send> {
     writer: Option<W>,
     buf: Vec<u8>,
     level: BgzfLevel,
-    n_threads: usize,
+    parallel: bool,
     finished: bool,
 }
 
@@ -934,12 +939,17 @@ impl<W: Write + Send> BgzipWriter<W> {
     /// Creates a new `BgzipWriter` with explicit compression level (`1..=9`) and thread count.
     pub fn with_options(writer: W, level: u8, n_threads: usize) -> Self {
         let lvl = bgzf_level(level);
-        let threads = n_threads.max(1);
+        let parallel = n_threads > 1;
+        let cap = if parallel {
+            BGZF_MAX_BLOCK_SIZE * BGZF_WRITE_BATCH_BLOCKS
+        } else {
+            BGZF_MAX_BLOCK_SIZE
+        };
         Self {
             writer: Some(writer),
-            buf: Vec::with_capacity(BGZF_MAX_BLOCK_SIZE * threads.min(8)),
+            buf: Vec::with_capacity(cap),
             level: lvl,
-            n_threads: threads,
+            parallel,
             finished: false,
         }
     }
@@ -957,7 +967,7 @@ impl<W: Write + Send> BgzipWriter<W> {
 
         let slice = &self.buf[..to_flush];
         let n_blocks = to_flush.div_ceil(BGZF_MAX_BLOCK_SIZE);
-        if n_blocks == 1 || self.n_threads == 1 {
+        if n_blocks == 1 || !self.parallel {
             let mut comp = new_bgzf_compressor(self.level);
             let mut block = Vec::with_capacity(BGZF_MAX_BLOCK_SIZE + 64);
             for chunk in slice.chunks(BGZF_MAX_BLOCK_SIZE) {
@@ -1000,7 +1010,7 @@ impl<W: Write + Send> BgzipWriter<W> {
         let Some(ref mut w) = self.writer else {
             bail!("BgzipWriter already finished");
         };
-        if chunks.len() == 1 || self.n_threads == 1 {
+        if chunks.len() == 1 || !self.parallel {
             let mut comp = new_bgzf_compressor(self.level);
             let mut block = Vec::with_capacity(BGZF_MAX_BLOCK_SIZE + 64);
             for &chunk in chunks {
@@ -1067,7 +1077,11 @@ impl<W: Write + Send> Write for BgzipWriter<W> {
             ));
         }
         self.buf.extend_from_slice(buf);
-        let batch_threshold = BGZF_MAX_BLOCK_SIZE * self.n_threads.clamp(1, 8);
+        let batch_threshold = if self.parallel {
+            BGZF_MAX_BLOCK_SIZE * BGZF_WRITE_BATCH_BLOCKS
+        } else {
+            BGZF_MAX_BLOCK_SIZE
+        };
         if self.buf.len() >= batch_threshold {
             self.flush_buffer(false)
                 .map_err(|e| io::Error::other(e.to_string()))?;

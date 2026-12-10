@@ -1994,12 +1994,17 @@ impl ImputedWriter for BcfImputedWriter {
             return Ok(());
         }
 
-        let worker_count = if resolved.len() <= 1 || self.n_threads <= 1 {
-            1
+        let n_samples = self.samples.as_ref().map_or(1, |s| s.len().max(1));
+        let per_sample_bytes = 2
+            + usize::from(self.write_ds) * 4
+            + usize::from(self.write_ap) * 8
+            + usize::from(self.write_gp) * 12;
+        let est_bytes_per_site = (n_samples * per_sample_bytes).max(64);
+        let chunk_len = if resolved.len() <= 1 || self.n_threads <= 1 {
+            resolved.len().max(1)
         } else {
-            (self.n_threads * 2).min(resolved.len())
+            (262_144 / est_bytes_per_site).clamp(1, 64)
         };
-        let chunk_len = resolved.len().div_ceil(worker_count).max(1);
 
         type EncodedBcfChunks = Vec<(u64, Vec<u8>, Vec<BatchSiteIndex>)>;
         let parts: Result<EncodedBcfChunks> = {

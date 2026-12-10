@@ -2115,14 +2115,10 @@ where
     F: Fn(&T, &mut Vec<u8>) -> Result<()> + Sync,
     M: Fn(&T) -> (u16, Option<String>, u32, u32) + Sync,
 {
-    let worker_count = if items.len() <= 1 || n_threads <= 1 {
-        1
-    } else {
-        (n_threads * 2).min(items.len())
-    };
-    let chunk_len = items.len().div_ceil(worker_count).max(1);
+    let single_worker = items.len() <= 1 || n_threads <= 1;
+    let chunk_len = (262_144 / est_row.max(64)).clamp(1, 64);
 
-    if worker_count == 1 {
+    if single_worker {
         let mut total_uncomp = 0u64;
         let mut recs = Vec::with_capacity(if is_bgzip { items.len() } else { 0 });
         let out = if is_bgzip {
