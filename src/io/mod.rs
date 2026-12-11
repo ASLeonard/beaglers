@@ -9,6 +9,7 @@ pub mod index;
 pub mod plink_bed;
 pub mod plink_common;
 pub mod plink_pgen;
+pub(crate) mod seq_coder;
 pub mod sliding_window;
 pub mod vcf;
 

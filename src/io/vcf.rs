@@ -6,12 +6,12 @@ use crate::io::bgzip::{
     new_bgzf_compressor, open_maybe_gzip_with_io,
 };
 use crate::io::index::{BatchSiteIndex, IndexFormat, IndexedStreamSink, SiteIndexRecord};
+use crate::io::seq_coder::RefSeqCoder;
 use crate::io::{
     ExcludeFilters, GlMarkerRecord, GlRecordIter, ImputedSiteSummary, ImputedWriter, IoOptions,
     MarkerMeta, RefMarkerRecord, RefRecordIter, SharedChromIds, TargetRecord, TargetRecordIter,
-    build_gl_matrix, build_ref_panel, build_ref_record_from_haps, build_target_gt,
-    filter_included_samples, intern_chrom, load_optional_pedigree, new_shared_chrom_ids,
-    passes_site_qc, IncludedSamples,
+    build_gl_matrix, build_ref_panel, build_target_gt, filter_included_samples, intern_chrom,
+    load_optional_pedigree, new_shared_chrom_ids, passes_site_qc, IncludedSamples,
 };
 use anyhow::{Context, Result, bail};
 use crate::core::gl::PlQuantizer;
@@ -632,6 +632,10 @@ impl TargetRecordIter for VcfTargetReader {
 pub struct VcfRefReader {
     stream: VcfLineStream,
     hap_scratch: Vec<u8>,
+    counts_scratch: Vec<usize>,
+    seq_coder: RefSeqCoder,
+    eof: bool,
+    pending_err: Option<anyhow::Error>,
 }
 
 impl VcfRefReader {
@@ -657,10 +661,15 @@ impl VcfRefReader {
         io_opts: IoOptions,
     ) -> Result<Self> {
         let stream = VcfLineStream::open(path, chrom_ids, filters, true, io_opts)?;
-        let n_haps = stream.samples.len() * 2;
+        let n_samples = stream.samples.len();
+        let n_haps = n_samples * 2;
         Ok(Self {
             stream,
             hap_scratch: Vec::with_capacity(n_haps),
+            counts_scratch: Vec::with_capacity(8),
+            seq_coder: RefSeqCoder::new(n_samples),
+            eof: false,
+            pending_err: None,
         })
     }
 
@@ -675,28 +684,19 @@ impl VcfRefReader {
         }
         build_ref_panel(&recs, Arc::clone(&self.stream.samples))
     }
-}
 
-impl RefRecordIter for VcfRefReader {
-    fn samples(&self) -> &Arc<SampleTable> {
-        &self.stream.samples
-    }
-
-    fn chrom_ids(&self) -> &SharedChromIds {
-        &self.stream.chrom_ids
-    }
-
-    fn next_record(&mut self) -> Result<Option<RefMarkerRecord>> {
+    fn read_next_into_coder(&mut self) -> Result<bool> {
         let Some((marker, fmt, mut cur)) = self.stream.next_accepted_line()? else {
-            return Ok(None);
+            return Ok(false);
         };
-        let gt_idx = fmt
-            .gt
-            .ok_or_else(|| anyhow::anyhow!("reference VCF record at pos {} lacks GT field", marker.pos))?;
+        let gt_idx = fmt.gt.ok_or_else(|| {
+            anyhow::anyhow!("reference VCF record at pos {} lacks GT field", marker.pos)
+        })?;
         let n_out = self.stream.samples.len();
         let n_alleles = marker.n_alleles as usize;
         self.hap_scratch.clear();
-        let mut counts = vec![0usize; n_alleles];
+        self.counts_scratch.clear();
+        self.counts_scratch.resize(n_alleles, 0);
         let line = &self.stream.line_buf;
 
         let fast_gt0 = self.stream.all_samples_included
@@ -725,14 +725,15 @@ impl RefRecordIter for VcfRefReader {
                 let u2 = a2 as u8;
                 self.hap_scratch.push(u1);
                 self.hap_scratch.push(u2);
-                counts[u1 as usize] += 1;
-                counts[u2 as usize] += 1;
+                self.counts_scratch[u1 as usize] += 1;
+                self.counts_scratch[u2 as usize] += 1;
             }
         } else {
             let mut out_s = 0usize;
             for orig_s in 0..self.stream.unfiltered_n_samples {
                 let cell = next_tab_slice(line, &mut cur)?;
-                if !self.stream.all_samples_included && !self.stream.included_sample_mask[orig_s] {
+                if !self.stream.all_samples_included && !self.stream.included_sample_mask[orig_s]
+                {
                     continue;
                 }
                 let gt = extract_colon_subfield(cell, gt_idx);
@@ -749,18 +750,57 @@ impl RefRecordIter for VcfRefReader {
                 let u2 = a2 as u8;
                 self.hap_scratch.push(u1);
                 self.hap_scratch.push(u2);
-                counts[u1 as usize] += 1;
-                counts[u2 as usize] += 1;
+                self.counts_scratch[u1 as usize] += 1;
+                self.counts_scratch[u2 as usize] += 1;
                 out_s += 1;
             }
         }
         if cur <= line.len() {
-            bail!("too many sample columns in reference VCF record at pos {}", marker.pos);
+            bail!(
+                "too many sample columns in reference VCF record at pos {}",
+                marker.pos
+            );
         }
 
-        let record = build_ref_record_from_haps(n_alleles, &counts, &self.hap_scratch);
+        self.seq_coder
+            .push_marker(marker, &self.counts_scratch, &self.hap_scratch);
+        Ok(true)
+    }
+}
 
-        Ok(Some(RefMarkerRecord { marker, record }))
+impl RefRecordIter for VcfRefReader {
+    fn samples(&self) -> &Arc<SampleTable> {
+        &self.stream.samples
+    }
+
+    fn chrom_ids(&self) -> &SharedChromIds {
+        &self.stream.chrom_ids
+    }
+
+    fn next_record(&mut self) -> Result<Option<RefMarkerRecord>> {
+        loop {
+            if let Some(rec) = self.seq_coder.pop_ready() {
+                return Ok(Some(rec));
+            }
+            if let Some(err) = self.pending_err.take() {
+                return Err(err);
+            }
+            if self.eof {
+                return Ok(None);
+            }
+            match self.read_next_into_coder() {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.eof = true;
+                    self.seq_coder.finish();
+                }
+                Err(e) => {
+                    self.eof = true;
+                    self.seq_coder.finish();
+                    self.pending_err = Some(e);
+                }
+            }
+        }
     }
 }
 

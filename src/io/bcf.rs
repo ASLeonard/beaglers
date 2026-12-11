@@ -6,13 +6,14 @@ use crate::io::bgzip::{
     flush_stage_as_bgzf, new_bgzf_compressor,
 };
 use crate::io::index::{BatchSiteIndex, IndexFormat, IndexedStreamSink, SiteIndexRecord};
+use crate::io::seq_coder::RefSeqCoder;
 use crate::io::vcf::{RawSiteMeta, site_rlen};
 use crate::io::{
     DirectBufReader, ExcludeFilters, FusedEncoder, GlMarkerRecord, GlRecordIter,
     ImputedSiteSummary, ImputedWriter, IncludedSamples, IoOptions, MarkerMeta, RefMarkerRecord,
     RefRecordIter, SharedChromIds, TargetRecord, TargetRecordIter, build_gl_matrix,
-    build_ref_panel, build_ref_record_from_haps, build_target_gt, filter_included_samples,
-    intern_chrom, load_optional_pedigree, new_shared_chrom_ids, passes_site_qc, push_f32_le_slice,
+    build_ref_panel, build_target_gt, filter_included_samples, intern_chrom,
+    load_optional_pedigree, new_shared_chrom_ids, passes_site_qc, push_f32_le_slice,
 };
 use anyhow::{Context, Result, bail};
 use crate::core::gl::PlQuantizer;
@@ -483,6 +484,10 @@ impl TargetRecordIter for BcfTargetReader {
 pub struct BcfRefReader {
     stream: BcfStream,
     hap_scratch: Vec<u8>,
+    counts_scratch: Vec<usize>,
+    seq_coder: RefSeqCoder,
+    eof: bool,
+    pending_err: Option<anyhow::Error>,
 }
 
 impl BcfRefReader {
@@ -508,10 +513,15 @@ impl BcfRefReader {
         io_opts: IoOptions,
     ) -> Result<Self> {
         let stream = BcfStream::open(path, chrom_ids, filters, true, io_opts)?;
-        let n_haps = stream.samples.len() * 2;
+        let n_samples = stream.samples.len();
+        let n_haps = n_samples * 2;
         Ok(Self {
             stream,
             hap_scratch: Vec::with_capacity(n_haps),
+            counts_scratch: Vec::with_capacity(8),
+            seq_coder: RefSeqCoder::new(n_samples),
+            eof: false,
+            pending_err: None,
         })
     }
 
@@ -526,20 +536,10 @@ impl BcfRefReader {
         }
         build_ref_panel(&recs, Arc::clone(&self.stream.samples))
     }
-}
 
-impl RefRecordIter for BcfRefReader {
-    fn samples(&self) -> &Arc<SampleTable> {
-        &self.stream.samples
-    }
-
-    fn chrom_ids(&self) -> &SharedChromIds {
-        &self.stream.chrom_ids
-    }
-
-    fn next_record(&mut self) -> Result<Option<RefMarkerRecord>> {
+    fn read_next_into_coder(&mut self) -> Result<bool> {
         let Some(marker) = self.stream.next_accepted_record()? else {
-            return Ok(None);
+            return Ok(false);
         };
         let samples = self.stream.record_buf.samples()?;
         let gt_series = samples
@@ -551,7 +551,8 @@ impl RefRecordIter for BcfRefReader {
         let n_out = self.stream.samples.len();
         let n_alleles = marker.n_alleles as usize;
         self.hap_scratch.clear();
-        let mut counts = vec![0usize; n_alleles];
+        self.counts_scratch.clear();
+        self.counts_scratch.resize(n_alleles, 0);
 
         let mut out_s = 0usize;
         for (orig_s, val_res) in gt_series.iter(&self.stream.header).enumerate() {
@@ -572,8 +573,8 @@ impl RefRecordIter for BcfRefReader {
             let u2 = a2 as u8;
             self.hap_scratch.push(u1);
             self.hap_scratch.push(u2);
-            counts[u1 as usize] += 1;
-            counts[u2 as usize] += 1;
+            self.counts_scratch[u1 as usize] += 1;
+            self.counts_scratch[u2 as usize] += 1;
             out_s += 1;
         }
         if out_s != n_out {
@@ -583,9 +584,45 @@ impl RefRecordIter for BcfRefReader {
             );
         }
 
-        let record = build_ref_record_from_haps(n_alleles, &counts, &self.hap_scratch);
+        self.seq_coder
+            .push_marker(marker, &self.counts_scratch, &self.hap_scratch);
+        Ok(true)
+    }
+}
 
-        Ok(Some(RefMarkerRecord { marker, record }))
+impl RefRecordIter for BcfRefReader {
+    fn samples(&self) -> &Arc<SampleTable> {
+        &self.stream.samples
+    }
+
+    fn chrom_ids(&self) -> &SharedChromIds {
+        &self.stream.chrom_ids
+    }
+
+    fn next_record(&mut self) -> Result<Option<RefMarkerRecord>> {
+        loop {
+            if let Some(rec) = self.seq_coder.pop_ready() {
+                return Ok(Some(rec));
+            }
+            if let Some(err) = self.pending_err.take() {
+                return Err(err);
+            }
+            if self.eof {
+                return Ok(None);
+            }
+            match self.read_next_into_coder() {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.eof = true;
+                    self.seq_coder.finish();
+                }
+                Err(e) => {
+                    self.eof = true;
+                    self.seq_coder.finish();
+                    self.pending_err = Some(e);
+                }
+            }
+        }
     }
 }
 

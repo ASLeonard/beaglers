@@ -1,6 +1,8 @@
 use beaglers::core::{
-    BedMultiallelic, ChromIds, GeneticMap, Pedigree, PlinkGenMap, RefRecord, SampleTable,
+    BedMultiallelic, ChromIds, Config, GeneticMap, HaplotypeMatrix, Pedigree, PlinkGenMap,
+    RefRecord, SampleTable,
 };
+use beaglers::imp::{ImpData, impute_window};
 use beaglers::io::bref3::Bref3Reader;
 use beaglers::io::plink_bed::{
     PlinkBedReader, PlinkBedWriter, is_strand_ambiguous_snp, reconcile_target_gt,
@@ -45,6 +47,8 @@ fn bref3_vs_vcf_exact_parity_600_markers_240_haps() {
     let mut allele_coded_count = 0usize;
     let mut blocks = HashSet::new();
 
+    let mut prev_bref_seq: Option<usize> = None;
+    let mut prev_vcf_seq: Option<usize> = None;
     for m in 0..600 {
         assert_eq!(
             bref_panel.markers().pos(m),
@@ -65,15 +69,22 @@ fn bref3_vs_vcf_exact_parity_600_markers_240_haps() {
             bref_panel.markers().n_alleles(m),
             vcf_panel.markers().n_alleles(m)
         );
-        match bref_panel.record(m) {
-            RefRecord::SeqCoded { block_id, .. } => {
+        match (bref_panel.record(m), vcf_panel.record(m)) {
+            (RefRecord::SeqCoded { block_id, .. }, RefRecord::SeqCoded { .. }) => {
                 seq_coded_count += 1;
                 blocks.insert(*block_id);
+                let bref_split = prev_bref_seq
+                    .is_some_and(|p| !bref_panel.record(m).same_seq_block(bref_panel.record(p)));
+                let vcf_split = prev_vcf_seq
+                    .is_some_and(|p| !vcf_panel.record(m).same_seq_block(vcf_panel.record(p)));
+                assert_eq!(bref_split, vcf_split, "SeqCoded block split mismatch at marker {m}");
+                prev_bref_seq = Some(m);
+                prev_vcf_seq = Some(m);
             }
-            RefRecord::AlleleCoded { .. } => {
+            (RefRecord::AlleleCoded { .. }, RefRecord::AlleleCoded { .. }) => {
                 allele_coded_count += 1;
             }
-            RefRecord::DenseBits { .. } => {}
+            (b, v) => panic!("RefRecord variant mismatch at marker {m}: bref={b:?}, vcf={v:?}"),
         }
 
         for h in 0..240 {
@@ -537,4 +548,120 @@ fn gtgl_mode_and_fam_pedigree_and_target_reader_trait() {
     assert_eq!(reparsed_ped.n_trios(), 1);
     assert_eq!(reparsed_ped.father(2), Some(0));
     assert_eq!(reparsed_ped.mother(2), Some(1));
+}
+
+#[test]
+fn vcf_vs_bref3_imputation_cluster_and_output_exact_parity() {
+    let dir = fixtures_dir();
+    let bref_path = dir.join("ref_chr22.bref3");
+    let vcf_path = dir.join("ref_chr22.vcf.gz");
+    let targ_path = dir.join("targ_chr22_phased.vcf.gz");
+    let map_path = dir.join("plink_chr22.map");
+
+    let run_with_ref = |ref_path: &Path, out_path: &Path| {
+        let cfg = Config {
+            ne: 100.0,
+            seed: -99999,
+            ap: true,
+            gp: true,
+            write_index: false,
+            ..Default::default()
+        };
+
+        let shared = new_shared_chrom_ids();
+        let gm = Arc::new({
+            let mut ids = shared.write().unwrap();
+            GeneticMap::Plink(PlinkGenMap::from_file(&map_path, &mut ids, None).unwrap())
+        });
+
+        let mut tr = VcfTargetReader::open_with(
+            &targ_path,
+            Arc::clone(&shared),
+            ExcludeFilters::default(),
+            None,
+        )
+        .unwrap();
+        let targ_gt = tr.read_all().unwrap();
+        let phased_targ = HaplotypeMatrix::from_unphased_or_phased(&targ_gt).unwrap();
+        let win = if ref_path.extension().is_some_and(|e| e == "bref3") {
+            let mut sw = RefTargSlidingWindow::new(
+                Bref3Reader::open_with(ref_path, Arc::clone(&shared), ExcludeFilters::default())
+                    .unwrap(),
+                VcfTargetReader::open_with(
+                    &targ_path,
+                    Arc::clone(&shared),
+                    ExcludeFilters::default(),
+                    None,
+                )
+                .unwrap(),
+                Arc::clone(&gm),
+                None,
+                cfg.window,
+                cfg.window_markers,
+                cfg.overlap,
+                true,
+                false,
+            )
+            .unwrap();
+            sw.next_window().unwrap().unwrap()
+        } else {
+            let mut sw = RefTargSlidingWindow::new(
+                VcfRefReader::open_with(ref_path, Arc::clone(&shared), ExcludeFilters::default())
+                    .unwrap(),
+                VcfTargetReader::open_with(
+                    &targ_path,
+                    Arc::clone(&shared),
+                    ExcludeFilters::default(),
+                    None,
+                )
+                .unwrap(),
+                Arc::clone(&gm),
+                None,
+                cfg.window,
+                cfg.window_markers,
+                cfg.overlap,
+                true,
+                false,
+            )
+            .unwrap();
+            sw.next_window().unwrap().unwrap()
+        };
+        let chrom_ids = shared.read().unwrap().clone();
+
+        let imp_data = ImpData::new(&cfg, &win, &phased_targ).unwrap();
+        let clusters: Vec<(usize, usize)> = (0..imp_data.n_clusters())
+            .map(|c| (imp_data.ref_cluster_start(c), imp_data.ref_cluster_end(c)))
+            .collect();
+
+        let mut writer =
+            VcfImputedWriter::with_options(out_path, true, cfg.ap, cfg.gp, 0.0, 0.0, 2);
+        writer.write_header(targ_gt.samples(), &chrom_ids).unwrap();
+        impute_window(&cfg, &win, &phased_targ, &chrom_ids, &mut writer).unwrap();
+        writer.finish().unwrap();
+        clusters
+    };
+
+    let tmp = tempdir().unwrap();
+    let bref_out = tmp.path().join("bref.vcf.gz");
+    let vcf_out = tmp.path().join("vcf.vcf.gz");
+
+    let bref_clusters = run_with_ref(&bref_path, &bref_out);
+    let vcf_clusters = run_with_ref(&vcf_path, &vcf_out);
+    assert_eq!(bref_clusters, vcf_clusters, "ImpData cluster boundaries must match");
+
+    let bref_bytes = beaglers::io::bgzip::open_maybe_gzip(&bref_out)
+        .and_then(|mut r| {
+            let mut s = String::new();
+            std::io::Read::read_to_string(&mut r, &mut s)?;
+            Ok(s)
+        })
+        .unwrap();
+    let vcf_bytes = beaglers::io::bgzip::open_maybe_gzip(&vcf_out)
+        .and_then(|mut r| {
+            let mut s = String::new();
+            std::io::Read::read_to_string(&mut r, &mut s)?;
+            Ok(s)
+        })
+        .unwrap();
+    assert_eq!(bref_bytes, vcf_bytes, "Imputed VCF output must be byte-identical");
 }
