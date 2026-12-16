@@ -1,4 +1,4 @@
-//! Pure configuration domain types (`Config`, `OutFormat`, `BedMultiallelic`)
+//! Pure configuration domain types (`Config`, `OutFormat`, `BedMultiallelic`, `ImpIbsMode`)
 //! for `beaglers`. CLI flag parsing lives in `crate::cli`.
 
 use crate::core::marker::ChromInterval;
@@ -53,6 +53,27 @@ impl std::str::FromStr for BedMultiallelic {
     }
 }
 
+/// Stage 2 imputation IBS state selection algorithm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImpIbsMode {
+    /// Legacy Beagle 5.5 fixed cM step-hashing selection (`CodedSteps` + `ImpIbs`).
+    Step,
+    /// Reference-only bidirectional PBWT longest-match selection (`RefPbwtIbs`).
+    Pbwt,
+}
+
+impl std::str::FromStr for ImpIbsMode {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "step" => Ok(Self::Step),
+            "pbwt" => Ok(Self::Pbwt),
+            _ => bail!("invalid imp-ibs '{s}': expected step or pbwt"),
+        }
+    }
+}
+
 /// Unified Beagle 5.5 + Beagle 4.1 GL + `beaglers` configuration parameters.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -87,6 +108,7 @@ pub struct Config {
     pub imp_segment: f32,
     pub imp_step: f32,
     pub imp_nsteps: usize,
+    pub imp_ibs_mode: ImpIbsMode,
     pub cluster: f32,
     pub ap: bool,
     pub gp: bool,
@@ -171,6 +193,7 @@ impl Default for Config {
             imp_segment: 6.0,
             imp_step: 0.1,
             imp_nsteps: 7,
+            imp_ibs_mode: ImpIbsMode::Step,
             cluster: 0.0,
             ap: false,
             gp: false,
@@ -258,6 +281,7 @@ mod tests {
         assert_eq!(cfg.imp_segment, 6.0);
         assert_eq!(cfg.imp_step, 0.1);
         assert_eq!(cfg.imp_nsteps, 7);
+        assert_eq!(cfg.imp_ibs_mode, ImpIbsMode::Step);
         assert_eq!(cfg.cluster, 0.0);
         assert!(cfg.em);
         assert_eq!(cfg.ne, 100_000.0);

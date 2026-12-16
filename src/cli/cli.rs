@@ -1,7 +1,7 @@
 //! Structured `clap` v4 derive CLI definition and validation for `beaglers`.
 
 use anyhow::Result;
-use crate::core::{BedMultiallelic, ChromIds, ChromInterval, Config, OutFormat};
+use crate::core::{BedMultiallelic, ChromIds, ChromInterval, Config, ImpIbsMode, OutFormat};
 use clap::{Parser, ValueEnum};
 use std::path::PathBuf;
 
@@ -51,6 +51,24 @@ impl From<CliBedMultiallelic> for BedMultiallelic {
         match policy {
             CliBedMultiallelic::Skip => BedMultiallelic::Skip,
             CliBedMultiallelic::Split => BedMultiallelic::Split,
+        }
+    }
+}
+
+/// Stage 2 imputation IBS state selection mode.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliImpIbsMode {
+    /// Legacy Beagle 5.5 fixed cM step-hashing selection.
+    Step,
+    /// Reference-only bidirectional PBWT longest-match selection.
+    Pbwt,
+}
+
+impl From<CliImpIbsMode> for ImpIbsMode {
+    fn from(mode: CliImpIbsMode) -> Self {
+        match mode {
+            CliImpIbsMode::Step => ImpIbsMode::Step,
+            CliImpIbsMode::Pbwt => ImpIbsMode::Pbwt,
         }
     }
 }
@@ -412,6 +430,17 @@ pub struct CliArgs {
     )]
     pub imp_nsteps: usize,
 
+    /// Stage 2 imputation IBS state selection algorithm (`step` or `pbwt`)
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = CliImpIbsMode::Step,
+        value_name = "MODE",
+        hide_short_help = true,
+        help_heading = "Imputation"
+    )]
+    pub imp_ibs: CliImpIbsMode,
+
     /// Maximum cluster diameter in cM for reference marker clustering (0 = exact per-marker HMM)
     #[arg(
         long,
@@ -739,6 +768,7 @@ impl CliArgs {
         cfg.imp_segment = self.imp_segment;
         cfg.imp_step = self.imp_step;
         cfg.imp_nsteps = self.imp_nsteps;
+        cfg.imp_ibs_mode = self.imp_ibs.into();
         cfg.cluster = self.cluster;
 
         cfg.gl_ref_dag = self.gl_ref_dag;
@@ -878,6 +908,17 @@ mod tests {
         .unwrap();
         assert_eq!(override_cfg.cluster, 0.005);
         assert!(!override_cfg.em);
+
+        let pbwt_cfg = parse(&[
+            "--gt",
+            "in.vcf.gz",
+            "-o",
+            "out",
+            "--imp-ibs",
+            "pbwt",
+        ])
+        .unwrap();
+        assert_eq!(pbwt_cfg.imp_ibs_mode, ImpIbsMode::Pbwt);
     }
 
     #[test]

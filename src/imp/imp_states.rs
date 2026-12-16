@@ -1,11 +1,11 @@
 //! Composite pseudo-reference haplotype state construction for a target haplotype,
 //! matching `beagle5/imp/ImpStates.java` and `beagle5/beagleutil/CompHapSegment.java`.
 
-use crate::imp::coded_steps::CodedSteps;
+use crate::core::BeagleRng;
 use crate::imp::haplotype_coder::{ClusterSeqs, PackedSeqs};
 use crate::imp::imp_data::ImpData;
 use crate::imp::imp_ibs::ImpIbs;
-use crate::core::BeagleRng;
+use crate::imp::pbwt_ibs::PbwtQueryScratch;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::ops::Range;
@@ -51,6 +51,7 @@ pub struct ImpStates {
     active_ref_seq1: Vec<u16>,
     switched_slots: Vec<usize>,
     cached_ref_seq_ptr: usize,
+    pbwt_scratch: PbwtQueryScratch,
 }
 
 impl ImpStates {
@@ -71,6 +72,7 @@ impl ImpStates {
             active_ref_seq1: vec![0; max_states],
             switched_slots: Vec::with_capacity(max_states),
             cached_ref_seq_ptr: 0,
+            pbwt_scratch: PbwtQueryScratch::default(),
         }
     }
 
@@ -98,12 +100,9 @@ impl ImpStates {
 
     fn build_segments(&mut self, imp_data: &ImpData<'_>, ibs_haps: &ImpIbs, targ_hap: usize) -> usize {
         self.initialize_fields(imp_data.n_ref_haps());
-        let coded_steps = ibs_haps.coded_steps();
-        for step in 0..coded_steps.n_steps() {
-            for &hap in ibs_haps.ibs_haps(targ_hap, step) {
-                self.update_fields(hap, step, coded_steps);
-            }
-        }
+        let mut pbwt_scratch = std::mem::take(&mut self.pbwt_scratch);
+        ibs_haps.populate_states(imp_data, targ_hap, self, &mut pbwt_scratch);
+        self.pbwt_scratch = pbwt_scratch;
         if self.q.is_empty() {
             self.fill_q_with_random_haps(imp_data, targ_hap);
         }
@@ -196,7 +195,7 @@ impl ImpStates {
     }
 
     #[inline]
-    fn update_fields(&mut self, hap: u32, step: usize, coded_steps: &CodedSteps) {
+    pub(crate) fn update_step_hap(&mut self, hap: u32, step: usize, step_starts: &[usize]) {
         if self.max_states == 0 {
             return;
         }
@@ -205,7 +204,7 @@ impl ImpStates {
             self.update_head_of_q();
             if self.q.len() == self.max_states {
                 let mut head = self.q.pop().expect("non-empty heap").0;
-                let start_marker = coded_steps.step_start(head.last_ibs_step.midpoint(step));
+                let start_marker = step_starts[head.last_ibs_step.midpoint(step)];
                 self.hap_gen[head.hap as usize] = 0;
                 self.comp_hap_hap[head.comp_hap_index].push(hap);
                 self.comp_hap_end[head.comp_hap_index].push(start_marker);
