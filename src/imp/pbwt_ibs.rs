@@ -173,6 +173,8 @@ pub struct PbwtQueryScratch {
     fwd_pos: Vec<usize>,
     bwd_pos: Vec<usize>,
     tie_haps: Vec<u32>,
+    fwd_picked: Vec<u32>,
+    eligible: Vec<u32>,
 }
 
 /// Reference-only bidirectional PBWT FM-index and checkpointed divergence arrays for
@@ -398,10 +400,14 @@ impl RefPbwtIbs {
         for s in 0..n_steps {
             let fwd_quota = (self.n_haps_per_step / 2) + ((self.n_haps_per_step & 1) & (s ^ 1));
             let bwd_quota = self.n_haps_per_step - fwd_quota;
+            let tm_start = self.step_m_start[s];
+            let tm_end = self.step_m_end[s] - 1;
+            let step_len = self.step_m_end[s] - tm_start;
+            let min_match_len = if step_len >= 4 { step_len / 2 } else { 1 };
 
+            scratch.fwd_picked.clear();
             if fwd_quota > 0 {
                 let p = scratch.fwd_pos[s];
-                let tm_end = self.step_m_end[s] - 1;
                 let ckpt = &self.fwd_ckpts[s];
                 let u_div = if p > 0 {
                     self.exact_fwd_match_start(
@@ -430,19 +436,22 @@ impl RefPbwtIbs {
                     p,
                     u_div,
                     v_div,
+                    tm_end as i32,
+                    min_match_len,
                     fwd_quota,
                     self.seed,
                     s,
-                    &mut scratch.tie_haps,
+                    &[],
+                    &mut scratch.eligible,
+                    &mut scratch.fwd_picked,
                 );
-                for &hap in &scratch.tie_haps {
+                for &hap in &scratch.fwd_picked {
                     states.update_step_hap(hap, s, &self.step_cluster_starts);
                 }
             }
 
             if bwd_quota > 0 {
                 let p = scratch.bwd_pos[s];
-                let tm_start = self.step_m_start[s];
                 let ckpt = &self.bwd_ckpts[s];
                 let u_div = if p > 0 {
                     self.exact_bwd_match_end(
@@ -471,9 +480,13 @@ impl RefPbwtIbs {
                     p,
                     u_div,
                     v_div,
+                    tm_start as i32,
+                    min_match_len,
                     bwd_quota,
                     self.seed,
                     s,
+                    &scratch.fwd_picked,
+                    &mut scratch.eligible,
                     &mut scratch.tie_haps,
                 );
                 for &hap in &scratch.tie_haps {
@@ -583,17 +596,22 @@ fn combine_div<const FWD: bool>(cur: i32, edge: i32) -> i32 {
 }
 
 /// Emits up to `quota` haplotypes from `ckpt` around insertion position `p` in strictly
-/// non-increasing match-length order, stride-sampling any tied plateau larger than remaining
-/// quota deterministically using `(seed, p, step, FWD, best_d)`.
+/// non-increasing match-length order while skipping `skip` and stopping once match length
+/// drops below `min_match_len`. Tied plateaus larger than remaining quota are deterministically
+/// stride-sampled using `(seed, p, step, FWD, best_d)`.
 #[allow(clippy::too_many_arguments)]
 fn select_neighbors<const FWD: bool>(
     ckpt: &PbwtCheckpoint,
     p: usize,
     u_div: i32,
     v_div: i32,
+    ckpt_marker: i32,
+    min_match_len: usize,
     quota: usize,
     seed: i64,
     step: usize,
+    skip: &[u32],
+    eligible: &mut Vec<u32>,
     out: &mut Vec<u32>,
 ) {
     out.clear();
@@ -622,6 +640,15 @@ fn select_neighbors<const FWD: bool>(
             (false, false) => unreachable!(),
         };
 
+        let match_len = if FWD {
+            (ckpt_marker + 1 - best_d).max(0) as usize
+        } else {
+            (best_d - ckpt_marker + 1).max(0) as usize
+        };
+        if match_len < min_match_len {
+            break;
+        }
+
         let u_end = (u + 1) as usize;
         while u >= 0 && cur_u == best_d {
             let ui = u as usize;
@@ -641,35 +668,74 @@ fn select_neighbors<const FWD: bool>(
         }
         let v_end = v;
 
-        let left_len = u_end - u_start;
-        let right_len = v_end - v_start;
-        let block_len = left_len + right_len;
         let remaining = quota - out.len();
-
-        if block_len <= remaining {
-            out.extend_from_slice(&a[u_start..u_end]);
-            out.extend_from_slice(&a[v_start..v_end]);
-        } else {
-            let h = splitmix64(
-                (seed as u64)
-                    ^ ((step as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
-                    ^ ((p as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9))
-                    ^ (((best_d as i64) as u64).wrapping_mul(0x94d0_49bb_1331_11eb))
-                    ^ u64::from(!FWD),
-            );
-            let offset = (h as usize) % block_len;
-            for k in 0..remaining {
-                let idx = (offset + (k * block_len) / remaining) % block_len;
-                let hap = if idx < left_len {
-                    a[u_start + idx]
-                } else {
-                    a[v_start + (idx - left_len)]
-                };
-                out.push(hap);
+        if skip.is_empty() {
+            let left_len = u_end - u_start;
+            let right_len = v_end - v_start;
+            let block_len = left_len + right_len;
+            if block_len <= remaining {
+                out.extend_from_slice(&a[u_start..u_end]);
+                out.extend_from_slice(&a[v_start..v_end]);
+            } else {
+                let offset = plateau_offset(seed, step, p, best_d, !FWD, block_len);
+                for k in 0..remaining {
+                    let idx = (offset + (k * block_len) / remaining) % block_len;
+                    let hap = if idx < left_len {
+                        a[u_start + idx]
+                    } else {
+                        a[v_start + (idx - left_len)]
+                    };
+                    out.push(hap);
+                }
+                break;
             }
-            break;
+        } else {
+            eligible.clear();
+            for &h in &a[u_start..u_end] {
+                if !skip.contains(&h) {
+                    eligible.push(h);
+                }
+            }
+            for &h in &a[v_start..v_end] {
+                if !skip.contains(&h) {
+                    eligible.push(h);
+                }
+            }
+            let block_len = eligible.len();
+            if block_len == 0 {
+                continue;
+            }
+            if block_len <= remaining {
+                out.extend_from_slice(eligible);
+            } else {
+                let offset = plateau_offset(seed, step, p, best_d, !FWD, block_len);
+                for k in 0..remaining {
+                    let idx = (offset + (k * block_len) / remaining) % block_len;
+                    out.push(eligible[idx]);
+                }
+                break;
+            }
         }
     }
+}
+
+#[inline]
+fn plateau_offset(
+    seed: i64,
+    step: usize,
+    p: usize,
+    best_d: i32,
+    is_bwd: bool,
+    block_len: usize,
+) -> usize {
+    let h = splitmix64(
+        (seed as u64)
+            ^ ((step as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            ^ ((p as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9))
+            ^ (((best_d as i64) as u64).wrapping_mul(0x94d0_49bb_1331_11eb))
+            ^ u64::from(is_bwd),
+    );
+    (h as usize) % block_len
 }
 
 fn compute_step_cluster_starts(imp_data: &ImpData<'_>) -> Vec<usize> {
@@ -999,5 +1065,138 @@ mod tests {
             st2.advance_to_cluster(m, ns2);
             assert_eq!(st1.active_haps(ns1), st2.active_haps(ns2));
         }
+    }
+
+    #[test]
+    fn pbwt_dedup_and_boundary_error_resilience() {
+        let mut cids = ChromIds::new();
+        let chr = cids.get_or_insert("1").unwrap();
+        let n_markers = 200usize;
+        let mut markers = MarkerTable::new();
+        for m in 0..n_markers {
+            markers
+                .push(chr, ((m + 1) * 1_500) as u32, -1, &format!("m{m}"), "A", &["G"], None)
+                .unwrap();
+        }
+        let markers = Arc::new(markers);
+
+        // 16 ref haps (8 samples):
+        // - donor 14 matches target everywhere EXCEPT at step 0's forward checkpoint tm_end!
+        // - donor 15 matches target everywhere cleanly
+        // - haps 0..13 have opposite alleles everywhere EXCEPT matching at tm_end (1-SNP distractor!)
+        let mut rng = BeagleRng::new(91);
+        let targ0: Vec<u8> = (0..n_markers).map(|_| rng.next_usize(2) as u8).collect();
+        let mut records = Vec::with_capacity(n_markers);
+        let tmp_cfg = Config {
+            imp_ibs_mode: ImpIbsMode::Pbwt,
+            imp_states: 120,
+            ..Default::default()
+        };
+        let n_ref_haps = 16usize;
+        // Identify tm_end of step 0 (~34 markers for 0.05 cM at 0.0015 cM/marker)
+        let boundary_m = 33usize;
+        for (m, &t0) in targ0.iter().enumerate() {
+            let mut col = vec![if m == boundary_m { t0 } else { 1 - t0 }; n_ref_haps];
+            col[15] = t0;
+            col[14] = if m == boundary_m { 1 - t0 } else { t0 };
+            records.push(RefRecord::dense_from_alleles(2, &col));
+        }
+        let ref_samples = Arc::new(
+            SampleTable::all_diploid((0..8).map(|i| format!("R{i}")).collect()).unwrap(),
+        );
+        let ref_gt = RefPanel::new(markers.clone(), ref_samples, records).unwrap();
+        let targ_samples = Arc::new(SampleTable::all_diploid(vec!["T0".into()]).unwrap());
+        let mut flat_targ = Vec::with_capacity(n_markers * 2);
+        for &t0 in &targ0 {
+            flat_targ.push(t0);
+            flat_targ.push(1 - t0);
+        }
+        let phased_targ =
+            HaplotypeMatrix::from_phased_alleles(markers, targ_samples, &flat_targ).unwrap();
+        let indices = MarkerIndices::new(&vec![true; n_markers], n_markers, 0).unwrap();
+        let window = Window::new(
+            Arc::new(GeneticMap::default()),
+            0,
+            true,
+            indices,
+            None,
+            None,
+            Some(ref_gt),
+        )
+        .unwrap();
+
+        let imp_data = ImpData::new(&tmp_cfg, &window, &phased_targ).unwrap();
+        let pbwt = RefPbwtIbs::new(&imp_data);
+
+        // (a) Check min_match_len guard: at step 0 fwd checkpoint (tm_end == boundary_m),
+        // random 1-SNP distractors (0..14) must NOT be admitted, leaving only clean donor 15.
+        let tm_end0 = pbwt.step_m_end[0] - 1;
+        assert_eq!(tm_end0, boundary_m);
+        let mut out_fwd = Vec::new();
+        let mut elig = Vec::new();
+        let ck_f = &pbwt.fwd_ckpts[0];
+        let mut pf = 0usize;
+        for (tm, &al) in targ0.iter().enumerate().take(tm_end0 + 1) {
+            pf = pbwt.fwd_ranks[tm].advance(al, pf);
+        }
+        let mut tb = vec![0u64; pbwt.n_words];
+        for (tm, &al) in targ0.iter().enumerate() {
+            if al == 1 {
+                tb[tm >> 6] |= 1u64 << (tm & 63);
+            }
+        }
+        let tmm = vec![0u64; pbwt.n_words];
+        let u_div = pbwt.exact_fwd_match_start(tm_end0, &targ0, &tb, &tmm, ck_f.a[pf - 1]);
+        let v_div = if pf < n_ref_haps {
+            pbwt.exact_fwd_match_start(tm_end0, &targ0, &tb, &tmm, ck_f.a[pf])
+        } else {
+            i32::MAX
+        };
+        let step0_len = pbwt.step_m_end[0] - pbwt.step_m_start[0];
+        select_neighbors::<true>(
+            ck_f,
+            pf,
+            u_div,
+            v_div,
+            tm_end0 as i32,
+            step0_len / 2,
+            4,
+            -99999,
+            0,
+            &[],
+            &mut elig,
+            &mut out_fwd,
+        );
+        assert_eq!(out_fwd, vec![15]);
+
+        // (b) Check deduplication between fwd and bwd: when both haps 14 and 15 match across
+        // step 1 cleanly and fwd picks [14] (quota=1), bwd with skip=[14] must pick 15 rather than 14.
+        let mut out_bwd = Vec::new();
+        let ck_b1 = &pbwt.bwd_ckpts[1];
+        let mut pb = 0usize;
+        for tm in (pbwt.step_m_start[1]..n_markers).rev() {
+            pb = pbwt.bwd_ranks[tm].advance(targ0[tm], pb);
+        }
+        let u_b = pbwt.exact_bwd_match_end(pbwt.step_m_start[1], &targ0, &tb, &tmm, ck_b1.a[pb - 1]);
+        let v_b = if pb < n_ref_haps {
+            pbwt.exact_bwd_match_end(pbwt.step_m_start[1], &targ0, &tb, &tmm, ck_b1.a[pb])
+        } else {
+            i32::MIN
+        };
+        select_neighbors::<false>(
+            ck_b1,
+            pb,
+            u_b,
+            v_b,
+            pbwt.step_m_start[1] as i32,
+            1,
+            1,
+            -99999,
+            1,
+            &[15],
+            &mut elig,
+            &mut out_bwd,
+        );
+        assert_eq!(out_bwd, vec![14]);
     }
 }

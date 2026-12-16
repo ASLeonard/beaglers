@@ -65,7 +65,7 @@ pub fn plan_imp_subwindows(
     }
 
     let avg_b = ImpLS::estimate_state_probs_bytes_per_hap_cluster(imp_data, ibs_haps, active.clone());
-    let est_total = avg_b * (n_targ_haps as f64) * (active.len() as f64);
+    let est_total = avg_b * (n_targ_haps as f64) * (active.len() as f64) * 1.2;
     if est_total <= budget_bytes {
         return vec![(0..n_clusters, active)];
     }

@@ -231,7 +231,7 @@ impl Default for Config {
             sample_chunk: Some(DEFAULT_SAMPLE_CHUNK),
             tmp_dir: None,
             max_state_probs: None,
-            imp_state_mem_gb: 32.0,
+            imp_state_mem_gb: 4.0,
             pgen_dosages: false,
             direct_io: false,
             io_buffer_mb: 4,
@@ -306,6 +306,7 @@ mod tests {
         assert!(!cfg.csi_index);
         assert_eq!(cfg.sample_chunk, Some(DEFAULT_SAMPLE_CHUNK));
         assert_eq!(cfg.max_state_probs, None);
+        assert_eq!(cfg.imp_state_mem_gb, 4.0);
     }
 
     #[test]

@@ -674,7 +674,7 @@ pub struct CliArgs {
     /// Target WindowStateProbs memory budget in GiB for zero-shard sub-window streaming (0 = unlimited)
     #[arg(
         long,
-        default_value_t = 32.0,
+        default_value_t = 4.0,
         value_parser = parse_nonneg_f32,
         value_name = "FLOAT",
         help_heading = "Performance & HPC I/O"
