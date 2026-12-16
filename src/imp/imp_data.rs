@@ -42,13 +42,14 @@ impl<'a> ImpData<'a> {
         Self::new_with_total_targ_haps(config, window, phased_targ, phased_targ.n_haps())
     }
 
-    /// Constructs `ImpData` for a target sample chunk while computing the global
-    /// Li & Stephens error probability against `total_targ_haps` (matching unchunked runs).
+    /// Constructs `ImpData` for a target sample chunk. Stage 2 emission error and
+    /// recombination probabilities scale strictly with `n_ref_haps`, making imputation
+    /// invariant to `--sample-chunk` and target cohort size.
     pub fn new_with_total_targ_haps(
         config: &'a Config,
         window: &'a Window,
         phased_targ: &'a HaplotypeMatrix,
-        total_targ_haps: usize,
+        _total_targ_haps: usize,
     ) -> Result<Self> {
         let _prof = profiler::guard_imp_setup();
         let ref_gt = window
@@ -104,8 +105,12 @@ impl<'a> ImpData<'a> {
         let map = window.gen_map.as_ref();
         let targ_to_ref = &window.indices.targ_to_marker;
         let targ_pos = cum_pos(phased_targ.markers(), map)?;
-        let block_end = targ_block_end(ref_gt, targ_to_ref);
-        let targ_clust_start_end = targ_clust_start_end(&targ_pos, &block_end, config.cluster);
+        let targ_clust_start_end = if config.cluster <= 0.0 {
+            (0..=targ_pos.len()).collect()
+        } else {
+            let block_end = targ_block_end(ref_gt, targ_to_ref);
+            targ_clust_start_end(&targ_pos, &block_end, config.cluster)
+        };
         let pos = mid_pos(&targ_pos, &targ_clust_start_end);
         let n_clusters = targ_clust_start_end.len() - 1;
         let n_ref_haps = ref_gt.n_haps();
@@ -117,7 +122,6 @@ impl<'a> ImpData<'a> {
             .map(|&d| if d { 2usize } else { 1usize })
             .sum();
         let n_haps = n_ref_haps + n_targ_haps;
-        let global_n_haps = n_ref_haps + total_targ_haps.max(n_targ_haps);
 
         let coder = HaplotypeCoder::new(restrict_ref, phased_targ)?;
         let hap_to_seq: Vec<ClusterSeqs> = (0..n_clusters)
@@ -137,7 +141,8 @@ impl<'a> ImpData<'a> {
         let ref_cluster_end: Vec<usize> = (0..n_clusters)
             .map(|c| targ_to_ref[targ_clust_start_end[c + 1] - 1] + 1)
             .collect();
-        let err_prob = compute_err_probs(config.err(global_n_haps), &targ_clust_start_end);
+        // Stage 2 copies strictly from n_ref_haps; do not scale err by target batch size.
+        let err_prob = compute_err_probs(config.err(n_ref_haps), &targ_clust_start_end);
         let p_recomb = compute_p_recomb(config.ne, n_ref_haps, &pos);
         let weight = compute_weights(ref_gt.markers(), &ref_cluster_start, &ref_cluster_end, map)?;
 
@@ -349,7 +354,7 @@ fn compute_err_probs(err_rate: f32, start_end: &[usize]) -> Vec<f32> {
 
 fn compute_p_recomb(ne: f32, n_haps: usize, pos: &[f64]) -> Vec<f32> {
     let mut p_recomb = vec![0.0f32; pos.len()];
-    let c = -(0.04 * (ne as f64) / (n_haps as f64));
+    let c = -0.04 * (ne as f64) / (n_haps as f64);
     for j in 1..p_recomb.len() {
         p_recomb[j] = -((c * (pos[j] - pos[j - 1])).exp_m1()) as f32;
     }
@@ -375,4 +380,105 @@ fn compute_weights(
         }
     }
     Ok(wts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{ChromIds, MarkerTable, SampleTable};
+    use std::sync::Arc;
+
+    fn build_imp_fixture(seq_coded: bool) -> (Window, HaplotypeMatrix) {
+        let mut cids = ChromIds::new();
+        let chr = cids.get_or_insert("1").unwrap();
+        let mut markers = MarkerTable::new();
+        markers.push(chr, 100, -1, "m0", "A", &["G"], None).unwrap();
+        markers.push(chr, 200, -1, "m1", "C", &["T"], None).unwrap();
+        markers.push(chr, 300, -1, "m2", "G", &["A"], None).unwrap();
+        let markers = Arc::new(markers);
+
+        let ref_samples = Arc::new(
+            SampleTable::all_diploid(vec!["r0".into(), "r1".into()]).unwrap(),
+        );
+        let records = if seq_coded {
+            vec![
+                RefRecord::SeqCoded {
+                    block_id: 0,
+                    hap_to_seq: Arc::from([0u16, 1, 0, 1]),
+                    seq_to_allele: Box::new([0u8, 1]),
+                },
+                RefRecord::SeqCoded {
+                    block_id: 1,
+                    hap_to_seq: Arc::from([0u16, 1, 1, 0]),
+                    seq_to_allele: Box::new([0u8, 1]),
+                },
+                RefRecord::SeqCoded {
+                    block_id: 2,
+                    hap_to_seq: Arc::from([1u16, 0, 0, 1]),
+                    seq_to_allele: Box::new([0u8, 1]),
+                },
+            ]
+        } else {
+            vec![
+                RefRecord::dense_from_alleles(2, &[0, 1, 0, 1]),
+                RefRecord::dense_from_alleles(2, &[0, 1, 1, 0]),
+                RefRecord::dense_from_alleles(2, &[1, 0, 0, 1]),
+            ]
+        };
+        let ref_gt = RefPanel::new(markers.clone(), ref_samples, records).unwrap();
+
+        let targ_samples = Arc::new(SampleTable::all_diploid(vec!["t0".into()]).unwrap());
+        let phased_targ =
+            HaplotypeMatrix::from_phased_alleles(markers, targ_samples, &[0, 1, 1, 0, 0, 1])
+                .unwrap();
+        let indices = MarkerIndices::new(&[true, true, true], 3, 0).unwrap();
+        let gen_map = Arc::new(GeneticMap::default());
+        let window = Window::new(
+            gen_map,
+            0,
+            true,
+            indices,
+            None,
+            None,
+            Some(ref_gt),
+        )
+        .unwrap();
+        (window, phased_targ)
+    }
+
+    #[test]
+    fn cluster_zero_yields_per_marker_clusters_even_across_seq_blocks() {
+        let (window_seq, targ) = build_imp_fixture(true);
+        let cfg_zero = Config::default();
+        assert_eq!(cfg_zero.cluster, 0.0);
+        let imp_zero = ImpData::new(&cfg_zero, &window_seq, &targ).unwrap();
+        assert_eq!(imp_zero.n_clusters(), 3);
+
+        // With positive cluster diameter, SeqCoder3 block boundaries force clusters
+        // even when markers are closer than 0.005 cM.
+        let cfg_pos = Config {
+            cluster: 0.005,
+            ..Default::default()
+        };
+        let imp_seq_pos = ImpData::new(&cfg_pos, &window_seq, &targ).unwrap();
+        assert_eq!(imp_seq_pos.n_clusters(), 3);
+
+        let (window_dense, targ_dense) = build_imp_fixture(false);
+        let imp_dense_pos = ImpData::new(&cfg_pos, &window_dense, &targ_dense).unwrap();
+        assert_eq!(imp_dense_pos.n_clusters(), 1);
+    }
+
+    #[test]
+    fn stage2_err_and_recomb_are_invariant_to_target_batch_size() {
+        let (window, targ) = build_imp_fixture(false);
+        let cfg = Config::default();
+        let small_batch = ImpData::new_with_total_targ_haps(&cfg, &window, &targ, 10).unwrap();
+        let biobank_batch =
+            ImpData::new_with_total_targ_haps(&cfg, &window, &targ, 1_600_000).unwrap();
+
+        for c in 0..small_batch.n_clusters() {
+            assert_eq!(small_batch.err_prob(c), biobank_batch.err_prob(c));
+            assert_eq!(small_batch.p_recomb(c), biobank_batch.p_recomb(c));
+        }
+    }
 }

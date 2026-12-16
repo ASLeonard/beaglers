@@ -220,7 +220,7 @@ pub struct CliArgs {
     pub gp: bool,
 
     // ── Population & Model ───────────────────────────────────────────────────
-    /// Effective population size Ne (e.g. 100000 for outbred humans, 100-1000 for cattle)
+    /// Li & Stephens recombination scaling parameter Ne (not literal recent pedigree Ne; keep >= 10000 even for low-Ne livestock panels unless explicitly tuned)
     #[arg(
         long,
         default_value_t = 100_000.0,
@@ -230,7 +230,7 @@ pub struct CliArgs {
     )]
     pub ne: f32,
 
-    /// Allele mismatch error probability (defaults to data-driven Li & Stephens formula)
+    /// Allele mismatch probability for HMM emissions (default: Beagle 5.5 Li & Stephens formula)
     #[arg(
         long,
         value_parser = parse_nonneg_f32,
@@ -239,7 +239,7 @@ pub struct CliArgs {
     )]
     pub err: Option<f32>,
 
-    /// Disable EM parameter estimation across phasing iterations
+    /// Disable EM estimation of model parameters during phasing
     #[arg(long, help_heading = "Population & Model")]
     pub no_em: bool,
 
@@ -412,13 +412,12 @@ pub struct CliArgs {
     )]
     pub imp_nsteps: usize,
 
-    /// Maximum cluster diameter in cM for reference marker clustering
+    /// Maximum cluster diameter in cM for reference marker clustering (0 = exact per-marker HMM)
     #[arg(
         long,
-        default_value_t = 0.005,
+        default_value_t = 0.0,
         value_parser = parse_nonneg_f32,
         value_name = "cM",
-        hide_short_help = true,
         help_heading = "Imputation"
     )]
     pub cluster: f32,
@@ -865,6 +864,20 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(uncapped_cfg.max_state_probs, None);
+        assert_eq!(uncapped_cfg.cluster, 0.0);
+
+        let override_cfg = parse(&[
+            "--gt",
+            "in.vcf.gz",
+            "-o",
+            "out",
+            "--cluster",
+            "0.005",
+            "--no-em",
+        ])
+        .unwrap();
+        assert_eq!(override_cfg.cluster, 0.005);
+        assert!(!override_cfg.em);
     }
 
     #[test]

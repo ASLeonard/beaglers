@@ -94,7 +94,7 @@ pub struct Config {
     // General Beagle 5.5 parameters
     pub em: bool,
     pub ne: f32,
-    /// `None` means data-dependent `li_stephens_p_mismatch(n_haps)`.
+    /// `None` means data-dependent `li_stephens_p_mismatch(n_ref_haps)`.
     pub err: Option<f32>,
     pub window: f32,
     pub window_markers: usize,
@@ -171,7 +171,7 @@ impl Default for Config {
             imp_segment: 6.0,
             imp_step: 0.1,
             imp_nsteps: 7,
-            cluster: 0.005,
+            cluster: 0.0,
             ap: false,
             gp: false,
             em: true,
@@ -258,7 +258,7 @@ mod tests {
         assert_eq!(cfg.imp_segment, 6.0);
         assert_eq!(cfg.imp_step, 0.1);
         assert_eq!(cfg.imp_nsteps, 7);
-        assert_eq!(cfg.cluster, 0.005);
+        assert_eq!(cfg.cluster, 0.0);
         assert!(cfg.em);
         assert_eq!(cfg.ne, 100_000.0);
         assert_eq!(cfg.window, 40.0);
