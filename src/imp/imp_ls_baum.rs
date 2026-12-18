@@ -14,6 +14,7 @@ use crate::imp::state_probs::{
 };
 use rayon::prelude::*;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 const IMP_CHK_STRIDE: usize = 64;
 
@@ -35,6 +36,7 @@ pub struct ImpWorkerScratch {
     csr_candidates: Vec<(u32, f32)>,
     rev_cand_q16: Vec<(u32, u16, u16)>,
     cluster_spans: Vec<(u32, u32)>,
+    err_ring_bits: Vec<u64>,
 }
 
 impl ImpWorkerScratch {
@@ -54,8 +56,157 @@ impl ImpWorkerScratch {
             csr_candidates: Vec::with_capacity(max_states.min(128)),
             rev_cand_q16: Vec::with_capacity(n_clusters.saturating_mul(16)),
             cluster_spans: Vec::with_capacity(n_clusters),
+            err_ring_bits: Vec::with_capacity((2 * AUTO_ERR_FLANK + 1) * max_states.div_ceil(64)),
         }
     }
+}
+
+const AUTO_ERR_FLANK: usize = 3;
+const AUTO_ERR_PRIOR_N: f32 = 100.0;
+const AUTO_ERR_SCALE: f32 = 1.5;
+
+#[inline]
+fn eval_flanked_center<'a>(
+    row_at: impl Fn(isize) -> &'a [u64],
+    n_words: usize,
+    tail_mask: u64,
+) -> (bool, bool) {
+    let row_m = row_at(0);
+    let mut any_flanked = false;
+    let mut any_flanked_match = false;
+    for (w, &row_word) in row_m.iter().enumerate().take(n_words) {
+        let mut flank_w = if w + 1 == n_words { tail_mask } else { !0u64 };
+        for k in 1..=(AUTO_ERR_FLANK as isize) {
+            let left = row_at(-k)[w];
+            let right = row_at(k)[w];
+            flank_w &= left & right;
+            if flank_w == 0 {
+                break;
+            }
+        }
+        if flank_w != 0 {
+            any_flanked = true;
+            if (flank_w & row_word) != 0 {
+                any_flanked_match = true;
+                break;
+            }
+        }
+    }
+    (any_flanked, any_flanked_match)
+}
+
+#[inline]
+fn finalize_hap_err(base_err: f32, flanked_sites: usize, isolated_errs: usize) -> f32 {
+    let raw = ((isolated_errs as f32) * AUTO_ERR_SCALE + base_err * AUTO_ERR_PRIOR_N)
+        / ((flanked_sites as f32) + AUTO_ERR_PRIOR_N);
+    raw.clamp(base_err, 0.02_f32)
+}
+
+/// Estimates a per-target-haplotype genotyping/phasing emission error rate from isolated
+/// single-marker mismatches flanked by `AUTO_ERR_FLANK` exact matches on both sides within
+/// the same template state. Batch-invariant and O(n_clusters * n_words) with early exit.
+pub(crate) fn estimate_hap_err_with_counts(
+    alleles_match_bits: &[u64],
+    n_clusters: usize,
+    n_states: usize,
+    base_err: f32,
+) -> (f32, usize, usize) {
+    if n_states == 0 || n_clusters <= 2 * AUTO_ERR_FLANK {
+        return (base_err, 0, 0);
+    }
+    let n_words = n_states.div_ceil(64);
+    let tail_bits = n_states & 63;
+    let tail_mask = if tail_bits == 0 {
+        !0u64
+    } else {
+        (1u64 << tail_bits) - 1
+    };
+    let mut flanked_sites: usize = 0;
+    let mut isolated_errs: usize = 0;
+    for m in AUTO_ERR_FLANK..(n_clusters - AUTO_ERR_FLANK) {
+        let (any_flanked, any_flanked_match) = eval_flanked_center(
+            |off| {
+                let idx = ((m as isize) + off) as usize;
+                &alleles_match_bits[idx * n_words..(idx + 1) * n_words]
+            },
+            n_words,
+            tail_mask,
+        );
+        if any_flanked {
+            flanked_sites += 1;
+            if !any_flanked_match {
+                isolated_errs += 1;
+            }
+        }
+    }
+    (
+        finalize_hap_err(base_err, flanked_sites, isolated_errs),
+        flanked_sites,
+        isolated_errs,
+    )
+}
+
+/// Streaming full-window variant used when `hmm_range` is a sub-window pass so the
+/// estimated haplotype error is bit-for-bit identical between single-pass and sub-window runs.
+fn estimate_hap_err_full_window(
+    states: &mut ImpStates,
+    imp_data: &ImpData<'_>,
+    targ_hap: usize,
+    n_states: usize,
+    base_err: f32,
+    ring_bits: &mut Vec<u64>,
+) -> f32 {
+    let n_clusters = imp_data.n_clusters();
+    if n_states == 0 || n_clusters <= 2 * AUTO_ERR_FLANK {
+        return base_err;
+    }
+    let ring_len = 2 * AUTO_ERR_FLANK + 1;
+    let n_words = n_states.div_ceil(64);
+    let tail_bits = n_states & 63;
+    let tail_mask = if tail_bits == 0 {
+        !0u64
+    } else {
+        (1u64 << tail_bits) - 1
+    };
+    ring_bits.resize(ring_len * n_words, 0);
+    let shifted_targ_hap = imp_data.n_ref_haps() + targ_hap;
+    states.reset_cluster_row_cursor(n_states);
+
+    let mut flanked_sites: usize = 0;
+    let mut isolated_errs: usize = 0;
+    for m in 0..n_clusters {
+        let slot = m % ring_len;
+        let row_bits = &mut ring_bits[slot * n_words..(slot + 1) * n_words];
+        states.pack_next_cluster_row(imp_data, targ_hap, shifted_targ_hap, n_states, m, row_bits);
+        if m >= 2 * AUTO_ERR_FLANK {
+            let center = (m - AUTO_ERR_FLANK) as isize;
+            let (any_flanked, any_flanked_match) = eval_flanked_center(
+                |off| {
+                    let s = ((center + off) as usize) % ring_len;
+                    &ring_bits[s * n_words..(s + 1) * n_words]
+                },
+                n_words,
+                tail_mask,
+            );
+            if any_flanked {
+                flanked_sites += 1;
+                if !any_flanked_match {
+                    isolated_errs += 1;
+                }
+            }
+        }
+    }
+    finalize_hap_err(base_err, flanked_sites, isolated_errs)
+}
+
+#[inline]
+pub(crate) fn estimate_hap_err(
+    alleles_match_bits: &[u64],
+    n_clusters: usize,
+    n_states: usize,
+    base_err: f32,
+) -> f32 {
+    estimate_hap_err_with_counts(alleles_match_bits, n_clusters, n_states, base_err).0
 }
 
 /// Forward-backward HMM solver for target haplotype imputation (`beagle5/imp/ImpLSBaum.java`).
@@ -70,6 +221,7 @@ impl ImpLSBaum {
         hmm_range: Range<usize>,
         active_clusters: Range<usize>,
         scratch: &mut ImpWorkerScratch,
+        cached_hap_errs: Option<&[AtomicU32]>,
     ) -> usize {
         let active_start = active_clusters.start;
         let active_end = active_clusters.end;
@@ -103,6 +255,36 @@ impl ImpLSBaum {
 
         let threshold = CsrStateProbs::threshold(n_states);
         let max_state_probs = imp_data.config().max_state_probs;
+        let auto_hap_err = if imp_data.config().err.is_none() {
+            let cached = cached_hap_errs.and_then(|c| {
+                let bits = c[targ_hap].load(Ordering::Relaxed);
+                (bits != 0).then(|| f32::from_bits(bits))
+            });
+            let est = if let Some(e) = cached {
+                e
+            } else {
+                let base_err = imp_data.config().err(imp_data.n_ref_haps());
+                let val = if hmm_start == 0 && hmm_range.end == imp_data.n_clusters() {
+                    estimate_hap_err(&scratch.alleles_match_bits, hmm_len, n_states, base_err)
+                } else {
+                    estimate_hap_err_full_window(
+                        &mut scratch.states,
+                        imp_data,
+                        targ_hap,
+                        n_states,
+                        base_err,
+                        &mut scratch.err_ring_bits,
+                    )
+                };
+                if let Some(cache) = cached_hap_errs {
+                    cache[targ_hap].store(val.to_bits(), Ordering::Relaxed);
+                }
+                val
+            };
+            Some(est)
+        } else {
+            None
+        };
 
         run_checkpointed_q16_raw_bits(
             hmm_len,
@@ -111,7 +293,16 @@ impl ImpLSBaum {
             local_active_end,
             max_state_probs,
             threshold,
-            |lm| imp_data.err_prob(hmm_start + lm),
+            |lm| {
+                let c = hmm_start + lm;
+                match auto_hap_err {
+                    Some(e) => {
+                        let clen = (imp_data.targ_cluster_end(c) - imp_data.targ_cluster_start(c)) as f32;
+                        (e * clen).min(0.5_f32)
+                    }
+                    None => imp_data.err_prob(c),
+                }
+            },
             |lm| imp_data.p_recomb(hmm_start + lm),
             &scratch.alleles_match_bits,
             &mut scratch.chk_rows,
@@ -143,6 +334,7 @@ impl ImpLSBaum {
             0..total_clusters,
             0..total_clusters,
             scratch,
+            None,
         );
         CsrStateProbs::from_imp_states_and_preselected(
             targ_hap,
@@ -168,6 +360,31 @@ impl ImpLSBaum {
         scratch: &mut ImpWorkerScratch,
         staging: &mut BlockStateStaging,
     ) {
+        Self::impute_hap_into_staging_cached(
+            imp_data,
+            ibs_haps,
+            targ_hap,
+            lh,
+            hmm_range,
+            active_clusters,
+            scratch,
+            staging,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn impute_hap_into_staging_cached(
+        imp_data: &ImpData<'_>,
+        ibs_haps: &ImpIbs,
+        targ_hap: usize,
+        lh: usize,
+        hmm_range: Range<usize>,
+        active_clusters: Range<usize>,
+        scratch: &mut ImpWorkerScratch,
+        staging: &mut BlockStateStaging,
+        cached_hap_errs: Option<&[AtomicU32]>,
+    ) {
         let total_clusters = imp_data.n_clusters();
         let active_start = active_clusters.start;
         let active_end = active_clusters.end;
@@ -186,6 +403,7 @@ impl ImpLSBaum {
             hmm_range,
             active_clusters.clone(),
             scratch,
+            cached_hap_errs,
         );
         staging.append_hap_preselected(
             lh,
@@ -1023,6 +1241,24 @@ impl ImpLS {
         hmm_range: Range<usize>,
         active_clusters: Range<usize>,
     ) -> WindowStateProbs {
+        Self::window_state_probs_with_ibs_cached(
+            imp_data,
+            ibs_haps,
+            hmm_range,
+            active_clusters,
+            None,
+        )
+    }
+
+    /// Cached variant of [`window_state_probs_with_ibs`] sharing per-haplotype auto-error
+    /// estimates across flanked sub-window streaming passes.
+    pub(crate) fn window_state_probs_with_ibs_cached(
+        imp_data: &ImpData<'_>,
+        ibs_haps: &ImpIbs,
+        hmm_range: Range<usize>,
+        active_clusters: Range<usize>,
+        cached_hap_errs: Option<&[AtomicU32]>,
+    ) -> WindowStateProbs {
         let n_targ_haps = imp_data.n_targ_haps();
         let n_clusters = imp_data.n_clusters();
         let max_states = imp_data.config().imp_states;
@@ -1067,7 +1303,7 @@ impl ImpLS {
                         let block_haps = h1 - h0;
                         staging.prepare_block(active_len, block_haps);
                         for lh in 0..block_haps {
-                            ImpLSBaum::impute_hap_into_staging(
+                            ImpLSBaum::impute_hap_into_staging_cached(
                                 imp_data,
                                 ibs_haps,
                                 h0 + lh,
@@ -1076,6 +1312,7 @@ impl ImpLS {
                                 active_clusters.clone(),
                                 scratch,
                                 staging,
+                                cached_hap_errs,
                             );
                         }
                         staging.into_bucket_bricks(block_haps, active_len, n_ref_haps)
@@ -1128,6 +1365,7 @@ impl ImpLS {
                             0..n_clusters,
                             active_clusters.clone(),
                             scratch,
+                            None,
                         );
                         scratch.rev_cand_q16.len()
                     },
@@ -1602,5 +1840,54 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn estimate_hap_err_detects_isolated_errors_not_shared_alleles() {
+        let n_clusters = 1_000usize;
+        let n_states = 68usize; // spans 2 words with partial tail mask
+        let n_words = n_states.div_ceil(64);
+        let base_err = 1e-4_f32;
+
+        // Clean haplotype: state 0 matches everywhere -> 0 isolated errors.
+        let mut clean = vec![0u64; n_clusters * n_words];
+        for m in 0..n_clusters {
+            clean[m * n_words] = 1u64; // state 0 matches
+        }
+        let (est_clean, flanked_clean, errs_clean) =
+            estimate_hap_err_with_counts(&clean, n_clusters, n_states, base_err);
+        assert_eq!(flanked_clean, n_clusters - 2 * AUTO_ERR_FLANK);
+        assert_eq!(errs_clean, 0);
+        assert!((est_clean - base_err).abs() < 1e-5, "est_clean={est_clean}");
+
+        // Shared rare allele on state 67 at cluster 500: all states share flanking matches around 500
+        // and state 67 matches 500 too -> 0 isolated errors.
+        let mut shared = vec![0u64; n_clusters * n_words];
+        for m in 0..n_clusters {
+            shared[m * n_words] = !0u64;
+            shared[m * n_words + 1] = 0b1111; // states 64..=67
+        }
+        shared[500 * n_words] = 0; // states 0..63 mismatch
+        shared[500 * n_words + 1] = 0b1000; // state 67 still matches at 500!
+        let (est_shared, _, errs_shared) =
+            estimate_hap_err_with_counts(&shared, n_clusters, n_states, base_err);
+        assert_eq!(errs_shared, 0);
+        assert!((est_shared - base_err).abs() < 1e-5);
+
+        // Inject 5 isolated errors on state 0 (spaced well apart) -> ~0.5% raw * 1.5 scale.
+        let mut noisy = clean.clone();
+        for m in [100usize, 300, 500, 700, 900] {
+            noisy[m * n_words] = 0;
+        }
+        let (est_noisy, flanked_noisy, errs_noisy) =
+            estimate_hap_err_with_counts(&noisy, n_clusters, n_states, base_err);
+        assert_eq!(errs_noisy, 5);
+        assert_eq!(
+            flanked_noisy,
+            n_clusters - 2 * AUTO_ERR_FLANK - 5 * 2 * AUTO_ERR_FLANK
+        );
+        let expected = (5.0 * AUTO_ERR_SCALE + base_err * AUTO_ERR_PRIOR_N)
+            / (flanked_noisy as f32 + AUTO_ERR_PRIOR_N);
+        assert!((est_noisy - expected).abs() < 1e-6);
     }
 }

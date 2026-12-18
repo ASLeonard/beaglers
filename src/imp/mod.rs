@@ -33,6 +33,7 @@ use anyhow::Result;
 use crate::core::{ChromIds, Config, HaplotypeMatrix, Window, profiler};
 use crate::io::ImputedWriter;
 use std::ops::Range;
+use std::sync::atomic::AtomicU32;
 
 /// Plans `(hmm_range, emit_range)` passes for `active` target clusters so that live
 /// [`WindowStateProbs`] memory stays within `config.imp_state_mem_gb` without temporary disk shards.
@@ -170,6 +171,8 @@ pub fn impute_window(
         ImpIbs::new(&imp_data)
     };
     let subwindows = plan_imp_subwindows(&imp_data, &ibs_haps, active);
+    let cached_hap_errs: Option<Vec<AtomicU32>> = (subwindows.len() > 1 && config.err.is_none())
+        .then(|| (0..imp_data.n_targ_haps()).map(|_| AtomicU32::new(0)).collect());
     let options = EmitOptions::from_config(config);
     let mut total_stats = EmitStats::default();
 
@@ -177,7 +180,13 @@ pub fn impute_window(
         let sub_ref_start = cluster_ref_bounds(&imp_data, win_start, win_end, emit_range.start).0;
         let sub_ref_end =
             cluster_ref_bounds(&imp_data, win_start, win_end, emit_range.end - 1).2;
-        let sub_sp = ImpLS::window_state_probs_with_ibs(&imp_data, &ibs_haps, hmm_range, emit_range);
+        let sub_sp = ImpLS::window_state_probs_with_ibs_cached(
+            &imp_data,
+            &ibs_haps,
+            hmm_range,
+            emit_range,
+            cached_hap_errs.as_deref(),
+        );
         let sub_stats = stream_imputed_window(
             &imp_data,
             &sub_sp,

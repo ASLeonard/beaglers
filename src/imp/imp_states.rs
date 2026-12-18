@@ -238,6 +238,78 @@ impl ImpStates {
         }
     }
 
+    #[inline]
+    pub(crate) fn reset_cluster_row_cursor(&mut self, n_comp_haps: usize) {
+        self.reset_segment_cursor(n_comp_haps);
+        self.cached_ref_seq_ptr = 0;
+    }
+
+    #[inline]
+    pub(crate) fn pack_next_cluster_row(
+        &mut self,
+        imp_data: &ImpData<'_>,
+        targ_hap: usize,
+        shifted_targ_hap: usize,
+        n_comp_haps: usize,
+        m: usize,
+        row_bits: &mut [u64],
+    ) {
+        self.advance_to_cluster_tracking(m, n_comp_haps);
+        let h2s = imp_data.hap_to_seq(m);
+        match h2s {
+            ClusterSeqs::SeqCodedRef {
+                ref_hap_to_seq,
+                seq1_to_seq2,
+                targ_seqs,
+                ..
+            } => {
+                let ptr = std::sync::Arc::as_ptr(ref_hap_to_seq) as *const u16 as usize;
+                if ptr != self.cached_ref_seq_ptr {
+                    for j in 0..n_comp_haps {
+                        self.active_ref_seq1[j] =
+                            ref_hap_to_seq[self.comp_hap_to_hap[j] as usize];
+                    }
+                    self.cached_ref_seq_ptr = ptr;
+                } else if !self.switched_slots.is_empty() {
+                    for &j in &self.switched_slots {
+                        self.active_ref_seq1[j] =
+                            ref_hap_to_seq[self.comp_hap_to_hap[j] as usize];
+                    }
+                }
+                let targ_allele = targ_seqs.get(targ_hap) as u32;
+                let active_seq1 = &self.active_ref_seq1[..n_comp_haps];
+                pack_match_words(active_seq1, row_bits, |seq1| {
+                    seq1_to_seq2[seq1 as usize] == targ_allele
+                });
+            }
+            ClusterSeqs::Direct { seqs, .. } => {
+                self.cached_ref_seq_ptr = 0;
+                let active_haps = &self.comp_hap_to_hap[..n_comp_haps];
+                let targ_allele = seqs.get(shifted_targ_hap);
+                match seqs {
+                    PackedSeqs::U8(d) => {
+                        let ta = targ_allele as u8;
+                        pack_match_words(active_haps, row_bits, |ref_hap| {
+                            d[ref_hap as usize] == ta
+                        });
+                    }
+                    PackedSeqs::U16(d) => {
+                        let ta = targ_allele as u16;
+                        pack_match_words(active_haps, row_bits, |ref_hap| {
+                            d[ref_hap as usize] == ta
+                        });
+                    }
+                    PackedSeqs::U32(d) => {
+                        let ta = targ_allele as u32;
+                        pack_match_words(active_haps, row_bits, |ref_hap| {
+                            d[ref_hap as usize] == ta
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     fn copy_data_bits_range(
         &mut self,
         imp_data: &ImpData<'_>,
@@ -248,70 +320,23 @@ impl ImpStates {
     ) {
         let n_words = n_comp_haps.div_ceil(64);
         let shifted_targ_hap = imp_data.n_ref_haps() + targ_hap;
-        self.reset_segment_cursor(n_comp_haps);
-        self.cached_ref_seq_ptr = 0;
+        self.reset_cluster_row_cursor(n_comp_haps);
 
         for m in 0..hmm_range.start {
             self.advance_to_cluster(m, n_comp_haps);
         }
 
         for m in hmm_range.clone() {
-            self.advance_to_cluster_tracking(m, n_comp_haps);
             let local_m = m - hmm_range.start;
-            let h2s = imp_data.hap_to_seq(m);
             let row_bits = &mut alleles_match_bits[local_m * n_words..(local_m + 1) * n_words];
-            match h2s {
-                ClusterSeqs::SeqCodedRef {
-                    ref_hap_to_seq,
-                    seq1_to_seq2,
-                    targ_seqs,
-                    ..
-                } => {
-                    let ptr = std::sync::Arc::as_ptr(ref_hap_to_seq) as *const u16 as usize;
-                    if ptr != self.cached_ref_seq_ptr {
-                        for j in 0..n_comp_haps {
-                            self.active_ref_seq1[j] =
-                                ref_hap_to_seq[self.comp_hap_to_hap[j] as usize];
-                        }
-                        self.cached_ref_seq_ptr = ptr;
-                    } else if !self.switched_slots.is_empty() {
-                        for &j in &self.switched_slots {
-                            self.active_ref_seq1[j] =
-                                ref_hap_to_seq[self.comp_hap_to_hap[j] as usize];
-                        }
-                    }
-                    let targ_allele = targ_seqs.get(targ_hap) as u32;
-                    let active_seq1 = &self.active_ref_seq1[..n_comp_haps];
-                    pack_match_words(active_seq1, row_bits, |seq1| {
-                        seq1_to_seq2[seq1 as usize] == targ_allele
-                    });
-                }
-                ClusterSeqs::Direct { seqs, .. } => {
-                    self.cached_ref_seq_ptr = 0;
-                    let active_haps = &self.comp_hap_to_hap[..n_comp_haps];
-                    let targ_allele = seqs.get(shifted_targ_hap);
-                    match seqs {
-                        PackedSeqs::U8(d) => {
-                            let ta = targ_allele as u8;
-                            pack_match_words(active_haps, row_bits, |ref_hap| {
-                                d[ref_hap as usize] == ta
-                            });
-                        }
-                        PackedSeqs::U16(d) => {
-                            let ta = targ_allele as u16;
-                            pack_match_words(active_haps, row_bits, |ref_hap| {
-                                d[ref_hap as usize] == ta
-                            });
-                        }
-                        PackedSeqs::U32(d) => {
-                            let ta = targ_allele as u32;
-                            pack_match_words(active_haps, row_bits, |ref_hap| {
-                                d[ref_hap as usize] == ta
-                            });
-                        }
-                    }
-                }
-            }
+            self.pack_next_cluster_row(
+                imp_data,
+                targ_hap,
+                shifted_targ_hap,
+                n_comp_haps,
+                m,
+                row_bits,
+            );
         }
     }
 
