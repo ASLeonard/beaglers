@@ -227,7 +227,9 @@ impl RefPbwtIbs {
         } else {
             cfg.imp_step as f64
         };
-        let n_steps_per_segment = ((cfg.imp_segment as f64 / actual_step_cm).round() as usize).max(1);
+        let n_steps_per_segment = ((cfg.imp_segment as f64 / actual_step_cm).round() as usize)
+            .max(1)
+            .min(n_steps.max(1));
         let n_haps_per_step = (cfg.imp_states / n_steps_per_segment)
             .max(1)
             .min(n_ref_haps);
@@ -1058,7 +1060,7 @@ mod tests {
         .unwrap();
         let cfg = Config {
             imp_ibs_mode: ImpIbsMode::Pbwt,
-            imp_states: 120, // n_haps_per_step = 2 -> tight quota (1 fwd + 1 bwd)
+            imp_states: 8, // 4 steps -> n_haps_per_step = 2 (tight quota: 1 fwd + 1 bwd)
             imp_segment: 6.0,
             imp_step: 0.1,
             seed: -99999,
@@ -1083,6 +1085,15 @@ mod tests {
             &mut match_bits,
         );
         assert!((1..=4).contains(&n_states));
+
+        // Short-window (< imp_segment) scaling: verify a 0.30 cM window (4 steps: 0, 0.05, 0.15, 0.25 cM)
+        // with imp_states=24 uses n_haps_per_step = 24/4 = 6 rather than 24/60 = 1.
+        let mut short_cfg = cfg.clone();
+        short_cfg.imp_states = 24;
+        let short_imp = ImpData::new(&short_cfg, &window, &targ).unwrap();
+        let short_pbwt = RefPbwtIbs::new(&short_imp);
+        assert_eq!(short_pbwt.n_steps(), 4);
+        assert_eq!(short_pbwt.n_haps_per_step, 6);
 
         states.reset_segment_cursor(n_states);
         let mut donor_covered = 0usize;

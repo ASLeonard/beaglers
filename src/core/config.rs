@@ -181,7 +181,7 @@ impl Default for Config {
             exclude_markers: None,
             truth: None,
 
-            // Exact Beagle 5.5 defaults
+            // Tuned defaults (PBWT-IBS composite selection + auto-error)
             burnin: 3,
             iterations: 12,
             initial_lr: 100_000.0,
@@ -189,11 +189,11 @@ impl Default for Config {
             step_scale: 3.0,
             rare: 0.002,
             impute: true,
-            imp_states: 1600,
+            imp_states: 250,
             imp_segment: 6.0,
             imp_step: 0.1,
             imp_nsteps: 7,
-            imp_ibs_mode: ImpIbsMode::Step,
+            imp_ibs_mode: ImpIbsMode::Pbwt,
             cluster: 0.0,
             ap: false,
             gp: false,
@@ -277,11 +277,12 @@ mod tests {
         assert_eq!(cfg.step_scale, 3.0);
         assert_eq!(cfg.rare, 0.002);
         assert!(cfg.impute);
-        assert_eq!(cfg.imp_states, 1600);
+        assert_eq!(cfg.imp_states, 250);
         assert_eq!(cfg.imp_segment, 6.0);
         assert_eq!(cfg.imp_step, 0.1);
         assert_eq!(cfg.imp_nsteps, 7);
-        assert_eq!(cfg.imp_ibs_mode, ImpIbsMode::Step);
+        assert_eq!(cfg.imp_ibs_mode, ImpIbsMode::Pbwt);
+        assert_eq!(cfg.err, None);
         assert_eq!(cfg.cluster, 0.0);
         assert!(cfg.em);
         assert_eq!(cfg.ne, 100_000.0);

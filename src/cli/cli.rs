@@ -248,17 +248,18 @@ pub struct CliArgs {
     )]
     pub ne: f32,
 
-    /// Allele mismatch probability for HMM emissions (default: Beagle 5.5 Li & Stephens formula)
+    /// Allele mismatch probability for HMM emissions (default: batch-invariant per-haplotype estimate)
     #[arg(
         long,
         value_parser = parse_nonneg_f32,
         value_name = "FLOAT",
+        hide = true,
         help_heading = "Population & Model"
     )]
     pub err: Option<f32>,
 
     /// Disable EM estimation of model parameters during phasing
-    #[arg(long, help_heading = "Population & Model")]
+    #[arg(long, hide = true, help_heading = "Population & Model")]
     pub no_em: bool,
 
     /// Sliding window length in cM
@@ -288,7 +289,7 @@ pub struct CliArgs {
         default_value_t = 4_000_000,
         value_parser = parse_window_markers,
         value_name = "INT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Population & Model"
     )]
     pub window_markers: usize,
@@ -299,7 +300,7 @@ pub struct CliArgs {
         default_value_t = 1.0,
         value_parser = parse_pos_f32,
         value_name = "cM",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Population & Model"
     )]
     pub buffer: f32,
@@ -321,7 +322,7 @@ pub struct CliArgs {
         default_value_t = 3,
         value_parser = parse_pos_usize,
         value_name = "INT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Phasing"
     )]
     pub burnin: usize,
@@ -332,7 +333,7 @@ pub struct CliArgs {
         default_value_t = 12,
         value_parser = parse_pos_usize,
         value_name = "INT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Phasing"
     )]
     pub iterations: usize,
@@ -343,7 +344,7 @@ pub struct CliArgs {
         default_value_t = 280,
         value_parser = parse_pos_usize,
         value_name = "INT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Phasing"
     )]
     pub phase_states: usize,
@@ -354,7 +355,7 @@ pub struct CliArgs {
         default_value_t = 0.002,
         value_parser = parse_rare_f32,
         value_name = "FLOAT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Phasing"
     )]
     pub rare: f32,
@@ -365,7 +366,7 @@ pub struct CliArgs {
         default_value_t = 3.0,
         value_parser = parse_pos_f32,
         value_name = "FLOAT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Phasing"
     )]
     pub step_scale: f32,
@@ -376,7 +377,7 @@ pub struct CliArgs {
         default_value_t = 100_000.0,
         value_parser = parse_ge_1_f32,
         value_name = "FLOAT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Phasing"
     )]
     pub initial_lr: f32,
@@ -389,7 +390,7 @@ pub struct CliArgs {
     /// Maximum model states per haplotype for Li & Stephens imputation
     #[arg(
         long,
-        default_value_t = 1600,
+        default_value_t = 250,
         value_parser = parse_pos_usize,
         value_name = "INT",
         hide_short_help = true,
@@ -403,7 +404,7 @@ pub struct CliArgs {
         default_value_t = 6.0,
         value_parser = parse_pos_f32,
         value_name = "cM",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Imputation"
     )]
     pub imp_segment: f32,
@@ -414,7 +415,7 @@ pub struct CliArgs {
         default_value_t = 0.1,
         value_parser = parse_pos_f32,
         value_name = "cM",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Imputation"
     )]
     pub imp_step: f32,
@@ -425,7 +426,7 @@ pub struct CliArgs {
         default_value_t = 7,
         value_parser = parse_pos_usize,
         value_name = "INT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Imputation"
     )]
     pub imp_nsteps: usize,
@@ -434,9 +435,9 @@ pub struct CliArgs {
     #[arg(
         long,
         value_enum,
-        default_value_t = CliImpIbsMode::Step,
+        default_value_t = CliImpIbsMode::Pbwt,
         value_name = "MODE",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Imputation"
     )]
     pub imp_ibs: CliImpIbsMode,
@@ -447,6 +448,7 @@ pub struct CliArgs {
         default_value_t = 0.0,
         value_parser = parse_nonneg_f32,
         value_name = "cM",
+        hide = true,
         help_heading = "Imputation"
     )]
     pub cluster: f32,
@@ -462,7 +464,7 @@ pub struct CliArgs {
         default_value_t = 0.0001,
         value_parser = parse_nonneg_f32,
         value_name = "FLOAT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
     pub gl_err: f32,
@@ -473,7 +475,7 @@ pub struct CliArgs {
         default_value_t = 5000.0,
         value_parser = parse_maxlr_f32,
         value_name = "FLOAT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
     pub maxlr: f32,
@@ -484,7 +486,7 @@ pub struct CliArgs {
         default_value_t = 100_000,
         value_parser = parse_pos_usize,
         value_name = "INT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
     pub gl_window: usize,
@@ -494,7 +496,7 @@ pub struct CliArgs {
         long,
         default_value_t = 3_000,
         value_name = "INT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
     pub gl_overlap: usize,
@@ -505,7 +507,7 @@ pub struct CliArgs {
         default_value_t = 5,
         value_parser = parse_pos_usize,
         value_name = "INT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
     pub gl_burnin_its: usize,
@@ -516,7 +518,7 @@ pub struct CliArgs {
         default_value_t = 5,
         value_parser = parse_pos_usize,
         value_name = "INT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
     pub gl_phase_its: usize,
@@ -527,7 +529,7 @@ pub struct CliArgs {
         alias = "niterations",
         default_value_t = 5,
         value_name = "INT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
     pub gl_niterations: usize,
@@ -538,7 +540,7 @@ pub struct CliArgs {
         default_value_t = 4,
         value_parser = parse_pos_usize,
         value_name = "INT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
     pub nsamples: usize,
@@ -549,7 +551,7 @@ pub struct CliArgs {
         default_value_t = 0.8,
         value_parser = parse_pos_f32,
         value_name = "FLOAT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
     pub modelscale: f32,
@@ -560,7 +562,7 @@ pub struct CliArgs {
         default_value_t = 1.0,
         value_parser = parse_pos_f32,
         value_name = "FLOAT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
     pub mapscale: f32,
@@ -668,7 +670,7 @@ pub struct CliArgs {
     pub csi: bool,
 
     /// Optional per-cluster retained state cap in CsrStateProbs (0 = uncapped)
-    #[arg(long, value_name = "INT", help_heading = "Performance & HPC I/O")]
+    #[arg(long, value_name = "INT", hide = true, help_heading = "Performance & HPC I/O")]
     pub max_state_probs: Option<usize>,
 
     /// Target WindowStateProbs memory budget in GiB for zero-shard sub-window streaming (0 = unlimited)

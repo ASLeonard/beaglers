@@ -99,7 +99,25 @@ impl ImpStates {
     }
 
     fn build_segments(&mut self, imp_data: &ImpData<'_>, ibs_haps: &ImpIbs, targ_hap: usize) -> usize {
-        self.initialize_fields(imp_data.n_ref_haps());
+        let n_ref_haps = imp_data.n_ref_haps();
+        let n_clusters = imp_data.n_clusters();
+        if matches!(
+            imp_data.config().imp_ibs_mode,
+            crate::core::ImpIbsMode::Pbwt
+        ) && n_ref_haps <= self.max_states
+        {
+            for j in 0..self.prev_q_len {
+                self.comp_hap_hap[j].clear();
+                self.comp_hap_end[j].clear();
+            }
+            for h in 0..n_ref_haps {
+                self.comp_hap_hap[h].push(h as u32);
+                self.comp_hap_end[h].push(n_clusters);
+            }
+            self.prev_q_len = n_ref_haps;
+            return n_ref_haps;
+        }
+        self.initialize_fields(n_ref_haps);
         let mut pbwt_scratch = std::mem::take(&mut self.pbwt_scratch);
         ibs_haps.populate_states(imp_data, targ_hap, self, &mut pbwt_scratch);
         self.pbwt_scratch = pbwt_scratch;
@@ -108,7 +126,6 @@ impl ImpStates {
         }
         let n_states = self.q.len();
         self.prev_q_len = n_states;
-        let n_clusters = imp_data.n_clusters();
         for end_vec in self.comp_hap_end.iter_mut().take(n_states) {
             end_vec.push(n_clusters);
         }

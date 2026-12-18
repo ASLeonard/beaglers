@@ -74,7 +74,7 @@ pub fn plan_imp_subwindows(
     let max_passes = active.len().div_ceil(WINDOW_BUCKET_CLUSTERS).max(2).min(active.len());
     let n_passes = ((est_total / budget_bytes).ceil() as usize).clamp(2, max_passes);
 
-    let flank_cm = (cfg.overlap as f64).max(2.0);
+    let flank_cm = (cfg.overlap as f64).max(4.0);
     const MIN_FLANK_CLUSTERS: usize = 32;
 
     let active_start = active.start;
