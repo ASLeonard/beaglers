@@ -175,6 +175,7 @@ pub struct PbwtQueryScratch {
     tie_haps: Vec<u32>,
     fwd_picked: Vec<u32>,
     eligible: Vec<u32>,
+    tie_scored: Vec<(i32, u64, u32)>,
 }
 
 /// Reference-only bidirectional PBWT FM-index and checkpointed divergence arrays for
@@ -442,7 +443,23 @@ impl RefPbwtIbs {
                     self.seed,
                     s,
                     &[],
+                    |hap| {
+                        let opp_start = tm_end + 1;
+                        if opp_start >= self.n_targ_markers {
+                            0
+                        } else {
+                            let end_inc = self.exact_bwd_match_end(
+                                opp_start,
+                                &scratch.targ_alleles,
+                                &scratch.targ_bits,
+                                &scratch.targ_multi_mask,
+                                hap,
+                            );
+                            (end_inc - (tm_end as i32)).max(0)
+                        }
+                    },
                     &mut scratch.eligible,
+                    &mut scratch.tie_scored,
                     &mut scratch.fwd_picked,
                 );
                 for &hap in &scratch.fwd_picked {
@@ -486,7 +503,22 @@ impl RefPbwtIbs {
                     self.seed,
                     s,
                     &scratch.fwd_picked,
+                    |hap| {
+                        if tm_start == 0 {
+                            0
+                        } else {
+                            let start_inc = self.exact_fwd_match_start(
+                                tm_start - 1,
+                                &scratch.targ_alleles,
+                                &scratch.targ_bits,
+                                &scratch.targ_multi_mask,
+                                hap,
+                            );
+                            ((tm_start as i32) - start_inc).max(0)
+                        }
+                    },
                     &mut scratch.eligible,
+                    &mut scratch.tie_scored,
                     &mut scratch.tie_haps,
                 );
                 for &hap in &scratch.tie_haps {
@@ -597,8 +629,8 @@ fn combine_div<const FWD: bool>(cur: i32, edge: i32) -> i32 {
 
 /// Emits up to `quota` haplotypes from `ckpt` around insertion position `p` in strictly
 /// non-increasing match-length order while skipping `skip` and stopping once match length
-/// drops below `min_match_len`. Tied plateaus larger than remaining quota are deterministically
-/// stride-sampled using `(seed, p, step, FWD, best_d)`.
+/// drops below `min_match_len`. Tied plateaus larger than remaining quota sample up to 64
+/// strided candidates and rank them by opposite-direction match length to prefer two-sided IBD.
 #[allow(clippy::too_many_arguments)]
 fn select_neighbors<const FWD: bool>(
     ckpt: &PbwtCheckpoint,
@@ -611,9 +643,12 @@ fn select_neighbors<const FWD: bool>(
     seed: i64,
     step: usize,
     skip: &[u32],
+    score_opp: impl Fn(u32) -> i32,
     eligible: &mut Vec<u32>,
+    tie_scored: &mut Vec<(i32, u64, u32)>,
     out: &mut Vec<u32>,
 ) {
+    const TIE_SCORE_CAP: usize = 64;
     out.clear();
     let n_haps = ckpt.a.len();
     if quota == 0 || n_haps == 0 {
@@ -669,28 +704,11 @@ fn select_neighbors<const FWD: bool>(
         let v_end = v;
 
         let remaining = quota - out.len();
+        eligible.clear();
         if skip.is_empty() {
-            let left_len = u_end - u_start;
-            let right_len = v_end - v_start;
-            let block_len = left_len + right_len;
-            if block_len <= remaining {
-                out.extend_from_slice(&a[u_start..u_end]);
-                out.extend_from_slice(&a[v_start..v_end]);
-            } else {
-                let offset = plateau_offset(seed, step, p, best_d, !FWD, block_len);
-                for k in 0..remaining {
-                    let idx = (offset + (k * block_len) / remaining) % block_len;
-                    let hap = if idx < left_len {
-                        a[u_start + idx]
-                    } else {
-                        a[v_start + (idx - left_len)]
-                    };
-                    out.push(hap);
-                }
-                break;
-            }
+            eligible.extend_from_slice(&a[u_start..u_end]);
+            eligible.extend_from_slice(&a[v_start..v_end]);
         } else {
-            eligible.clear();
             for &h in &a[u_start..u_end] {
                 if !skip.contains(&h) {
                     eligible.push(h);
@@ -701,20 +719,33 @@ fn select_neighbors<const FWD: bool>(
                     eligible.push(h);
                 }
             }
-            let block_len = eligible.len();
-            if block_len == 0 {
-                continue;
+        }
+        let block_len = eligible.len();
+        if block_len == 0 {
+            continue;
+        }
+        if block_len <= remaining {
+            out.extend_from_slice(eligible);
+        } else {
+            let n_cands = block_len.min(TIE_SCORE_CAP.max(remaining));
+            let offset = plateau_offset(seed, step, p, best_d, !FWD, block_len);
+            tie_scored.clear();
+            for k in 0..n_cands {
+                let idx = (offset + (k * block_len) / n_cands) % block_len;
+                let h = eligible[idx];
+                let opp = score_opp(h);
+                let tie_h = splitmix64((seed as u64) ^ ((step as u64) << 32) ^ (h as u64));
+                tie_scored.push((opp, tie_h, h));
             }
-            if block_len <= remaining {
-                out.extend_from_slice(eligible);
-            } else {
-                let offset = plateau_offset(seed, step, p, best_d, !FWD, block_len);
-                for k in 0..remaining {
-                    let idx = (offset + (k * block_len) / remaining) % block_len;
-                    out.push(eligible[idx]);
-                }
-                break;
+            tie_scored.sort_unstable_by(|x, y| {
+                y.0.cmp(&x.0)
+                    .then_with(|| x.1.cmp(&y.1))
+                    .then_with(|| x.2.cmp(&y.2))
+            });
+            for &(_, _, h) in tie_scored.iter().take(remaining) {
+                out.push(h);
             }
+            break;
         }
     }
 }
@@ -1153,6 +1184,7 @@ mod tests {
             i32::MAX
         };
         let step0_len = pbwt.step_m_end[0] - pbwt.step_m_start[0];
+        let mut tie_scored = Vec::new();
         select_neighbors::<true>(
             ck_f,
             pf,
@@ -1164,7 +1196,9 @@ mod tests {
             -99999,
             0,
             &[],
+            |_| 0,
             &mut elig,
+            &mut tie_scored,
             &mut out_fwd,
         );
         assert_eq!(out_fwd, vec![15]);
@@ -1194,9 +1228,39 @@ mod tests {
             -99999,
             1,
             &[15],
+            |_| 0,
             &mut elig,
+            &mut tie_scored,
             &mut out_bwd,
         );
         assert_eq!(out_bwd, vec![14]);
+
+        // (c) Verify bidirectional tie-breaking selects candidates with longer opposite-direction match.
+        let mut tied_out = Vec::new();
+        let ck_tie = PbwtCheckpoint {
+            a: vec![10, 11, 12, 13, 14, 15].into_boxed_slice(),
+            d: vec![0, 0, 0, 0, 0, 0].into_boxed_slice(),
+        };
+        select_neighbors::<true>(
+            &ck_tie,
+            3,
+            0,
+            0,
+            10,
+            1,
+            2,
+            -99999,
+            0,
+            &[],
+            |h| match h {
+                10 => 25,
+                14 => 40,
+                _ => 2,
+            },
+            &mut elig,
+            &mut tie_scored,
+            &mut tied_out,
+        );
+        assert_eq!(tied_out, vec![14, 10]);
     }
 }
