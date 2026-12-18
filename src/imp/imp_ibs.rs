@@ -80,6 +80,15 @@ impl ImpIbs {
         Self { inner }
     }
 
+    /// Returns the underlying reference PBWT FM-index when `--imp-ibs pbwt` is active.
+    #[inline]
+    pub(crate) fn pbwt_ref(&self) -> Option<&RefPbwtIbs> {
+        match &self.inner {
+            ImpIbsInner::Pbwt(pbwt) => Some(pbwt),
+            ImpIbsInner::Step { .. } => None,
+        }
+    }
+
     /// Populates `states` for `targ_hap` across all steps.
     pub(crate) fn populate_states(
         &self,

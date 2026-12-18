@@ -212,6 +212,12 @@ impl<'a> ImpData<'a> {
         self.n_clusters
     }
 
+    /// Returns `true` when every cluster spans exactly one target marker (`--cluster 0`).
+    #[inline]
+    pub fn is_single_marker_clusters(&self) -> bool {
+        self.n_clusters == self.phased_targ.n_markers()
+    }
+
     #[inline]
     pub fn targ_samples(&self) -> &'a SampleTable {
         self.phased_targ.samples()

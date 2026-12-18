@@ -23,7 +23,7 @@ pub use imp_data::ImpData;
 pub use imp_ibs::ImpIbs;
 pub use imp_ls_baum::{ImpLS, ImpLSBaum, ImpSubwindowCache, ImpWorkerScratch};
 pub use imp_states::ImpStates;
-pub use pbwt_ibs::{PbwtQueryScratch, RefPbwtIbs};
+pub use pbwt_ibs::{PbwtBatchScratch, PbwtQueryScratch, RefPbwtIbs};
 pub use state_probs::{
     ClusterHandle, ClusterHapSlice, ClusterProbSlice, CsrStateProbs, StateHapIndices,
     StateProbsAccess, WINDOW_BUCKET_CLUSTERS, WindowStateProbs,

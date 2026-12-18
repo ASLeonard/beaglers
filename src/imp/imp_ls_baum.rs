@@ -8,6 +8,7 @@ use crate::core::simd::{dispatch_f32_simd, has_avx512, instantiate_f32_simd};
 use crate::imp::imp_data::ImpData;
 use crate::imp::imp_ibs::ImpIbs;
 use crate::imp::imp_states::{CachedHapMosaic, ImpStates};
+use crate::imp::pbwt_ibs::{PbwtBatchScratch, PbwtTargView};
 use crate::imp::state_probs::{
     BlockStateStaging, BucketBrick, CsrStateProbs, PRIMARY_COMPACT_THRESHOLD, WindowStateProbs,
     encode_q16, select_compact_candidates, select_top_k_slots,
@@ -39,6 +40,11 @@ pub struct ImpWorkerScratch {
     err_ring_bits: Vec<u64>,
     state_weights: Vec<f32>,
     prior_match_counts: Vec<u32>,
+    any_flanked: Vec<u64>,
+    any_flanked_match: Vec<u64>,
+    single_targ_bits: Vec<u64>,
+    single_targ_multi_mask: Vec<u64>,
+    single_targ_alleles: Vec<u8>,
 }
 
 impl ImpWorkerScratch {
@@ -61,6 +67,11 @@ impl ImpWorkerScratch {
             err_ring_bits: Vec::with_capacity((2 * AUTO_ERR_FLANK + 1) * max_states.div_ceil(64)),
             state_weights: Vec::with_capacity(max_states),
             prior_match_counts: Vec::with_capacity(max_states),
+            any_flanked: Vec::new(),
+            any_flanked_match: Vec::new(),
+            single_targ_bits: Vec::new(),
+            single_targ_multi_mask: Vec::new(),
+            single_targ_alleles: Vec::new(),
         }
     }
 }
@@ -322,17 +333,42 @@ impl ImpLSBaum {
         cached_hap_errs: Option<&[AtomicU32]>,
         cached_hap_weights: Option<&[std::sync::OnceLock<Box<[f32]>>]>,
         cached_hap_mosaics: Option<&[std::sync::OnceLock<CachedHapMosaic>]>,
+        pbwt_picked: Option<&[(u32, u32)]>,
+        pbwt_targ: Option<PbwtTargView<'_>>,
     ) -> usize {
         let active_start = active_clusters.start;
         let active_end = active_clusters.end;
         let active_len = active_end.saturating_sub(active_start);
-        let n_states = scratch.states.ibs_states_bits_range_cached(
+        let active_pbwt_targ = if let Some(tv) = pbwt_targ {
+            Some(tv)
+        } else if imp_data.is_single_marker_clusters()
+            && let Some(pbwt) = ibs_haps.pbwt_ref()
+        {
+            pbwt.extract_targ_hap(
+                imp_data.targ_gt(),
+                targ_hap,
+                &mut scratch.single_targ_alleles,
+                &mut scratch.single_targ_bits,
+                &mut scratch.single_targ_multi_mask,
+            );
+            Some(PbwtTargView {
+                pbwt,
+                targ_bits: scratch.single_targ_bits.as_slice(),
+                targ_multi_mask: scratch.single_targ_multi_mask.as_slice(),
+                targ_alleles: scratch.single_targ_alleles.as_slice(),
+            })
+        } else {
+            None
+        };
+        let n_states = scratch.states.ibs_states_bits_range_with_pbwt(
             imp_data,
             ibs_haps,
             targ_hap,
             hmm_range.clone(),
             &mut scratch.alleles_match_bits,
             cached_hap_mosaics.map(|c| &c[targ_hap]),
+            pbwt_picked,
+            active_pbwt_targ,
         );
         scratch.cluster_spans.clear();
         scratch.rev_cand_q16.clear();
@@ -397,17 +433,44 @@ impl ImpLSBaum {
                 w_box.as_ref()
             } else {
                 let base_err = imp_data.config().err(imp_data.n_ref_haps());
-                let scanned_err = scan_full_window_err_and_weights(
-                    &mut scratch.states,
-                    imp_data,
-                    targ_hap,
-                    n_states,
-                    base_err,
-                    need_auto_err && cached_err.is_none(),
-                    &mut scratch.err_ring_bits,
-                    &mut scratch.prior_match_counts,
-                    &mut scratch.state_weights,
-                );
+                let eval_err = need_auto_err && cached_err.is_none();
+                let scanned_err = if imp_data.is_single_marker_clusters()
+                    && let Some(tv) = active_pbwt_targ
+                {
+                    let (flanked_sites, isolated_errs) = tv.pbwt.scan_err_and_weights_fast(
+                        &scratch.states,
+                        n_states,
+                        eval_err,
+                        AUTO_ERR_FLANK,
+                        tv.targ_bits,
+                        tv.targ_multi_mask,
+                        tv.targ_alleles,
+                        &mut scratch.prior_match_counts,
+                        &mut scratch.any_flanked,
+                        &mut scratch.any_flanked_match,
+                    );
+                    finalize_weights_from_mismatches(
+                        &scratch.prior_match_counts,
+                        &mut scratch.state_weights,
+                    );
+                    if eval_err && imp_data.n_clusters() > 2 * AUTO_ERR_FLANK {
+                        finalize_hap_err(base_err, flanked_sites, isolated_errs)
+                    } else {
+                        base_err
+                    }
+                } else {
+                    scan_full_window_err_and_weights(
+                        &mut scratch.states,
+                        imp_data,
+                        targ_hap,
+                        n_states,
+                        base_err,
+                        eval_err,
+                        &mut scratch.err_ring_bits,
+                        &mut scratch.prior_match_counts,
+                        &mut scratch.state_weights,
+                    )
+                };
                 auto_hap_err = if need_auto_err {
                     let e = cached_err.unwrap_or(scanned_err);
                     if let Some(cache) = cached_hap_errs
@@ -481,6 +544,8 @@ impl ImpLSBaum {
             None,
             None,
             None,
+            None,
+            None,
         );
         CsrStateProbs::from_imp_states_and_preselected(
             targ_hap,
@@ -535,6 +600,39 @@ impl ImpLSBaum {
         cached_hap_weights: Option<&[std::sync::OnceLock<Box<[f32]>>]>,
         cached_hap_mosaics: Option<&[std::sync::OnceLock<CachedHapMosaic>]>,
     ) {
+        Self::impute_hap_into_staging_with_pbwt(
+            imp_data,
+            ibs_haps,
+            targ_hap,
+            lh,
+            hmm_range,
+            active_clusters,
+            scratch,
+            staging,
+            cached_hap_errs,
+            cached_hap_weights,
+            cached_hap_mosaics,
+            None,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn impute_hap_into_staging_with_pbwt(
+        imp_data: &ImpData<'_>,
+        ibs_haps: &ImpIbs,
+        targ_hap: usize,
+        lh: usize,
+        hmm_range: Range<usize>,
+        active_clusters: Range<usize>,
+        scratch: &mut ImpWorkerScratch,
+        staging: &mut BlockStateStaging,
+        cached_hap_errs: Option<&[AtomicU32]>,
+        cached_hap_weights: Option<&[std::sync::OnceLock<Box<[f32]>>]>,
+        cached_hap_mosaics: Option<&[std::sync::OnceLock<CachedHapMosaic>]>,
+        pbwt_picked: Option<&[(u32, u32)]>,
+        pbwt_targ: Option<PbwtTargView<'_>>,
+    ) {
         let total_clusters = imp_data.n_clusters();
         let active_start = active_clusters.start;
         let active_end = active_clusters.end;
@@ -556,6 +654,8 @@ impl ImpLSBaum {
             cached_hap_errs,
             cached_hap_weights,
             cached_hap_mosaics,
+            pbwt_picked,
+            pbwt_targ,
         );
         staging.append_hap_preselected(
             lh,
@@ -1864,6 +1964,9 @@ impl ImpLS {
         let n_ref_haps = imp_data.n_ref_haps();
         let hmm_len = hmm_range.len();
 
+        let pbwt_opt = ibs_haps.pbwt_ref();
+        let single_marker_clusters = imp_data.is_single_marker_clusters();
+
         let block_bricks: Vec<Vec<BucketBrick>> = {
             let _prof = profiler::guard_imp_baum();
             (0..n_blocks)
@@ -1873,15 +1976,37 @@ impl ImpLS {
                         (
                             ImpWorkerScratch::new(hmm_len, max_states),
                             BlockStateStaging::new(),
+                            PbwtBatchScratch::default(),
                         )
                     },
-                    |(scratch, staging), b_idx| {
+                    |(scratch, staging, pbwt_batch), b_idx| {
                         let h0 = b_idx * hap_block_size;
                         let h1 = (h0 + hap_block_size).min(n_targ_haps);
                         let block_haps = h1 - h0;
+                        let need_mosaics = pbwt_opt.is_some()
+                            && n_ref_haps > max_states
+                            && cached_hap_mosaics
+                                .is_none_or(|c| (h0..h1).any(|h| c[h].get().is_none()));
+                        let use_batch_targs =
+                            pbwt_opt.is_some() && (need_mosaics || single_marker_clusters);
+                        if let Some(pbwt) = pbwt_opt {
+                            if need_mosaics {
+                                pbwt.run_batch(imp_data, h0..h1, pbwt_batch);
+                            } else if single_marker_clusters {
+                                pbwt.extract_batch_targs(imp_data, h0..h1, pbwt_batch);
+                            }
+                        }
                         staging.prepare_block(active_len, block_haps);
                         for lh in 0..block_haps {
-                            ImpLSBaum::impute_hap_into_staging_cached(
+                            let (pbwt_picked, pbwt_targ) =
+                                if use_batch_targs && let Some(pbwt) = pbwt_opt {
+                                    let picked =
+                                        pbwt_batch.has_picked().then(|| pbwt_batch.picked_for(lh));
+                                    (picked, Some(pbwt_batch.targ_view(pbwt, lh)))
+                                } else {
+                                    (None, None)
+                                };
+                            ImpLSBaum::impute_hap_into_staging_with_pbwt(
                                 imp_data,
                                 ibs_haps,
                                 h0 + lh,
@@ -1893,6 +2018,8 @@ impl ImpLS {
                                 cached_hap_errs,
                                 cached_hap_weights,
                                 cached_hap_mosaics,
+                                pbwt_picked,
+                                pbwt_targ,
                             );
                         }
                         staging.into_bucket_bricks(block_haps, active_len, n_ref_haps)
@@ -1945,6 +2072,8 @@ impl ImpLS {
                             0..n_clusters,
                             active_clusters.clone(),
                             scratch,
+                            None,
+                            None,
                             None,
                             None,
                             None,
@@ -2713,6 +2842,177 @@ mod tests {
         for (j, &wf) in w_from_mm.iter().enumerate() {
             let wr = (raw_ref[j] / s_ref) as f32;
             assert!((wf - wr).abs() < 1e-6, "j={j} wf={wf} wr={wr}");
+        }
+    }
+
+    #[test]
+    fn batched_window_state_probs_matches_unbatched_state_probs_bit_for_bit() {
+        use crate::core::{
+            BeagleRng, ChromIds, Config, GeneticMap, HaplotypeMatrix, ImpIbsMode, MarkerIndices,
+            MarkerTable, RefPanel, RefRecord, SampleTable, Window,
+        };
+        use crate::imp::state_probs::StateProbsAccess;
+        use std::sync::Arc;
+
+        let mut cids = ChromIds::new();
+        let chr = cids.get_or_insert("1").unwrap();
+        let n_markers = 210usize;
+        let mut markers = MarkerTable::new();
+        let mut n_als = Vec::with_capacity(n_markers);
+        for m in 0..n_markers {
+            let alts: &[&str] = if m % 19 == 3 {
+                n_als.push(3usize);
+                &["G", "T"]
+            } else {
+                n_als.push(2usize);
+                &["G"]
+            };
+            markers
+                .push(chr, ((m + 1) * 1_500) as u32, -1, &format!("m{m}"), "A", alts, None)
+                .unwrap();
+        }
+        let markers = Arc::new(markers);
+
+        let n_ref_samples = 40usize;
+        let n_ref_haps = n_ref_samples * 2;
+        let mut rng = BeagleRng::new(7777);
+        let mut records = Vec::with_capacity(n_markers);
+        for &na in &n_als {
+            let col: Vec<u8> = (0..n_ref_haps).map(|_| rng.next_usize(na) as u8).collect();
+            records.push(RefRecord::dense_from_alleles(na as u16, &col));
+        }
+        let ref_samples = Arc::new(
+            SampleTable::all_diploid((0..n_ref_samples).map(|i| format!("R{i}")).collect())
+                .unwrap(),
+        );
+        let ref_gt = RefPanel::new(markers.clone(), ref_samples, records).unwrap();
+
+        // 140 target samples = 280 haps -> exercises hap_block_size = 32 across multiple blocks.
+        let n_targ_samples = 140usize;
+        let n_targ_haps = n_targ_samples * 2;
+        let targ_samples = Arc::new(
+            SampleTable::all_diploid((0..n_targ_samples).map(|i| format!("T{i}")).collect())
+                .unwrap(),
+        );
+        let mut flat_targ = Vec::with_capacity(n_markers * n_targ_haps);
+        for (m, &na) in n_als.iter().enumerate() {
+            for h in 0..n_targ_haps {
+                let val = if (m / 25 + h) % 2 == 0 {
+                    ref_gt.allele(m, h % n_ref_haps)
+                } else {
+                    rng.next_usize(na) as u8
+                };
+                flat_targ.push(val);
+            }
+        }
+        let phased_targ =
+            HaplotypeMatrix::from_phased_alleles(markers, targ_samples, &flat_targ).unwrap();
+        let indices = MarkerIndices::new(&vec![true; n_markers], n_markers, 0).unwrap();
+        let window = Window::new(
+            Arc::new(GeneticMap::default()),
+            0,
+            true,
+            indices,
+            None,
+            None,
+            Some(ref_gt),
+        )
+        .unwrap();
+        let cfg = Config {
+            imp_ibs_mode: ImpIbsMode::Pbwt,
+            imp_states: 32,
+            imp_segment: 6.0,
+            imp_step: 0.05,
+            cluster: 0.0,
+            seed: -99999,
+            ..Default::default()
+        };
+        let imp_data = ImpData::new(&cfg, &window, &phased_targ).unwrap();
+        let ibs = ImpIbs::new(&imp_data);
+        let n_clusters = imp_data.n_clusters();
+
+        // 1. Single-pass batched window_state_probs vs unbatched ImpLS::state_probs.
+        let unbatched = ImpLS::state_probs(&imp_data);
+        let batched = ImpLS::window_state_probs_with_ibs_cached(
+            &imp_data,
+            &ibs,
+            0..n_clusters,
+            0..n_clusters,
+            None,
+        );
+        for m in 0..n_clusters {
+            let b_handle = batched.acquire_cluster(m);
+            for (h, u_sp_h) in unbatched.iter().enumerate().take(n_targ_haps) {
+                let mut u_entries: Vec<(u32, u32, u32)> = Vec::new();
+                u_sp_h.for_each_state(m, |rh, p0, p1| {
+                    u_entries.push((rh, p0.to_bits(), p1.to_bits()));
+                });
+                let mut b_entries: Vec<(u32, u32, u32)> = Vec::new();
+                b_handle.for_each_state(h, |rh, p0, p1| {
+                    b_entries.push((rh, p0.to_bits(), p1.to_bits()));
+                });
+                assert_eq!(b_entries, u_entries, "single-pass mismatch at m={m} h={h}");
+            }
+        }
+
+        // 2. 3-pass sub-window batched vs 3-pass unbatched with ImpSubwindowCache.
+        let passes = [
+            (0usize..90usize, 0usize..70usize),
+            (50usize..160usize, 70usize..140usize),
+            (120usize..n_clusters, 140usize..n_clusters),
+        ];
+        let cache_b = ImpSubwindowCache::new(&cfg, n_targ_haps, passes.len());
+        let cache_u = ImpSubwindowCache::new(&cfg, n_targ_haps, passes.len());
+        for (hmm_rng, emit_rng) in passes {
+            let b_sp = ImpLS::window_state_probs_with_ibs_cached(
+                &imp_data,
+                &ibs,
+                hmm_rng.clone(),
+                emit_rng.clone(),
+                Some(&cache_b),
+            );
+
+            let mut staging_u = BlockStateStaging::new();
+            staging_u.prepare_block(emit_rng.len(), n_targ_haps);
+            let mut scratch_u = ImpWorkerScratch::new(hmm_rng.len(), cfg.imp_states);
+            for h in 0..n_targ_haps {
+                ImpLSBaum::impute_hap_into_staging_cached(
+                    &imp_data,
+                    &ibs,
+                    h,
+                    h,
+                    hmm_rng.clone(),
+                    emit_rng.clone(),
+                    &mut scratch_u,
+                    &mut staging_u,
+                    cache_u.hap_errs.as_deref(),
+                    cache_u.hap_weights.as_deref(),
+                    cache_u.hap_mosaics.as_deref(),
+                );
+            }
+            let bricks_u = staging_u.into_bucket_bricks(n_targ_haps, emit_rng.len(), n_ref_haps);
+            let u_sp = WindowStateProbs::from_block_bricks(
+                n_targ_haps,
+                n_clusters,
+                emit_rng.clone(),
+                n_targ_haps,
+                vec![bricks_u],
+            );
+            for m in emit_rng.clone() {
+                let b_handle = b_sp.acquire_cluster(m);
+                let u_handle = u_sp.acquire_cluster(m);
+                for h in 0..n_targ_haps {
+                    let mut u_entries: Vec<(u32, u32, u32)> = Vec::new();
+                    u_handle.for_each_state(h, |rh, p0, p1| {
+                        u_entries.push((rh, p0.to_bits(), p1.to_bits()));
+                    });
+                    let mut b_entries: Vec<(u32, u32, u32)> = Vec::new();
+                    b_handle.for_each_state(h, |rh, p0, p1| {
+                        b_entries.push((rh, p0.to_bits(), p1.to_bits()));
+                    });
+                    assert_eq!(b_entries, u_entries, "3-pass mismatch at m={m} h={h}");
+                }
+            }
         }
     }
 }
