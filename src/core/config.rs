@@ -9,7 +9,8 @@ use std::path::PathBuf;
 pub const DEFAULT_SAMPLE_CHUNK: usize = 100_000;
 
 /// Combines SLURM allocation env limits, container cgroup limit, and host physical RAM
-/// to determine the tightest positive memory cap in bytes.
+/// to determine the tightest positive memory cap in bytes and whether it comes from an explicit
+/// job/container allocation (`true`) vs shared host physical RAM (`false`).
 fn detect_mem_limit_bytes_from(
     slurm_mem_per_node_mb: Option<u64>,
     slurm_mem_per_cpu_mb: Option<u64>,
@@ -17,7 +18,7 @@ fn detect_mem_limit_bytes_from(
     cgroup_bytes: Option<u64>,
     host_bytes: Option<u64>,
     nthreads: usize,
-) -> Option<u64> {
+) -> (Option<u64>, bool) {
     let slurm_bytes = slurm_mem_per_node_mb
         .filter(|&mb| mb > 0)
         .map(|mb| mb.saturating_mul(1024 * 1024))
@@ -27,11 +28,30 @@ fn detect_mem_limit_bytes_from(
                 mb.saturating_mul(cpus).saturating_mul(1024 * 1024)
             })
         });
-    [slurm_bytes, cgroup_bytes, host_bytes]
-        .into_iter()
-        .flatten()
-        .filter(|&b| b > 0)
-        .min()
+    let chosen = [
+        slurm_bytes.map(|b| (b, true)),
+        cgroup_bytes.map(|b| (b, true)),
+        host_bytes.map(|b| (b, false)),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|&(b, _)| b > 0)
+    .min_by_key(|&(b, is_job)| (b, !is_job));
+    match chosen {
+        Some((b, is_job)) => (Some(b), is_job),
+        None => (None, false),
+    }
+}
+
+fn budget_gb_from_limit(limit_bytes: Option<u64>, is_job_alloc: bool) -> f32 {
+    match limit_bytes {
+        Some(bytes) => {
+            let gb = (bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+            let frac = if is_job_alloc { 0.65 } else { 0.50 };
+            ((gb * frac).min((gb - 6.0).max(4.0)).max(4.0)) as f32
+        }
+        None => 4.0,
+    }
 }
 
 fn read_cgroup_mem_limit_bytes() -> Option<u64> {
@@ -67,8 +87,8 @@ fn read_host_phys_mem_bytes() -> Option<u64> {
     None
 }
 
-/// Auto-sizes the Stage 2 `WindowStateProbs` memory budget (~25% of detected SLURM/cgroup/host RAM,
-/// clamped to `[4.0, 64.0]` GiB; falls back to `4.0` GiB if memory cannot be detected).
+/// Auto-sizes the Stage 2 `WindowStateProbs` memory budget (~65% of SLURM/cgroup job RAM or
+/// ~50% of host RAM, minimum `4.0` GiB; falls back to `4.0` GiB if memory cannot be detected).
 pub fn auto_imp_state_mem_gb(nthreads: usize) -> f32 {
     let env_u64 = |name: &str| {
         std::env::var(name)
@@ -76,7 +96,7 @@ pub fn auto_imp_state_mem_gb(nthreads: usize) -> f32 {
             .and_then(|s| s.trim().parse::<u64>().ok())
     };
     let slurm_cpus = env_u64("SLURM_CPUS_PER_TASK").or_else(|| env_u64("SLURM_CPUS_ON_NODE"));
-    let limit = detect_mem_limit_bytes_from(
+    let (limit, is_job_alloc) = detect_mem_limit_bytes_from(
         env_u64("SLURM_MEM_PER_NODE"),
         env_u64("SLURM_MEM_PER_CPU"),
         slurm_cpus,
@@ -84,13 +104,7 @@ pub fn auto_imp_state_mem_gb(nthreads: usize) -> f32 {
         read_host_phys_mem_bytes(),
         nthreads,
     );
-    match limit {
-        Some(bytes) => {
-            let gb = (bytes as f64) / (1024.0 * 1024.0 * 1024.0);
-            ((gb * 0.25).clamp(4.0, 64.0)) as f32
-        }
-        None => 4.0,
-    }
+    budget_gb_from_limit(limit, is_job_alloc)
 }
 
 /// Output file format for imputed/phased genotypes.
@@ -392,30 +406,43 @@ mod tests {
         assert!(!cfg.csi_index);
         assert_eq!(cfg.sample_chunk, Some(DEFAULT_SAMPLE_CHUNK));
         assert_eq!(cfg.max_state_probs, None);
-        assert!((4.0..=64.0).contains(&cfg.imp_state_mem_gb));
+        assert!(cfg.imp_state_mem_gb >= 4.0);
     }
 
     #[test]
     fn mem_limit_detection_and_budget_clamping() {
         let gib = 1024 * 1024 * 1024_u64;
         // Euler HPC: --cpus-per-task=32, --mem-per-cpu=6144 MB (192 GiB allocation) on 512 GiB host.
-        let lim = detect_mem_limit_bytes_from(None, Some(6144), Some(32), None, Some(512 * gib), 32);
-        assert_eq!(lim, Some(192 * gib));
-        assert_eq!(((192.0 * 0.25_f64).clamp(4.0, 64.0)) as f32, 48.0);
+        let (lim, is_job) =
+            detect_mem_limit_bytes_from(None, Some(6144), Some(32), None, Some(512 * gib), 32);
+        assert_eq!((lim, is_job), (Some(192 * gib), true));
+        assert!((budget_gb_from_limit(lim, is_job) - 124.8).abs() < 1e-4);
+
+        // Large SLURM allocation scales without artificial 64 GiB cap.
+        assert!((budget_gb_from_limit(Some(512 * gib), true) - 332.8).abs() < 1e-4);
 
         // SLURM_MEM_PER_NODE takes precedence over SLURM_MEM_PER_CPU when both exist.
         assert_eq!(
-            detect_mem_limit_bytes_from(Some(32 * 1024), Some(6144), Some(32), None, Some(512 * gib), 32),
-            Some(32 * gib)
+            detect_mem_limit_bytes_from(
+                Some(32 * 1024),
+                Some(6144),
+                Some(32),
+                None,
+                Some(512 * gib),
+                32
+            ),
+            (Some(32 * gib), true)
         );
-        // Tight container cgroup below host RAM wins.
+        // Tight container cgroup below host RAM wins and counts as job allocation.
         assert_eq!(
             detect_mem_limit_bytes_from(None, None, None, Some(16 * gib), Some(128 * gib), 8),
-            Some(16 * gib)
+            (Some(16 * gib), true)
         );
-        // Tiny/huge limits clamp to [4.0, 64.0] GiB.
-        assert_eq!(((8.0 * 0.25_f64).clamp(4.0, 64.0)) as f32, 4.0);
-        assert_eq!(((512.0 * 0.25_f64).clamp(4.0, 64.0)) as f32, 64.0);
+        // Bare host RAM uses 50% share; small hosts stay >= 4.0 GiB; None falls back to 4.0 GiB.
+        assert!((budget_gb_from_limit(Some(24 * gib), false) - 12.0).abs() < 1e-4);
+        assert!((budget_gb_from_limit(Some(16 * gib), false) - 8.0).abs() < 1e-4);
+        assert_eq!(budget_gb_from_limit(Some(8 * gib), false), 4.0);
+        assert_eq!(budget_gb_from_limit(None, false), 4.0);
     }
 
     #[test]

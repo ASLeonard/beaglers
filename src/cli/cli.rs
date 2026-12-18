@@ -674,7 +674,7 @@ pub struct CliArgs {
     pub max_state_probs: Option<usize>,
 
     /// Target WindowStateProbs memory budget in GiB for zero-shard sub-window streaming
-    /// (default: ~25% of SLURM/cgroup/host RAM, clamped to 4..64 GiB; 0 = unlimited)
+    /// (default: ~65% of SLURM/cgroup job RAM or ~50% of host RAM, min 4 GiB; 0 = unlimited)
     #[arg(
         long,
         value_parser = parse_nonneg_f32,
