@@ -74,7 +74,11 @@ pub fn plan_imp_subwindows(
     let max_passes = active.len().div_ceil(WINDOW_BUCKET_CLUSTERS).max(2).min(active.len());
     let n_passes = ((est_total / budget_bytes).ceil() as usize).clamp(2, max_passes);
 
-    let flank_cm = (cfg.overlap as f64).max(4.0);
+    let flank_cm = if n_passes > 12 {
+        (cfg.overlap as f64).max(2.0)
+    } else {
+        (cfg.overlap as f64).max(4.0)
+    };
     const MIN_FLANK_CLUSTERS: usize = 32;
 
     let active_start = active.start;
@@ -179,6 +183,12 @@ pub fn impute_window(
                 .map(|_| std::sync::OnceLock::new())
                 .collect()
         });
+    let cached_hap_mosaics: Option<Vec<std::sync::OnceLock<crate::imp::imp_states::CachedHapMosaic>>> =
+        (subwindows.len() > 1).then(|| {
+            (0..imp_data.n_targ_haps())
+                .map(|_| std::sync::OnceLock::new())
+                .collect()
+        });
     let options = EmitOptions::from_config(config);
     let mut total_stats = EmitStats::default();
 
@@ -193,6 +203,7 @@ pub fn impute_window(
             emit_range,
             cached_hap_errs.as_deref(),
             cached_hap_weights.as_deref(),
+            cached_hap_mosaics.as_deref(),
         );
         let sub_stats = stream_imputed_window(
             &imp_data,

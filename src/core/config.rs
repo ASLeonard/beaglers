@@ -8,6 +8,91 @@ use std::path::PathBuf;
 /// Default `--sample-chunk` size to keep biobank-scale unphased phasing and sharding bounded.
 pub const DEFAULT_SAMPLE_CHUNK: usize = 100_000;
 
+/// Combines SLURM allocation env limits, container cgroup limit, and host physical RAM
+/// to determine the tightest positive memory cap in bytes.
+fn detect_mem_limit_bytes_from(
+    slurm_mem_per_node_mb: Option<u64>,
+    slurm_mem_per_cpu_mb: Option<u64>,
+    slurm_cpus: Option<u64>,
+    cgroup_bytes: Option<u64>,
+    host_bytes: Option<u64>,
+    nthreads: usize,
+) -> Option<u64> {
+    let slurm_bytes = slurm_mem_per_node_mb
+        .filter(|&mb| mb > 0)
+        .map(|mb| mb.saturating_mul(1024 * 1024))
+        .or_else(|| {
+            slurm_mem_per_cpu_mb.filter(|&mb| mb > 0).map(|mb| {
+                let cpus = slurm_cpus.filter(|&c| c > 0).unwrap_or(nthreads.max(1) as u64);
+                mb.saturating_mul(cpus).saturating_mul(1024 * 1024)
+            })
+        });
+    [slurm_bytes, cgroup_bytes, host_bytes]
+        .into_iter()
+        .flatten()
+        .filter(|&b| b > 0)
+        .min()
+}
+
+fn read_cgroup_mem_limit_bytes() -> Option<u64> {
+    if let Ok(raw) = std::fs::read_to_string("/sys/fs/cgroup/memory.max") {
+        let s = raw.trim();
+        if s != "max"
+            && let Ok(v) = s.parse::<u64>()
+            && v > 0
+        {
+            return Some(v);
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+        && let Ok(v) = raw.trim().parse::<u64>()
+        && v > 0
+        && v < (1u64 << 60)
+    {
+        return Some(v);
+    }
+    None
+}
+
+fn read_host_phys_mem_bytes() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        // SAFETY: sysconf with standard POSIX constants does not dereference pointers.
+        let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if pages > 0 && page_size > 0 {
+            return (pages as u64).checked_mul(page_size as u64);
+        }
+    }
+    None
+}
+
+/// Auto-sizes the Stage 2 `WindowStateProbs` memory budget (~25% of detected SLURM/cgroup/host RAM,
+/// clamped to `[4.0, 64.0]` GiB; falls back to `4.0` GiB if memory cannot be detected).
+pub fn auto_imp_state_mem_gb(nthreads: usize) -> f32 {
+    let env_u64 = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    };
+    let slurm_cpus = env_u64("SLURM_CPUS_PER_TASK").or_else(|| env_u64("SLURM_CPUS_ON_NODE"));
+    let limit = detect_mem_limit_bytes_from(
+        env_u64("SLURM_MEM_PER_NODE"),
+        env_u64("SLURM_MEM_PER_CPU"),
+        slurm_cpus,
+        read_cgroup_mem_limit_bytes(),
+        read_host_phys_mem_bytes(),
+        nthreads,
+    );
+    match limit {
+        Some(bytes) => {
+            let gb = (bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+            ((gb * 0.25).clamp(4.0, 64.0)) as f32
+        }
+        None => 4.0,
+    }
+}
+
 /// Output file format for imputed/phased genotypes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutFormat {
@@ -231,7 +316,7 @@ impl Default for Config {
             sample_chunk: Some(DEFAULT_SAMPLE_CHUNK),
             tmp_dir: None,
             max_state_probs: None,
-            imp_state_mem_gb: 4.0,
+            imp_state_mem_gb: auto_imp_state_mem_gb(default_threads),
             pgen_dosages: false,
             direct_io: false,
             io_buffer_mb: 4,
@@ -307,7 +392,30 @@ mod tests {
         assert!(!cfg.csi_index);
         assert_eq!(cfg.sample_chunk, Some(DEFAULT_SAMPLE_CHUNK));
         assert_eq!(cfg.max_state_probs, None);
-        assert_eq!(cfg.imp_state_mem_gb, 4.0);
+        assert!((4.0..=64.0).contains(&cfg.imp_state_mem_gb));
+    }
+
+    #[test]
+    fn mem_limit_detection_and_budget_clamping() {
+        let gib = 1024 * 1024 * 1024_u64;
+        // Euler HPC: --cpus-per-task=32, --mem-per-cpu=6144 MB (192 GiB allocation) on 512 GiB host.
+        let lim = detect_mem_limit_bytes_from(None, Some(6144), Some(32), None, Some(512 * gib), 32);
+        assert_eq!(lim, Some(192 * gib));
+        assert_eq!(((192.0 * 0.25_f64).clamp(4.0, 64.0)) as f32, 48.0);
+
+        // SLURM_MEM_PER_NODE takes precedence over SLURM_MEM_PER_CPU when both exist.
+        assert_eq!(
+            detect_mem_limit_bytes_from(Some(32 * 1024), Some(6144), Some(32), None, Some(512 * gib), 32),
+            Some(32 * gib)
+        );
+        // Tight container cgroup below host RAM wins.
+        assert_eq!(
+            detect_mem_limit_bytes_from(None, None, None, Some(16 * gib), Some(128 * gib), 8),
+            Some(16 * gib)
+        );
+        // Tiny/huge limits clamp to [4.0, 64.0] GiB.
+        assert_eq!(((8.0 * 0.25_f64).clamp(4.0, 64.0)) as f32, 4.0);
+        assert_eq!(((512.0 * 0.25_f64).clamp(4.0, 64.0)) as f32, 64.0);
     }
 
     #[test]

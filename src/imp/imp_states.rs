@@ -9,6 +9,26 @@ use crate::imp::pbwt_ibs::PbwtQueryScratch;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::ops::Range;
+use std::sync::OnceLock;
+
+#[derive(Debug, Clone)]
+enum CompactHapSegs {
+    U16 {
+        haps: Box<[u16]>,
+        ends: Box<[u16]>,
+    },
+    U32 {
+        haps: Box<[u32]>,
+        ends: Box<[u32]>,
+    },
+}
+
+/// Compact per-haplotype mosaic state snapshot reused across multi-pass sub-window streaming.
+#[derive(Debug, Clone)]
+pub(crate) struct CachedHapMosaic {
+    offsets: Box<[u32]>,
+    segs: CompactHapSegs,
+}
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 struct CompHapSegment {
@@ -91,10 +111,113 @@ impl ImpStates {
         hmm_range: Range<usize>,
         alleles_match_bits: &mut Vec<u64>,
     ) -> usize {
-        let n_states = self.build_segments(imp_data, ibs_haps, targ_hap);
+        self.ibs_states_bits_range_cached(
+            imp_data,
+            ibs_haps,
+            targ_hap,
+            hmm_range,
+            alleles_match_bits,
+            None,
+        )
+    }
+
+    pub(crate) fn ibs_states_bits_range_cached(
+        &mut self,
+        imp_data: &ImpData<'_>,
+        ibs_haps: &ImpIbs,
+        targ_hap: usize,
+        hmm_range: Range<usize>,
+        alleles_match_bits: &mut Vec<u64>,
+        cached_mosaic: Option<&OnceLock<CachedHapMosaic>>,
+    ) -> usize {
+        let n_states = if let Some(cell) = cached_mosaic {
+            if let Some(mosaic) = cell.get() {
+                self.load_mosaic(mosaic)
+            } else {
+                let n = self.build_segments(imp_data, ibs_haps, targ_hap);
+                let _ = cell.set(self.export_mosaic(
+                    n,
+                    imp_data.n_ref_haps(),
+                    imp_data.n_clusters(),
+                ));
+                n
+            }
+        } else {
+            self.build_segments(imp_data, ibs_haps, targ_hap)
+        };
         let n_words = n_states.div_ceil(64);
         alleles_match_bits.resize(hmm_range.len() * n_words, 0);
         self.copy_data_bits_range(imp_data, targ_hap, n_states, hmm_range, alleles_match_bits);
+        n_states
+    }
+
+    fn export_mosaic(
+        &self,
+        n_states: usize,
+        n_ref_haps: usize,
+        n_clusters: usize,
+    ) -> CachedHapMosaic {
+        let mut offsets = Vec::with_capacity(n_states + 1);
+        let mut total_segs = 0usize;
+        offsets.push(0);
+        for hap_vec in self.comp_hap_hap.iter().take(n_states) {
+            total_segs += hap_vec.len();
+            offsets.push(total_segs as u32);
+        }
+        let segs = if n_ref_haps <= (u16::MAX as usize) + 1 && n_clusters <= u16::MAX as usize {
+            let mut haps = Vec::with_capacity(total_segs);
+            let mut ends = Vec::with_capacity(total_segs);
+            for j in 0..n_states {
+                haps.extend(self.comp_hap_hap[j].iter().map(|&h| h as u16));
+                ends.extend(self.comp_hap_end[j].iter().map(|&e| e as u16));
+            }
+            CompactHapSegs::U16 {
+                haps: haps.into_boxed_slice(),
+                ends: ends.into_boxed_slice(),
+            }
+        } else {
+            let mut haps = Vec::with_capacity(total_segs);
+            let mut ends = Vec::with_capacity(total_segs);
+            for j in 0..n_states {
+                haps.extend_from_slice(&self.comp_hap_hap[j]);
+                ends.extend(self.comp_hap_end[j].iter().map(|&e| e as u32));
+            }
+            CompactHapSegs::U32 {
+                haps: haps.into_boxed_slice(),
+                ends: ends.into_boxed_slice(),
+            }
+        };
+        CachedHapMosaic {
+            offsets: offsets.into_boxed_slice(),
+            segs,
+        }
+    }
+
+    fn load_mosaic(&mut self, mosaic: &CachedHapMosaic) -> usize {
+        for j in 0..self.prev_q_len {
+            self.comp_hap_hap[j].clear();
+            self.comp_hap_end[j].clear();
+        }
+        let n_states = mosaic.offsets.len().saturating_sub(1);
+        match &mosaic.segs {
+            CompactHapSegs::U16 { haps, ends } => {
+                for j in 0..n_states {
+                    let s = mosaic.offsets[j] as usize;
+                    let e = mosaic.offsets[j + 1] as usize;
+                    self.comp_hap_hap[j].extend(haps[s..e].iter().map(|&h| h as u32));
+                    self.comp_hap_end[j].extend(ends[s..e].iter().map(|&c| c as usize));
+                }
+            }
+            CompactHapSegs::U32 { haps, ends } => {
+                for j in 0..n_states {
+                    let s = mosaic.offsets[j] as usize;
+                    let e = mosaic.offsets[j + 1] as usize;
+                    self.comp_hap_hap[j].extend_from_slice(&haps[s..e]);
+                    self.comp_hap_end[j].extend(ends[s..e].iter().map(|&c| c as usize));
+                }
+            }
+        }
+        self.prev_q_len = n_states;
         n_states
     }
 

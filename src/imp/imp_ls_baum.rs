@@ -7,7 +7,7 @@ use crate::core::profiler;
 use crate::core::simd::{dispatch_f32_simd, has_avx512, instantiate_f32_simd};
 use crate::imp::imp_data::ImpData;
 use crate::imp::imp_ibs::ImpIbs;
-use crate::imp::imp_states::ImpStates;
+use crate::imp::imp_states::{CachedHapMosaic, ImpStates};
 use crate::imp::state_probs::{
     BlockStateStaging, BucketBrick, CsrStateProbs, PRIMARY_COMPACT_THRESHOLD, WindowStateProbs,
     encode_q16, select_compact_candidates, select_top_k_slots,
@@ -321,16 +321,18 @@ impl ImpLSBaum {
         scratch: &mut ImpWorkerScratch,
         cached_hap_errs: Option<&[AtomicU32]>,
         cached_hap_weights: Option<&[std::sync::OnceLock<Box<[f32]>>]>,
+        cached_hap_mosaics: Option<&[std::sync::OnceLock<CachedHapMosaic>]>,
     ) -> usize {
         let active_start = active_clusters.start;
         let active_end = active_clusters.end;
         let active_len = active_end.saturating_sub(active_start);
-        let n_states = scratch.states.ibs_states_bits_range(
+        let n_states = scratch.states.ibs_states_bits_range_cached(
             imp_data,
             ibs_haps,
             targ_hap,
             hmm_range.clone(),
             &mut scratch.alleles_match_bits,
+            cached_hap_mosaics.map(|c| &c[targ_hap]),
         );
         scratch.cluster_spans.clear();
         scratch.rev_cand_q16.clear();
@@ -478,6 +480,7 @@ impl ImpLSBaum {
             scratch,
             None,
             None,
+            None,
         );
         CsrStateProbs::from_imp_states_and_preselected(
             targ_hap,
@@ -514,6 +517,7 @@ impl ImpLSBaum {
             staging,
             None,
             None,
+            None,
         );
     }
 
@@ -529,6 +533,7 @@ impl ImpLSBaum {
         staging: &mut BlockStateStaging,
         cached_hap_errs: Option<&[AtomicU32]>,
         cached_hap_weights: Option<&[std::sync::OnceLock<Box<[f32]>>]>,
+        cached_hap_mosaics: Option<&[std::sync::OnceLock<CachedHapMosaic>]>,
     ) {
         let total_clusters = imp_data.n_clusters();
         let active_start = active_clusters.start;
@@ -550,6 +555,7 @@ impl ImpLSBaum {
             scratch,
             cached_hap_errs,
             cached_hap_weights,
+            cached_hap_mosaics,
         );
         staging.append_hap_preselected(
             lh,
@@ -1788,11 +1794,12 @@ impl ImpLS {
             active_clusters,
             None,
             None,
+            None,
         )
     }
 
-    /// Cached variant of [`window_state_probs_with_ibs`] sharing per-haplotype auto-error
-    /// and prior weight estimates across flanked sub-window streaming passes.
+    /// Cached variant of [`window_state_probs_with_ibs`] sharing per-haplotype auto-error,
+    /// prior weight, and PBWT mosaic estimates across flanked sub-window streaming passes.
     pub(crate) fn window_state_probs_with_ibs_cached(
         imp_data: &ImpData<'_>,
         ibs_haps: &ImpIbs,
@@ -1800,6 +1807,7 @@ impl ImpLS {
         active_clusters: Range<usize>,
         cached_hap_errs: Option<&[AtomicU32]>,
         cached_hap_weights: Option<&[std::sync::OnceLock<Box<[f32]>>]>,
+        cached_hap_mosaics: Option<&[std::sync::OnceLock<CachedHapMosaic>]>,
     ) -> WindowStateProbs {
         let n_targ_haps = imp_data.n_targ_haps();
         let n_clusters = imp_data.n_clusters();
@@ -1856,6 +1864,7 @@ impl ImpLS {
                                 staging,
                                 cached_hap_errs,
                                 cached_hap_weights,
+                                cached_hap_mosaics,
                             );
                         }
                         staging.into_bucket_bricks(block_haps, active_len, n_ref_haps)
@@ -1908,6 +1917,7 @@ impl ImpLS {
                             0..n_clusters,
                             active_clusters.clone(),
                             scratch,
+                            None,
                             None,
                             None,
                         );
