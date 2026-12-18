@@ -216,13 +216,21 @@ impl RefPbwtIbs {
             (1u64 << rem_bits) - 1
         };
 
-        let n_steps_per_segment = ((cfg.imp_segment / cfg.imp_step).round() as usize).max(1);
+        const MIN_STEP_CLUSTERS: usize = 8;
+        let step_cluster_starts =
+            compute_step_cluster_starts(imp_data.positions(), cfg.imp_step as f64, MIN_STEP_CLUSTERS);
+        let n_steps = step_cluster_starts.len();
+        let span_cm = imp_data.positions().last().copied().unwrap_or(0.0)
+            - imp_data.positions().first().copied().unwrap_or(0.0);
+        let actual_step_cm = if n_steps > 1 && span_cm > 0.0 {
+            (span_cm / ((n_steps - 1) as f64)).max(cfg.imp_step as f64)
+        } else {
+            cfg.imp_step as f64
+        };
+        let n_steps_per_segment = ((cfg.imp_segment as f64 / actual_step_cm).round() as usize).max(1);
         let n_haps_per_step = (cfg.imp_states / n_steps_per_segment)
             .max(1)
             .min(n_ref_haps);
-
-        let step_cluster_starts = compute_step_cluster_starts(imp_data);
-        let n_steps = step_cluster_starts.len();
         let mut step_m_start = Vec::with_capacity(n_steps);
         let mut step_m_end = Vec::with_capacity(n_steps);
         for s in 0..n_steps {
@@ -769,28 +777,47 @@ fn plateau_offset(
     (h as usize) % block_len
 }
 
-fn compute_step_cluster_starts(imp_data: &ImpData<'_>) -> Vec<usize> {
-    let pos = imp_data.positions();
-    let step = imp_data.config().imp_step as f64;
+fn compute_step_cluster_starts(
+    pos: &[f64],
+    step: f64,
+    min_step_clusters: usize,
+) -> Vec<usize> {
     let mut indices = Vec::with_capacity((pos.len() / 10).max(1));
     indices.push(0usize);
     if pos.is_empty() {
         return indices;
     }
+    let max_step_cm = 0.5_f64.max(step);
+    let min_first = if min_step_clusters > 0 {
+        min_step_clusters.div_ceil(2)
+    } else {
+        0
+    };
     let mut next_pos = pos[0] + step * 0.5;
-    let mut index = next_index(pos, 0, next_pos);
+    let mut index = next_index_bounded(pos, 0, next_pos, min_first, max_step_cm);
     while index < pos.len() {
         indices.push(index);
         next_pos = pos[index] + step;
-        index = next_index(pos, index, next_pos);
+        index = next_index_bounded(pos, index, next_pos, min_step_clusters, max_step_cm);
     }
     indices
 }
 
 #[inline]
-fn next_index(pos: &[f64], start: usize, target_pos: f64) -> usize {
+fn next_index_bounded(
+    pos: &[f64],
+    start: usize,
+    target_pos: f64,
+    min_step_clusters: usize,
+    max_step_cm: f64,
+) -> usize {
     let rel = pos[start..].partition_point(|&p| p < target_pos);
-    (start + rel).max(start + 1)
+    let mut step_rel = rel.max(1);
+    if min_step_clusters > step_rel {
+        let cap_rel = pos[start..].partition_point(|&p| p <= pos[start] + max_step_cm).max(1);
+        step_rel = step_rel.max(min_step_clusters.min(cap_rel));
+    }
+    (start + step_rel).min(pos.len())
 }
 
 fn build_fwd_index(
@@ -1262,5 +1289,20 @@ mod tests {
             &mut tied_out,
         );
         assert_eq!(tied_out, vec![14, 10]);
+
+        // (d) Density-aware step floor matches standard spacing on dense regions and enforces bounded floor on sparse steps.
+        let dense_pos: Vec<f64> = (0..40).map(|i| i as f64 * 0.01).collect();
+        let dense_starts = compute_step_cluster_starts(&dense_pos, 0.1, 8);
+        assert_eq!(dense_starts, compute_step_cluster_starts(&dense_pos, 0.1, 0));
+
+        let sparse_pos: Vec<f64> = (0..30).map(|i| i as f64 * 0.04).collect();
+        let sparse_starts = compute_step_cluster_starts(&sparse_pos, 0.1, 8);
+        // First step min_first=4 -> idx 4 (0.16 cM), then +8 -> idx 12 (0.48 cM), +8 -> idx 20, +8 -> idx 28.
+        assert_eq!(sparse_starts, vec![0, 4, 12, 20, 28]);
+
+        let ultra_sparse: Vec<f64> = (0..10).map(|i| i as f64 * 0.25).collect();
+        let ultra_starts = compute_step_cluster_starts(&ultra_sparse, 0.1, 8);
+        // Bounded by <= pos[start] + 0.5 cM -> advances to first cluster > +0.5 cM (+3 indices = 0.75 cM).
+        assert_eq!(ultra_starts, vec![0, 3, 6, 9]);
     }
 }
