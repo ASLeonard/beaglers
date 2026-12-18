@@ -21,7 +21,7 @@ pub use emitter::{
 pub use haplotype_coder::{ClusterSeqs, HaplotypeCoder, HaplotypeCoderScratch, PackedSeqs};
 pub use imp_data::ImpData;
 pub use imp_ibs::ImpIbs;
-pub use imp_ls_baum::{ImpLS, ImpLSBaum, ImpWorkerScratch};
+pub use imp_ls_baum::{ImpLS, ImpLSBaum, ImpSubwindowCache, ImpWorkerScratch};
 pub use imp_states::ImpStates;
 pub use pbwt_ibs::{PbwtQueryScratch, RefPbwtIbs};
 pub use state_probs::{
@@ -33,7 +33,6 @@ use anyhow::Result;
 use crate::core::{ChromIds, Config, HaplotypeMatrix, Window, profiler};
 use crate::io::ImputedWriter;
 use std::ops::Range;
-use std::sync::atomic::AtomicU32;
 
 /// Plans `(hmm_range, emit_range)` passes for `active` target clusters so that live
 /// [`WindowStateProbs`] memory stays within `config.imp_state_mem_gb` without temporary disk shards.
@@ -175,20 +174,7 @@ pub fn impute_window(
         ImpIbs::new(&imp_data)
     };
     let subwindows = plan_imp_subwindows(&imp_data, &ibs_haps, active);
-    let cached_hap_errs: Option<Vec<AtomicU32>> = (subwindows.len() > 1 && config.err.is_none())
-        .then(|| (0..imp_data.n_targ_haps()).map(|_| AtomicU32::new(0)).collect());
-    let cached_hap_weights: Option<Vec<std::sync::OnceLock<Box<[f32]>>>> = (subwindows.len() > 1)
-        .then(|| {
-            (0..imp_data.n_targ_haps())
-                .map(|_| std::sync::OnceLock::new())
-                .collect()
-        });
-    let cached_hap_mosaics: Option<Vec<std::sync::OnceLock<crate::imp::imp_states::CachedHapMosaic>>> =
-        (subwindows.len() > 1).then(|| {
-            (0..imp_data.n_targ_haps())
-                .map(|_| std::sync::OnceLock::new())
-                .collect()
-        });
+    let sub_cache = ImpSubwindowCache::new(config, imp_data.n_targ_haps(), subwindows.len());
     let options = EmitOptions::from_config(config);
     let mut total_stats = EmitStats::default();
 
@@ -201,9 +187,7 @@ pub fn impute_window(
             &ibs_haps,
             hmm_range,
             emit_range,
-            cached_hap_errs.as_deref(),
-            cached_hap_weights.as_deref(),
-            cached_hap_mosaics.as_deref(),
+            Some(&sub_cache),
         );
         let sub_stats = stream_imputed_window(
             &imp_data,

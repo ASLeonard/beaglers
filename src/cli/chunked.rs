@@ -9,8 +9,8 @@ use crate::core::{
 };
 use crate::gl::{GlPipelineContext, gl_phase_window_with_ctx};
 use crate::imp::{
-    EmitOptions, EmitStats, ImpData, ImpIbs, ImpLS, ShardSiteRaw, ShardTaskOutput,
-    beagle_dr2, cluster_ref_bounds, compute_site_dr2_and_maf, plan_imp_subwindows,
+    EmitOptions, EmitStats, ImpData, ImpIbs, ImpLS, ImpSubwindowCache, ShardSiteRaw,
+    ShardTaskOutput, beagle_dr2, cluster_ref_bounds, compute_site_dr2_and_maf, plan_imp_subwindows,
     stream_imputed_window_shard,
 };
 use crate::io::{
@@ -827,6 +827,7 @@ fn impute_chunk_to_shard(
         ImpIbs::new(&imp_data)
     };
     let subwindows = plan_imp_subwindows(&imp_data, &ibs_haps, active);
+    let sub_cache = ImpSubwindowCache::new(cfg, imp_data.n_targ_haps(), subwindows.len());
     let options = EmitOptions::from_config(cfg);
     let ref_markers = imp_data.ref_gt().markers();
     let mut site_cursor = 0usize;
@@ -835,8 +836,13 @@ fn impute_chunk_to_shard(
         let sub_ref_start = cluster_ref_bounds(&imp_data, win_start, win_end, emit_range.start).0;
         let sub_ref_end =
             cluster_ref_bounds(&imp_data, win_start, win_end, emit_range.end - 1).2;
-        let state_probs =
-            ImpLS::window_state_probs_with_ibs(&imp_data, &ibs_haps, hmm_range, emit_range);
+        let state_probs = ImpLS::window_state_probs_with_ibs_cached(
+            &imp_data,
+            &ibs_haps,
+            hmm_range,
+            emit_range,
+            Some(&sub_cache),
+        );
         stream_imputed_window_shard(
             &imp_data,
             &state_probs,

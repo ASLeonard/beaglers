@@ -3,7 +3,7 @@
 //! with unified multi-ISA hardware SIMD (`x86_64` AVX-512 + AVX2+FMA, `aarch64` NEON,
 //! and portable `wide::f32x8`).
 
-use crate::core::profiler;
+use crate::core::{Config, profiler};
 use crate::core::simd::{dispatch_f32_simd, has_avx512, instantiate_f32_simd};
 use crate::imp::imp_data::ImpData;
 use crate::imp::imp_ibs::ImpIbs;
@@ -1740,6 +1740,35 @@ macro_rules! impl_imp_baum_isa {
 
 instantiate_f32_simd!(impl_imp_baum_isa);
 
+/// Shared per-haplotype cache reused across sub-window passes so auto-error, jump-prior
+/// affinity weights, and PBWT composite mosaics are each computed once per window/chunk.
+pub struct ImpSubwindowCache {
+    hap_errs: Option<Vec<AtomicU32>>,
+    hap_weights: Option<Vec<std::sync::OnceLock<Box<[f32]>>>>,
+    hap_mosaics: Option<Vec<std::sync::OnceLock<CachedHapMosaic>>>,
+}
+
+impl ImpSubwindowCache {
+    /// Allocates lazy caches only when `n_passes > 1`; zero allocation for single-pass windows.
+    pub fn new(config: &Config, n_targ_haps: usize, n_passes: usize) -> Self {
+        if n_passes <= 1 {
+            return Self {
+                hap_errs: None,
+                hap_weights: None,
+                hap_mosaics: None,
+            };
+        }
+        Self {
+            hap_errs: config
+                .err
+                .is_none()
+                .then(|| (0..n_targ_haps).map(|_| AtomicU32::new(0)).collect()),
+            hap_weights: Some((0..n_targ_haps).map(|_| std::sync::OnceLock::new()).collect()),
+            hap_mosaics: Some((0..n_targ_haps).map(|_| std::sync::OnceLock::new()).collect()),
+        }
+    }
+}
+
 /// Top-level parallel HMM imputation driver (`beagle5/imp/ImpLS.java`).
 pub struct ImpLS;
 
@@ -1793,22 +1822,21 @@ impl ImpLS {
             hmm_range,
             active_clusters,
             None,
-            None,
-            None,
         )
     }
 
     /// Cached variant of [`window_state_probs_with_ibs`] sharing per-haplotype auto-error,
     /// prior weight, and PBWT mosaic estimates across flanked sub-window streaming passes.
-    pub(crate) fn window_state_probs_with_ibs_cached(
+    pub fn window_state_probs_with_ibs_cached(
         imp_data: &ImpData<'_>,
         ibs_haps: &ImpIbs,
         hmm_range: Range<usize>,
         active_clusters: Range<usize>,
-        cached_hap_errs: Option<&[AtomicU32]>,
-        cached_hap_weights: Option<&[std::sync::OnceLock<Box<[f32]>>]>,
-        cached_hap_mosaics: Option<&[std::sync::OnceLock<CachedHapMosaic>]>,
+        cache: Option<&ImpSubwindowCache>,
     ) -> WindowStateProbs {
+        let cached_hap_errs = cache.and_then(|c| c.hap_errs.as_deref());
+        let cached_hap_weights = cache.and_then(|c| c.hap_weights.as_deref());
+        let cached_hap_mosaics = cache.and_then(|c| c.hap_mosaics.as_deref());
         let n_targ_haps = imp_data.n_targ_haps();
         let n_clusters = imp_data.n_clusters();
         let max_states = imp_data.config().imp_states;

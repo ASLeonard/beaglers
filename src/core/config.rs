@@ -87,13 +87,17 @@ fn read_host_phys_mem_bytes() -> Option<u64> {
     None
 }
 
+fn parse_slurm_u64(raw: &str) -> Option<u64> {
+    raw.trim().split('(').next()?.trim().parse::<u64>().ok()
+}
+
 /// Auto-sizes the Stage 2 `WindowStateProbs` memory budget (~65% of SLURM/cgroup job RAM or
 /// ~50% of host RAM, minimum `4.0` GiB; falls back to `4.0` GiB if memory cannot be detected).
 pub fn auto_imp_state_mem_gb(nthreads: usize) -> f32 {
     let env_u64 = |name: &str| {
         std::env::var(name)
             .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
+            .and_then(|s| parse_slurm_u64(&s))
     };
     let slurm_cpus = env_u64("SLURM_CPUS_PER_TASK").or_else(|| env_u64("SLURM_CPUS_ON_NODE"));
     let (limit, is_job_alloc) = detect_mem_limit_bytes_from(
@@ -443,6 +447,8 @@ mod tests {
         assert!((budget_gb_from_limit(Some(16 * gib), false) - 8.0).abs() < 1e-4);
         assert_eq!(budget_gb_from_limit(Some(8 * gib), false), 4.0);
         assert_eq!(budget_gb_from_limit(None, false), 4.0);
+        assert_eq!(parse_slurm_u64("32(x1)"), Some(32));
+        assert_eq!(parse_slurm_u64(" 6144 "), Some(6144));
     }
 
     #[test]
