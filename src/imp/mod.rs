@@ -173,6 +173,12 @@ pub fn impute_window(
     let subwindows = plan_imp_subwindows(&imp_data, &ibs_haps, active);
     let cached_hap_errs: Option<Vec<AtomicU32>> = (subwindows.len() > 1 && config.err.is_none())
         .then(|| (0..imp_data.n_targ_haps()).map(|_| AtomicU32::new(0)).collect());
+    let cached_hap_weights: Option<Vec<std::sync::OnceLock<Box<[f32]>>>> = (subwindows.len() > 1)
+        .then(|| {
+            (0..imp_data.n_targ_haps())
+                .map(|_| std::sync::OnceLock::new())
+                .collect()
+        });
     let options = EmitOptions::from_config(config);
     let mut total_stats = EmitStats::default();
 
@@ -186,6 +192,7 @@ pub fn impute_window(
             hmm_range,
             emit_range,
             cached_hap_errs.as_deref(),
+            cached_hap_weights.as_deref(),
         );
         let sub_stats = stream_imputed_window(
             &imp_data,
