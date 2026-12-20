@@ -74,6 +74,11 @@ impl CodedSteps {
     }
 
     #[inline]
+    pub fn step_starts(&self) -> &[usize] {
+        &self.step_starts
+    }
+
+    #[inline]
     pub fn get(&self, step: usize) -> &StepSeqs {
         &self.coded_steps[step]
     }
