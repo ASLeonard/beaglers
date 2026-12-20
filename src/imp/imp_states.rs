@@ -1,14 +1,34 @@
 //! Composite pseudo-reference haplotype state construction for a target haplotype,
 //! matching `beagle5/imp/ImpStates.java` and `beagle5/beagleutil/CompHapSegment.java`.
 
-use crate::imp::coded_steps::CodedSteps;
+use crate::core::BeagleRng;
 use crate::imp::haplotype_coder::{ClusterSeqs, PackedSeqs};
 use crate::imp::imp_data::ImpData;
 use crate::imp::imp_ibs::ImpIbs;
-use crate::core::BeagleRng;
+use crate::imp::pbwt_ibs::{PbwtQueryScratch, PbwtTargView};
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::ops::Range;
+use std::sync::OnceLock;
+
+#[derive(Debug, Clone)]
+enum CompactHapSegs {
+    U16 {
+        haps: Box<[u16]>,
+        ends: Box<[u16]>,
+    },
+    U32 {
+        haps: Box<[u32]>,
+        ends: Box<[u32]>,
+    },
+}
+
+/// Compact per-haplotype mosaic state snapshot reused across multi-pass sub-window streaming.
+#[derive(Debug, Clone)]
+pub(crate) struct CachedHapMosaic {
+    offsets: Box<[u32]>,
+    segs: CompactHapSegs,
+}
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 struct CompHapSegment {
@@ -51,6 +71,7 @@ pub struct ImpStates {
     active_ref_seq1: Vec<u16>,
     switched_slots: Vec<usize>,
     cached_ref_seq_ptr: usize,
+    pbwt_scratch: PbwtQueryScratch,
 }
 
 impl ImpStates {
@@ -71,6 +92,7 @@ impl ImpStates {
             active_ref_seq1: vec![0; max_states],
             switched_slots: Vec::with_capacity(max_states),
             cached_ref_seq_ptr: 0,
+            pbwt_scratch: PbwtQueryScratch::default(),
         }
     }
 
@@ -89,27 +111,234 @@ impl ImpStates {
         hmm_range: Range<usize>,
         alleles_match_bits: &mut Vec<u64>,
     ) -> usize {
-        let n_states = self.build_segments(imp_data, ibs_haps, targ_hap);
-        let n_words = n_states.div_ceil(64);
-        alleles_match_bits.resize(hmm_range.len() * n_words, 0);
-        self.copy_data_bits_range(imp_data, targ_hap, n_states, hmm_range, alleles_match_bits);
+        self.ibs_states_bits_range_cached(
+            imp_data,
+            ibs_haps,
+            targ_hap,
+            hmm_range,
+            alleles_match_bits,
+            None,
+        )
+    }
+
+    pub(crate) fn ibs_states_bits_range_cached(
+        &mut self,
+        imp_data: &ImpData<'_>,
+        ibs_haps: &ImpIbs,
+        targ_hap: usize,
+        hmm_range: Range<usize>,
+        alleles_match_bits: &mut Vec<u64>,
+        cached_mosaic: Option<&OnceLock<CachedHapMosaic>>,
+    ) -> usize {
+        self.ibs_states_bits_range_with_pbwt(
+            imp_data,
+            ibs_haps,
+            targ_hap,
+            hmm_range,
+            alleles_match_bits,
+            cached_mosaic,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ibs_states_bits_range_with_pbwt(
+        &mut self,
+        imp_data: &ImpData<'_>,
+        ibs_haps: &ImpIbs,
+        targ_hap: usize,
+        hmm_range: Range<usize>,
+        alleles_match_bits: &mut Vec<u64>,
+        cached_mosaic: Option<&OnceLock<CachedHapMosaic>>,
+        pbwt_picked: Option<&[(u32, u32)]>,
+        pbwt_targ: Option<PbwtTargView<'_>>,
+    ) -> usize {
+        let n_states = if let Some(cell) = cached_mosaic {
+            if let Some(mosaic) = cell.get() {
+                self.load_mosaic(mosaic)
+            } else {
+                let n = if let (Some(picked), Some(tv)) = (pbwt_picked, pbwt_targ) {
+                    self.build_segments_from_pbwt_picked(
+                        imp_data,
+                        targ_hap,
+                        picked,
+                        tv.pbwt.step_cluster_starts(),
+                    )
+                } else {
+                    self.build_segments(imp_data, ibs_haps, targ_hap)
+                };
+                let _ = cell.set(self.export_mosaic(
+                    n,
+                    imp_data.n_ref_haps(),
+                    imp_data.n_clusters(),
+                ));
+                n
+            }
+        } else if let (Some(picked), Some(tv)) = (pbwt_picked, pbwt_targ) {
+            self.build_segments_from_pbwt_picked(
+                imp_data,
+                targ_hap,
+                picked,
+                tv.pbwt.step_cluster_starts(),
+            )
+        } else {
+            self.build_segments(imp_data, ibs_haps, targ_hap)
+        };
+        if imp_data.is_single_marker_clusters()
+            && let Some(tv) = pbwt_targ
+        {
+            tv.pbwt.fill_match_bits_fast(
+                self,
+                n_states,
+                hmm_range,
+                tv.targ_bits,
+                tv.targ_multi_mask,
+                tv.targ_alleles,
+                alleles_match_bits,
+            );
+        } else {
+            let n_words = n_states.div_ceil(64);
+            alleles_match_bits.resize(hmm_range.len() * n_words, 0);
+            self.copy_data_bits_range(imp_data, targ_hap, n_states, hmm_range, alleles_match_bits);
+        }
         n_states
     }
 
-    fn build_segments(&mut self, imp_data: &ImpData<'_>, ibs_haps: &ImpIbs, targ_hap: usize) -> usize {
-        self.initialize_fields(imp_data.n_ref_haps());
-        let coded_steps = ibs_haps.coded_steps();
-        for step in 0..coded_steps.n_steps() {
-            for &hap in ibs_haps.ibs_haps(targ_hap, step) {
-                self.update_fields(hap, step, coded_steps);
+    fn export_mosaic(
+        &self,
+        n_states: usize,
+        n_ref_haps: usize,
+        n_clusters: usize,
+    ) -> CachedHapMosaic {
+        let mut offsets = Vec::with_capacity(n_states + 1);
+        let mut total_segs = 0usize;
+        offsets.push(0);
+        for hap_vec in self.comp_hap_hap.iter().take(n_states) {
+            total_segs += hap_vec.len();
+            offsets.push(total_segs as u32);
+        }
+        let segs = if n_ref_haps <= (u16::MAX as usize) + 1 && n_clusters <= u16::MAX as usize {
+            let mut haps = Vec::with_capacity(total_segs);
+            let mut ends = Vec::with_capacity(total_segs);
+            for j in 0..n_states {
+                haps.extend(self.comp_hap_hap[j].iter().map(|&h| h as u16));
+                ends.extend(self.comp_hap_end[j].iter().map(|&e| e as u16));
             }
+            CompactHapSegs::U16 {
+                haps: haps.into_boxed_slice(),
+                ends: ends.into_boxed_slice(),
+            }
+        } else {
+            let mut haps = Vec::with_capacity(total_segs);
+            let mut ends = Vec::with_capacity(total_segs);
+            for j in 0..n_states {
+                haps.extend_from_slice(&self.comp_hap_hap[j]);
+                ends.extend(self.comp_hap_end[j].iter().map(|&e| e as u32));
+            }
+            CompactHapSegs::U32 {
+                haps: haps.into_boxed_slice(),
+                ends: ends.into_boxed_slice(),
+            }
+        };
+        CachedHapMosaic {
+            offsets: offsets.into_boxed_slice(),
+            segs,
+        }
+    }
+
+    fn load_mosaic(&mut self, mosaic: &CachedHapMosaic) -> usize {
+        for j in 0..self.prev_q_len {
+            self.comp_hap_hap[j].clear();
+            self.comp_hap_end[j].clear();
+        }
+        let n_states = mosaic.offsets.len().saturating_sub(1);
+        match &mosaic.segs {
+            CompactHapSegs::U16 { haps, ends } => {
+                for j in 0..n_states {
+                    let s = mosaic.offsets[j] as usize;
+                    let e = mosaic.offsets[j + 1] as usize;
+                    self.comp_hap_hap[j].extend(haps[s..e].iter().map(|&h| h as u32));
+                    self.comp_hap_end[j].extend(ends[s..e].iter().map(|&c| c as usize));
+                }
+            }
+            CompactHapSegs::U32 { haps, ends } => {
+                for j in 0..n_states {
+                    let s = mosaic.offsets[j] as usize;
+                    let e = mosaic.offsets[j + 1] as usize;
+                    self.comp_hap_hap[j].extend_from_slice(&haps[s..e]);
+                    self.comp_hap_end[j].extend(ends[s..e].iter().map(|&c| c as usize));
+                }
+            }
+        }
+        self.prev_q_len = n_states;
+        n_states
+    }
+
+    fn build_segments_from_pbwt_picked(
+        &mut self,
+        imp_data: &ImpData<'_>,
+        targ_hap: usize,
+        picked: &[(u32, u32)],
+        step_cluster_starts: &[usize],
+    ) -> usize {
+        let n_ref_haps = imp_data.n_ref_haps();
+        let n_clusters = imp_data.n_clusters();
+        if n_ref_haps <= self.max_states {
+            for j in 0..self.prev_q_len {
+                self.comp_hap_hap[j].clear();
+                self.comp_hap_end[j].clear();
+            }
+            for h in 0..n_ref_haps {
+                self.comp_hap_hap[h].push(h as u32);
+                self.comp_hap_end[h].push(n_clusters);
+            }
+            self.prev_q_len = n_ref_haps;
+            return n_ref_haps;
+        }
+        self.initialize_fields(n_ref_haps);
+        for &(step, hap) in picked {
+            self.update_step_hap(hap, step as usize, step_cluster_starts);
         }
         if self.q.is_empty() {
             self.fill_q_with_random_haps(imp_data, targ_hap);
         }
         let n_states = self.q.len();
         self.prev_q_len = n_states;
+        for end_vec in self.comp_hap_end.iter_mut().take(n_states) {
+            end_vec.push(n_clusters);
+        }
+        n_states
+    }
+
+    fn build_segments(&mut self, imp_data: &ImpData<'_>, ibs_haps: &ImpIbs, targ_hap: usize) -> usize {
+        let n_ref_haps = imp_data.n_ref_haps();
         let n_clusters = imp_data.n_clusters();
+        if matches!(
+            imp_data.config().imp_ibs_mode,
+            crate::core::ImpIbsMode::Pbwt
+        ) && n_ref_haps <= self.max_states
+        {
+            for j in 0..self.prev_q_len {
+                self.comp_hap_hap[j].clear();
+                self.comp_hap_end[j].clear();
+            }
+            for h in 0..n_ref_haps {
+                self.comp_hap_hap[h].push(h as u32);
+                self.comp_hap_end[h].push(n_clusters);
+            }
+            self.prev_q_len = n_ref_haps;
+            return n_ref_haps;
+        }
+        self.initialize_fields(n_ref_haps);
+        let mut pbwt_scratch = std::mem::take(&mut self.pbwt_scratch);
+        ibs_haps.populate_states(imp_data, targ_hap, self, &mut pbwt_scratch);
+        self.pbwt_scratch = pbwt_scratch;
+        if self.q.is_empty() {
+            self.fill_q_with_random_haps(imp_data, targ_hap);
+        }
+        let n_states = self.q.len();
+        self.prev_q_len = n_states;
         for end_vec in self.comp_hap_end.iter_mut().take(n_states) {
             end_vec.push(n_clusters);
         }
@@ -196,7 +425,7 @@ impl ImpStates {
     }
 
     #[inline]
-    fn update_fields(&mut self, hap: u32, step: usize, coded_steps: &CodedSteps) {
+    pub(crate) fn update_step_hap(&mut self, hap: u32, step: usize, step_starts: &[usize]) {
         if self.max_states == 0 {
             return;
         }
@@ -205,7 +434,7 @@ impl ImpStates {
             self.update_head_of_q();
             if self.q.len() == self.max_states {
                 let mut head = self.q.pop().expect("non-empty heap").0;
-                let start_marker = coded_steps.step_start(head.last_ibs_step.midpoint(step));
+                let start_marker = step_starts[head.last_ibs_step.midpoint(step)];
                 self.hap_gen[head.hap as usize] = 0;
                 self.comp_hap_hap[head.comp_hap_index].push(hap);
                 self.comp_hap_end[head.comp_hap_index].push(start_marker);
@@ -239,6 +468,78 @@ impl ImpStates {
         }
     }
 
+    #[inline]
+    pub(crate) fn reset_cluster_row_cursor(&mut self, n_comp_haps: usize) {
+        self.reset_segment_cursor(n_comp_haps);
+        self.cached_ref_seq_ptr = 0;
+    }
+
+    #[inline]
+    pub(crate) fn pack_next_cluster_row(
+        &mut self,
+        imp_data: &ImpData<'_>,
+        targ_hap: usize,
+        shifted_targ_hap: usize,
+        n_comp_haps: usize,
+        m: usize,
+        row_bits: &mut [u64],
+    ) {
+        self.advance_to_cluster_tracking(m, n_comp_haps);
+        let h2s = imp_data.hap_to_seq(m);
+        match h2s {
+            ClusterSeqs::SeqCodedRef {
+                ref_hap_to_seq,
+                seq1_to_seq2,
+                targ_seqs,
+                ..
+            } => {
+                let ptr = std::sync::Arc::as_ptr(ref_hap_to_seq) as *const u16 as usize;
+                if ptr != self.cached_ref_seq_ptr {
+                    for j in 0..n_comp_haps {
+                        self.active_ref_seq1[j] =
+                            ref_hap_to_seq[self.comp_hap_to_hap[j] as usize];
+                    }
+                    self.cached_ref_seq_ptr = ptr;
+                } else if !self.switched_slots.is_empty() {
+                    for &j in &self.switched_slots {
+                        self.active_ref_seq1[j] =
+                            ref_hap_to_seq[self.comp_hap_to_hap[j] as usize];
+                    }
+                }
+                let targ_allele = targ_seqs.get(targ_hap) as u32;
+                let active_seq1 = &self.active_ref_seq1[..n_comp_haps];
+                pack_match_words(active_seq1, row_bits, |seq1| {
+                    seq1_to_seq2[seq1 as usize] == targ_allele
+                });
+            }
+            ClusterSeqs::Direct { seqs, .. } => {
+                self.cached_ref_seq_ptr = 0;
+                let active_haps = &self.comp_hap_to_hap[..n_comp_haps];
+                let targ_allele = seqs.get(shifted_targ_hap);
+                match seqs {
+                    PackedSeqs::U8(d) => {
+                        let ta = targ_allele as u8;
+                        pack_match_words(active_haps, row_bits, |ref_hap| {
+                            d[ref_hap as usize] == ta
+                        });
+                    }
+                    PackedSeqs::U16(d) => {
+                        let ta = targ_allele as u16;
+                        pack_match_words(active_haps, row_bits, |ref_hap| {
+                            d[ref_hap as usize] == ta
+                        });
+                    }
+                    PackedSeqs::U32(d) => {
+                        let ta = targ_allele as u32;
+                        pack_match_words(active_haps, row_bits, |ref_hap| {
+                            d[ref_hap as usize] == ta
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     fn copy_data_bits_range(
         &mut self,
         imp_data: &ImpData<'_>,
@@ -249,70 +550,23 @@ impl ImpStates {
     ) {
         let n_words = n_comp_haps.div_ceil(64);
         let shifted_targ_hap = imp_data.n_ref_haps() + targ_hap;
-        self.reset_segment_cursor(n_comp_haps);
-        self.cached_ref_seq_ptr = 0;
+        self.reset_cluster_row_cursor(n_comp_haps);
 
         for m in 0..hmm_range.start {
             self.advance_to_cluster(m, n_comp_haps);
         }
 
         for m in hmm_range.clone() {
-            self.advance_to_cluster_tracking(m, n_comp_haps);
             let local_m = m - hmm_range.start;
-            let h2s = imp_data.hap_to_seq(m);
             let row_bits = &mut alleles_match_bits[local_m * n_words..(local_m + 1) * n_words];
-            match h2s {
-                ClusterSeqs::SeqCodedRef {
-                    ref_hap_to_seq,
-                    seq1_to_seq2,
-                    targ_seqs,
-                    ..
-                } => {
-                    let ptr = std::sync::Arc::as_ptr(ref_hap_to_seq) as *const u16 as usize;
-                    if ptr != self.cached_ref_seq_ptr {
-                        for j in 0..n_comp_haps {
-                            self.active_ref_seq1[j] =
-                                ref_hap_to_seq[self.comp_hap_to_hap[j] as usize];
-                        }
-                        self.cached_ref_seq_ptr = ptr;
-                    } else if !self.switched_slots.is_empty() {
-                        for &j in &self.switched_slots {
-                            self.active_ref_seq1[j] =
-                                ref_hap_to_seq[self.comp_hap_to_hap[j] as usize];
-                        }
-                    }
-                    let targ_allele = targ_seqs.get(targ_hap) as u32;
-                    let active_seq1 = &self.active_ref_seq1[..n_comp_haps];
-                    pack_match_words(active_seq1, row_bits, |seq1| {
-                        seq1_to_seq2[seq1 as usize] == targ_allele
-                    });
-                }
-                ClusterSeqs::Direct { seqs, .. } => {
-                    self.cached_ref_seq_ptr = 0;
-                    let active_haps = &self.comp_hap_to_hap[..n_comp_haps];
-                    let targ_allele = seqs.get(shifted_targ_hap);
-                    match seqs {
-                        PackedSeqs::U8(d) => {
-                            let ta = targ_allele as u8;
-                            pack_match_words(active_haps, row_bits, |ref_hap| {
-                                d[ref_hap as usize] == ta
-                            });
-                        }
-                        PackedSeqs::U16(d) => {
-                            let ta = targ_allele as u16;
-                            pack_match_words(active_haps, row_bits, |ref_hap| {
-                                d[ref_hap as usize] == ta
-                            });
-                        }
-                        PackedSeqs::U32(d) => {
-                            let ta = targ_allele as u32;
-                            pack_match_words(active_haps, row_bits, |ref_hap| {
-                                d[ref_hap as usize] == ta
-                            });
-                        }
-                    }
-                }
-            }
+            self.pack_next_cluster_row(
+                imp_data,
+                targ_hap,
+                shifted_targ_hap,
+                n_comp_haps,
+                m,
+                row_bits,
+            );
         }
     }
 

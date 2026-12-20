@@ -561,6 +561,7 @@ fn vcf_vs_bref3_imputation_cluster_and_output_exact_parity() {
     let run_with_ref = |ref_path: &Path, out_path: &Path| {
         let cfg = Config {
             ne: 100.0,
+            cluster: 0.005,
             seed: -99999,
             ap: true,
             gp: true,

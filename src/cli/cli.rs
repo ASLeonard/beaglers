@@ -1,7 +1,7 @@
 //! Structured `clap` v4 derive CLI definition and validation for `beaglers`.
 
 use anyhow::Result;
-use crate::core::{BedMultiallelic, ChromIds, ChromInterval, Config, OutFormat};
+use crate::core::{BedMultiallelic, ChromIds, ChromInterval, Config, ImpIbsMode, OutFormat};
 use clap::{Parser, ValueEnum};
 use std::path::PathBuf;
 
@@ -51,6 +51,24 @@ impl From<CliBedMultiallelic> for BedMultiallelic {
         match policy {
             CliBedMultiallelic::Skip => BedMultiallelic::Skip,
             CliBedMultiallelic::Split => BedMultiallelic::Split,
+        }
+    }
+}
+
+/// Stage 2 imputation IBS state selection mode.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliImpIbsMode {
+    /// Legacy Beagle 5.5 fixed cM step-hashing selection.
+    Step,
+    /// Reference-only bidirectional PBWT longest-match selection.
+    Pbwt,
+}
+
+impl From<CliImpIbsMode> for ImpIbsMode {
+    fn from(mode: CliImpIbsMode) -> Self {
+        match mode {
+            CliImpIbsMode::Step => ImpIbsMode::Step,
+            CliImpIbsMode::Pbwt => ImpIbsMode::Pbwt,
         }
     }
 }
@@ -220,7 +238,7 @@ pub struct CliArgs {
     pub gp: bool,
 
     // ── Population & Model ───────────────────────────────────────────────────
-    /// Effective population size Ne (e.g. 100000 for outbred humans, 100-1000 for cattle)
+    /// Li & Stephens recombination scaling parameter Ne (not literal recent pedigree Ne; keep >= 10000 even for low-Ne livestock panels unless explicitly tuned)
     #[arg(
         long,
         default_value_t = 100_000.0,
@@ -230,17 +248,18 @@ pub struct CliArgs {
     )]
     pub ne: f32,
 
-    /// Allele mismatch error probability (defaults to data-driven Li & Stephens formula)
+    /// Allele mismatch probability for HMM emissions (default: batch-invariant per-haplotype estimate)
     #[arg(
         long,
         value_parser = parse_nonneg_f32,
         value_name = "FLOAT",
+        hide = true,
         help_heading = "Population & Model"
     )]
     pub err: Option<f32>,
 
-    /// Disable EM parameter estimation across phasing iterations
-    #[arg(long, help_heading = "Population & Model")]
+    /// Disable EM estimation of model parameters during phasing
+    #[arg(long, hide = true, help_heading = "Population & Model")]
     pub no_em: bool,
 
     /// Sliding window length in cM
@@ -270,7 +289,7 @@ pub struct CliArgs {
         default_value_t = 4_000_000,
         value_parser = parse_window_markers,
         value_name = "INT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Population & Model"
     )]
     pub window_markers: usize,
@@ -281,7 +300,7 @@ pub struct CliArgs {
         default_value_t = 1.0,
         value_parser = parse_pos_f32,
         value_name = "cM",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Population & Model"
     )]
     pub buffer: f32,
@@ -303,7 +322,7 @@ pub struct CliArgs {
         default_value_t = 3,
         value_parser = parse_pos_usize,
         value_name = "INT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Phasing"
     )]
     pub burnin: usize,
@@ -314,7 +333,7 @@ pub struct CliArgs {
         default_value_t = 12,
         value_parser = parse_pos_usize,
         value_name = "INT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Phasing"
     )]
     pub iterations: usize,
@@ -325,7 +344,7 @@ pub struct CliArgs {
         default_value_t = 280,
         value_parser = parse_pos_usize,
         value_name = "INT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Phasing"
     )]
     pub phase_states: usize,
@@ -336,7 +355,7 @@ pub struct CliArgs {
         default_value_t = 0.002,
         value_parser = parse_rare_f32,
         value_name = "FLOAT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Phasing"
     )]
     pub rare: f32,
@@ -347,7 +366,7 @@ pub struct CliArgs {
         default_value_t = 3.0,
         value_parser = parse_pos_f32,
         value_name = "FLOAT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Phasing"
     )]
     pub step_scale: f32,
@@ -358,7 +377,7 @@ pub struct CliArgs {
         default_value_t = 100_000.0,
         value_parser = parse_ge_1_f32,
         value_name = "FLOAT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Phasing"
     )]
     pub initial_lr: f32,
@@ -371,7 +390,7 @@ pub struct CliArgs {
     /// Maximum model states per haplotype for Li & Stephens imputation
     #[arg(
         long,
-        default_value_t = 1600,
+        default_value_t = 250,
         value_parser = parse_pos_usize,
         value_name = "INT",
         hide_short_help = true,
@@ -385,7 +404,7 @@ pub struct CliArgs {
         default_value_t = 6.0,
         value_parser = parse_pos_f32,
         value_name = "cM",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Imputation"
     )]
     pub imp_segment: f32,
@@ -396,7 +415,7 @@ pub struct CliArgs {
         default_value_t = 0.1,
         value_parser = parse_pos_f32,
         value_name = "cM",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Imputation"
     )]
     pub imp_step: f32,
@@ -407,18 +426,29 @@ pub struct CliArgs {
         default_value_t = 7,
         value_parser = parse_pos_usize,
         value_name = "INT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Imputation"
     )]
     pub imp_nsteps: usize,
 
-    /// Maximum cluster diameter in cM for reference marker clustering
+    /// Stage 2 imputation IBS state selection algorithm (`step` or `pbwt`)
     #[arg(
         long,
-        default_value_t = 0.005,
+        value_enum,
+        default_value_t = CliImpIbsMode::Pbwt,
+        value_name = "MODE",
+        hide = true,
+        help_heading = "Imputation"
+    )]
+    pub imp_ibs: CliImpIbsMode,
+
+    /// Maximum cluster diameter in cM for reference marker clustering (0 = exact per-marker HMM)
+    #[arg(
+        long,
+        default_value_t = 0.0,
         value_parser = parse_nonneg_f32,
         value_name = "cM",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Imputation"
     )]
     pub cluster: f32,
@@ -434,7 +464,7 @@ pub struct CliArgs {
         default_value_t = 0.0001,
         value_parser = parse_nonneg_f32,
         value_name = "FLOAT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
     pub gl_err: f32,
@@ -445,7 +475,7 @@ pub struct CliArgs {
         default_value_t = 5000.0,
         value_parser = parse_maxlr_f32,
         value_name = "FLOAT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
     pub maxlr: f32,
@@ -456,7 +486,7 @@ pub struct CliArgs {
         default_value_t = 100_000,
         value_parser = parse_pos_usize,
         value_name = "INT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
     pub gl_window: usize,
@@ -466,7 +496,7 @@ pub struct CliArgs {
         long,
         default_value_t = 3_000,
         value_name = "INT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
     pub gl_overlap: usize,
@@ -477,7 +507,7 @@ pub struct CliArgs {
         default_value_t = 5,
         value_parser = parse_pos_usize,
         value_name = "INT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
     pub gl_burnin_its: usize,
@@ -488,7 +518,7 @@ pub struct CliArgs {
         default_value_t = 5,
         value_parser = parse_pos_usize,
         value_name = "INT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
     pub gl_phase_its: usize,
@@ -499,7 +529,7 @@ pub struct CliArgs {
         alias = "niterations",
         default_value_t = 5,
         value_name = "INT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
     pub gl_niterations: usize,
@@ -510,7 +540,7 @@ pub struct CliArgs {
         default_value_t = 4,
         value_parser = parse_pos_usize,
         value_name = "INT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
     pub nsamples: usize,
@@ -521,7 +551,7 @@ pub struct CliArgs {
         default_value_t = 0.8,
         value_parser = parse_pos_f32,
         value_name = "FLOAT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
     pub modelscale: f32,
@@ -532,7 +562,7 @@ pub struct CliArgs {
         default_value_t = 1.0,
         value_parser = parse_pos_f32,
         value_name = "FLOAT",
-        hide_short_help = true,
+        hide = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
     pub mapscale: f32,
@@ -640,18 +670,18 @@ pub struct CliArgs {
     pub csi: bool,
 
     /// Optional per-cluster retained state cap in CsrStateProbs (0 = uncapped)
-    #[arg(long, value_name = "INT", help_heading = "Performance & HPC I/O")]
+    #[arg(long, value_name = "INT", hide = true, help_heading = "Performance & HPC I/O")]
     pub max_state_probs: Option<usize>,
 
-    /// Target WindowStateProbs memory budget in GiB for zero-shard sub-window streaming (0 = unlimited)
+    /// Target WindowStateProbs memory budget in GiB for zero-shard sub-window streaming
+    /// (default: ~65% of SLURM/cgroup job RAM or ~50% of host RAM, min 4 GiB; 0 = unlimited)
     #[arg(
         long,
-        default_value_t = 32.0,
         value_parser = parse_nonneg_f32,
         value_name = "FLOAT",
         help_heading = "Performance & HPC I/O"
     )]
-    pub imp_state_mem_gb: f32,
+    pub imp_state_mem_gb: Option<f32>,
 
     // ── Diagnostics ──────────────────────────────────────────────────────────
     /// Enable verbose debug logging (per-chunk, seek, and I/O details)
@@ -740,6 +770,7 @@ impl CliArgs {
         cfg.imp_segment = self.imp_segment;
         cfg.imp_step = self.imp_step;
         cfg.imp_nsteps = self.imp_nsteps;
+        cfg.imp_ibs_mode = self.imp_ibs.into();
         cfg.cluster = self.cluster;
 
         cfg.gl_ref_dag = self.gl_ref_dag;
@@ -768,7 +799,9 @@ impl CliArgs {
         cfg.write_index = !self.no_index;
         cfg.csi_index = self.csi;
         cfg.max_state_probs = self.max_state_probs.filter(|&v| v > 0);
-        cfg.imp_state_mem_gb = self.imp_state_mem_gb;
+        cfg.imp_state_mem_gb = self
+            .imp_state_mem_gb
+            .unwrap_or_else(|| crate::core::auto_imp_state_mem_gb(cfg.nthreads));
 
         cfg.profile = self.profile;
 
@@ -865,6 +898,31 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(uncapped_cfg.max_state_probs, None);
+        assert_eq!(uncapped_cfg.cluster, 0.0);
+
+        let override_cfg = parse(&[
+            "--gt",
+            "in.vcf.gz",
+            "-o",
+            "out",
+            "--cluster",
+            "0.005",
+            "--no-em",
+        ])
+        .unwrap();
+        assert_eq!(override_cfg.cluster, 0.005);
+        assert!(!override_cfg.em);
+
+        let pbwt_cfg = parse(&[
+            "--gt",
+            "in.vcf.gz",
+            "-o",
+            "out",
+            "--imp-ibs",
+            "pbwt",
+        ])
+        .unwrap();
+        assert_eq!(pbwt_cfg.imp_ibs_mode, ImpIbsMode::Pbwt);
     }
 
     #[test]

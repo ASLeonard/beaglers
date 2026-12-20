@@ -1,9 +1,11 @@
 //! Composite haplotype segment IBS matching,
 //! matching `beagle5/imp/ImpIbs.java`.
 
+use crate::core::{BeagleRng, ImpIbsMode};
 use crate::imp::coded_steps::{CodedSteps, StepSeqs};
 use crate::imp::imp_data::ImpData;
-use crate::core::BeagleRng;
+use crate::imp::imp_states::ImpStates;
+use crate::imp::pbwt_ibs::{PbwtQueryScratch, RefPbwtIbs};
 use rayon::prelude::*;
 
 /// CSR-deduplicated IBS reference haplotype lists for a single step.
@@ -23,55 +25,94 @@ impl StepIbsData {
     }
 }
 
+enum ImpIbsInner {
+    Step {
+        coded_steps: CodedSteps,
+        ibs_haps: Vec<StepIbsData>,
+    },
+    Pbwt(Box<RefPbwtIbs>),
+}
+
 /// Identifies reference haplotypes sharing long IBS segments with each target haplotype
-/// (`beagle5/imp/ImpIbs.java`).
+/// (`beagle5/imp/ImpIbs.java` or reference-only bidirectional PBWT).
 pub struct ImpIbs {
-    coded_steps: CodedSteps,
-    ibs_haps: Vec<StepIbsData>,
+    inner: ImpIbsInner,
 }
 
 impl ImpIbs {
-    /// Builds `CodedSteps` and computes per-step IBS reference haplotype sets in parallel.
+    /// Builds either step-hashed IBS sets (`ImpIbsMode::Step`) or the reference-only
+    /// bidirectional PBWT FM-index (`ImpIbsMode::Pbwt`).
     pub fn new(imp_data: &ImpData<'_>) -> Self {
         let cfg = imp_data.config();
-        let seed = cfg.seed;
-        let n_ref_haps = imp_data.n_ref_haps();
-        let n_targ_haps = imp_data.n_targ_haps();
-        let n_steps_limit = cfg.imp_nsteps;
-        let n_steps_per_segment = ((cfg.imp_segment / cfg.imp_step).round() as usize).max(1);
-        let n_haps_per_step = cfg.imp_states / n_steps_per_segment;
+        let inner = match cfg.imp_ibs_mode {
+            ImpIbsMode::Step => {
+                let seed = cfg.seed;
+                let n_ref_haps = imp_data.n_ref_haps();
+                let n_targ_haps = imp_data.n_targ_haps();
+                let n_steps_limit = cfg.imp_nsteps;
+                let n_steps_per_segment = ((cfg.imp_segment / cfg.imp_step).round() as usize).max(1);
+                let n_haps_per_step = cfg.imp_states / n_steps_per_segment;
 
-        let coded_steps = CodedSteps::new(imp_data);
-        let ibs_haps: Vec<StepIbsData> = (0..coded_steps.n_steps())
-            .into_par_iter()
-            .map(|step_idx| {
-                get_ibs_haps(
-                    &coded_steps,
-                    step_idx,
-                    n_ref_haps,
-                    n_targ_haps,
-                    n_steps_limit,
-                    n_haps_per_step,
-                    seed,
-                )
-            })
-            .collect();
+                let coded_steps = CodedSteps::new(imp_data);
+                let ibs_haps: Vec<StepIbsData> = (0..coded_steps.n_steps())
+                    .into_par_iter()
+                    .map(|step_idx| {
+                        get_ibs_haps(
+                            &coded_steps,
+                            step_idx,
+                            n_ref_haps,
+                            n_targ_haps,
+                            n_steps_limit,
+                            n_haps_per_step,
+                            seed,
+                        )
+                    })
+                    .collect();
 
-        Self {
-            coded_steps,
-            ibs_haps,
+                ImpIbsInner::Step {
+                    coded_steps,
+                    ibs_haps,
+                }
+            }
+            ImpIbsMode::Pbwt => ImpIbsInner::Pbwt(Box::new(RefPbwtIbs::new(imp_data))),
+        };
+
+        Self { inner }
+    }
+
+    /// Returns the underlying reference PBWT FM-index when `--imp-ibs pbwt` is active.
+    #[inline]
+    pub(crate) fn pbwt_ref(&self) -> Option<&RefPbwtIbs> {
+        match &self.inner {
+            ImpIbsInner::Pbwt(pbwt) => Some(pbwt),
+            ImpIbsInner::Step { .. } => None,
         }
     }
 
-    /// Returns reference haplotype indices IBS with `targ_hap` starting at `step`.
-    #[inline]
-    pub fn ibs_haps(&self, targ_hap: usize, step: usize) -> &[u32] {
-        self.ibs_haps[step].get(targ_hap)
-    }
-
-    #[inline]
-    pub fn coded_steps(&self) -> &CodedSteps {
-        &self.coded_steps
+    /// Populates `states` for `targ_hap` across all steps.
+    pub(crate) fn populate_states(
+        &self,
+        imp_data: &ImpData<'_>,
+        targ_hap: usize,
+        states: &mut ImpStates,
+        pbwt_scratch: &mut PbwtQueryScratch,
+    ) {
+        match &self.inner {
+            ImpIbsInner::Step {
+                coded_steps,
+                ibs_haps,
+            } => {
+                let step_starts = coded_steps.step_starts();
+                for (step, step_data) in ibs_haps.iter().enumerate() {
+                    for &hap in step_data.get(targ_hap) {
+                        states.update_step_hap(hap, step, step_starts);
+                    }
+                }
+            }
+            ImpIbsInner::Pbwt(pbwt) => {
+                pbwt.populate_states_for_hap(imp_data, targ_hap, states, pbwt_scratch);
+            }
+        }
     }
 }
 

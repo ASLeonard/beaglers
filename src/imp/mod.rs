@@ -8,6 +8,7 @@ pub mod imp_data;
 pub mod imp_ibs;
 pub mod imp_ls_baum;
 pub mod imp_states;
+pub mod pbwt_ibs;
 pub mod state_probs;
 
 pub use coded_steps::{CodedSteps, StepSeqs};
@@ -20,8 +21,9 @@ pub use emitter::{
 pub use haplotype_coder::{ClusterSeqs, HaplotypeCoder, HaplotypeCoderScratch, PackedSeqs};
 pub use imp_data::ImpData;
 pub use imp_ibs::ImpIbs;
-pub use imp_ls_baum::{ImpLS, ImpLSBaum, ImpWorkerScratch};
+pub use imp_ls_baum::{ImpLS, ImpLSBaum, ImpSubwindowCache, ImpWorkerScratch};
 pub use imp_states::ImpStates;
+pub use pbwt_ibs::{PbwtBatchScratch, PbwtQueryScratch, RefPbwtIbs};
 pub use state_probs::{
     ClusterHandle, ClusterHapSlice, ClusterProbSlice, CsrStateProbs, StateHapIndices,
     StateProbsAccess, WINDOW_BUCKET_CLUSTERS, WindowStateProbs,
@@ -63,7 +65,7 @@ pub fn plan_imp_subwindows(
     }
 
     let avg_b = ImpLS::estimate_state_probs_bytes_per_hap_cluster(imp_data, ibs_haps, active.clone());
-    let est_total = avg_b * (n_targ_haps as f64) * (active.len() as f64);
+    let est_total = avg_b * (n_targ_haps as f64) * (active.len() as f64) * 1.2;
     if est_total <= budget_bytes {
         return vec![(0..n_clusters, active)];
     }
@@ -71,7 +73,11 @@ pub fn plan_imp_subwindows(
     let max_passes = active.len().div_ceil(WINDOW_BUCKET_CLUSTERS).max(2).min(active.len());
     let n_passes = ((est_total / budget_bytes).ceil() as usize).clamp(2, max_passes);
 
-    let flank_cm = (cfg.overlap as f64).max(2.0);
+    let flank_cm = if n_passes > 12 {
+        (cfg.overlap as f64).max(2.0)
+    } else {
+        (cfg.overlap as f64).max(4.0)
+    };
     const MIN_FLANK_CLUSTERS: usize = 32;
 
     let active_start = active.start;
@@ -168,6 +174,7 @@ pub fn impute_window(
         ImpIbs::new(&imp_data)
     };
     let subwindows = plan_imp_subwindows(&imp_data, &ibs_haps, active);
+    let sub_cache = ImpSubwindowCache::new(config, imp_data.n_targ_haps(), subwindows.len());
     let options = EmitOptions::from_config(config);
     let mut total_stats = EmitStats::default();
 
@@ -175,7 +182,13 @@ pub fn impute_window(
         let sub_ref_start = cluster_ref_bounds(&imp_data, win_start, win_end, emit_range.start).0;
         let sub_ref_end =
             cluster_ref_bounds(&imp_data, win_start, win_end, emit_range.end - 1).2;
-        let sub_sp = ImpLS::window_state_probs_with_ibs(&imp_data, &ibs_haps, hmm_range, emit_range);
+        let sub_sp = ImpLS::window_state_probs_with_ibs_cached(
+            &imp_data,
+            &ibs_haps,
+            hmm_range,
+            emit_range,
+            Some(&sub_cache),
+        );
         let sub_stats = stream_imputed_window(
             &imp_data,
             &sub_sp,

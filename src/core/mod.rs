@@ -11,7 +11,9 @@ pub mod sample;
 pub mod simd;
 pub mod window;
 
-pub use config::{BedMultiallelic, Config, DEFAULT_SAMPLE_CHUNK, OutFormat};
+pub use config::{
+    BedMultiallelic, Config, DEFAULT_SAMPLE_CHUNK, ImpIbsMode, OutFormat, auto_imp_state_mem_gb,
+};
 pub use genmap::{GeneticMap, MarkerMap, PlinkGenMap, PositionMap, Steps};
 pub use gl::{GlMatrix, GlMatrixBuilder, PL_TO_LIKE_LUT, genotype_index};
 pub use gt::{

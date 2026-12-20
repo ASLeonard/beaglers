@@ -37,14 +37,21 @@ fn main() -> Result<()> {
         .build_global()
         .context("failed to initialize global rayon thread pool")?;
 
+    let imp_mem_desc = if cfg.imp_state_mem_gb <= 0.0 {
+        "unlimited".to_owned()
+    } else {
+        format!("{:.1} GiB", cfg.imp_state_mem_gb)
+    };
     log::info!(
-        "Starting beaglers: out='{}', format={:?}, threads={}, sample_chunk={}, ne={}, window={} cM, overlap={} cM, bgzf_level={}, direct_io={}",
+        "Starting beaglers: out='{}', format={:?}, threads={}, sample_chunk={}, imp_mem={}, ne={}, cluster={}, window={} cM, overlap={} cM, bgzf_level={}, direct_io={}",
         cfg.out,
         cfg.out_format,
         cfg.nthreads,
         cfg.sample_chunk
             .map_or_else(|| "off".to_owned(), |n| n.to_string()),
+        imp_mem_desc,
         cfg.ne,
+        cfg.cluster,
         cfg.window,
         cfg.overlap,
         cfg.bgzf_level,
