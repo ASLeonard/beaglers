@@ -881,3 +881,359 @@ fn gl_view_biallelic_gl_4_respects_fuzzy_err_and_overlap() {
         assert!(gt_view.biallelic_gl_4(m, 0).is_none());
     }
 }
+
+#[test]
+fn dag_long_founder_block_lookahead_and_stitch_preserves_minority() {
+    // Part A: parallel chunked stitching (n_markers=2200 >= 1536, n_init_levels=500).
+    // 14 majority haps (0..14) and 6 minority haps (14..20) differ on 0..1200,
+    // share an identical 420-marker block (1200..1620) spanning the 1536 stitch boundary
+    // (> old CHUNK_MAX_LOOKAHEAD=200), and diverge again on 1620..2200.
+    let n_markers = 2_200;
+    let markers = make_markers(n_markers, None);
+    let n_samples = 10;
+    let n_haps = 2 * n_samples;
+    let samples = Arc::new(
+        SampleTable::all_diploid((0..n_samples).map(|i| format!("L{i}")).collect()).unwrap(),
+    );
+
+    let records: Vec<RefRecord> = (0..n_markers)
+        .map(|m| {
+            let mut row = vec![0u8; n_haps];
+            for (h, dst) in row.iter_mut().enumerate() {
+                let is_min = h >= 14;
+                if m < 1200 {
+                    *dst = if is_min { ((m + 1) % 2) as u8 } else { (m % 2) as u8 };
+                } else if m < 1620 {
+                    *dst = 0;
+                } else {
+                    *dst = if is_min { 1 } else { 0 };
+                }
+            }
+            RefRecord::dense_from_alleles(2, &row)
+        })
+        .collect();
+    let panel = RefPanel::new(markers, samples, records).unwrap();
+
+    let build_on_threads = |threads: usize| {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        pool.install(|| MergeableDag::from_ref_panel(&panel, 0.8, 500, false).unwrap())
+    };
+    let dag1 = build_on_threads(1);
+    let dag4 = build_on_threads(4);
+
+    assert_eq!(dag1.n_levels(), n_markers);
+    for lvl in 0..n_markers {
+        assert_eq!(dag1.n_parent_nodes(lvl), dag4.n_parent_nodes(lvl));
+        assert_eq!(dag1.n_child_nodes(lvl), dag4.n_child_nodes(lvl));
+        let n_p = dag1.n_parent_nodes(lvl);
+        for p in 0..n_p {
+            let oe1 = dag1.n_out_edges(lvl, p);
+            assert_eq!(oe1, dag4.n_out_edges(lvl, p));
+            for k in 0..oe1 {
+                let e1 = dag1.out_edge(lvl, p, k);
+                let e4 = dag4.out_edge(lvl, p, k);
+                assert_eq!(dag1.symbol(lvl, e1), dag4.symbol(lvl, e4));
+                assert_eq!(dag1.child_node(lvl, e1), dag4.child_node(lvl, e4));
+                assert_eq!(
+                    dag1.cond_edge_prob(lvl, e1).to_bits(),
+                    dag4.cond_edge_prob(lvl, e4).to_bits()
+                );
+            }
+        }
+    }
+
+    let mut nodes_at_1536 = vec![0usize; n_haps];
+    let mut nodes_at_1620 = vec![0usize; n_haps];
+    for h in 0..n_haps {
+        let mut node = 0usize;
+        for lvl in 0..n_markers {
+            if lvl == 1536 {
+                nodes_at_1536[h] = node;
+            }
+            if lvl == 1620 {
+                nodes_at_1620[h] = node;
+            }
+            let al = panel.allele(lvl, h) as usize;
+            let e = dag4
+                .out_edge_by_symbol(lvl, node, al)
+                .expect("haplotype path broken across long shared block");
+            node = dag4.child_node(lvl, e);
+        }
+    }
+    assert_ne!(
+        nodes_at_1536[0], nodes_at_1536[14],
+        "minority founder was hijacked into majority node across the 1536 stitch boundary"
+    );
+    assert_ne!(
+        nodes_at_1620[0], nodes_at_1620[14],
+        "minority founder merged with majority before 1620 divergence"
+    );
+    let min_e = dag4
+        .out_edge_by_symbol(1620, nodes_at_1620[14], 1)
+        .unwrap();
+    assert!(
+        dag4.cond_edge_prob(1620, min_e) > 0.99,
+        "minority conditional edge probability collapsed: {}",
+        dag4.cond_edge_prob(1620, min_e)
+    );
+
+    // Part B: sequential uncapped lookahead (n_markers=1000 < 1536, n_init_levels=800).
+    // 750-marker shared block (100..850) exceeds old MAX_LOOKAHEAD_DEPTH=500 cap.
+    let seq_markers = 1_000;
+    let markers_b = make_markers(seq_markers, None);
+    let samples_b = Arc::new(
+        SampleTable::all_diploid((0..n_samples).map(|i| format!("S{i}")).collect()).unwrap(),
+    );
+    let records_b: Vec<RefRecord> = (0..seq_markers)
+        .map(|m| {
+            let mut row = vec![0u8; n_haps];
+            for (h, dst) in row.iter_mut().enumerate() {
+                let is_min = h >= 14;
+                if m < 100 {
+                    *dst = if is_min { ((m + 1) % 2) as u8 } else { (m % 2) as u8 };
+                } else if m < 850 {
+                    *dst = 0;
+                } else {
+                    *dst = if is_min { 1 } else { 0 };
+                }
+            }
+            RefRecord::dense_from_alleles(2, &row)
+        })
+        .collect();
+    let panel_b = RefPanel::new(markers_b, samples_b, records_b).unwrap();
+    let dag_b = MergeableDag::from_ref_panel(&panel_b, 0.8, 800, false).unwrap();
+
+    let mut nodes_at_850 = vec![0usize; n_haps];
+    for (h, slot) in nodes_at_850.iter_mut().enumerate() {
+        let mut node = 0usize;
+        for lvl in 0..seq_markers {
+            if lvl == 850 {
+                *slot = node;
+            }
+            let al = panel_b.allele(lvl, h) as usize;
+            let e = dag_b
+                .out_edge_by_symbol(lvl, node, al)
+                .expect("sequential haplotype path broken across 750-marker shared block");
+            node = dag_b.child_node(lvl, e);
+        }
+    }
+    assert_ne!(
+        nodes_at_850[0], nodes_at_850[14],
+        "sequential uncapped lookahead merged majority and minority across 750-marker block"
+    );
+    let min_eb = dag_b
+        .out_edge_by_symbol(850, nodes_at_850[14], 1)
+        .unwrap();
+    assert!(
+        dag_b.cond_edge_prob(850, min_eb) > 0.99,
+        "sequential minority conditional edge probability collapsed: {}",
+        dag_b.cond_edge_prob(850, min_eb)
+    );
+}
+
+#[test]
+fn single_baum_beam_preserves_low_prior_bottleneck_path() {
+    let n_markers = 10;
+    let markers = make_markers(n_markers, None);
+    let n_samples = 50; // 100 haps: 98 majority (0), 2 rare (1)
+    let samples = Arc::new(
+        SampleTable::all_diploid((0..n_samples).map(|i| format!("B{i}")).collect()).unwrap(),
+    );
+
+    // Sample 0 carries the rare haplotype (allele 1 at markers 0..5, allele 0 at 5..10);
+    // samples 1..50 are all-0, so at marker 0 the diploid rare prior is (0.02)^2 = 4e-4.
+    let mut hap_pairs = Vec::with_capacity(n_samples);
+    for s in 0..n_samples {
+        let mut a1 = vec![0u8; n_markers];
+        let mut a2 = vec![0u8; n_markers];
+        if s == 0 {
+            a1[..5].fill(1);
+            a2[..5].fill(1);
+        }
+        hap_pairs.push(HapPair::new(s, a1, a2));
+    }
+
+    let weights = vec![1.0f32; 2 * n_samples];
+    let dag = MergeableDag::from_hap_pairs(
+        markers.clone(),
+        &hap_pairs,
+        None,
+        &weights,
+        0.8,
+        10,
+        false,
+    )
+    .unwrap();
+
+    // At marker 0: PL=[0, 20, 40] gives gl(1,1)=1e-4, so forward mass of (rare, rare)
+    // is ~4e-8 relative to (maj, maj) — pruned by 1e-6, preserved by 1e-12.
+    // At markers 1..5: decisive PL=[255, 255, 0] confirms homozygous rare (1/1).
+    let mut builder = GlMatrix::builder(markers.clone(), samples, false);
+    for m in 0..n_markers {
+        let mut pls = vec![0u8; n_samples * 3];
+        for s in 0..n_samples {
+            let (p0, p1, p2) = if s == 0 {
+                if m == 0 {
+                    (0, 20, 40)
+                } else if m < 5 {
+                    (255, 255, 0)
+                } else {
+                    (0, 40, 80)
+                }
+            } else {
+                (0, 40, 80)
+            };
+            pls[s * 3] = p0;
+            pls[s * 3 + 1] = p1;
+            pls[s * 3 + 2] = p2;
+        }
+        builder.push_marker_pls(Some(&pls)).unwrap();
+    }
+    let gl_mat = builder.build().unwrap();
+    let gl_view = GlView::new(&gl_mat);
+
+    let mut sb = SingleBaum::new(&dag, &gl_view, 42, 4);
+    let mut gp = vec![0.0f64; markers.total_genotypes() as usize];
+    let _ = sb.random_sample(0, Some(&mut gp));
+
+    for m in 0..5 {
+        let p_hom_alt = gp[m * 3 + 2];
+        assert!(
+            p_hom_alt > 0.99,
+            "marker {m} lost rare bottleneck state: GP(1/1)={p_hom_alt}"
+        );
+    }
+}
+
+#[test]
+fn restricted_dag_supplements_sparse_ibs_edges_to_top_six_by_prob() {
+    let n_markers = 10;
+    let markers = make_markers(n_markers, None);
+    // 10 distinct founder haplotypes with unequal counts:
+    // founder 0..9 appear [1, 2, 3, 4, 5, 6, 7, 8, 9, 11] times = 56 haps (28 samples).
+    // Markers 0..4 encode founder index in binary and repeat across 4..10 so all 10
+    // founders stay distinct with strictly ordered edge probabilities at level 4..9.
+    let counts = [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 11];
+    let mut hap_seqs = Vec::new();
+    for (f, &cnt) in counts.iter().enumerate() {
+        let mut seq = vec![0u8; n_markers];
+        for (m, dst) in seq.iter_mut().enumerate() {
+            *dst = ((f >> (m % 4)) & 1) as u8;
+        }
+        for _ in 0..cnt {
+            hap_seqs.push(seq.clone());
+        }
+    }
+    let n_samples = hap_seqs.len() / 2;
+    let hap_pairs: Vec<HapPair> = (0..n_samples)
+        .map(|s| HapPair::new(s, hap_seqs[2 * s].clone(), hap_seqs[2 * s + 1].clone()))
+        .collect();
+    let weights = vec![1.0f32; 2 * n_samples];
+    let dag = MergeableDag::from_hap_pairs(
+        markers.clone(),
+        &hap_pairs,
+        None,
+        &weights,
+        0.01,
+        10,
+        false,
+    )
+    .unwrap();
+
+    // Find a marker with >= 8 edges and distinct edge probabilities where hap 0's edge
+    // is NOT among the top 6 by probability.
+    let rdag = RestrictedDag::new(dag.clone(), &hap_pairs, None, false, 0.005, 0.01);
+    let target_m = (0..n_markers)
+        .find(|&m| dag.n_edges_at(m) >= 8)
+        .expect("expected a marker with >= 8 DAG edges");
+
+    // Trace hap 0 (founder 0, count = 1) at target_m.
+    let mut node = 0usize;
+    let mut rare_edge = 0u32;
+    for lvl in 0..=target_m {
+        let e = dag
+            .out_edge_by_symbol(lvl, node, hap_pairs[0].allele1(lvl) as usize)
+            .unwrap();
+        if lvl == target_m {
+            rare_edge = e as u32;
+        }
+        node = dag.child_node(lvl, e);
+    }
+
+    let mut perm = rdag.single_states(0);
+    let pairs = perm.set_marker(&rdag, target_m);
+    let mut unique_edges: Vec<u32> = pairs.iter().flat_map(|&(a, b)| [a, b]).collect();
+    unique_edges.sort_unstable();
+    unique_edges.dedup();
+
+    // Compute expected top-5 highest edge_prob edges (excluding rare_edge if absent).
+    let mut by_prob: Vec<(f32, u32)> = (0..dag.n_edges_at(target_m))
+        .map(|e| (dag.edge_prob(target_m, e), e as u32))
+        .collect();
+    by_prob.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    assert!(unique_edges.contains(&rare_edge));
+    assert!(
+        unique_edges.len() >= 6,
+        "sparse IBS edges should be supplemented to at least 6, got {:?}",
+        unique_edges
+    );
+    for &(_, top_e) in by_prob.iter().take(5) {
+        assert!(
+            unique_edges.contains(&top_e),
+            "expected top edge {top_e} in supplemented set {:?} (by_prob={:?})",
+            unique_edges,
+            by_prob
+        );
+    }
+}
+
+#[test]
+fn consensus_phaser_run_with_gv_anchors_overlap_and_bridges_noisy_het() {
+    let markers = make_markers(6, None);
+    let samples = Arc::new(SampleTable::all_diploid(vec!["P0".into()]).unwrap());
+    let mut gv = GenotypeValues::new(markers.clone(), samples);
+
+    // Populate gv so best_gt is (0, 1) at all 6 markers.
+    for m in 0..6 {
+        gv.add(m, 0, 1, 10.0);
+    }
+
+    // 5 copies for sample 0:
+    // - m=0 (first het / overlap): 4 copies carry 1|0, 1 carries 0|1 -> must keep 1|0
+    // - m=1 (gv override): 3 copies carry 1|1, 2 carry 1|0 -> anchor {0,1} and keep 1|0
+    // - m=2 (consistent): 4 copies carry 1|0, 1 carries 0|1 -> keep 1|0
+    // - m=3 (all-inconsistent): all 5 copies carry 0|0 -> anchor {0,1}, skip history eviction
+    // - m=4 (noisy single-copy flip): copies 1..5 carry 0|0, only copy 0 carries 0|1 (flipped vs its 1|0 history)
+    // - m=5 (subsequent het): 4 copies carry 1|0, 1 carries 0|1 -> lags 1..3 outvote noisy lag 0 and keep 1|0
+    let copies = vec![
+        HapPair::new(0, vec![1, 1, 1, 0, 0, 1], vec![0, 1, 0, 0, 1, 0]),
+        HapPair::new(0, vec![1, 1, 1, 0, 0, 1], vec![0, 1, 0, 0, 0, 0]),
+        HapPair::new(0, vec![1, 1, 1, 0, 0, 1], vec![0, 0, 0, 0, 0, 0]),
+        HapPair::new(0, vec![1, 1, 1, 0, 0, 1], vec![0, 0, 0, 0, 0, 0]),
+        HapPair::new(0, vec![0, 1, 0, 0, 0, 0], vec![1, 1, 1, 0, 0, 1]),
+    ];
+
+    let out = ConsensusPhaser::run_with_gv(&markers, &copies, &gv);
+    assert_eq!(out.len(), 1);
+    let hp = &out[0];
+    for m in 0..6 {
+        let (ba1, ba2) = gv.best_gt(m, 0);
+        let (a1, a2) = (hp.allele1(m), hp.allele2(m));
+        assert!(
+            (a1 == ba1 && a2 == ba2) || (a1 == ba2 && a2 == ba1),
+            "marker {m} unphased genotype ({a1},{a2}) != gv.best_gt ({ba1},{ba2})"
+        );
+    }
+    // First het honors overlap orientation 1|0.
+    assert_eq!((hp.allele1(0), hp.allele2(0)), (1, 0));
+    // gv-overridden marker 1 keeps {0,1} oriented 1|0.
+    assert_eq!((hp.allele1(1), hp.allele2(1)), (1, 0));
+    // Marker 2 stays 1|0.
+    assert_eq!((hp.allele1(2), hp.allele2(2)), (1, 0));
+    // Marker 5 bridges across noisy/inconsistent markers 3 and 4 without flipping.
+    assert_eq!((hp.allele1(5), hp.allele2(5)), (1, 0));
+}
