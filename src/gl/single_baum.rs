@@ -10,7 +10,7 @@ const INITIAL_LEVEL_CAPACITY: usize = 400;
 const MIN_VALUE: f32 = 100.0 * f32::MIN_POSITIVE;
 const FLAT_NODE_LIMIT: usize = 256;
 const HASH_INIT_CAPACITY: usize = 1usize << 10;
-const BEAM_REL_CUTOFF: f32 = 1e-6;
+const BEAM_REL_CUTOFF: f32 = 1e-12;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct FlatCell {
@@ -726,6 +726,10 @@ pub(crate) enum GtProbSink<'a> {
         offsets: &'a [usize],
     },
     AddGvF32(&'a mut [f32]),
+    AddGvWeightedF32 {
+        dst: &'a mut [f32],
+        weight: f32,
+    },
 }
 
 impl GtProbSink<'_> {
@@ -764,6 +768,23 @@ impl GtProbSink<'_> {
                     }
                 } else {
                     let u = 1.0f32 / (n_gt.max(1) as f32);
+                    for g_dst in gv_dst.iter_mut() {
+                        *g_dst += u;
+                    }
+                }
+            }
+            Self::AddGvWeightedF32 { dst, weight } => {
+                let m_fwd = gl.phys_marker(marker);
+                let base = gl.base().markers().cum_genotypes(m_fwd) as usize;
+                let gv_dst = &mut dst[base..base + n_gt];
+                let w = *weight;
+                if gt_probs_sum > 0.0 {
+                    let inv_gt = w / gt_probs_sum;
+                    for (g_dst, &g_src) in gv_dst.iter_mut().zip(gt_scratch[..n_gt].iter()) {
+                        *g_dst += g_src * inv_gt;
+                    }
+                } else {
+                    let u = w / (n_gt.max(1) as f32);
                     for g_dst in gv_dst.iter_mut() {
                         *g_dst += u;
                     }

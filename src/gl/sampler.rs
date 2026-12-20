@@ -224,10 +224,18 @@ pub fn compute_recomb_rate(
             for p in &mut bgl_dist {
                 *p *= 0.2;
             }
+            let gpos = gen_map.markers_gen_pos(MIN_CM_DIST, markers)?;
             let mut last = bgl_dist[0];
             for j in 1..n {
                 let cur = bgl_dist[j];
-                let dist = (cur - last).abs().max(MIN_CM_DIST);
+                let dag_dist = (cur - last).abs();
+                let (p_cur, p_prev) = if reversed {
+                    (gpos[n - 1 - j], gpos[n - j])
+                } else {
+                    (gpos[j], gpos[j - 1])
+                };
+                let phys_dist = (p_cur - p_prev).abs();
+                let dist = (0.5 * dag_dist + 0.5 * phys_dist).max(MIN_CM_DIST);
                 rr[j] = -(c * dist).exp_m1() as f32;
                 last = cur;
             }
@@ -527,6 +535,35 @@ impl RecombHapPairSampler {
         iter_seed: i64,
         pool: &GlBaumPool,
     ) -> Result<Vec<HapPair>> {
+        Self::sample_with_pool_weighted(
+            config,
+            ped,
+            gen_map,
+            gl_fwd,
+            ref_panel,
+            hap_pairs,
+            use_rev_dag,
+            gv,
+            1.0,
+            iter_seed,
+            pool,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_with_pool_weighted(
+        config: &Config,
+        ped: &Pedigree,
+        gen_map: &GeneticMap,
+        gl_fwd: &GlView<'_>,
+        ref_panel: Option<&RefPanel>,
+        hap_pairs: &[HapPair],
+        use_rev_dag: bool,
+        gv: Option<&mut GenotypeValues>,
+        gv_weight: f32,
+        iter_seed: i64,
+        pool: &GlBaumPool,
+    ) -> Result<Vec<HapPair>> {
         let markers = gl_fwd.base().markers_arc();
         let (p_recomb, rdag) = {
             let _prof = profiler::guard_gl_dag();
@@ -578,6 +615,10 @@ impl RecombHapPairSampler {
                 ws.prepare_recomb(seeds[sample], n_copies, n_markers);
                 rdag.populate_single_states(sample, &mut ws.permitted);
                 let sink = match gv_slice {
+                    Some(slice) if gv_weight != 1.0 => GtProbSink::AddGvWeightedF32 {
+                        dst: slice,
+                        weight: gv_weight,
+                    },
                     Some(slice) => GtProbSink::AddGvF32(slice),
                     None => GtProbSink::None,
                 };
@@ -646,6 +687,33 @@ impl RecombHapPairSampler {
         gv: Option<&mut GenotypeValues>,
         pool: &GlBaumPool,
     ) -> Vec<HapPair> {
+        Self::sample_chunk_with_ref_rdag_and_pool_weighted(
+            rdag,
+            gl,
+            p_recomb,
+            chunk_consensus,
+            n_copies,
+            iter_seed,
+            sample_range,
+            gv,
+            1.0,
+            pool,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_chunk_with_ref_rdag_and_pool_weighted(
+        rdag: &RestrictedDag,
+        gl: &GlView<'_>,
+        p_recomb: &[f32],
+        chunk_consensus: Option<&[HapPair]>,
+        n_copies: usize,
+        iter_seed: i64,
+        sample_range: std::ops::Range<usize>,
+        gv: Option<&mut GenotypeValues>,
+        gv_weight: f32,
+        pool: &GlBaumPool,
+    ) -> Vec<HapPair> {
         let _prof = profiler::guard_gl_baum();
         let _prof_recomb = profiler::guard_gl_baum_recomb();
         let reversed = gl.is_reversed();
@@ -674,6 +742,10 @@ impl RecombHapPairSampler {
                     }
                 }
                 let sink = match gv_slice {
+                    Some(slice) if gv_weight != 1.0 => GtProbSink::AddGvWeightedF32 {
+                        dst: slice,
+                        weight: gv_weight,
+                    },
                     Some(slice) => GtProbSink::AddGvF32(slice),
                     None => GtProbSink::None,
                 };

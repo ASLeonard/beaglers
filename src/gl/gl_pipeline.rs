@@ -234,7 +234,8 @@ fn run_standard_gl_phasing(
         let recomb_end = recomb_start + config.gl_niterations;
         for j in recomb_start..recomb_end {
             let use_rev = !j.is_multiple_of(2);
-            hap_pairs = RecombHapPairSampler::sample_with_pool(
+            let gv_weight = (j - recomb_start + 1) as f32;
+            hap_pairs = RecombHapPairSampler::sample_with_pool_weighted(
                 config,
                 ped,
                 &window.gen_map,
@@ -243,6 +244,7 @@ fn run_standard_gl_phasing(
                 &hap_pairs,
                 use_rev,
                 Some(&mut *gv),
+                gv_weight,
                 iter_rng.next_long(),
                 pool,
             )?;
@@ -256,14 +258,17 @@ fn run_standard_gl_phasing(
         }
         let _prof = profiler::guard_gl_baum();
         let _prof_post = profiler::guard_gl_baum_post();
-        let mut consensus = ConsensusPhaser::run(markers, &cum_recomb);
+        let mut consensus = ConsensusPhaser::run_with_gv(markers, &cum_recomb, gv);
         let masked_gl = gl_fwd.with_mask_range(prev_splice, next_splice);
         GenotypeCorrection::run(&mut consensus, &masked_gl, config.seed);
         Ok(consensus)
     } else {
         let _prof = profiler::guard_gl_baum();
         let _prof_post = profiler::guard_gl_baum_post();
-        Ok(ConsensusPhaser::run(markers, &hap_pairs))
+        let mut consensus = ConsensusPhaser::run_with_gv(markers, &hap_pairs, gv);
+        let masked_gl = gl_fwd.with_mask_range(prev_splice, next_splice);
+        GenotypeCorrection::run(&mut consensus, &masked_gl, config.seed);
+        Ok(consensus)
     }
 }
 
@@ -377,7 +382,8 @@ fn run_ref_dag_chunked(
                     (&model_fwd, &gl_fuzzy_fwd)
                 };
                 if let RefDagModel::Restricted { rdag, p_recomb } = model {
-                    let sampled = RecombHapPairSampler::sample_chunk_with_ref_rdag_and_pool(
+                    let gv_weight = (j + 1) as f32;
+                    let sampled = RecombHapPairSampler::sample_chunk_with_ref_rdag_and_pool_weighted(
                         rdag,
                         gl_view,
                         p_recomb,
@@ -386,6 +392,7 @@ fn run_ref_dag_chunked(
                         iter_rng.next_long(),
                         chunk_start..chunk_end,
                         Some(&mut *gv),
+                        gv_weight,
                         pool,
                     );
                     if cur_consensus.is_some() {
@@ -398,7 +405,7 @@ fn run_ref_dag_chunked(
             }
             let _prof = profiler::guard_gl_baum();
             let _prof_post = profiler::guard_gl_baum_post();
-            let mut final_chunk = ConsensusPhaser::run(markers, &cum_recomb);
+            let mut final_chunk = ConsensusPhaser::run_with_gv(markers, &cum_recomb, gv);
             GenotypeCorrection::run(&mut final_chunk, &masked_gl, config.seed);
             final_chunk
         };
@@ -441,7 +448,7 @@ fn run_ref_dag_chunked(
             } else {
                 let _prof = profiler::guard_gl_baum();
                 let _prof_post = profiler::guard_gl_baum_post();
-                ConsensusPhaser::run(markers, &chunk_haps)
+                ConsensusPhaser::run_with_gv(markers, &chunk_haps, gv)
             }
         };
 

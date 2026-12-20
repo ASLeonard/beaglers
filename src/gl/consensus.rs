@@ -8,6 +8,7 @@ use crate::core::{
     BeagleRng, BitArray, GlMatrix, HaplotypeMatrix, MarkerTable, SampleTable, genotype_index,
 };
 use rayon::prelude::*;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 /// Sampled or consensus phased haplotype pair for one diploid sample.
@@ -206,6 +207,197 @@ impl ConsensusPhaser {
                 .map(|(&grp, &seed)| run_group(grp, seed))
                 .collect()
         }
+    }
+
+    /// Computes one consensus `HapPair` per sample, sorted by `sample_index`,
+    /// anchoring unphased genotypes on `gv.best_gt` (when populated) and orienting
+    /// heterozygotes via exponentially lag-weighted voting over recent phased hets.
+    pub fn run_with_gv(
+        markers: &MarkerTable,
+        hap_pairs: &[HapPair],
+        gv: &GenotypeValues,
+    ) -> Vec<HapPair> {
+        if hap_pairs.is_empty() {
+            return Vec::new();
+        }
+        let mut order: Vec<usize> = (0..hap_pairs.len()).collect();
+        order.sort_by_key(|&idx| hap_pairs[idx].sample_index);
+        let groups: Vec<&[usize]> = order
+            .chunk_by(|&a, &b| hap_pairs[a].sample_index == hap_pairs[b].sample_index)
+            .collect();
+
+        let mut rng = BeagleRng::new(hap_pairs.len() as i64);
+        if groups.len() == 1 {
+            return vec![Self::consensus_for_sample_with_gv(
+                markers, hap_pairs, groups[0], gv, &mut rng,
+            )];
+        }
+
+        let seeds: Vec<i64> = (0..groups.len()).map(|_| rng.next_long()).collect();
+        let run_group = |grp: &[usize], seed: i64| -> HapPair {
+            let mut local_rng = BeagleRng::new(seed);
+            Self::consensus_for_sample_with_gv(markers, hap_pairs, grp, gv, &mut local_rng)
+        };
+
+        if groups.len().saturating_mul(markers.len()) >= 16_384 && rayon::current_num_threads() > 1 {
+            groups
+                .par_iter()
+                .zip(seeds.par_iter())
+                .with_max_len(1)
+                .map(|(&grp, &seed)| run_group(grp, seed))
+                .collect()
+        } else {
+            groups
+                .iter()
+                .zip(seeds.iter())
+                .map(|(&grp, &seed)| run_group(grp, seed))
+                .collect()
+        }
+    }
+
+    fn consensus_for_sample_with_gv(
+        markers: &MarkerTable,
+        hap_pairs: &[HapPair],
+        grp: &[usize],
+        gv: &GenotypeValues,
+        rng: &mut BeagleRng,
+    ) -> HapPair {
+        const HIST_CAP: usize = 5;
+        const LAG_WEIGHTS: [u32; HIST_CAP] = [16, 8, 4, 2, 1];
+
+        let sample_index = hap_pairs[grp[0]].sample_index;
+        let n_markers = markers.len();
+        let n_copies = grp.len();
+        let mut hist: VecDeque<(Phase, Vec<Phase>)> = VecDeque::with_capacity(HIST_CAP);
+        let mut current_phase = vec![Phase::Inconsistent; n_copies];
+        let mut alleles1 = vec![0u8; n_markers];
+        let mut alleles2 = vec![0u8; n_markers];
+        let mut gt_counts = Vec::new();
+
+        for m in 0..n_markers {
+            let raw = gv.raw_probs(m, sample_index);
+            let (ba1, ba2) = if raw.iter().any(|&v| v > 0.0) {
+                gv.best_gt(m, sample_index)
+            } else {
+                let n_gt = markers.n_genotypes(m) as usize;
+                gt_counts.clear();
+                gt_counts.resize(n_gt, 0usize);
+                for &idx in grp {
+                    let hp = &hap_pairs[idx];
+                    let gt = genotype_index(hp.allele1(m) as usize, hp.allele2(m) as usize);
+                    gt_counts[gt] += 1;
+                }
+                let start = rng.next_usize(n_gt);
+                let mut best_gt = start;
+                for j in 1..n_gt {
+                    let mut gt = start + j;
+                    if gt >= n_gt {
+                        gt -= n_gt;
+                    }
+                    if gt_counts[gt] > gt_counts[best_gt] {
+                        best_gt = gt;
+                    }
+                }
+                let mut chosen_hp = 0usize;
+                for (j, &idx) in grp.iter().enumerate() {
+                    let hp = &hap_pairs[idx];
+                    if genotype_index(hp.allele1(m) as usize, hp.allele2(m) as usize) == best_gt {
+                        chosen_hp = j;
+                        break;
+                    }
+                }
+                let chosen = &hap_pairs[grp[chosen_hp]];
+                let a1 = chosen.allele1(m);
+                let a2 = chosen.allele2(m);
+                if a1 <= a2 { (a1, a2) } else { (a2, a1) }
+            };
+
+            if ba1 == ba2 {
+                alleles1[m] = ba1;
+                alleles2[m] = ba2;
+                continue;
+            }
+
+            let mut n_consistent = 0usize;
+            let mut cur_ident = 0u32;
+            let mut cur_opp = 0u32;
+            for (j, &idx) in grp.iter().enumerate() {
+                let hp = &hap_pairs[idx];
+                let b1 = hp.allele1(m);
+                let b2 = hp.allele2(m);
+                let ph = if b1 == ba1 && b2 == ba2 {
+                    n_consistent += 1;
+                    cur_ident += 1;
+                    Phase::Identical
+                } else if b1 == ba2 && b2 == ba1 {
+                    n_consistent += 1;
+                    cur_opp += 1;
+                    Phase::Opposite
+                } else {
+                    Phase::Inconsistent
+                };
+                current_phase[j] = ph;
+            }
+
+            let chosen = if !hist.is_empty() {
+                let mut ident_score = 0u32;
+                let mut opp_score = 0u32;
+                for (d, (prev_consensus, prev_phases)) in hist.iter().enumerate() {
+                    let w = LAG_WEIGHTS[d];
+                    for (&p1, &p2) in prev_phases.iter().zip(current_phase.iter()) {
+                        if p1 != Phase::Inconsistent && p2 != Phase::Inconsistent {
+                            let implied = if p1 == p2 {
+                                *prev_consensus
+                            } else {
+                                prev_consensus.flip()
+                            };
+                            if implied == Phase::Identical {
+                                ident_score += w;
+                            } else {
+                                opp_score += w;
+                            }
+                        }
+                    }
+                }
+                if ident_score > opp_score {
+                    Phase::Identical
+                } else if opp_score > ident_score {
+                    Phase::Opposite
+                } else if rng.next_bool() {
+                    Phase::Identical
+                } else {
+                    Phase::Opposite
+                }
+            } else if cur_ident > cur_opp {
+                Phase::Identical
+            } else if cur_opp > cur_ident {
+                Phase::Opposite
+            } else if rng.next_bool() {
+                Phase::Identical
+            } else {
+                Phase::Opposite
+            };
+
+            let (a1, a2) = if chosen == Phase::Identical {
+                (ba1, ba2)
+            } else {
+                (ba2, ba1)
+            };
+            alleles1[m] = a1;
+            alleles2[m] = a2;
+
+            if n_consistent > 0 {
+                let recycled = if hist.len() == HIST_CAP {
+                    hist.pop_back().map(|(_, v)| v).unwrap()
+                } else {
+                    vec![Phase::Inconsistent; n_copies]
+                };
+                let pushed = std::mem::replace(&mut current_phase, recycled);
+                hist.push_front((chosen, pushed));
+            }
+        }
+
+        HapPair::new(sample_index, alleles1, alleles2)
     }
 
     fn consensus_for_sample(

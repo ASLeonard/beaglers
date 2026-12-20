@@ -546,28 +546,24 @@ impl RestrictedDag {
             .into_par_iter()
             .map_init(Vec::<(f32, u32)>::new, |ranked_buf, m| {
                 let n_e = dag.n_edges_at(m);
+                let ep_slice = dag.edge_prob_slice(m);
                 let mut arr = [0u32; EMPTY_IBS_FALLBACK_CAP];
-                if n_e <= EMPTY_IBS_FALLBACK_CAP {
-                    for (e, slot) in arr.iter_mut().take(n_e).enumerate() {
-                        *slot = e as u32;
+                ranked_buf.clear();
+                ranked_buf.extend(ep_slice.iter().enumerate().map(|(e, &p)| (p, e as u32)));
+                let keep = n_e.min(EMPTY_IBS_FALLBACK_CAP);
+                if keep > 0 {
+                    if n_e > EMPTY_IBS_FALLBACK_CAP {
+                        ranked_buf.select_nth_unstable_by(keep - 1, |a, b| {
+                            b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+                        });
                     }
-                    (arr, n_e as u8)
-                } else {
-                    let ep_slice = dag.edge_prob_slice(m);
-                    ranked_buf.clear();
-                    ranked_buf.extend(ep_slice.iter().enumerate().map(|(e, &p)| (p, e as u32)));
-                    ranked_buf.select_nth_unstable_by(EMPTY_IBS_FALLBACK_CAP - 1, |a, b| {
-                        b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
-                    });
-                    for (dst, &(_, e)) in arr
-                        .iter_mut()
-                        .zip(ranked_buf[..EMPTY_IBS_FALLBACK_CAP].iter())
-                    {
+                    ranked_buf[..keep]
+                        .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    for (dst, &(_, e)) in arr.iter_mut().zip(ranked_buf[..keep].iter()) {
                         *dst = e;
                     }
-                    arr.sort_unstable();
-                    (arr, EMPTY_IBS_FALLBACK_CAP as u8)
                 }
+                (arr, keep as u8)
             })
             .collect();
 
@@ -1302,12 +1298,24 @@ impl PermittedStates {
                 }
             }
         }
+        const MIN_PERMITTED_EDGES: usize = 6;
         if self.edges1.is_empty() {
             for &e in rdag.top_fallback_edges(marker) {
                 self.edges1.push(e);
                 self.stamp1[e as usize] = stamp_gen;
             }
-        } else if self.edges1.len() > 1 {
+        } else if self.edges1.len() < MIN_PERMITTED_EDGES {
+            for &e in rdag.top_fallback_edges(marker) {
+                if self.edges1.len() >= MIN_PERMITTED_EDGES {
+                    break;
+                }
+                if self.stamp1[e as usize] != stamp_gen {
+                    self.stamp1[e as usize] = stamp_gen;
+                    self.edges1.push(e);
+                }
+            }
+        }
+        if self.edges1.len() > 1 {
             self.edges1.sort_unstable();
         }
         if self.edges2.is_empty() {
@@ -1315,7 +1323,18 @@ impl PermittedStates {
                 self.edges2.push(e);
                 self.stamp2[e as usize] = stamp_gen;
             }
-        } else if self.edges2.len() > 1 {
+        } else if self.edges2.len() < MIN_PERMITTED_EDGES {
+            for &e in rdag.top_fallback_edges(marker) {
+                if self.edges2.len() >= MIN_PERMITTED_EDGES {
+                    break;
+                }
+                if self.stamp2[e as usize] != stamp_gen {
+                    self.stamp2[e as usize] = stamp_gen;
+                    self.edges2.push(e);
+                }
+            }
+        }
+        if self.edges2.len() > 1 {
             self.edges2.sort_unstable();
         }
         stamp_gen
