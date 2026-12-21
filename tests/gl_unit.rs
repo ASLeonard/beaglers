@@ -1,6 +1,6 @@
 use beaglers::core::gl::{quantize_gl_values, quantize_pl_values};
 use beaglers::core::{
-    BeagleRng, Config, GeneticMap, GlMatrix, HaplotypeMatrix, MarkerIndices, MarkerTable, Pedigree,
+    Config, GeneticMap, GlMatrix, HaplotypeMatrix, MarkerIndices, MarkerTable, Pedigree,
     RefPanel, RefRecord, SampleTable, Window,
 };
 use beaglers::gl::{
@@ -33,12 +33,12 @@ fn dag_mergeable_invariants_and_ref_panel() {
     let n_haps = 2 * samples.len();
 
     // Create 4 founder haplotypes + mosaic copies so MergeableDag actively merges nodes
-    let mut rng = BeagleRng::new(12345);
+    let mut rng = fastrand::Rng::with_seed(12345);
     let mut founders = vec![vec![0u8; n_markers]; 4];
     for f in &mut founders {
         for (m, dst) in f.iter_mut().enumerate() {
             let n_al = markers.n_alleles(m) as i32;
-            *dst = rng.next_int(n_al) as u8;
+            *dst = rng.usize(0..n_al as usize) as u8;
         }
     }
     let mut records = Vec::with_capacity(n_markers);
@@ -159,7 +159,7 @@ fn single_baum_and_recomb_baum_flat_trace_and_sweep_line_invariants() {
         let markers = make_markers(n_markers, Some(4));
         let samples =
             Arc::new(SampleTable::all_diploid((0..6).map(|i| format!("S{i}")).collect()).unwrap());
-        let mut rng = BeagleRng::new(9876 + n_markers as i64);
+        let mut rng = fastrand::Rng::with_seed(9876 + n_markers as u64);
 
         let mut hap_pairs = Vec::new();
         for s in 0..samples.len() {
@@ -167,8 +167,8 @@ fn single_baum_and_recomb_baum_flat_trace_and_sweep_line_invariants() {
             let mut a2 = vec![0u8; n_markers];
             for m in 0..n_markers {
                 let na = markers.n_alleles(m) as i32;
-                a1[m] = rng.next_int(na) as u8;
-                a2[m] = rng.next_int(na) as u8;
+                a1[m] = rng.usize(0..na as usize) as u8;
+                a2[m] = rng.usize(0..na as usize) as u8;
             }
             hap_pairs.push(HapPair::new(s, a1, a2));
         }
@@ -346,12 +346,12 @@ fn flat_and_hash_node_tables_and_permitted_fallback_cap() {
     let samples = Arc::new(
         SampleTable::all_diploid((0..40).map(|i| format!("R{i}")).collect()).unwrap(),
     );
-    let mut rng = BeagleRng::new(2027);
+    let mut rng = fastrand::Rng::with_seed(2027);
     let mut records = Vec::with_capacity(n_markers);
     for _ in 0..n_markers {
         let mut row = vec![0u8; 80];
         for dst in &mut row {
-            *dst = rng.next_int(2) as u8;
+            *dst = rng.u8(0..2);
         }
         records.push(RefRecord::dense_from_alleles(2, &row));
     }
@@ -378,12 +378,12 @@ fn dag_parallel_chunked_stitching_preserves_all_invariants_and_hap_paths() {
     );
     let n_haps = 2 * samples.len();
 
-    let mut rng = BeagleRng::new(99173);
+    let mut rng = fastrand::Rng::with_seed(99173);
     let mut founders = vec![vec![0u8; n_markers]; 8];
     for f in &mut founders {
         for (m, dst) in f.iter_mut().enumerate() {
             let n_al = markers.n_alleles(m) as i32;
-            *dst = rng.next_int(n_al) as u8;
+            *dst = rng.usize(0..n_al as usize) as u8;
         }
     }
     let records: Vec<RefRecord> = (0..n_markers)
@@ -532,12 +532,12 @@ fn dag_parallel_boundary_stitching_handles_long_monomorphic_run() {
     );
     let n_haps = 2 * n_samples;
 
-    let mut rng = BeagleRng::new(71234);
+    let mut rng = fastrand::Rng::with_seed(71234);
     let mut founders = vec![vec![0u8; n_markers]; 6];
     for f in &mut founders {
         for (m, dst) in f.iter_mut().enumerate() {
             let n_al = markers.n_alleles(m) as i32;
-            *dst = rng.next_int(n_al) as u8;
+            *dst = rng.usize(0..n_al as usize) as u8;
         }
     }
     // Force a 600-marker monomorphic span (markers 400..1000) crossing the 512-marker chunk boundary
@@ -600,11 +600,11 @@ fn gl_pipeline_context_reuses_shorter_tail_window_deterministically() {
     let build_gl_window = |window_index: usize, n_markers: usize, last_window: bool| {
         let markers = make_markers(n_markers, None);
         let mut builder = GlMatrix::builder(markers, samples.clone());
-        let mut rng = BeagleRng::new(500 + window_index as i64);
+        let mut rng = fastrand::Rng::with_seed(500 + window_index as u64);
         let mut pls = vec![0u8; n_samples * 3];
         for _ in 0..n_markers {
             for s in 0..n_samples {
-                let g = rng.next_int(3) as usize;
+                let g = rng.usize(0..3);
                 for gt in 0..3 {
                     pls[s * 3 + gt] = if gt == g { 0 } else { 20 };
                 }
@@ -671,12 +671,12 @@ fn dag_speculative_stitching_deterministic_and_cascade_valid() {
     );
     let n_haps = 2 * n_samples;
 
-    let mut rng = BeagleRng::new(99113);
+    let mut rng = fastrand::Rng::with_seed(99113);
     let mut founders = vec![vec![0u8; n_markers]; 10];
     for f in &mut founders {
         for (m, dst) in f.iter_mut().enumerate() {
             let n_al = markers.n_alleles(m) as i32;
-            *dst = rng.next_int(n_al) as u8;
+            *dst = rng.usize(0..n_al as usize) as u8;
         }
     }
     let records: Vec<RefRecord> = (0..n_markers)
@@ -749,12 +749,12 @@ fn fused_multicopy_baum_and_recomb_deterministic_across_threads() {
     );
 
     let mut gl_builder = GlMatrix::builder(markers.clone(), samples.clone());
-    let mut rng = BeagleRng::new(88221);
+    let mut rng = fastrand::Rng::with_seed(88221);
     for m in 0..n_markers {
         let n_gt = markers.n_genotypes(m) as usize;
         let mut pls = vec![0u8; n_samples * n_gt];
         for s in 0..n_samples {
-            let g_best = rng.next_int(n_gt as i32) as usize;
+            let g_best = rng.usize(0..n_gt);
             for g in 0..n_gt {
                 pls[s * n_gt + g] = if g == g_best { 0 } else { 15 };
             }

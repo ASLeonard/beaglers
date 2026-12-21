@@ -2,7 +2,7 @@
 //! `beagle4/main/{HapPairSampler,RecombHapPairSampler}.java`,
 //! `beagle4/haplotype/Weights.java`, and `beagle4/sample/SamplerData.java`.
 
-use crate::core::{BeagleRng, Config, GeneticMap, MarkerTable, Pedigree, RefPanel, profiler};
+use crate::core::{Config, GeneticMap, MarkerTable, Pedigree, RefPanel, profiler};
 use crate::gl::consensus::{ConsensusPhaser, GenotypeValues, HapPair};
 use crate::gl::dag::{Dag, ImmutableDag, LinkageEquilibriumDag, MergeableDag};
 use crate::gl::gl_view::GlView;
@@ -47,24 +47,24 @@ impl GlBaumWorkspace {
         }
     }
 
-    fn prepare_single(&mut self, seed: i64, n_copies: usize, n_markers: usize) {
+    fn prepare_single(&mut self, seed: u64, n_copies: usize, n_markers: usize) {
         if self.single_state.alleles1.is_empty() && !self.recomb_state.alleles1.is_empty() {
             std::mem::swap(&mut self.single_state.alleles1, &mut self.recomb_state.alleles1);
             std::mem::swap(&mut self.single_state.alleles2, &mut self.recomb_state.alleles2);
         }
-        self.single_state.rng = BeagleRng::new(seed);
+        self.single_state.rng = fastrand::Rng::with_seed(seed);
         self.single_state.node1.resize(n_copies, 0);
         self.single_state.node2.resize(n_copies, 0);
         self.single_state.node_value.resize(n_copies, 0.0);
         Self::resize_hap_bufs(&mut self.single_state.alleles1, &mut self.single_state.alleles2, n_copies, n_markers);
     }
 
-    fn prepare_recomb(&mut self, seed: i64, n_copies: usize, n_markers: usize) {
+    fn prepare_recomb(&mut self, seed: u64, n_copies: usize, n_markers: usize) {
         if self.recomb_state.alleles1.is_empty() && !self.single_state.alleles1.is_empty() {
             std::mem::swap(&mut self.recomb_state.alleles1, &mut self.single_state.alleles1);
             std::mem::swap(&mut self.recomb_state.alleles2, &mut self.single_state.alleles2);
         }
-        self.recomb_state.rng = BeagleRng::new(seed);
+        self.recomb_state.rng = fastrand::Rng::with_seed(seed);
         self.recomb_state.node1.resize(n_copies, 0);
         self.recomb_state.node2.resize(n_copies, 0);
         self.recomb_state.base_tr_prob.resize(n_copies, 0.0);
@@ -272,17 +272,17 @@ pub fn compute_recomb_rate(
 }
 
 #[inline]
-fn per_sample_seeds(seed: i64, n_samples: usize) -> Vec<i64> {
+fn per_sample_seeds(seed: u64, n_samples: usize) -> Vec<u64> {
     per_sample_seeds_offset(seed, 0, n_samples)
 }
 
 #[inline]
-fn per_sample_seeds_offset(seed: i64, sample_offset: usize, count: usize) -> Vec<i64> {
-    let mut rng = BeagleRng::new(seed);
+fn per_sample_seeds_offset(seed: u64, sample_offset: usize, count: usize) -> Vec<u64> {
+    let mut rng = fastrand::Rng::with_seed(seed);
     for _ in 0..sample_offset {
-        let _ = rng.next_long();
+        let _ = rng.u64(..);
     }
-    (0..count).map(|_| rng.next_long()).collect()
+    (0..count).map(|_| rng.u64(..)).collect()
 }
 
 fn run_parallel_sampling(
@@ -360,14 +360,14 @@ pub struct HapPairSampler;
 
 impl HapPairSampler {
     /// Initial haplotype sampling under a `LinkageEquilibriumDag`.
-    pub fn initial_haps(config: &Config, gl: &GlView<'_>, iter_seed: i64) -> Result<Vec<HapPair>> {
+    pub fn initial_haps(config: &Config, gl: &GlView<'_>, iter_seed: u64) -> Result<Vec<HapPair>> {
         Self::initial_haps_with_pool(config, gl, iter_seed, &GlBaumPool::new())
     }
 
     pub fn initial_haps_with_pool(
         config: &Config,
         gl: &GlView<'_>,
-        iter_seed: i64,
+        iter_seed: u64,
         pool: &GlBaumPool,
     ) -> Result<Vec<HapPair>> {
         let dag = {
@@ -396,7 +396,7 @@ impl HapPairSampler {
         hap_pairs: &[HapPair],
         use_rev_dag: bool,
         gv: Option<&mut GenotypeValues>,
-        iter_seed: i64,
+        iter_seed: u64,
     ) -> Result<Vec<HapPair>> {
         Self::sample_with_pool(
             config,
@@ -420,7 +420,7 @@ impl HapPairSampler {
         hap_pairs: &[HapPair],
         use_rev_dag: bool,
         gv: Option<&mut GenotypeValues>,
-        iter_seed: i64,
+        iter_seed: u64,
         pool: &GlBaumPool,
     ) -> Result<Vec<HapPair>> {
         let dag = {
@@ -459,7 +459,7 @@ impl HapPairSampler {
         dag: &D,
         gl: &GlView<'_>,
         n_copies: usize,
-        iter_seed: i64,
+        iter_seed: u64,
         sample_range: std::ops::Range<usize>,
         gv: Option<&mut GenotypeValues>,
     ) -> Vec<HapPair> {
@@ -478,7 +478,7 @@ impl HapPairSampler {
         dag: &D,
         gl: &GlView<'_>,
         n_copies: usize,
-        iter_seed: i64,
+        iter_seed: u64,
         sample_range: std::ops::Range<usize>,
         gv: Option<&mut GenotypeValues>,
         pool: &GlBaumPool,
@@ -502,7 +502,7 @@ impl HapPairSampler {
         dag: &D,
         gl: &GlView<'_>,
         n_copies: usize,
-        iter_seed: i64,
+        iter_seed: u64,
         sample_range: std::ops::Range<usize>,
         global_sample_offset: usize,
         gv: Option<&mut GenotypeValues>,
@@ -562,7 +562,7 @@ impl RecombHapPairSampler {
         hap_pairs: &[HapPair],
         use_rev_dag: bool,
         gv: Option<&mut GenotypeValues>,
-        iter_seed: i64,
+        iter_seed: u64,
     ) -> Result<Vec<HapPair>> {
         Self::sample_with_pool(
             config,
@@ -588,7 +588,7 @@ impl RecombHapPairSampler {
         hap_pairs: &[HapPair],
         use_rev_dag: bool,
         gv: Option<&mut GenotypeValues>,
-        iter_seed: i64,
+        iter_seed: u64,
         pool: &GlBaumPool,
     ) -> Result<Vec<HapPair>> {
         Self::sample_with_pool_weighted(
@@ -617,7 +617,7 @@ impl RecombHapPairSampler {
         use_rev_dag: bool,
         gv: Option<&mut GenotypeValues>,
         gv_weight: f32,
-        iter_seed: i64,
+        iter_seed: u64,
         pool: &GlBaumPool,
     ) -> Result<Vec<HapPair>> {
         let markers = gl_fwd.base().markers_arc();
@@ -714,7 +714,7 @@ impl RecombHapPairSampler {
         p_recomb: &[f32],
         chunk_consensus: Option<&[HapPair]>,
         n_copies: usize,
-        iter_seed: i64,
+        iter_seed: u64,
         sample_range: std::ops::Range<usize>,
         gv: Option<&mut GenotypeValues>,
     ) -> Vec<HapPair> {
@@ -738,7 +738,7 @@ impl RecombHapPairSampler {
         p_recomb: &[f32],
         chunk_consensus: Option<&[HapPair]>,
         n_copies: usize,
-        iter_seed: i64,
+        iter_seed: u64,
         sample_range: std::ops::Range<usize>,
         gv: Option<&mut GenotypeValues>,
         pool: &GlBaumPool,
@@ -764,7 +764,7 @@ impl RecombHapPairSampler {
         p_recomb: &[f32],
         chunk_consensus: Option<&[HapPair]>,
         n_copies: usize,
-        iter_seed: i64,
+        iter_seed: u64,
         sample_range: std::ops::Range<usize>,
         gv: Option<&mut GenotypeValues>,
         gv_weight: f32,
@@ -794,7 +794,7 @@ impl RecombHapPairSampler {
         p_recomb: &[f32],
         chunk_consensus: Option<&[HapPair]>,
         n_copies: usize,
-        iter_seed: i64,
+        iter_seed: u64,
         sample_range: std::ops::Range<usize>,
         global_sample_offset: usize,
         gv: Option<&mut GenotypeValues>,

@@ -80,7 +80,7 @@ impl ChunkAssemblyWriter {
         match cfg.out_format {
             crate::core::OutFormat::Vcf => {
                 let out_path = vcf_output_path(&cfg.out);
-                let write_gp = cfg.gp || cfg.gprobs || default_write_gp;
+                let write_gp = cfg.gp || default_write_gp;
                 Self::Vcf {
                     writer: Box::new(
                         VcfImputedWriter::with_options(
@@ -90,7 +90,7 @@ impl ChunkAssemblyWriter {
                             write_gp,
                             cfg.min_dr2,
                             cfg.min_maf,
-                            cfg.nthreads,
+                            cfg.threads,
                         )
                         .with_bgzf_level(cfg.bgzf_level)
                         .with_indexing(cfg.write_index, cfg.csi_index)
@@ -105,7 +105,7 @@ impl ChunkAssemblyWriter {
             }
             crate::core::OutFormat::Bcf => {
                 let out_path = bcf_output_path(&cfg.out);
-                let write_gp = cfg.gp || cfg.gprobs || default_write_gp;
+                let write_gp = cfg.gp || default_write_gp;
                 Self::Bcf {
                     writer: Box::new(
                         BcfImputedWriter::with_options(
@@ -115,7 +115,7 @@ impl ChunkAssemblyWriter {
                             write_gp,
                             cfg.min_dr2,
                             cfg.min_maf,
-                            cfg.nthreads,
+                            cfg.threads,
                         )
                         .with_bgzf_level(cfg.bgzf_level)
                         .with_indexing(cfg.write_index)
@@ -1049,7 +1049,6 @@ fn emit_gv_chunk_to_shard(
     let gv_samples = gv.samples();
     let include_ap = cfg.ap;
     let include_gp = cfg.gp
-        || cfg.gprobs
         || cfg.hardcall_thresh > 0.0
         || (default_write_gp && matches!(cfg.out_format, crate::core::OutFormat::Vcf | crate::core::OutFormat::Bcf));
     let mut site_cursor = 0usize;
@@ -1183,7 +1182,7 @@ fn emit_phased_chunk_to_shard(
     let mt = phased_targ.markers();
     let targ_samples = phased_targ.samples();
     let emit_ap_tag = emit_imp_tags && cfg.ap;
-    let emit_gp_tag = emit_imp_tags && (cfg.gp || cfg.gprobs || cfg.hardcall_thresh > 0.0);
+    let emit_gp_tag = emit_imp_tags && (cfg.gp || cfg.hardcall_thresh > 0.0);
     let has_ap_flag = emit_ap_tag && matches!(fmt, ChunkShardFormat::Vcf { write_ap: true, .. } | ChunkShardFormat::Bcf);
     let has_gp_flag = emit_gp_tag && matches!(fmt, ChunkShardFormat::Vcf { write_gp: true, .. } | ChunkShardFormat::Bcf);
     let use_summary = !fmt.supports_raw_hardcalls() || emit_ap_tag || emit_gp_tag;

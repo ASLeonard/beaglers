@@ -4,7 +4,7 @@
 
 use anyhow::{Result, bail};
 use crate::core::{
-    BeagleRng, BitArray, HaplotypeMatrix, MarkerTable, SampleTable, genotype_index,
+    BitArray, HaplotypeMatrix, MarkerTable, SampleTable, genotype_index,
 };
 use crate::io::ImputedSiteSummary;
 use rayon::prelude::*;
@@ -165,16 +165,16 @@ pub struct ConsensusPhaser;
 fn draw_consensus_seeds(
     groups: &[&[usize]],
     hap_pairs: &[HapPair],
-    base_seed: i64,
+    base_seed: u64,
     sample_offset: usize,
-) -> Vec<i64> {
+) -> Vec<u64> {
     let max_idx = groups
         .iter()
         .map(|&grp| sample_offset + hap_pairs[grp[0]].sample_index)
         .max()
         .unwrap_or(0);
-    let mut rng = BeagleRng::new(base_seed);
-    let all_seeds: Vec<i64> = (0..=max_idx).map(|_| rng.next_long()).collect();
+    let mut rng = fastrand::Rng::with_seed(base_seed);
+    let all_seeds: Vec<u64> = (0..=max_idx).map(|_| rng.u64(..)).collect();
     groups
         .iter()
         .map(|&grp| all_seeds[sample_offset + hap_pairs[grp[0]].sample_index])
@@ -184,7 +184,7 @@ fn draw_consensus_seeds(
 impl ConsensusPhaser {
     /// Computes one consensus `HapPair` per sample, sorted by `sample_index`.
     pub fn run(markers: &MarkerTable, hap_pairs: &[HapPair]) -> Vec<HapPair> {
-        Self::run_with_sample_offset(markers, hap_pairs, hap_pairs.len() as i64, 0)
+        Self::run_with_sample_offset(markers, hap_pairs, hap_pairs.len() as u64, 0)
     }
 
     /// Computes one consensus `HapPair` per sample with deterministic per-sample
@@ -192,7 +192,7 @@ impl ConsensusPhaser {
     pub fn run_with_sample_offset(
         markers: &MarkerTable,
         hap_pairs: &[HapPair],
-        base_seed: i64,
+        base_seed: u64,
         sample_offset: usize,
     ) -> Vec<HapPair> {
         if hap_pairs.is_empty() {
@@ -210,15 +210,15 @@ impl ConsensusPhaser {
             if grp.len() == 1 {
                 return vec![hap_pairs[grp[0]].clone()];
             }
-            let mut local_rng = BeagleRng::new(seeds[0]);
+            let mut local_rng = fastrand::Rng::with_seed(seeds[0]);
             return vec![Self::consensus_for_sample(markers, hap_pairs, grp, &mut local_rng)];
         }
 
-        let run_group = |grp: &[usize], seed: i64| -> HapPair {
+        let run_group = |grp: &[usize], seed: u64| -> HapPair {
             if grp.len() == 1 {
                 hap_pairs[grp[0]].clone()
             } else {
-                let mut local_rng = BeagleRng::new(seed);
+                let mut local_rng = fastrand::Rng::with_seed(seed);
                 Self::consensus_for_sample(markers, hap_pairs, grp, &mut local_rng)
             }
         };
@@ -247,7 +247,7 @@ impl ConsensusPhaser {
         hap_pairs: &[HapPair],
         gv: &GenotypeValues,
     ) -> Vec<HapPair> {
-        Self::run_with_gv_and_sample_offset(markers, hap_pairs, gv, hap_pairs.len() as i64, 0)
+        Self::run_with_gv_and_sample_offset(markers, hap_pairs, gv, hap_pairs.len() as u64, 0)
     }
 
     /// Like [`Self::run_with_gv`], with deterministic per-sample seeding indexed by
@@ -256,7 +256,7 @@ impl ConsensusPhaser {
         markers: &MarkerTable,
         hap_pairs: &[HapPair],
         gv: &GenotypeValues,
-        base_seed: i64,
+        base_seed: u64,
         sample_offset: usize,
     ) -> Vec<HapPair> {
         if hap_pairs.is_empty() {
@@ -271,14 +271,14 @@ impl ConsensusPhaser {
         let seeds = draw_consensus_seeds(&groups, hap_pairs, base_seed, sample_offset);
         if groups.len() == 1 {
             let grp = groups[0];
-            let mut local_rng = BeagleRng::new(seeds[0]);
+            let mut local_rng = fastrand::Rng::with_seed(seeds[0]);
             return vec![Self::consensus_for_sample_with_gv(
                 markers, hap_pairs, grp, gv, &mut local_rng,
             )];
         }
 
-        let run_group = |grp: &[usize], seed: i64| -> HapPair {
-            let mut local_rng = BeagleRng::new(seed);
+        let run_group = |grp: &[usize], seed: u64| -> HapPair {
+            let mut local_rng = fastrand::Rng::with_seed(seed);
             Self::consensus_for_sample_with_gv(markers, hap_pairs, grp, gv, &mut local_rng)
         };
 
@@ -303,7 +303,7 @@ impl ConsensusPhaser {
         hap_pairs: &[HapPair],
         grp: &[usize],
         gv: &GenotypeValues,
-        rng: &mut BeagleRng,
+        rng: &mut fastrand::Rng,
     ) -> HapPair {
         const HIST_CAP: usize = 5;
         const LAG_WEIGHTS: [u32; HIST_CAP] = [16, 8, 4, 2, 1];
@@ -330,7 +330,7 @@ impl ConsensusPhaser {
                     let gt = genotype_index(hp.allele1(m) as usize, hp.allele2(m) as usize);
                     gt_counts[gt] += 1;
                 }
-                let start = rng.next_usize(n_gt);
+                let start = rng.usize(0..n_gt);
                 let mut best_gt = start;
                 for j in 1..n_gt {
                     let mut gt = start + j;
@@ -406,7 +406,7 @@ impl ConsensusPhaser {
                     Phase::Identical
                 } else if opp_score > ident_score {
                     Phase::Opposite
-                } else if rng.next_bool() {
+                } else if rng.bool() {
                     Phase::Identical
                 } else {
                     Phase::Opposite
@@ -415,7 +415,7 @@ impl ConsensusPhaser {
                 Phase::Identical
             } else if cur_opp > cur_ident {
                 Phase::Opposite
-            } else if rng.next_bool() {
+            } else if rng.bool() {
                 Phase::Identical
             } else {
                 Phase::Opposite
@@ -447,7 +447,7 @@ impl ConsensusPhaser {
         markers: &MarkerTable,
         hap_pairs: &[HapPair],
         grp: &[usize],
-        rng: &mut BeagleRng,
+        rng: &mut fastrand::Rng,
     ) -> HapPair {
         let sample_index = hap_pairs[grp[0]].sample_index;
         let n_markers = markers.len();
@@ -468,7 +468,7 @@ impl ConsensusPhaser {
                 let gt = genotype_index(hp.allele1(m) as usize, hp.allele2(m) as usize);
                 gt_counts[gt] += 1;
             }
-            let start = rng.next_usize(n_gt);
+            let start = rng.usize(0..n_gt);
             let mut best_gt = start;
             for j in 1..n_gt {
                 let mut gt = start + j;
@@ -535,7 +535,7 @@ impl ConsensusPhaser {
         HapPair::new(sample_index, alleles1, alleles2)
     }
 
-    fn rel_phase(ph1: &[Phase], ph2: &[Phase], rng: &mut BeagleRng) -> Phase {
+    fn rel_phase(ph1: &[Phase], ph2: &[Phase], rng: &mut fastrand::Rng) -> Phase {
         let mut ident_cnt = 0usize;
         let mut opp_cnt = 0usize;
         for (&p1, &p2) in ph1.iter().zip(ph2.iter()) {
@@ -553,7 +553,7 @@ impl ConsensusPhaser {
             Phase::Identical
         } else if opp_cnt > ident_cnt {
             Phase::Opposite
-        } else if rng.next_bool() {
+        } else if rng.bool() {
             Phase::Identical
         } else {
             Phase::Opposite

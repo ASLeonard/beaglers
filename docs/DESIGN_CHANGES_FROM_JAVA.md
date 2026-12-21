@@ -22,8 +22,8 @@ While the statistical models match the upstream Beagle papers and Java implement
 
 ## 2. RNG & Monte Carlo Reproducibility
 
-- **Native PRNG (`BeagleRng`):** `src/core/rng.rs` wraps `fastrand::Rng` (`WyRand`) instead of reimplementing `java.util.Random`'s 48-bit LCG (`JavaRng`).
-- **Thread-Count Invariance:** Per-sample/per-window sub-seeds are derived deterministically from `--seed`, and persistent worker workspaces (`GlBaumPool` hosting `SingleSamplingState` / `RecombSamplingState` in [src/gl/sampler.rs](src/gl/sampler.rs)) reseed deterministically before every sample under LPT-sorted work scheduling. Output is invariant to `--nthreads` (`--nthreads 1` vs `--nthreads N` produces byte-identical `.bcf` and `0.000000` `DR2` MAE).
+- **Native PRNG (`fastrand::Rng`):** Uses `fastrand::Rng` (`WyRand`) directly with `u64` seeds (`DEFAULT_SEED = 42`) and a standalone `shuffle_prefix` helper in [src/core/rng.rs](src/core/rng.rs) instead of `java.util.Random` or any Java-style RNG adapter.
+- **Thread-Count Invariance:** Per-sample/per-window sub-seeds are derived deterministically from `--seed`, and persistent worker workspaces (`GlBaumPool` hosting `SingleSamplingState` / `RecombSamplingState` in [src/gl/sampler.rs](src/gl/sampler.rs)) reseed deterministically before every sample under LPT-sorted work scheduling. Output is invariant to `--threads` (alias `--nthreads`; `--threads 1` vs `--threads N` produces byte-identical `.bcf` and `0.000000` `DR2` MAE).
 - **Expected Behavioral Effect:** Because `fastrand` draws a different pseudorandom sequence from `java.util.Random`, stochastic steps (PBWT EM sample selection, GL haplotype-cluster sampling, consensus tie-breaking) yield an independent realization from the same posterior distribution rather than bit-identical ties to Java Beagle.
 
 ---

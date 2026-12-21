@@ -1,4 +1,3 @@
-use beaglers::core::BeagleRng;
 use beaglers::io::bgzip::open_maybe_gzip;
 use noodles_bcf as bcf;
 use noodles_vcf::variant::record::Ids as _;
@@ -927,13 +926,13 @@ fn multi_window_mosaic_scale_par_nonpar_gt_and_gl() {
     const SCALE_PAR2_START: u32 = 4_800_001;
     let is_scale_non_par = |pos: u32| pos > SCALE_PAR1_END && pos < SCALE_PAR2_START;
 
-    let mut rng = BeagleRng::new(20_261_221);
+    let mut rng = fastrand::Rng::with_seed(20_261_221);
     let mut founders = vec![vec![0u8; N_MARKERS]; N_FOUNDERS];
     for m in 0..N_MARKERS {
-        let p = 0.20 + 0.30 * rng.next_double();
+        let p = 0.20 + 0.30 * rng.f64();
         let mut ones = 0usize;
         for f in &mut founders {
-            if rng.next_double() < p {
+            if rng.f64() < p {
                 f[m] = 1;
                 ones += 1;
             }
@@ -947,12 +946,12 @@ fn multi_window_mosaic_scale_par_nonpar_gt_and_gl() {
         }
     }
 
-    let sample_mosaic = |rng: &mut BeagleRng| -> Vec<u8> {
+    let sample_mosaic = |rng: &mut fastrand::Rng| -> Vec<u8> {
         let mut h = vec![0u8; N_MARKERS];
-        let mut cur = rng.next_int(N_FOUNDERS as i32) as usize;
+        let mut cur = rng.usize(0..N_FOUNDERS);
         for m in 0..N_MARKERS {
-            if m > 0 && rng.next_double() < 0.003 {
-                let mut next = rng.next_int(N_FOUNDERS as i32) as usize;
+            if m > 0 && rng.f64() < 0.003 {
+                let mut next = rng.usize(0..N_FOUNDERS);
                 if next == cur {
                     next = (next + 1) % N_FOUNDERS;
                 }
@@ -1051,13 +1050,13 @@ fn multi_window_mosaic_scale_par_nonpar_gt_and_gl() {
             let pos = ((m + 1) * 10_000) as u32;
             out.push_str(&format!("X\t{pos}\tm{m}\tA\tG\t.\tPASS\t.\tGT"));
             for (s, (h1, h2)) in true_haps.iter().enumerate() {
-                let r = rng.next_double();
+                let r = rng.f64();
                 if r < 0.04 {
                     out.push_str("\t./.");
                 } else if is_male(s) && is_scale_non_par(pos) && r < 0.06 {
                     out.push_str("\t0/1");
                 } else {
-                    let (a1, a2) = if rng.next_double() < 0.5 {
+                    let (a1, a2) = if rng.f64() < 0.5 {
                         (h1[m], h2[m])
                     } else {
                         (h2[m], h1[m])
@@ -1082,7 +1081,7 @@ fn multi_window_mosaic_scale_par_nonpar_gt_and_gl() {
             out.push_str(&format!("X\t{pos}\tm{m}\tA\tG\t.\tPASS\t.\tPL"));
             for (h1, h2) in &true_haps {
                 let dose = (h1[m] + h2[m]) as usize;
-                let r = rng.next_double();
+                let r = rng.f64();
                 let pl = if r < 0.05 {
                     "0,0,0"
                 } else if r < 0.20 {

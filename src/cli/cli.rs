@@ -334,12 +334,11 @@ pub struct CliArgs {
     /// Random seed for phasing/sampling RNG
     #[arg(
         long,
-        default_value_t = -99999,
-        allow_hyphen_values = true,
-        value_name = "INT",
+        default_value_t = crate::core::DEFAULT_SEED,
+        value_name = "UINT",
         help_heading = "Population & Model"
     )]
-    pub seed: i64,
+    pub seed: u64,
 
     // ── Phasing ──────────────────────────────────────────────────────────────
     /// Number of burn-in phasing iterations
@@ -728,7 +727,7 @@ impl CliArgs {
     pub fn into_config(self, chrom_ids: &mut ChromIds) -> Result<Config> {
         let mut cfg = Config::default();
 
-        cfg.nthreads = self.threads.unwrap_or(cfg.nthreads);
+        cfg.threads = self.threads.unwrap_or(cfg.threads);
 
         cfg.gt = self.gt;
         cfg.bed = self.bed;
@@ -758,8 +757,7 @@ impl CliArgs {
                 }
             }
         };
-        cfg.pgen_dosages = self.pgen_dosages || cfg.out_format == OutFormat::PgenDosage;
-        if cfg.pgen_dosages && cfg.out_format == OutFormat::Pgen {
+        if self.pgen_dosages && cfg.out_format == OutFormat::Pgen {
             cfg.out_format = OutFormat::PgenDosage;
         }
 
@@ -769,13 +767,11 @@ impl CliArgs {
         cfg.haploid_samples = self.haploid_samples;
         if let Some(chrom_str) = self.chrom {
             cfg.chrom_int = Some(ChromInterval::parse(&chrom_str, chrom_ids)?);
-            cfg.chrom = Some(chrom_str);
         }
         cfg.exclude_samples = self.exclude_samples;
         cfg.exclude_markers = self.exclude_markers;
         cfg.ap = self.ap;
         cfg.gp = self.gp;
-        cfg.gprobs = self.gp;
 
         cfg.ne = self.ne;
         cfg.err = self.err;
@@ -829,7 +825,7 @@ impl CliArgs {
         cfg.max_state_probs = self.max_state_probs.filter(|&v| v > 0);
         cfg.imp_state_mem_gb = self
             .imp_state_mem_gb
-            .unwrap_or_else(|| crate::core::auto_imp_state_mem_gb(cfg.nthreads));
+            .unwrap_or_else(|| crate::core::auto_imp_state_mem_gb(cfg.threads));
 
         cfg.profile = self.profile;
 
@@ -871,7 +867,7 @@ mod tests {
             "-t",
             "8",
             "--seed",
-            "-12345",
+            "12345",
             "--min-dr2",
             "0.8",
             "--allow-strand-flip",
@@ -902,8 +898,8 @@ mod tests {
         assert_eq!(cfg.ne, 500.0);
         assert_eq!(cfg.window, 1.5);
         assert_eq!(cfg.overlap, 0.4);
-        assert_eq!(cfg.nthreads, 8);
-        assert_eq!(cfg.seed, -12345);
+        assert_eq!(cfg.threads, 8);
+        assert_eq!(cfg.seed, 12345);
         assert_eq!(cfg.min_dr2, 0.8);
         assert!(cfg.allow_strand_flip);
         assert_eq!(cfg.sample_chunk, Some(10000));
@@ -973,7 +969,6 @@ mod tests {
         assert!(!q.verbose);
         let q_cfg = q.into_config(&mut chrom_ids).unwrap();
         assert_eq!(q_cfg.out_format, OutFormat::Pgen);
-        assert!(!q_cfg.pgen_dosages);
 
         let pgen_ds = CliArgs::try_parse_from([
             "beaglers", "--bed", "in", "-o", "out.pgen", "--pgen-dosages",
@@ -981,12 +976,10 @@ mod tests {
         .unwrap();
         let ds_cfg = pgen_ds.into_config(&mut chrom_ids).unwrap();
         assert_eq!(ds_cfg.out_format, OutFormat::PgenDosage);
-        assert!(ds_cfg.pgen_dosages);
 
         for fmt_flag in ["pgen-dosages", "pgen-dosage", "pgen-ds"] {
             let f_cfg = parse(&["--bed", "in", "-o", "out", "-F", fmt_flag]).unwrap();
             assert_eq!(f_cfg.out_format, OutFormat::PgenDosage);
-            assert!(f_cfg.pgen_dosages);
         }
 
         assert!(parse(&["--bed", "in", "-o", "out.pgen", "--pgen-hardcall"]).is_err());
@@ -1019,6 +1012,7 @@ mod tests {
         assert!(parse(&["--out", "imputed"]).is_err());
         assert!(parse(&["--gt", "in.vcf.gz", "--bed", "cohort", "--out", "imputed"]).is_err());
         assert!(parse(&["--gtgl", "in.vcf.gz", "--out", "out"]).is_err());
+        assert!(parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--seed", "-1"]).is_err());
         assert!(parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--ne", "0"]).is_err());
         assert!(parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--io-buffer-mb", "512"]).is_err());
         assert!(parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--bgzf-level", "0"]).is_err());

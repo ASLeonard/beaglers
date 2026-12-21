@@ -31,7 +31,7 @@
   - **Outputs (`--out-format` / `-F`):** BGZF-compressed `.vcf.gz` and `.bcf` (pure-Rust `sirocco`, with on-the-fly `.tbi`/`.csi` indexing), native PLINK1 `.bed`/`.bim`/`.fam` (with `REF`/`ALT` allele reconciliation, optional `--allow-strand-flip`, `--bed-multiallelic <skip|split>`, `--hardcall-thresh`, and `<out>.dr2.tsv` QC sidecar), and PLINK2 `.pgen` (`pgen` hardcall-only mode `0x02`, or `pgen-dosages` mode `0x10`).
   - **Inline QC filtering:** Filter variants on `--min-dr2` and `--min-maf` prior to serialization.
 - **Memory & Throughput Engineering**
-  - Deterministic memory lifecycle (`mimalloc` global allocator), Structure-of-Arrays `MarkerTable`, flat CSR `StateProbs`, quantized `u8` `GlMatrix`, persistent `rayon` thread pool, SIMD-accelerated HMM kernels, bounded-RSS `--sample-chunk` streaming, Lustre-friendly `--direct-io`, and `--exact` scalar Beagle 5.5 parity mode.
+  - Deterministic memory lifecycle (`mimalloc` global allocator), Structure-of-Arrays `MarkerTable`, flat CSR `StateProbs`, quantized `u8` `GlMatrix`, persistent `rayon` thread pool, SIMD-accelerated HMM kernels, bounded-RSS `--sample-chunk` streaming, and Lustre-friendly `--direct-io`.
 
 ### Non-Goals (v1)
 

@@ -3,7 +3,6 @@
 pub mod chunked;
 #[allow(clippy::module_inception)]
 pub mod cli;
-pub mod ref_gl_window;
 
 pub use cli::CliArgs;
 
@@ -59,13 +58,13 @@ pub fn run_from_args<S: AsRef<str>>(args: &[S]) -> Result<RunSummary> {
 
 #[inline]
 fn io_options_from_config(cfg: &Config) -> IoOptions {
-    IoOptions::new(cfg.direct_io, cfg.io_buffer_mb * 1024 * 1024).with_io_threads(cfg.nthreads)
+    IoOptions::new(cfg.direct_io, cfg.io_buffer_mb * 1024 * 1024).with_io_threads(cfg.threads)
 }
 
 /// Executes the `beaglers` pipeline for a parsed `Config` and shared `ChromIds`.
 pub fn run_with_config(cfg: Config, chrom_ids: SharedChromIds) -> Result<RunSummary> {
     validate_config(&cfg)?;
-    let mut prof_session = profiler::ProfileSession::start_with_threads(cfg.profile, cfg.nthreads);
+    let mut prof_session = profiler::ProfileSession::start_with_threads(cfg.profile, cfg.threads);
     let io_opts = io_options_from_config(&cfg);
 
     let (filters, explicit_map) = {
@@ -879,7 +878,6 @@ pub(crate) fn emit_gv_window(
     let default_write_gp = !cfg.impute || cfg.ref_panel.is_none();
     let include_ap = cfg.ap;
     let include_gp = cfg.gp
-        || cfg.gprobs
         || cfg.hardcall_thresh > 0.0
         || (default_write_gp && matches!(cfg.out_format, OutFormat::Vcf | OutFormat::Bcf));
 
@@ -1015,7 +1013,7 @@ fn emit_phased_target_window(
     let est_site_bytes = 256 + n_haps * 2;
     let batch_markers = ((32 * 1024 * 1024) / est_site_bytes.max(1)).clamp(64, 2048);
     let emit_ap = emit_imp_tags && cfg.ap;
-    let emit_gp = emit_imp_tags && (cfg.gp || cfg.gprobs || cfg.hardcall_thresh > 0.0);
+    let emit_gp = emit_imp_tags && (cfg.gp || cfg.hardcall_thresh > 0.0);
 
     emit_sites_in_batches(
         start,

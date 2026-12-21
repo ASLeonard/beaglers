@@ -1790,7 +1790,7 @@ fn stream_imputed_window_fused<S: StateProbsAccess + ?Sized>(
     }
 
     let n_threads = rayon::current_num_threads()
-        .min(imp_data.config().nthreads.max(1))
+        .min(imp_data.config().threads.max(1))
         .max(1);
     let worker_count = n_threads.min(n_tasks);
     let max_reorder_bytes = shard_reorder_budget_bytes(n_threads);
@@ -1867,7 +1867,7 @@ pub fn stream_imputed_window<S: StateProbsAccess + ?Sized>(
     let task_counts = vec![1usize; n_clusters];
     state_probs.prepare_task_refcounts(&task_counts);
     let n_threads = rayon::current_num_threads()
-        .min(imp_data.config().nthreads.max(1))
+        .min(imp_data.config().threads.max(1))
         .max(1);
     let batch_size = compute_emit_batch_size(
         n_threads,
@@ -1963,7 +1963,7 @@ where
     }
 
     let n_threads = rayon::current_num_threads()
-        .min(imp_data.config().nthreads.max(1))
+        .min(imp_data.config().threads.max(1))
         .max(1);
     let worker_count = n_threads.min(n_tasks);
     let max_reorder_bytes =
@@ -2918,7 +2918,7 @@ mod tests {
         let cfg = Config {
             imp_states: 12,
             imp_segment: 0.05,
-            nthreads: 1, // forces batch_size = 4 across multi-batch pipeline tests
+            threads: 1, // forces batch_size = 4 across multi-batch pipeline tests
             ..Config::default()
         };
 
@@ -3056,7 +3056,7 @@ mod tests {
             imp_states: 16,
             imp_segment: 0.05,
             cluster: 0.05,
-            nthreads: 4,
+            threads: 4,
             ..Config::default()
         };
         let imp_data = ImpData::new(&cfg, &window, &phased_targ).unwrap();
@@ -3235,7 +3235,7 @@ mod tests {
             imp_states: 16,
             imp_segment: 0.05,
             cluster: 0.05,
-            nthreads: 4,
+            threads: 4,
             ..Config::default()
         };
         let imp_data = ImpData::new(&cfg, &window, &phased_targ).unwrap();

@@ -4,7 +4,8 @@
 use crate::phase::ibs2::Ibs2;
 use anyhow::{Result, bail};
 use crate::core::{
-    BeagleRng, BitArray, CarrierList, Config, HaplotypeMatrix, MarkerMap, Pedigree, RefPanel, RefRecord, SampleTable, Steps, TargetGT, Window,
+    BitArray, CarrierList, Config, HaplotypeMatrix, MarkerMap, Pedigree, RefPanel, RefRecord,
+    SampleTable, Steps, TargetGT, Window, shuffle_prefix,
 };
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -414,9 +415,9 @@ fn compute_maf(
     targ_gt: &TargetGT,
     haploid_mask: Option<&BitArray>,
     max_haps: usize,
-    seed: i64,
+    seed: u64,
 ) -> Vec<f32> {
-    let mut rng = BeagleRng::new(seed);
+    let mut rng = fastrand::Rng::with_seed(seed);
     let targ_haps = rand_haps(targ_gt.n_haps(), max_haps, &mut rng);
     let ref_haps = if targ_haps.len() < max_haps {
         if let Some(ref_gt) = opt_ref_gt {
@@ -438,10 +439,10 @@ fn compute_maf(
         .collect()
 }
 
-fn rand_haps(n_haps: usize, max_haps: usize, rng: &mut BeagleRng) -> Vec<usize> {
+fn rand_haps(n_haps: usize, max_haps: usize, rng: &mut fastrand::Rng) -> Vec<usize> {
     let mut ia: Vec<usize> = (0..n_haps).collect();
     if n_haps > max_haps {
-        rng.shuffle_prefix(&mut ia, max_haps);
+        shuffle_prefix(rng, &mut ia, max_haps);
         ia.truncate(max_haps);
         ia.sort_unstable();
     }

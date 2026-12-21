@@ -10,7 +10,7 @@ use crate::gl::sampler::{
 };
 use anyhow::{Result, bail};
 use crate::core::{
-    BeagleRng, Config, GlMatrix, HaplotypeMatrix, MarkerTable, Pedigree, RefPanel, Window, profiler,
+    Config, GlMatrix, HaplotypeMatrix, MarkerTable, Pedigree, RefPanel, Window, profiler,
 };
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -187,8 +187,8 @@ fn run_standard_gl_phasing(
     gv: &mut GenotypeValues,
     pool: &GlBaumPool,
 ) -> Result<Vec<HapPair>> {
-    let mut iter_rng = BeagleRng::new(config.seed ^ ((window.window_index as i64) << 16));
-    let mut hap_pairs = HapPairSampler::initial_haps_with_pool(config, gl_fwd, iter_rng.next_long(), pool)?;
+    let mut iter_rng = fastrand::Rng::with_seed(config.seed ^ ((window.window_index as u64) << 16));
+    let mut hap_pairs = HapPairSampler::initial_haps_with_pool(config, gl_fwd, iter_rng.u64(..), pool)?;
 
     for j in 0..config.gl_burnin_its {
         let use_rev = !j.is_multiple_of(2);
@@ -200,7 +200,7 @@ fn run_standard_gl_phasing(
             &hap_pairs,
             use_rev,
             None,
-            iter_rng.next_long(),
+            iter_rng.u64(..),
             pool,
         )?;
     }
@@ -229,7 +229,7 @@ fn run_standard_gl_phasing(
             &hap_pairs,
             use_rev,
             gv_opt,
-            iter_rng.next_long(),
+            iter_rng.u64(..),
             pool,
         )?;
         if j + 1 < phase_end {
@@ -272,7 +272,7 @@ fn run_standard_gl_phasing(
                 use_rev,
                 Some(&mut *gv),
                 gv_weight,
-                iter_rng.next_long(),
+                iter_rng.u64(..),
                 pool,
             )?;
             if j + 1 < recomb_end {
@@ -345,9 +345,9 @@ impl RefDagModel {
 pub struct PrebuiltRefDagModel {
     model_fwd: RefDagModel,
     model_rev: Option<RefDagModel>,
-    single_pass_seeds: Vec<i64>,
-    recomb_iter_seeds: Vec<i64>,
-    consensus_base_seed: i64,
+    single_pass_seeds: Vec<u64>,
+    recomb_iter_seeds: Vec<u64>,
+    consensus_base_seed: u64,
 }
 
 impl PrebuiltRefDagModel {
@@ -371,12 +371,12 @@ impl PrebuiltRefDagModel {
                 )
             }
         };
-        let mut iter_rng = BeagleRng::new(config.seed ^ ((window.window_index as i64) << 16));
-        let single_pass_seeds = (0..n_dag_passes).map(|_| iter_rng.next_long()).collect();
+        let mut iter_rng = fastrand::Rng::with_seed(config.seed ^ ((window.window_index as u64) << 16));
+        let single_pass_seeds = (0..n_dag_passes).map(|_| iter_rng.u64(..)).collect();
         let recomb_iter_seeds = (0..config.gl_niterations)
-            .map(|_| iter_rng.next_long())
+            .map(|_| iter_rng.u64(..))
             .collect();
-        let consensus_base_seed = iter_rng.next_long();
+        let consensus_base_seed = iter_rng.u64(..);
         Ok(Self {
             model_fwd,
             model_rev,

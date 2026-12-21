@@ -1,6 +1,6 @@
 use beaglers::core::gl::quantize_pl_values;
 use beaglers::core::{
-    BeagleRng, Config, GeneticMap, GlMatrix, HaplotypeMatrix, MarkerIndices, MarkerTable, Pedigree,
+    Config, GeneticMap, GlMatrix, HaplotypeMatrix, MarkerIndices, MarkerTable, Pedigree,
     RefPanel, RefRecord, SampleTable, Window,
 };
 use beaglers::gl::gl_phase_window;
@@ -24,10 +24,10 @@ fn simulate_cohort_and_pls(
     n_ref_samples: usize,
     n_targ_samples: usize,
     n_founders: usize,
-    seed: i64,
+    seed: u64,
     noise_rate: f64,
 ) -> SimulatedCohort {
-    let mut rng = BeagleRng::new(seed);
+    let mut rng = fastrand::Rng::with_seed(seed);
     let mut mt = MarkerTable::new();
     for m in 0..n_markers {
         mt.push(0, ((m + 1) * 10_000) as u32, -1, &format!("rs{m}"), "A", &["G"], None)
@@ -39,16 +39,16 @@ fn simulate_cohort_and_pls(
     let mut founders = vec![vec![0u8; n_markers]; n_founders];
     for f in &mut founders {
         for cell in f.iter_mut() {
-            *cell = if rng.next_double() < 0.35 { 1 } else { 0 };
+            *cell = if rng.f64() < 0.35 { 1 } else { 0 };
         }
     }
 
-    let sample_mosaic_hap = |rng: &mut BeagleRng| -> Vec<u8> {
+    let sample_mosaic_hap = |rng: &mut fastrand::Rng| -> Vec<u8> {
         let mut h = vec![0u8; n_markers];
-        let mut cur = rng.next_int(n_founders as i32) as usize;
+        let mut cur = rng.usize(0..n_founders);
         for m in 0..n_markers {
-            if m > 0 && rng.next_double() < 0.015 {
-                cur = rng.next_int(n_founders as i32) as usize;
+            if m > 0 && rng.f64() < 0.015 {
+                cur = rng.usize(0..n_founders);
             }
             h[m] = founders[cur][m];
         }
@@ -89,7 +89,7 @@ fn simulate_cohort_and_pls(
             true_gt[m][s] = (a1, a2);
             let true_dosage = (a1 + a2) as usize;
 
-            let r = rng.next_double();
+            let r = rng.f64();
             let raw_pl = if r < noise_rate * 0.25 {
                 // Completely uninformative / missing site (0x coverage)
                 [0, 0, 0]

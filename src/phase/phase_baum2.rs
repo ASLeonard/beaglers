@@ -825,7 +825,7 @@ fn sparse_affine_step(
 mod tests {
     use super::*;
     use crate::core::{
-        BeagleRng, BitArray, Config, GeneticMap, MarkerIndices, MarkerTable, Pedigree, SampleTable,
+        BitArray, Config, GeneticMap, MarkerIndices, MarkerTable, Pedigree, SampleTable,
         TargetGT, Window,
     };
     use crate::phase::fixed_phase_data::FixedPhaseData;
@@ -1090,7 +1090,7 @@ mod tests {
         let sample_ids: Vec<String> = (0..n_samples).map(|i| format!("S{i}")).collect();
         let samples = Arc::new(SampleTable::all_diploid(sample_ids).unwrap());
 
-        let mut rng = BeagleRng::new(98765);
+        let mut rng = fastrand::Rng::with_seed(98765);
         let mut alleles = vec![0i16; n_markers * n_samples * 2];
         let mut phased = BitArray::new(n_markers * n_samples);
         for m in 0..n_markers {
@@ -1105,8 +1105,8 @@ mod tests {
                         alleles[m * n_samples * 2 + h + 1] = 1;
                     }
                 } else {
-                    let a1 = if rng.next_int(10) == 0 { 1 } else { 0 };
-                    let a2 = if rng.next_int(10) == 0 { 1 } else { 0 };
+                    let a1 = if rng.i32(0..10) == 0 { 1 } else { 0 };
+                    let a2 = if rng.i32(0..10) == 0 { 1 } else { 0 };
                     alleles[m * n_samples * 2 + h] = a1;
                     alleles[m * n_samples * 2 + h + 1] = a2;
                     if a1 == a2 {
@@ -1119,7 +1119,7 @@ mod tests {
         let targ_gt = TargetGT::new(markers.clone(), samples, alleles, phased).unwrap();
         let cfg = Config {
             phase_states: 67, // intentionally non-multiple of 64
-            nthreads: 1,
+            threads: 1,
             burnin: 1,
             iterations: 4,
             ..Config::default()

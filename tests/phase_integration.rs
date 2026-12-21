@@ -1,5 +1,5 @@
 use beaglers::core::{
-    BeagleRng, BitArray, Config, GeneticMap, HaplotypeMatrix, MarkerIndices, MarkerTable, Pedigree,
+    BitArray, Config, GeneticMap, HaplotypeMatrix, MarkerIndices, MarkerTable, Pedigree,
     RefPanel, RefRecord, SampleTable, TargetGT, Window,
 };
 use beaglers::phase::phase_window;
@@ -13,7 +13,7 @@ struct SimCohort {
 }
 
 fn simulate_mosaic_cohort(
-    seed: i64,
+    seed: u64,
     n_markers: usize,
     n_targ_samples: usize,
     n_ref_samples: usize,
@@ -21,7 +21,7 @@ fn simulate_mosaic_cohort(
     rare_mod: usize,
     missing_pct: usize,
 ) -> SimCohort {
-    let mut rng = BeagleRng::new(seed);
+    let mut rng = fastrand::Rng::with_seed(seed);
 
     let mut mt = MarkerTable::new();
     for m in 0..n_markers {
@@ -46,10 +46,10 @@ fn simulate_mosaic_cohort(
             continue;
         }
         // Ensure every common site is polymorphic across founders
-        let p = 0.25 + 0.25 * rng.next_double();
+        let p = 0.25 + 0.25 * rng.f64();
         let mut ones = 0usize;
         for founder in &mut founders {
-            if rng.next_double() < p {
+            if rng.f64() < p {
                 founder[m] = 1;
                 ones += 1;
             }
@@ -70,12 +70,12 @@ fn simulate_mosaic_cohort(
 
     // Generate mosaic haplotypes with 1 switch (~4.5 cM window)
     for h in 0..total_haps {
-        let f1 = rng.next_int(n_founders as i32) as usize;
-        let mut f2 = rng.next_int(n_founders as i32) as usize;
+        let f1 = rng.usize(0..n_founders);
+        let mut f2 = rng.usize(0..n_founders);
         if f2 == f1 {
             f2 = (f1 + 1) % n_founders;
         }
-        let sw = (n_markers / 4) + (rng.next_int((n_markers / 2) as i32) as usize);
+        let sw = (n_markers / 4) + (rng.usize(0..n_markers / 2));
         for m in 0..n_markers {
             let f = if m < sw { f1 } else { f2 };
             hap_founder[h][m] = f;
@@ -119,10 +119,10 @@ fn simulate_mosaic_cohort(
             true_row[h1] = a1;
             true_row[h2] = a2;
 
-            if missing_pct > 0 && (rng.next_int(100) as usize) < missing_pct {
+            if missing_pct > 0 && (rng.usize(0..100)) < missing_pct {
                 unph_row[h1] = -1;
                 unph_row[h2] = -1;
-            } else if a1 != a2 && rng.next_bool() {
+            } else if a1 != a2 && rng.bool() {
                 unph_row[h1] = a2 as i16;
                 unph_row[h2] = a1 as i16;
             } else {
@@ -220,7 +220,7 @@ fn reference_free_mosaic_phasing_with_stage2_rare_and_missing() {
 
     let cfg = Config {
         rare: 0.02,
-        nthreads: 2,
+        threads: 2,
         ..Default::default()
     };
     let ped = Pedigree::unrelated(n_targ_samples);
@@ -267,7 +267,7 @@ fn reference_panel_mosaic_phasing_with_stage2_rare_variants() {
 
     let cfg = Config {
         rare: 0.02,
-        nthreads: 2,
+        threads: 2,
         ..Default::default()
     };
     let ped = Pedigree::unrelated(n_targ_samples);
@@ -310,7 +310,7 @@ fn two_window_overlap_splicing_preserves_phase_continuity() {
     let sim = simulate_mosaic_cohort(202503, total_markers, n_targ_samples, 0, 12, 0, 0);
 
     let cfg = Config {
-        nthreads: 2,
+        threads: 2,
         ..Default::default()
     };
     let ped = Pedigree::unrelated(n_targ_samples);
@@ -447,7 +447,7 @@ fn already_phased_and_single_marker_windows_and_em_off() {
     let sim = simulate_mosaic_cohort(202504, 200, 100, 0, 10, 0, 0);
     let cfg_no_em = Config {
         em: false,
-        nthreads: 2,
+        threads: 2,
         ..Default::default()
     };
     let ped_em = Pedigree::unrelated(100);
@@ -474,7 +474,7 @@ fn multiallelic_markers_phase_accurately() {
     let n_markers = 160;
     let n_samples = 80;
     let n_founders = 8;
-    let mut rng = BeagleRng::new(998877);
+    let mut rng = fastrand::Rng::with_seed(998877);
 
     let mut mt = MarkerTable::new();
     for m in 0..n_markers {
@@ -491,7 +491,7 @@ fn multiallelic_markers_phase_accurately() {
     for m in 0..n_markers {
         let n_al = markers.n_alleles(m) as i32;
         for founder in &mut founders {
-            founder[m] = rng.next_int(n_al) as u8;
+            founder[m] = rng.usize(0..n_al as usize) as u8;
         }
     }
 
@@ -500,7 +500,7 @@ fn multiallelic_markers_phase_accurately() {
     let mut unph_alleles = vec![0i16; n_markers * n_haps];
     let mut hap_alleles = vec![vec![0u8; n_markers]; n_haps];
     for hap in &mut hap_alleles {
-        let f1 = rng.next_int(n_founders as i32) as usize;
+        let f1 = rng.usize(0..n_founders);
         let f2 = (f1 + 1) % n_founders;
         let sw = n_markers / 2;
         for m in 0..n_markers {
@@ -515,7 +515,7 @@ fn multiallelic_markers_phase_accurately() {
             let a2 = hap_alleles[h2][m];
             true_alleles[m * n_haps + h1] = a1;
             true_alleles[m * n_haps + h2] = a2;
-            if a1 != a2 && rng.next_bool() {
+            if a1 != a2 && rng.bool() {
                 unph_alleles[m * n_haps + h1] = a2 as i16;
                 unph_alleles[m * n_haps + h2] = a1 as i16;
             } else {

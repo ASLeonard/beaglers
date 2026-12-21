@@ -82,11 +82,6 @@ impl BitArray {
     }
 
     #[inline]
-    pub fn get_as_int(&self, index: usize) -> u8 {
-        u8::from(self.get(index))
-    }
-
-    #[inline]
     pub fn set(&mut self, index: usize) {
         debug_assert!(index < self.size);
         let word_idx = index >> LOG2_BITS_PER_WORD;
@@ -558,7 +553,7 @@ impl HaplotypeMatrix {
             return 0;
         }
         if end == start + 1 {
-            return ba.get_as_int(start);
+            return u8::from(ba.get(start));
         }
         let mut allele = 0u8;
         for (i, bit) in (start..end).enumerate() {

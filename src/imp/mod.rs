@@ -321,7 +321,7 @@ mod tests {
             imp_segment: 0.4,
             cluster: 0.05,
             overlap: 2.0,
-            nthreads: 4,
+            threads: 4,
             imp_state_mem_gb: 0.0,
             ..Config::default()
         };

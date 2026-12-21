@@ -1,7 +1,6 @@
 //! Composite pseudo-reference haplotype state construction for a target haplotype,
 //! matching `beagle5/imp/ImpStates.java` and `beagle5/beagleutil/CompHapSegment.java`.
 
-use crate::core::BeagleRng;
 use crate::imp::haplotype_coder::{ClusterSeqs, PackedSeqs};
 use crate::imp::imp_data::ImpData;
 use crate::imp::imp_ibs::ImpIbs;
@@ -574,12 +573,12 @@ impl ImpStates {
         debug_assert!(self.q.is_empty());
         let n_ref_haps = imp_data.n_ref_haps();
         let n_states = n_ref_haps.min(self.max_states);
-        let mut rng = BeagleRng::new(targ_hap as i64);
+        let mut rng = fastrand::Rng::with_seed(targ_hap as u64);
         for j in 0..n_states {
-            let mut h = rng.next_usize(n_ref_haps);
+            let mut h = rng.usize(0..n_ref_haps);
             if n_ref_haps > 1 {
                 while h == targ_hap {
-                    h = rng.next_usize(n_ref_haps);
+                    h = rng.usize(0..n_ref_haps);
                 }
             }
             let h_u32 = h as u32;

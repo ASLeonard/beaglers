@@ -33,7 +33,7 @@ fn main() -> Result<()> {
     };
 
     rayon::ThreadPoolBuilder::new()
-        .num_threads(cfg.nthreads)
+        .num_threads(cfg.threads)
         .build_global()
         .context("failed to initialize global rayon thread pool")?;
 
@@ -54,7 +54,7 @@ fn main() -> Result<()> {
         "Starting beaglers: out='{}', format={:?}, threads={}, sample_chunk={}, imp_mem={}, ne={}, cluster={}, {window_desc}, bgzf_level={}, direct_io={}",
         cfg.out,
         cfg.out_format,
-        cfg.nthreads,
+        cfg.threads,
         cfg.sample_chunk
             .map_or_else(|| "off".to_owned(), |n| n.to_string()),
         imp_mem_desc,
