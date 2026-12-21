@@ -501,7 +501,7 @@ fn gt_ref_mixed_par_nonpar_vcf_bcf_and_chunk_parity() {
             "--overlap", "1",
             "--ap", "--gp",
             "--sample-chunk", "0",
-            "--seed", "42",
+            "--seed", "12345",
             "--threads", "1",
             "--out", out_vcf.to_str().unwrap(),
         ]);
@@ -534,7 +534,7 @@ fn gt_ref_mixed_par_nonpar_vcf_bcf_and_chunk_parity() {
         "--overlap", "1",
         "--ap", "--gp",
         "--sample-chunk", "2",
-        "--seed", "42",
+        "--seed", "12345",
         "--threads", "1",
         "--out", out_vcf_chunk.to_str().unwrap(),
     ]);
@@ -596,7 +596,7 @@ fn gt_ref_mixed_par_nonpar_vcf_bcf_and_chunk_parity() {
                 "--overlap", "1",
                 "--ap", "--gp",
                 "--sample-chunk", sc,
-                "--seed", "42",
+                "--seed", "12345",
                 "--threads", "1",
                 "--out", out.to_str().unwrap(),
             ]);
@@ -633,7 +633,7 @@ fn gt_ref_mixed_par_nonpar_vcf_bcf_and_chunk_parity() {
             "--overlap", "1",
             "--ap", "--gp",
             "--sample-chunk", sc,
-            "--seed", "42",
+            "--seed", "12345",
             "--threads", "1",
             "--out", out_bcf.to_str().unwrap(),
         ]);
@@ -655,7 +655,7 @@ fn gt_ref_mixed_par_nonpar_vcf_bcf_and_chunk_parity() {
             "--overlap", "1",
             "--ap",
             "--sample-chunk", sc,
-            "--seed", "42",
+            "--seed", "12345",
             "--threads", "1",
             "--out", out.to_str().unwrap(),
         ]);

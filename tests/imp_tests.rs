@@ -329,7 +329,7 @@ fn inline_qc_filtering_min_dr2_and_min_maf_and_gp_ap() {
     let mut cfg = Config {
         ap: true,
         gp: true,
-        seed: 42,
+        seed: 12345,
         imp_states: 80,
         imp_segment: 1.0,
         imp_step: 0.1,
@@ -420,7 +420,7 @@ fn synthetic_mosaic_imputation_accuracy_r2_gt_099() {
     let ref_ids: Vec<String> = (0..n_ref_samples).map(|i| format!("REF_{i}")).collect();
     let ref_samples = Arc::new(SampleTable::all_diploid(ref_ids).unwrap());
 
-    let mut rng = fastrand::Rng::with_seed(42);
+    let mut rng = fastrand::Rng::with_seed(12345);
     // Generate 20 ancestral founder haplotypes, then sample n_ref_haps mosaic copies with rare recombination
     let n_founders = 20usize;
     let mut founders = vec![vec![0u8; n_markers]; n_founders];

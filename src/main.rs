@@ -51,10 +51,11 @@ fn main() -> Result<()> {
         format!("window={} cM, overlap={} cM", cfg.window, cfg.overlap)
     };
     log::info!(
-        "Starting beaglers: out='{}', format={:?}, threads={}, sample_chunk={}, imp_mem={}, ne={}, cluster={}, {window_desc}, bgzf_level={}, direct_io={}",
+        "Starting beaglers: out='{}', format={:?}, threads={}, seed={}, sample_chunk={}, imp_mem={}, ne={}, cluster={}, {window_desc}, bgzf_level={}, direct_io={}",
         cfg.out,
         cfg.out_format,
         cfg.threads,
+        cfg.seed,
         cfg.sample_chunk
             .map_or_else(|| "off".to_owned(), |n| n.to_string()),
         imp_mem_desc,

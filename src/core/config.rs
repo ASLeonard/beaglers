@@ -8,9 +8,6 @@ use std::path::PathBuf;
 /// Default `--sample-chunk` size to keep biobank-scale unphased phasing and sharding bounded.
 pub const DEFAULT_SAMPLE_CHUNK: usize = 100_000;
 
-/// Default RNG seed for reproducible phasing, GL calling, and imputation.
-pub const DEFAULT_SEED: u64 = 42;
-
 /// Combines SLURM allocation env limits, container cgroup limit, and host physical RAM
 /// to determine the tightest positive memory cap in bytes and whether it comes from an explicit
 /// job/container allocation (`true`) vs shared host physical RAM (`false`).
@@ -305,7 +302,7 @@ impl Default for Config {
             window_markers: 4_000_000,
             overlap: 2.0,
             buffer: 1.0,
-            seed: DEFAULT_SEED,
+            seed: crate::core::rng::device_seed(),
             threads: default_threads,
 
             // GL calling defaults
@@ -388,7 +385,9 @@ mod tests {
         assert_eq!(cfg.window_markers, 4_000_000);
         assert_eq!(cfg.overlap, 2.0);
         assert_eq!(cfg.buffer, 1.0);
-        assert_eq!(cfg.seed, DEFAULT_SEED);
+        let default_seeds: std::collections::HashSet<u64> =
+            (0..8).map(|_| Config::default().seed).collect();
+        assert!(default_seeds.len() > 1);
 
         assert_eq!(cfg.maxlr, 5000.0);
         assert_eq!(cfg.gl_window, 100_000);

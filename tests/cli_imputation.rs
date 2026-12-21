@@ -89,12 +89,19 @@ fn vcf_to_vcf_single_and_multi_window_imputation() {
         "vcf",
         "--ap",
         "--gp",
+        "--seed",
+        "12345",
         "--threads",
         "2",
     ]);
     assert!(
         res1.status.success(),
         "single-window failed: {}",
+        String::from_utf8_lossy(&res1.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&res1.stderr).contains("seed=12345"),
+        "expected startup log to report explicit seed=12345, got: {}",
         String::from_utf8_lossy(&res1.stderr)
     );
 
@@ -111,6 +118,8 @@ fn vcf_to_vcf_single_and_multi_window_imputation() {
         "1.5",
         "--overlap",
         "0.4",
+        "--seed",
+        "12345",
         "--threads",
         "2",
     ]);
@@ -296,6 +305,11 @@ fn bed_to_bed_and_dr2_tsv_with_reconciliation_and_qc() {
     assert!(
         res.status.success(),
         "BED -> BED failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&res.stderr).contains("seed="),
+        "expected startup log to report device-chosen seed=, got: {}",
         String::from_utf8_lossy(&res.stderr)
     );
 
@@ -595,6 +609,8 @@ fn rejects_invalid_cli_arguments() {
     assert!(help.status.success());
     let help_text = String::from_utf8_lossy(&help.stdout);
     assert!(help_text.contains("--ne <FLOAT>"));
+    assert!(help_text.contains("--seed <UINT>"));
+    assert!(!help_text.contains("[default: 42]"));
     assert!(help_text.contains("Population & Model"));
 }
 
@@ -804,6 +820,8 @@ fn sample_chunk_15_bed_byte_identical_to_unchunked() {
         out_full.to_str().unwrap(),
         "--out-format",
         "bed",
+        "--seed",
+        "12345",
         "--nthreads",
         "2",
     ]);
@@ -826,6 +844,8 @@ fn sample_chunk_15_bed_byte_identical_to_unchunked() {
         "bed",
         "--sample-chunk",
         "15",
+        "--seed",
+        "12345",
         "--nthreads",
         "2",
     ]);
@@ -885,6 +905,8 @@ fn sample_chunk_15_qc_bed_vcf_and_pgen_integration() {
             "0.01",
             "--hardcall-thresh",
             "0.9",
+            "--seed",
+            "12345",
             "--nthreads",
             "2",
         ];
@@ -923,6 +945,8 @@ fn sample_chunk_15_qc_bed_vcf_and_pgen_integration() {
             out.to_str().unwrap(),
             "--out-format",
             "vcf",
+            "--seed",
+            "12345",
             "--nthreads",
             "2",
         ];
@@ -958,6 +982,8 @@ fn sample_chunk_15_qc_bed_vcf_and_pgen_integration() {
             "--out-format",
             "pgen",
             "--pgen-dosages",
+            "--seed",
+            "12345",
             "--nthreads",
             "2",
         ];
@@ -1034,6 +1060,8 @@ fn pgen_default_hardcall_mode_02_dosages_flag_and_chunked_byte_identical() {
         "--out-format",
         "pgen",
         "--allow-strand-flip",
+        "--seed",
+        "12345",
         "--nthreads",
         "2",
     ]);
@@ -1077,6 +1105,8 @@ fn pgen_default_hardcall_mode_02_dosages_flag_and_chunked_byte_identical() {
         "--out",
         out_ext.to_str().unwrap(),
         "--allow-strand-flip",
+        "--seed",
+        "12345",
         "--nthreads",
         "2",
     ]);
@@ -1097,6 +1127,8 @@ fn pgen_default_hardcall_mode_02_dosages_flag_and_chunked_byte_identical() {
         out_ds_flag.to_str().unwrap(),
         "--pgen-dosages",
         "--allow-strand-flip",
+        "--seed",
+        "12345",
         "--nthreads",
         "2",
     ]);
@@ -1113,6 +1145,8 @@ fn pgen_default_hardcall_mode_02_dosages_flag_and_chunked_byte_identical() {
         "--out-format",
         "pgen-dosages",
         "--allow-strand-flip",
+        "--seed",
+        "12345",
         "--nthreads",
         "2",
     ]);
@@ -1140,6 +1174,8 @@ fn pgen_default_hardcall_mode_02_dosages_flag_and_chunked_byte_identical() {
         "15",
         "--tmp-dir",
         custom_tmp.to_str().unwrap(),
+        "--seed",
+        "12345",
         "--nthreads",
         "2",
     ]);
@@ -1170,6 +1206,8 @@ fn pgen_default_hardcall_mode_02_dosages_flag_and_chunked_byte_identical() {
             out.to_str().unwrap(),
             "--out-format",
             "pgen",
+            "--seed",
+            "12345",
             "--nthreads",
             "2",
         ];
@@ -1230,6 +1268,8 @@ fn direct_io_bed_to_pgen_and_vcf_byte_identical_to_buffered() {
             "--allow-strand-flip",
             "--io-buffer-mb",
             "1",
+            "--seed",
+            "12345",
             "--nthreads",
             "2",
         ];
@@ -1275,6 +1315,8 @@ fn direct_io_bed_to_pgen_and_vcf_byte_identical_to_buffered() {
             "vcf",
             "--io-buffer-mb",
             "1",
+            "--seed",
+            "12345",
             "--nthreads",
             "2",
         ];
@@ -1321,6 +1363,8 @@ fn vcf_and_bcf_indexing_tbi_csi_and_tabix_bcftools_interop() {
         map.to_str().unwrap(),
         "--out",
         out_tbi.to_str().unwrap(),
+        "--seed",
+        "12345",
         "--threads",
         "2",
     ]);
@@ -1346,6 +1390,8 @@ fn vcf_and_bcf_indexing_tbi_csi_and_tabix_bcftools_interop() {
         "--out",
         out_csi.to_str().unwrap(),
         "--csi",
+        "--seed",
+        "12345",
         "--threads",
         "2",
     ]);
@@ -1392,6 +1438,8 @@ fn vcf_and_bcf_indexing_tbi_csi_and_tabix_bcftools_interop() {
         out_bcf_arg.to_str().unwrap(),
         "--ap",
         "--gp",
+        "--seed",
+        "12345",
         "--threads",
         "2",
     ]);
@@ -1457,6 +1505,8 @@ fn vcf_and_bcf_indexing_tbi_csi_and_tabix_bcftools_interop() {
         "--gp",
         "--sample-chunk",
         "15",
+        "--seed",
+        "12345",
         "--threads",
         "2",
     ]);
@@ -1753,6 +1803,8 @@ fn imp_state_mem_gb_subwindow_streaming_matches_single_pass() {
         map.to_str().unwrap(),
         "--out",
         out_single_vcf.to_str().unwrap(),
+        "--seed",
+        "12345",
         "--threads",
         "2",
     ]);
@@ -1773,6 +1825,8 @@ fn imp_state_mem_gb_subwindow_streaming_matches_single_pass() {
         out_sub_vcf.to_str().unwrap(),
         "--imp-state-mem-gb",
         "0.00005",
+        "--seed",
+        "12345",
         "--threads",
         "2",
     ]);
@@ -1795,6 +1849,8 @@ fn imp_state_mem_gb_subwindow_streaming_matches_single_pass() {
         "bcf",
         "--imp-state-mem-gb",
         "0.00005",
+        "--seed",
+        "12345",
         "--threads",
         "2",
     ]);
@@ -1859,6 +1915,8 @@ fn chunked_bed_imputation_with_tight_imp_state_mem_gb_matches_single_pass() {
             "15",
             "--imp-state-mem-gb",
             mem_gb,
+            "--seed",
+            "12345",
             "--threads",
             "2",
         ]);
@@ -2025,6 +2083,8 @@ fn gl_ref_dag_sample_chunk_invariance_vcf_and_bcf() {
                 out.to_str().unwrap(),
                 "--out-format",
                 fmt,
+                "--seed",
+                "12345",
                 "--nthreads",
                 "2",
             ]);
@@ -2093,6 +2153,8 @@ fn gl_ref_dag_sample_chunk_invariance_vcf_and_bcf() {
             out.to_str().unwrap(),
             "--out-format",
             "pgen-dosages",
+            "--seed",
+            "12345",
             "--nthreads",
             "2",
         ]);
@@ -2135,6 +2197,8 @@ fn gl_ref_free_sample_chunk_vcf_and_pgen_dosages() {
             out.to_str().unwrap(),
             "--out-format",
             "vcf",
+            "--seed",
+            "12345",
             "--nthreads",
             "2",
         ]);
@@ -2202,6 +2266,8 @@ fn gl_ref_free_sample_chunk_vcf_and_pgen_dosages() {
             out.to_str().unwrap(),
             "--out-format",
             "pgen-dosages",
+            "--seed",
+            "12345",
             "--nthreads",
             "2",
         ]);

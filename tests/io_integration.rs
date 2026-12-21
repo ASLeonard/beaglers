@@ -541,7 +541,7 @@ fn vcf_vs_bref3_imputation_cluster_and_output_exact_parity() {
         let cfg = Config {
             ne: 100.0,
             cluster: 0.005,
-            seed: 42,
+            seed: 12345,
             ap: true,
             gp: true,
             write_index: false,

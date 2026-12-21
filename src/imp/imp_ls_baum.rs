@@ -2924,7 +2924,7 @@ mod tests {
             imp_segment: 6.0,
             imp_step: 0.05,
             cluster: 0.0,
-            seed: 42,
+            seed: 12345,
             ..Default::default()
         };
         let imp_data = ImpData::new(&cfg, &window, &phased_targ).unwrap();

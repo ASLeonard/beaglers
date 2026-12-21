@@ -188,7 +188,10 @@ fn reference_free_gl_phasing_achieves_over_98pct_concordance() {
     )
     .unwrap();
 
-    let cfg = Config::default();
+    let cfg = Config {
+        seed: 99999,
+        ..Config::default()
+    };
     let ped = Pedigree::unrelated(n_targ);
     let (phased, gv, next_ov) = gl_phase_window(&cfg, &ped, &window, None).unwrap();
     assert!(next_ov.is_none());
@@ -226,7 +229,10 @@ fn reference_guided_and_gl_ref_dag_sample_chunk_exceed_98pct_concordance() {
     let ped = Pedigree::unrelated(n_targ);
 
     // 1. Standard reference-guided Beagle 4 GL mode
-    let cfg_std = Config::default();
+    let cfg_std = Config {
+        seed: 99999,
+        ..Config::default()
+    };
     let (phased_std, gv_std, _) = gl_phase_window(&cfg_std, &ped, &window, None).unwrap();
     let (conc_std, ser_std) =
         eval_concordance_and_switch(&phased_std, &gv_std, &true_gt, 0, n_markers);
@@ -240,6 +246,7 @@ fn reference_guided_and_gl_ref_dag_sample_chunk_exceed_98pct_concordance() {
     let cfg_ref_dag = Config {
         gl_ref_dag: true,
         sample_chunk: Some(8),
+        seed: 99999,
         ..Config::default()
     };
     let (phased_ref, gv_ref, _) = gl_phase_window(&cfg_ref_dag, &ped, &window, None).unwrap();
@@ -327,7 +334,10 @@ fn multi_window_overlap_alignment_preserves_phase_across_splice() {
     )
     .unwrap();
 
-    let cfg = Config::default();
+    let cfg = Config {
+        seed: 99999,
+        ..Config::default()
+    };
     let ped = Pedigree::unrelated(n_targ);
     let (phased0, gv0, next_ov) = gl_phase_window(&cfg, &ped, &win0, None).unwrap();
     let ov = next_ov.expect("win0 must yield overlap_haps");
@@ -406,7 +416,10 @@ fn chr22_fixture_gl_calling_concordance() {
     )
     .unwrap();
     let ped = Pedigree::unrelated(truth_gt[0].len());
-    let cfg = Config::default();
+    let cfg = Config {
+        seed: 99999,
+        ..Config::default()
+    };
     let (phased, gv, _) = gl_phase_window(&cfg, &ped, &window, None).unwrap();
     let (conc, ser) = eval_concordance_and_switch(&phased, &gv, &truth_gt, 0, n_targ_markers);
     // Java Beagle 4.1 achieves 0.9747 on this 2x-4x chr22 fixture with held-out founders
@@ -417,6 +430,7 @@ fn chr22_fixture_gl_calling_concordance() {
     let cfg_ref_dag = Config {
         gl_ref_dag: true,
         sample_chunk: Some(10),
+        seed: 99999,
         ..Config::default()
     };
     let (phased_rd, gv_rd, _) = gl_phase_window(&cfg_ref_dag, &ped, &window, None).unwrap();
@@ -581,7 +595,7 @@ fn gl_pipeline_thread_determinism_bcf_and_vcf() {
             "--nthreads".to_owned(),
             nthreads.to_string(),
             "--seed".to_owned(),
-            "42".to_owned(),
+            "99999".to_owned(),
         ];
         if map_path.exists() {
             args.push("--map".to_owned());

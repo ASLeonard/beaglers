@@ -221,6 +221,7 @@ fn reference_free_mosaic_phasing_with_stage2_rare_and_missing() {
     let cfg = Config {
         rare: 0.02,
         threads: 2,
+        seed: 12345,
         ..Default::default()
     };
     let ped = Pedigree::unrelated(n_targ_samples);
@@ -268,6 +269,7 @@ fn reference_panel_mosaic_phasing_with_stage2_rare_variants() {
     let cfg = Config {
         rare: 0.02,
         threads: 2,
+        seed: 12345,
         ..Default::default()
     };
     let ped = Pedigree::unrelated(n_targ_samples);
@@ -311,6 +313,7 @@ fn two_window_overlap_splicing_preserves_phase_continuity() {
 
     let cfg = Config {
         threads: 2,
+        seed: 12345,
         ..Default::default()
     };
     let ped = Pedigree::unrelated(n_targ_samples);
@@ -448,6 +451,7 @@ fn already_phased_and_single_marker_windows_and_em_off() {
     let cfg_no_em = Config {
         em: false,
         threads: 2,
+        seed: 12345,
         ..Default::default()
     };
     let ped_em = Pedigree::unrelated(100);
@@ -531,7 +535,10 @@ fn multiallelic_markers_phase_accurately() {
     let targ_gt =
         TargetGT::new(markers, samples, unph_alleles, BitArray::new(n_markers * n_samples))
             .unwrap();
-    let cfg = Config::default();
+    let cfg = Config {
+        seed: 12345,
+        ..Config::default()
+    };
     let ped = Pedigree::unrelated(n_samples);
     let mi = MarkerIndices::target_only(0, n_markers, n_markers).unwrap();
     let win = Window::new(

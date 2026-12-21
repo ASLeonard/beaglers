@@ -331,14 +331,13 @@ pub struct CliArgs {
     )]
     pub buffer: f32,
 
-    /// Random seed for phasing/sampling RNG
+    /// Random seed for phasing/sampling RNG (defaults to random 64-bit device seed)
     #[arg(
         long,
-        default_value_t = crate::core::DEFAULT_SEED,
         value_name = "UINT",
         help_heading = "Population & Model"
     )]
-    pub seed: u64,
+    pub seed: Option<u64>,
 
     // ── Phasing ──────────────────────────────────────────────────────────────
     /// Number of burn-in phasing iterations
@@ -780,7 +779,7 @@ impl CliArgs {
         cfg.overlap = self.overlap;
         cfg.window_markers = self.window_markers;
         cfg.buffer = self.buffer;
-        cfg.seed = self.seed;
+        cfg.seed = self.seed.unwrap_or(cfg.seed);
 
         cfg.burnin = self.burnin;
         cfg.iterations = self.iterations;
@@ -1004,6 +1003,20 @@ mod tests {
         );
 
         assert!(parse(&["--gt", "in.vcf", "-o", "out", "-v", "-q"]).is_err());
+    }
+
+    #[test]
+    fn seed_defaults_to_device_random_and_respects_explicit_choice() {
+        let seeds: std::collections::HashSet<u64> = (0..8)
+            .map(|_| parse(&["--gt", "in.vcf.gz", "--out", "imputed"]).unwrap().seed)
+            .collect();
+        assert!(seeds.len() > 1, "expected device-random seeds across default parses");
+
+        for &explicit in &[0u64, 12345, u64::MAX] {
+            let s = explicit.to_string();
+            let cfg = parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--seed", &s]).unwrap();
+            assert_eq!(cfg.seed, explicit);
+        }
     }
 
     #[test]

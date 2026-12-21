@@ -323,6 +323,7 @@ mod tests {
             overlap: 2.0,
             threads: 4,
             imp_state_mem_gb: 0.0,
+            seed: 12345,
             ..Config::default()
         };
         let cfg_sub = Config {

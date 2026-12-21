@@ -1856,7 +1856,7 @@ mod tests {
             imp_states: 8, // 4 steps -> n_haps_per_step = 2 (tight quota: 1 fwd + 1 bwd)
             imp_segment: 6.0,
             imp_step: 0.1,
-            seed: 42,
+            seed: 12345,
             ..Default::default()
         };
         (cfg, window, phased_targ, true_donor)
@@ -2203,7 +2203,7 @@ mod tests {
             imp_states: 24,
             imp_segment: 6.0,
             imp_step: 0.05,
-            seed: 42,
+            seed: 12345,
             ..Default::default()
         };
         (cfg, window, phased_targ)
@@ -2272,7 +2272,7 @@ mod tests {
                     imp_segment: 6.0,
                     imp_step: 0.05,
                     cluster: 0.0,
-                    seed: 42,
+                    seed: 12345,
                     ..Default::default()
                 };
                 if n_markers <= 20 {

@@ -516,6 +516,7 @@ mod tests {
                     em: true,
                     buffer: 10.0,
                     step_scale: 1.0,
+                    seed: 12345,
                     ..Config::default()
                 };
                 let fpd = Arc::new(FixedPhaseData::new(&cfg, &ped, &window, None).unwrap());
