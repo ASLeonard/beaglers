@@ -562,38 +562,46 @@ fn run_subcluster_sample_pass(
         let mut visited_cells = 0u64;
         for s in 0..n_samples {
             let h = s << 1;
+            let mut known_single_h1 = None;
             if det_qc_only
-                && let (Some(u1), Some(u2)) = (
-                    try_single_seq(cluster_sp, h, &scratch.rhh),
-                    try_single_seq(cluster_sp, h + 1, &scratch.rhh),
-                )
+                && let Some(u1) = try_single_seq(cluster_sp, h, &scratch.rhh)
             {
-                scratch.seq.seq_det_count[u1] += 1;
-                scratch.seq.seq_det_count[u2] += 1;
-                for &(mm, tmu) in &scratch.targ_markers {
-                    let a1 = targ_gt.allele(tmu, h) as usize;
-                    let a2 = targ_gt.allele(tmu, h + 1) as usize;
-                    if a1 > 0 || a2 > 0 {
-                        let off = scratch.al_offsets[mm];
-                        if a1 > 0 {
-                            scratch.sum_al_probs_f64[off + a1] += 1.0;
-                            scratch.sum_al_probs2_f64[off + a1] += 1.0;
-                        }
-                        if a2 > 0 {
-                            scratch.sum_al_probs_f64[off + a2] += 1.0;
-                            scratch.sum_al_probs2_f64[off + a2] += 1.0;
+                if let Some(u2) = try_single_seq(cluster_sp, h + 1, &scratch.rhh) {
+                    scratch.seq.seq_det_count[u1] += 1;
+                    scratch.seq.seq_det_count[u2] += 1;
+                    for &(mm, tmu) in &scratch.targ_markers {
+                        let a1 = targ_gt.allele(tmu, h) as usize;
+                        let a2 = targ_gt.allele(tmu, h + 1) as usize;
+                        if a1 > 0 || a2 > 0 {
+                            let off = scratch.al_offsets[mm];
+                            if a1 > 0 {
+                                scratch.sum_al_probs_f64[off + a1] += 1.0;
+                                scratch.sum_al_probs2_f64[off + a1] += 1.0;
+                            }
+                            if a2 > 0 {
+                                scratch.sum_al_probs_f64[off + a2] += 1.0;
+                                scratch.sum_al_probs2_f64[off + a2] += 1.0;
+                            }
                         }
                     }
+                    if track_sparse {
+                        let est = scratch.rhh.seq_alt_alleles(u1).len()
+                            + scratch.rhh.seq_alt_alleles(u2).len()
+                            + scratch.targ_markers.len();
+                        visited_cells += est.min(n_m) as u64;
+                    }
+                    continue;
                 }
-                if track_sparse {
-                    let est = scratch.rhh.seq_alt_alleles(u1).len()
-                        + scratch.rhh.seq_alt_alleles(u2).len()
-                        + scratch.targ_markers.len();
-                    visited_cells += est.min(n_m) as u64;
-                }
-                continue;
+                known_single_h1 = Some(u1);
             }
-            let totals = eval_sparse_diploid_sample(imp_data, cluster_sp, h, range, scratch);
+            let totals = eval_sparse_diploid_sample(
+                imp_data,
+                cluster_sp,
+                h,
+                known_single_h1,
+                range,
+                scratch,
+            );
             if track_sparse {
                 visited_cells += scratch.dirty_markers.len() as u64;
             }
@@ -1107,85 +1115,94 @@ fn run_tiled_subcluster_slabs(
         for s in s0..s1 {
             let ls = s - s0;
             let h = s << 1;
-            if let (Some(u1), Some(u2)) = (
-                try_single_seq(cluster_sp, h, &scratch.rhh),
-                try_single_seq(cluster_sp, h + 1, &scratch.rhh),
-            ) {
-                if !has_qc {
-                    scratch.seq.seq_det_count[u1] += 1;
-                    scratch.seq.seq_det_count[u2] += 1;
-                }
-                for (hap_off, u) in [(0usize, u1), (1usize, u2)] {
-                    for &(mm_u32, al_u16) in scratch.rhh.seq_alt_alleles(u) {
-                        let mm = mm_u32 as usize;
-                        if scratch.targ_m[mm].is_some() || (has_qc && !scratch.keep_mask[mm]) {
+            let known_single_h1 = if let Some(u1) = try_single_seq(cluster_sp, h, &scratch.rhh) {
+                if let Some(u2) = try_single_seq(cluster_sp, h + 1, &scratch.rhh) {
+                    if !has_qc {
+                        scratch.seq.seq_det_count[u1] += 1;
+                        scratch.seq.seq_det_count[u2] += 1;
+                    }
+                    for (hap_off, u) in [(0usize, u1), (1usize, u2)] {
+                        for &(mm_u32, al_u16) in scratch.rhh.seq_alt_alleles(u) {
+                            let mm = mm_u32 as usize;
+                            if scratch.targ_m[mm].is_some() || (has_qc && !scratch.keep_mask[mm]) {
+                                continue;
+                            }
+                            let slot = if has_qc { scratch.out_slot_map[mm] } else { mm };
+                            scratch.tile_hap[slot * FUSED_TILE_HAP_STRIDE + (ls << 1) + hap_off] =
+                                al_u16 as u8;
+                            if options.include_ds {
+                                let n_alt = scratch.n_alleles[mm].saturating_sub(1);
+                                if n_alt == 1 {
+                                    scratch.tile_ds[scratch.tile_ds_offsets[slot] + ls] += 1.0;
+                                } else if n_alt > 1 {
+                                    let ds_idx = scratch.tile_ds_offsets[slot]
+                                        + ls * n_alt
+                                        + (al_u16 as usize - 1);
+                                    scratch.tile_ds[ds_idx] += 1.0;
+                                }
+                            }
+                        }
+                    }
+                    for &(mm, tmu) in &scratch.targ_markers {
+                        let a1 = targ_gt.allele(tmu, h) as usize;
+                        let a2 = targ_gt.allele(tmu, h + 1) as usize;
+                        if a1 == 0 && a2 == 0 {
                             continue;
                         }
-                        let slot = if has_qc { scratch.out_slot_map[mm] } else { mm };
-                        scratch.tile_hap[slot * FUSED_TILE_HAP_STRIDE + (ls << 1) + hap_off] =
-                            al_u16 as u8;
-                        if options.include_ds {
-                            let n_alt = scratch.n_alleles[mm].saturating_sub(1);
-                            if n_alt == 1 {
-                                scratch.tile_ds[scratch.tile_ds_offsets[slot] + ls] += 1.0;
-                            } else if n_alt > 1 {
-                                let ds_idx = scratch.tile_ds_offsets[slot]
-                                    + ls * n_alt
-                                    + (al_u16 as usize - 1);
-                                scratch.tile_ds[ds_idx] += 1.0;
+                        if !has_qc {
+                            let off = scratch.al_offsets[mm];
+                            if a1 > 0 {
+                                scratch.sum_al_probs_f64[off + a1] += 1.0;
+                                scratch.sum_al_probs2_f64[off + a1] += 1.0;
+                            }
+                            if a2 > 0 {
+                                scratch.sum_al_probs_f64[off + a2] += 1.0;
+                                scratch.sum_al_probs2_f64[off + a2] += 1.0;
                             }
                         }
-                    }
-                }
-                for &(mm, tmu) in &scratch.targ_markers {
-                    let a1 = targ_gt.allele(tmu, h) as usize;
-                    let a2 = targ_gt.allele(tmu, h + 1) as usize;
-                    if a1 == 0 && a2 == 0 {
-                        continue;
-                    }
-                    if !has_qc {
-                        let off = scratch.al_offsets[mm];
-                        if a1 > 0 {
-                            scratch.sum_al_probs_f64[off + a1] += 1.0;
-                            scratch.sum_al_probs2_f64[off + a1] += 1.0;
-                        }
-                        if a2 > 0 {
-                            scratch.sum_al_probs_f64[off + a2] += 1.0;
-                            scratch.sum_al_probs2_f64[off + a2] += 1.0;
-                        }
-                    }
-                    if !has_qc || scratch.keep_mask[mm] {
-                        let slot = if has_qc { scratch.out_slot_map[mm] } else { mm };
-                        let th_off = slot * FUSED_TILE_HAP_STRIDE + (ls << 1);
-                        scratch.tile_hap[th_off] = a1 as u8;
-                        scratch.tile_hap[th_off + 1] = a2 as u8;
-                        if options.include_ds {
-                            let n_alt = scratch.n_alleles[mm].saturating_sub(1);
-                            if n_alt == 1 {
-                                scratch.tile_ds[scratch.tile_ds_offsets[slot] + ls] =
-                                    (usize::from(a1 == 1) + usize::from(a2 == 1)) as f32;
-                            } else if n_alt > 1 {
-                                let ds_base = scratch.tile_ds_offsets[slot] + ls * n_alt;
-                                if a1 > 0 {
-                                    scratch.tile_ds[ds_base + a1 - 1] += 1.0;
-                                }
-                                if a2 > 0 {
-                                    scratch.tile_ds[ds_base + a2 - 1] += 1.0;
+                        if !has_qc || scratch.keep_mask[mm] {
+                            let slot = if has_qc { scratch.out_slot_map[mm] } else { mm };
+                            let th_off = slot * FUSED_TILE_HAP_STRIDE + (ls << 1);
+                            scratch.tile_hap[th_off] = a1 as u8;
+                            scratch.tile_hap[th_off + 1] = a2 as u8;
+                            if options.include_ds {
+                                let n_alt = scratch.n_alleles[mm].saturating_sub(1);
+                                if n_alt == 1 {
+                                    scratch.tile_ds[scratch.tile_ds_offsets[slot] + ls] =
+                                        (usize::from(a1 == 1) + usize::from(a2 == 1)) as f32;
+                                } else if n_alt > 1 {
+                                    let ds_base = scratch.tile_ds_offsets[slot] + ls * n_alt;
+                                    if a1 > 0 {
+                                        scratch.tile_ds[ds_base + a1 - 1] += 1.0;
+                                    }
+                                    if a2 > 0 {
+                                        scratch.tile_ds[ds_base + a2 - 1] += 1.0;
+                                    }
                                 }
                             }
                         }
                     }
+                    if track_sparse {
+                        let est = scratch.rhh.seq_alt_alleles(u1).len()
+                            + scratch.rhh.seq_alt_alleles(u2).len()
+                            + scratch.targ_markers.len();
+                        visited_cells += est.min(n_m) as u64;
+                    }
+                    continue;
                 }
-                if track_sparse {
-                    let est = scratch.rhh.seq_alt_alleles(u1).len()
-                        + scratch.rhh.seq_alt_alleles(u2).len()
-                        + scratch.targ_markers.len();
-                    visited_cells += est.min(n_m) as u64;
-                }
-                continue;
-            }
+                Some(u1)
+            } else {
+                None
+            };
 
-            let totals = eval_sparse_diploid_sample(imp_data, cluster_sp, h, range, scratch);
+            let totals = eval_sparse_diploid_sample(
+                imp_data,
+                cluster_sp,
+                h,
+                known_single_h1,
+                range,
+                scratch,
+            );
             if track_sparse {
                 visited_cells += scratch.dirty_markers.len() as u64;
             }
@@ -1706,7 +1723,7 @@ where
 
 #[inline]
 fn shard_reorder_budget_bytes(n_threads: usize) -> usize {
-    (n_threads.saturating_mul(64 * 1024 * 1024)).clamp(1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024)
+    (n_threads.saturating_mul(16 * 1024 * 1024)).clamp(128 * 1024 * 1024, 1024 * 1024 * 1024)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2064,6 +2081,7 @@ fn eval_sparse_diploid_sample(
     imp_data: &ImpData<'_>,
     cluster_sp: &ClusterHandle<'_>,
     h: usize,
+    known_single_h1: Option<usize>,
     range: FusedTask,
     scratch: &mut EmitterScratch,
 ) -> EvalPairTotals {
@@ -2074,18 +2092,29 @@ fn eval_sparse_diploid_sample(
         &mut scratch.dirty_markers,
         n_m,
     );
-    let (tot1, tot1_p1) = set_hap_al_probs_inner::<true>(
-        imp_data,
-        cluster_sp,
-        h,
-        range,
-        &scratch.rhh,
-        &scratch.al_offsets,
-        &scratch.n_alleles,
-        &mut scratch.seq,
-        Some((&mut scratch.marker_gen, stamp, &mut scratch.dirty_markers)),
-        &mut scratch.a1_probs,
-    );
+    let (tot1, tot1_p1) = if let Some(u1) = known_single_h1 {
+        apply_single_seq::<true>(
+            u1,
+            &scratch.rhh,
+            &scratch.al_offsets,
+            Some((&mut scratch.marker_gen, stamp, &mut scratch.dirty_markers)),
+            &mut scratch.a1_probs,
+        );
+        (1.0, 1.0)
+    } else {
+        set_hap_al_probs_inner::<true>(
+            imp_data,
+            cluster_sp,
+            h,
+            range,
+            &scratch.rhh,
+            &scratch.al_offsets,
+            &scratch.n_alleles,
+            &mut scratch.seq,
+            Some((&mut scratch.marker_gen, stamp, &mut scratch.dirty_markers)),
+            &mut scratch.a1_probs,
+        )
+    };
     let (tot2, tot2_p1) = set_hap_al_probs_inner::<true>(
         imp_data,
         cluster_sp,
@@ -2314,6 +2343,31 @@ fn accumulate_active_seqs(
     seq.seq_indices.len()
 }
 
+#[inline]
+fn apply_single_seq<const SPARSE: bool>(
+    u: usize,
+    rhh: &RefHapHash,
+    al_offsets: &[usize],
+    mut dirty: Option<(&mut [u32], u32, &mut Vec<usize>)>,
+    al_probs: &mut [f32],
+) {
+    for &(mm_u32, al_u16) in rhh.seq_alt_alleles(u) {
+        let mm = mm_u32 as usize;
+        if SPARSE
+            && let Some((marker_gen, stamp, dirty_markers)) = &mut dirty
+            && marker_gen[mm] != *stamp
+        {
+            marker_gen[mm] = *stamp;
+            dirty_markers.push(mm);
+        }
+        let off = al_offsets[mm];
+        if !SPARSE {
+            al_probs[off] = 0.0_f32;
+        }
+        al_probs[off + (al_u16 as usize)] = 1.0_f32;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn set_hap_al_probs_inner<const SPARSE: bool>(
     imp_data: &ImpData<'_>,
@@ -2337,16 +2391,6 @@ fn set_hap_al_probs_inner<const SPARSE: bool>(
             }
         }
     };
-    let mut mark_dirty = |mm: usize| {
-        if SPARSE
-            && let Some((marker_gen, stamp, dirty_markers)) = &mut dirty
-            && marker_gen[mm] != *stamp
-        {
-            marker_gen[mm] = *stamp;
-            dirty_markers.push(mm);
-        }
-    };
-
     if rhh.n_unique_seqs() == 0 {
         set_all_ref(al_probs);
         return (0.0, 0.0);
@@ -2359,17 +2403,19 @@ fn set_hap_al_probs_inner<const SPARSE: bool>(
     }
     if n_seq == 1 {
         set_all_ref(al_probs);
-        for &(mm_u32, al_u16) in rhh.seq_alt_alleles(seq.seq_indices[0]) {
-            let mm = mm_u32 as usize;
-            mark_dirty(mm);
-            let off = al_offsets[mm];
-            if !SPARSE {
-                al_probs[off] = 0.0_f32;
-            }
-            al_probs[off + (al_u16 as usize)] = 1.0_f32;
-        }
+        apply_single_seq::<SPARSE>(seq.seq_indices[0], rhh, al_offsets, dirty, al_probs);
         return (1.0, 1.0);
     }
+
+    let mut mark_dirty = |mm: usize| {
+        if SPARSE
+            && let Some((marker_gen, stamp, dirty_markers)) = &mut dirty
+            && marker_gen[mm] != *stamp
+        {
+            marker_gen[mm] = *stamp;
+            dirty_markers.push(mm);
+        }
+    };
 
     let clust_rel_end = clust_end - ref_start;
     let mut tot_prob = 0.0_f32;

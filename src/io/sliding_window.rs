@@ -739,8 +739,53 @@ pub struct GlSlidingWindow {
 }
 
 impl GlSlidingWindow {
+    /// Creates a `GlSlidingWindow` using genetic distance `window_cm` (capped by `window_markers`)
+    /// and `overlap_cm`, unified with `TargSlidingWindow` / `RefGlSlidingWindow`.
+    pub fn new_cm<G: GlRecordIter + 'static>(
+        mut gl_it: G,
+        gen_map: Arc<GeneticMap>,
+        ped: Option<Pedigree>,
+        window_cm: f32,
+        window_markers: usize,
+        overlap_cm: f32,
+    ) -> Result<Self> {
+        validate_cm_window_params(window_cm, overlap_cm, window_markers)?;
+        let samples = Arc::clone(gl_it.samples());
+        let pedigree = ped
+            .or_else(|| gl_it.pedigree().cloned())
+            .unwrap_or_else(|| Pedigree::unrelated(samples.len()));
+        let (tx, rx) = bounded::<Result<Window>>(0);
+        let gm = Arc::clone(&gen_map);
+        let s_clone = Arc::clone(&samples);
+
+        let handle = thread::Builder::new()
+            .name("gl-sliding-window-cm".into())
+            .spawn(move || {
+                let res = run_gl_cm_loop(
+                    &mut gl_it,
+                    &s_clone,
+                    &gm,
+                    window_cm,
+                    window_markers,
+                    overlap_cm,
+                    &tx,
+                );
+                if let Err(e) = res {
+                    let _ = tx.send(Err(e));
+                }
+            })?;
+
+        Ok(Self {
+            samples,
+            pedigree,
+            gen_map,
+            channel: WindowChannel::new(rx, handle),
+            cum_markers: 0,
+        })
+    }
+
     /// Creates a `GlSlidingWindow` using marker-count `max_markers` and `overlap_markers`
-    /// (`beagle4/vcf/VcfWindow.java`, default `50_000` / `3_000`).
+    /// (`beagle4/vcf/VcfWindow.java`, explicit override via `--gl-window` / `--gl-overlap`).
     pub fn new<G: GlRecordIter + 'static>(
         mut gl_it: G,
         gen_map: Arc<GeneticMap>,
@@ -902,4 +947,259 @@ fn run_gl_marker_loop<G: GlRecordIter>(
         }
     }
     Ok(())
+}
+
+fn run_gl_cm_loop<G: GlRecordIter>(
+    gl_it: &mut G,
+    samples: &Arc<SampleTable>,
+    gen_map: &Arc<GeneticMap>,
+    window_cm: f32,
+    window_markers: usize,
+    overlap_cm: f32,
+    tx: &crossbeam_channel::Sender<Result<Window>>,
+) -> Result<()> {
+    let with_gt = gl_it.has_gt();
+    let overlap_markers = (window_markers >> 2).max(1);
+    let mut next_rec = gl_it.next_record()?;
+    if next_rec.is_none() {
+        bail!("no GL/PL records found");
+    }
+    let mut overlap: Vec<GlMarkerRecord> = Vec::new();
+    let mut recs: Vec<GlMarkerRecord> = Vec::with_capacity(window_markers.min(8192));
+    let mut window_index = 0usize;
+
+    while let Some(ref cur) = next_rec {
+        let chrom_idx = cur.marker.chrom_idx;
+        let next_cm = gen_map.gen_pos(chrom_idx, cur.marker.pos)?;
+        let end_cm = if overlap.is_empty() {
+            next_cm + window_cm as f64
+        } else {
+            next_cm + (window_cm - overlap_cm) as f64
+        };
+        let end_pos = gen_map.base_pos(chrom_idx, end_cm)? as i64;
+
+        let overlap_end = overlap.len();
+        recs.clear();
+        recs.append(&mut overlap);
+
+        while let Some(ref c) = next_rec
+            && c.marker.chrom_idx == chrom_idx
+            && (c.marker.pos as i64) < end_pos
+            && recs.len() < window_markers
+        {
+            recs.push(next_rec.take().unwrap());
+            next_rec = gl_it.next_record()?;
+        }
+        // Guarantee forward progress if window_cm is narrower than one marker step.
+        if recs.len() == overlap_end
+            && let Some(ref c) = next_rec
+            && c.marker.chrom_idx == chrom_idx
+        {
+            recs.push(next_rec.take().unwrap());
+            next_rec = gl_it.next_record()?;
+        }
+        // Keep co-located markers sharing the same (chrom_idx, pos) together in one window.
+        if let Some(last) = recs.last() {
+            let last_pos = last.marker.pos;
+            while let Some(ref c) = next_rec
+                && c.marker.chrom_idx == chrom_idx
+                && c.marker.pos == last_pos
+            {
+                recs.push(next_rec.take().unwrap());
+                next_rec = gl_it.next_record()?;
+            }
+        }
+
+        window_index += 1;
+        let last_window = next_rec.is_none();
+        let chrom_end = next_rec
+            .as_ref()
+            .is_none_or(|n| n.marker.chrom_idx != chrom_idx);
+        let overlap_start = if chrom_end || overlap_cm == 0.0 {
+            recs.len()
+        } else {
+            let last_pos = recs.last().unwrap().marker.pos;
+            let mut idx = compute_cm_overlap_start(
+                &recs,
+                |r| r.marker.pos,
+                gen_map,
+                (chrom_idx, last_pos, overlap_cm),
+                overlap_markers,
+                overlap_end,
+            )?;
+            if idx < recs.len() {
+                let p = recs[idx].marker.pos;
+                while idx > overlap_end + 1 && recs[idx - 1].marker.pos == p {
+                    idx -= 1;
+                }
+            }
+            idx
+        };
+
+        let gl_mat = build_gl_matrix(&recs, Arc::clone(samples), with_gt)?;
+        let indices = MarkerIndices::target_only(overlap_end, overlap_start, recs.len())?;
+        let window = Window::new(
+            Arc::clone(gen_map),
+            window_index,
+            last_window,
+            indices,
+            None,
+            Some(gl_mat),
+            None,
+        )?;
+
+        if !chrom_end && overlap_start < recs.len() {
+            overlap.extend(recs.drain(overlap_start..));
+        }
+        recs.clear();
+        if tx.send(Ok(window)).is_err() {
+            return Ok(());
+        }
+        if last_window {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::ChromIds;
+    use crate::io::{GlMarkerRecord, MarkerMeta};
+
+    struct VecGlIter {
+        samples: Arc<SampleTable>,
+        recs: std::collections::VecDeque<GlMarkerRecord>,
+    }
+
+    impl GlRecordIter for VecGlIter {
+        fn samples(&self) -> &Arc<SampleTable> {
+            &self.samples
+        }
+
+        fn chrom_ids(&self) -> &crate::io::SharedChromIds {
+            unreachable!("unused in GlSlidingWindow::new_cm unit test")
+        }
+
+        fn has_gt(&self) -> bool {
+            false
+        }
+
+        fn next_record(&mut self) -> Result<Option<GlMarkerRecord>> {
+            Ok(self.recs.pop_front())
+        }
+    }
+
+    #[test]
+    fn gl_sliding_window_cm_splits_and_keeps_colocated_markers_together() {
+        let mut chrom_ids = ChromIds::new();
+        let c0 = chrom_ids.get_or_insert("1").unwrap();
+        let samples = Arc::new(SampleTable::all_diploid(vec!["S0".into()]).unwrap());
+        let mut recs = std::collections::VecDeque::new();
+        // 10 positions from 0 to 9 Mb (0 to 9 cM under default 1 cM/Mb map), plus a duplicate
+        // co-located site at 5_000_000 bp (exact window boundary if window_cm = 5.0).
+        let positions = [
+            1_000_000u32,
+            2_000_000,
+            3_000_000,
+            4_000_000,
+            5_000_000,
+            5_000_000,
+            6_000_000,
+            7_000_000,
+            8_000_000,
+            9_000_000,
+        ];
+        for (i, &pos) in positions.iter().enumerate() {
+            let alleles = if i == 5 { "A\tT" } else { "A\tG" };
+            recs.push_back(GlMarkerRecord {
+                marker: MarkerMeta {
+                    chrom_idx: c0,
+                    pos,
+                    end_pos: -1,
+                    id: format!("m{i}"),
+                    alleles: alleles.into(),
+                    n_alleles: 2,
+                    meta: None,
+                },
+                pls: Some(vec![0, 20, 40]),
+                gt_alleles: None,
+                gt_phased: None,
+            });
+        }
+
+        let it = VecGlIter {
+            samples,
+            recs,
+        };
+        let gen_map = Arc::new(GeneticMap::default());
+        let mut sw = GlSlidingWindow::new_cm(it, gen_map, None, 4.5, 100_000, 1.5).unwrap();
+        let mut wins = Vec::new();
+        while let Some(w) = sw.next_window().unwrap() {
+            wins.push(w);
+        }
+        assert_eq!(sw.cum_markers(), positions.len());
+        assert!(wins.len() >= 2, "expected multiple cM windows, got {}", wins.len());
+        // Co-located 5_000_000 pair must never be split across consecutive windows.
+        for w in &wins {
+            let mt = w.targ_gl.as_ref().unwrap().markers();
+            let count_5m = (0..mt.len()).filter(|&m| mt.pos(m) == 5_000_000).count();
+            assert!(count_5m == 0 || count_5m == 2);
+        }
+        assert!(wins[1].indices.overlap_end >= 1);
+    }
+
+    #[test]
+    fn gl_sliding_window_cm_window2_spans_full_window_cm() {
+        let mut chrom_ids = ChromIds::new();
+        let c0 = chrom_ids.get_or_insert("1").unwrap();
+        let samples = Arc::new(SampleTable::all_diploid(vec!["S0".into()]).unwrap());
+        let mut recs = std::collections::VecDeque::new();
+        // 0..=15 Mb at 0.5 Mb spacing (1 cM/Mb default map -> 0..=15 cM).
+        // With window_cm = 6.0 and overlap_cm = 2.0:
+        // - Window 1 starts at 0 cM -> ends < 6 cM (last marker 5.5 Mb), overlap ~[3.5..=5.5 Mb]
+        // - Window 2 has next_rec at 6.0 Mb -> ends < 10 cM (last marker 9.5 Mb),
+        //   so total span on window 2 is ~6.0 cM (NOT 4.0 cM from double-subtracting overlap_cm).
+        for i in 0..=30u32 {
+            let pos = i * 500_000;
+            recs.push_back(GlMarkerRecord {
+                marker: MarkerMeta {
+                    chrom_idx: c0,
+                    pos,
+                    end_pos: -1,
+                    id: format!("m{i}"),
+                    alleles: "A\tG".into(),
+                    n_alleles: 2,
+                    meta: None,
+                },
+                pls: Some(vec![0, 20, 40]),
+                gt_alleles: None,
+                gt_phased: None,
+            });
+        }
+        let it = VecGlIter { samples, recs };
+        let gen_map = Arc::new(GeneticMap::default());
+        let mut sw = GlSlidingWindow::new_cm(it, gen_map.clone(), None, 6.0, 100_000, 2.0).unwrap();
+        let mut wins = Vec::new();
+        while let Some(w) = sw.next_window().unwrap() {
+            wins.push(w);
+        }
+        assert_eq!(sw.cum_markers(), 31);
+        assert!(wins.len() >= 3, "expected >=3 windows, got {}", wins.len());
+        let mt2 = wins[1].targ_gl.as_ref().unwrap().markers();
+        let w2_start_cm = gen_map.gen_pos(c0, mt2.pos(0)).unwrap();
+        let w2_end_cm = gen_map.gen_pos(c0, mt2.pos(mt2.len() - 1)).unwrap();
+        let w2_span_cm = w2_end_cm - w2_start_cm;
+        // Full 6.0 cM window minus at most one 0.5 cM marker step on each end (>= 5.0 cM).
+        assert!(
+            w2_span_cm >= 5.5,
+            "window 2 span {w2_span_cm:.2} cM too narrow (expected full ~6.0 cM, start={w2_start_cm:.2}, end={w2_end_cm:.2})"
+        );
+        assert!(
+            mt2.pos(mt2.len() - 1) >= 9_500_000,
+            "window 2 ended too early at {} bp",
+            mt2.pos(mt2.len() - 1)
+        );
+    }
 }

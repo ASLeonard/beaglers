@@ -454,8 +454,8 @@ pub struct CliArgs {
     pub cluster: f32,
 
     // ── Genotype Likelihoods (GL) ────────────────────────────────────────────
-    /// Build reference-guided haplotype-cluster DAG in --gl/--gtgl mode
-    #[arg(long, help_heading = "Genotype Likelihoods (GL)")]
+    /// Use chunked reference-only PBWT L&S calling in --gl/--gtgl mode
+    #[arg(long, hide = true, help_heading = "Genotype Likelihoods (GL)")]
     pub gl_ref_dag: bool,
 
     /// Allele miscall error rate for GL HMM emission probabilities
@@ -480,26 +480,24 @@ pub struct CliArgs {
     )]
     pub maxlr: f32,
 
-    /// GL sliding window length in markers
+    /// Explicit GL sliding window length in markers (overrides --window cM mode)
     #[arg(
         long,
-        default_value_t = 100_000,
         value_parser = parse_pos_usize,
         value_name = "INT",
         hide = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
-    pub gl_window: usize,
+    pub gl_window: Option<usize>,
 
-    /// GL window overlap length in markers
+    /// Explicit GL window overlap length in markers (overrides --overlap cM mode)
     #[arg(
         long,
-        default_value_t = 3_000,
         value_name = "INT",
         hide = true,
         help_heading = "Genotype Likelihoods (GL)"
     )]
-    pub gl_overlap: usize,
+    pub gl_overlap: Option<usize>,
 
     /// Number of GL DAG burn-in iterations
     #[arg(
@@ -1000,6 +998,21 @@ mod tests {
     fn bgzf_level_defaults_and_bounds() {
         let def = parse(&["--gt", "in.vcf.gz", "--out", "imputed"]).unwrap();
         assert_eq!(def.bgzf_level, 4);
+        assert_eq!(def.gl_window, None);
+        assert_eq!(def.gl_overlap, None);
+        let gl_ov = parse(&[
+            "--gl",
+            "in.vcf.gz",
+            "--out",
+            "called",
+            "--gl-window",
+            "500",
+            "--gl-overlap",
+            "50",
+        ])
+        .unwrap();
+        assert_eq!(gl_ov.gl_window, Some(500));
+        assert_eq!(gl_ov.gl_overlap, Some(50));
         assert_eq!(def.sample_chunk, Some(crate::core::DEFAULT_SAMPLE_CHUNK));
         let off = parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--sample-chunk", "0"]).unwrap();
         assert_eq!(off.sample_chunk, None);

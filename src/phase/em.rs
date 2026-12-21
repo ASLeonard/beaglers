@@ -78,6 +78,8 @@ impl ParamEstimates {
     }
 }
 
+const EM_CHK_STRIDE: usize = 64;
+
 /// Per-thread EM statistics generator for a haploid Li & Stephens HMM
 /// (`beagle5/phase/HmmParamData.java`).
 pub struct HmmParamData<'a> {
@@ -92,7 +94,8 @@ pub struct HmmParamData<'a> {
     states: BasicPhaseStates<'a>,
     fwd: Vec<f32>,
     bwd: Vec<f32>,
-    saved_bwd: Vec<f32>,
+    chk_bwd: Vec<f32>,
+    block_bwd: Vec<f32>,
     em_probs: [f32; 2],
 
     mismatch_cnt: usize,
@@ -107,6 +110,8 @@ impl<'a> HmmParamData<'a> {
         let max_states = fpd.config.phase_states;
         let plane_stride = max_states.div_ceil(64);
         let n_markers = fpd.stage1_targ_gt.n_markers();
+        let n_chk = n_markers.div_ceil(EM_CHK_STRIDE).saturating_sub(1);
+        let block_len = n_markers.min(EM_CHK_STRIDE);
         let gen_dist = fpd.stage1_map.gen_dist();
         let states = BasicPhaseStates::new(phase_ibs, max_states);
 
@@ -122,7 +127,8 @@ impl<'a> HmmParamData<'a> {
             states,
             fwd: vec![0.0f32; max_states],
             bwd: vec![0.0f32; max_states],
-            saved_bwd: vec![0.0f32; n_markers * max_states],
+            chk_bwd: vec![0.0f32; n_chk * max_states],
+            block_bwd: vec![0.0f32; block_len * max_states],
             em_probs: [1.0f32 - p_mismatch, p_mismatch],
             mismatch_cnt: 0,
             sum_mismatch_prob: 0.0,
@@ -174,32 +180,84 @@ impl<'a> HmmParamData<'a> {
     }
 
     fn get_param_data(&mut self, al_match_bits: &[u64], n_states: usize) {
+        if self.n_markers == 0 {
+            return;
+        }
         let val_stride = self.max_states;
         let bit_stride = self.plane_stride;
-        self.bwd[..n_states].fill(1.0f32);
-        let last_off = (self.n_markers - 1) * val_stride;
-        self.saved_bwd[last_off..last_off + n_states].fill(1.0f32);
-        for m in (0..self.n_markers - 1).rev() {
-            let m_p1 = m + 1;
-            let p1_bit_off = m_p1 * bit_stride;
-            hmm::bwd_update_bits_with_isa(
-                &mut self.bwd,
-                self.p_recomb[m_p1],
-                &self.em_probs,
-                &al_match_bits[p1_bit_off..],
-                n_states,
-                self.use_avx512,
-            );
-            let cur_off = m * val_stride;
-            self.saved_bwd[cur_off..cur_off + n_states].copy_from_slice(&self.bwd[..n_states]);
+        let n_blocks = self.n_markers.div_ceil(EM_CHK_STRIDE);
+
+        // Pass 1: sweep backward once to checkpoint bwd at internal block boundaries.
+        if n_blocks > 1 {
+            self.bwd[..n_states].fill(1.0f32);
+            let mut cur_m = self.n_markers - 1;
+            for b in (0..n_blocks - 1).rev() {
+                let target_m = (b + 1) * EM_CHK_STRIDE - 1;
+                while cur_m > target_m {
+                    let p1_bit_off = cur_m * bit_stride;
+                    hmm::bwd_update_bits_with_isa(
+                        &mut self.bwd,
+                        self.p_recomb[cur_m],
+                        &self.em_probs,
+                        &al_match_bits[p1_bit_off..],
+                        n_states,
+                        self.use_avx512,
+                    );
+                    cur_m -= 1;
+                }
+                let ck_off = b * val_stride;
+                self.chk_bwd[ck_off..ck_off + n_states].copy_from_slice(&self.bwd[..n_states]);
+            }
         }
+
+        // Pass 2: replay each block's backward rows into cache-resident block_bwd, then step forward.
         let h_factor = (n_states as f32) / ((n_states as f32) - 1.0f32);
         self.fwd[..n_states].fill(1.0f32 / (n_states as f32));
         let mut sum = 1.0f32;
-        for m in 0..self.n_markers {
-            let off = m * bit_stride;
-            sum = self.fwd_step(m, &al_match_bits[off..], n_states, sum, h_factor);
+        let mut block_bwd = std::mem::take(&mut self.block_bwd);
+        for b in 0..n_blocks {
+            let b_start = b * EM_CHK_STRIDE;
+            let b_end = (b_start + EM_CHK_STRIDE).min(self.n_markers);
+            let b_len = b_end - b_start;
+
+            if b + 1 < n_blocks {
+                let ck_off = b * val_stride;
+                self.bwd[..n_states].copy_from_slice(&self.chk_bwd[ck_off..ck_off + n_states]);
+            } else {
+                self.bwd[..n_states].fill(1.0f32);
+            }
+            let last_local_off = (b_len - 1) * val_stride;
+            block_bwd[last_local_off..last_local_off + n_states]
+                .copy_from_slice(&self.bwd[..n_states]);
+            for local_m in (0..b_len - 1).rev() {
+                let m_p1 = b_start + local_m + 1;
+                let p1_bit_off = m_p1 * bit_stride;
+                hmm::bwd_update_bits_with_isa(
+                    &mut self.bwd,
+                    self.p_recomb[m_p1],
+                    &self.em_probs,
+                    &al_match_bits[p1_bit_off..],
+                    n_states,
+                    self.use_avx512,
+                );
+                let cur_off = local_m * val_stride;
+                block_bwd[cur_off..cur_off + n_states].copy_from_slice(&self.bwd[..n_states]);
+            }
+
+            for m in b_start..b_end {
+                let off = m * bit_stride;
+                let bwd_off = (m - b_start) * val_stride;
+                sum = self.fwd_step(
+                    m,
+                    &al_match_bits[off..],
+                    n_states,
+                    sum,
+                    h_factor,
+                    &block_bwd[bwd_off..bwd_off + n_states],
+                );
+            }
         }
+        self.block_bwd = block_bwd;
     }
 
     fn fwd_step(
@@ -209,12 +267,12 @@ impl<'a> HmmParamData<'a> {
         n_states: usize,
         last_sum: f32,
         h_factor: f32,
+        bwd_m: &[f32],
     ) -> f32 {
         let p_switch = self.p_recomb[m];
         let shift = p_switch / (n_states as f32);
         let scale = (1.0f32 - p_switch) / last_sum;
         let no_switch_scale = ((1.0f32 - p_switch) + shift) / last_sum;
-        let bwd_m = &self.saved_bwd[m * self.max_states..];
 
         let (fwd_sum, joint_state_sum, state_sum, mismatch_sum) = hmm::em_fwd_step_bits_with_isa(
             &mut self.fwd,
@@ -535,5 +593,175 @@ mod tests {
         assert_eq!(r1.0, r16.0, "PbwtPhaser::init_phase differs across thread counts");
         assert_eq!(r1.1, r16.1, "EM p_mismatch differs across thread counts");
         assert_eq!(r1.2, r16.2, "EM recomb_intensity differs across thread counts");
+    }
+
+    #[test]
+    fn checkpointed_em_matches_full_matrix_bit_for_bit() {
+        let use_avx512 = hmm::has_avx512();
+        let p_mismatch = 0.0023f32;
+        let em_probs = [1.0f32 - p_mismatch, p_mismatch];
+
+        // Minimal dummy `PbwtPhaseIbs` (never touched by `get_param_data`).
+        let mut dummy_mt = MarkerTable::new();
+        for m in 0..2usize {
+            dummy_mt
+                .push(0, ((m + 1) * 1000) as u32, -1, &format!("d{m}"), "A", &["G"], None)
+                .unwrap();
+        }
+        let dummy_samples =
+            Arc::new(SampleTable::all_diploid(vec!["S0".into(), "S1".into()]).unwrap());
+        let dummy_gt = TargetGT::new(
+            Arc::new(dummy_mt),
+            dummy_samples,
+            vec![0i16; 8],
+            BitArray::new(4),
+        )
+        .unwrap();
+        let dummy_mi = MarkerIndices::new(&[true, true], 0, 2).unwrap();
+        let dummy_window = Window::new(
+            Arc::new(GeneticMap::default()),
+            0,
+            true,
+            dummy_mi,
+            Some(dummy_gt),
+            None,
+            None,
+        )
+        .unwrap();
+        let dummy_ped = Pedigree::unrelated(2);
+        let dummy_fpd =
+            Arc::new(FixedPhaseData::new(&Config::default(), &dummy_ped, &dummy_window, None).unwrap());
+        let dummy_pd = PhaseData::new(dummy_fpd, 1).unwrap();
+        let dummy_coded = CodedSteps::new(&dummy_pd).unwrap();
+        let dummy_phase_ibs = PbwtPhaseIbs::new(&dummy_pd, &dummy_coded, false);
+
+        for &n_markers in &[1usize, 2, 63, 64, 65, 128, 129, 200] {
+            for &n_states in &[2usize, 53, 64, 67, 280] {
+                let max_states = n_states + 7; // exercise non-tight stride
+                let plane_stride = max_states.div_ceil(64);
+                let mut rng = BeagleRng::new(
+                    (n_markers as i64) * 1009 + (n_states as i64) * 37 + 11,
+                );
+                let gen_dist: Vec<f32> = (0..n_markers)
+                    .map(|m| if m == 0 { 0.0 } else { 0.001 + 0.0005 * ((m % 7) as f32) })
+                    .collect();
+                let p_recomb: Vec<f32> = (0..n_markers)
+                    .map(|m| {
+                        if m == 0 {
+                            0.0
+                        } else {
+                            0.005 + 0.004 * ((m % 9) as f32)
+                        }
+                    })
+                    .collect();
+                let mut al_match_bits = vec![0u64; n_markers * plane_stride];
+                for m in 0..n_markers {
+                    for s in 0..n_states {
+                        if rng.next_int(5) != 0 {
+                            al_match_bits[m * plane_stride + (s >> 6)] |= 1u64 << (s & 63);
+                        }
+                    }
+                }
+
+                // Naive full-matrix reference.
+                let mut ref_bwd = vec![0.0f32; max_states];
+                let mut saved_bwd = vec![0.0f32; n_markers * max_states];
+                ref_bwd[..n_states].fill(1.0f32);
+                saved_bwd[(n_markers - 1) * max_states..(n_markers - 1) * max_states + n_states]
+                    .fill(1.0f32);
+                for m in (0..n_markers - 1).rev() {
+                    let m_p1 = m + 1;
+                    hmm::bwd_update_bits_with_isa(
+                        &mut ref_bwd,
+                        p_recomb[m_p1],
+                        &em_probs,
+                        &al_match_bits[m_p1 * plane_stride..],
+                        n_states,
+                        use_avx512,
+                    );
+                    saved_bwd[m * max_states..m * max_states + n_states]
+                        .copy_from_slice(&ref_bwd[..n_states]);
+                }
+                let h_factor = (n_states as f32) / ((n_states as f32) - 1.0f32);
+                let mut ref_fwd = vec![0.0f32; max_states];
+                ref_fwd[..n_states].fill(1.0f32 / (n_states as f32));
+                let mut ref_sum = 1.0f32;
+                let mut ref_cnt = 0usize;
+                let mut ref_mm = 0.0f64;
+                let mut ref_gd = 0.0f64;
+                let mut ref_sw = 0.0f64;
+                for m in 0..n_markers {
+                    let p_switch = p_recomb[m];
+                    let shift = p_switch / (n_states as f32);
+                    let scale = (1.0f32 - p_switch) / ref_sum;
+                    let no_switch_scale = ((1.0f32 - p_switch) + shift) / ref_sum;
+                    let (fwd_sum, joint_state_sum, state_sum, mismatch_sum) =
+                        hmm::em_fwd_step_bits_with_isa(
+                            &mut ref_fwd,
+                            &saved_bwd[m * max_states..m * max_states + n_states],
+                            &al_match_bits[m * plane_stride..],
+                            n_states,
+                            shift,
+                            scale,
+                            no_switch_scale,
+                            &em_probs,
+                            use_avx512,
+                        );
+                    if state_sum > 0.0 {
+                        ref_cnt += 1;
+                        ref_mm += (mismatch_sum / state_sum) as f64;
+                        let sw = (h_factor * (1.0f32 - joint_state_sum / state_sum)) as f64;
+                        if sw > 0.0 {
+                            ref_gd += gen_dist[m] as f64;
+                            ref_sw += sw;
+                        }
+                    }
+                    ref_sum = fwd_sum;
+                }
+
+                let n_chk = n_markers.div_ceil(EM_CHK_STRIDE).saturating_sub(1);
+                let block_len = n_markers.min(EM_CHK_STRIDE);
+                let mut hpd = HmmParamData {
+                    use_avx512,
+                    n_markers,
+                    max_states,
+                    plane_stride,
+                    gen_dist: &gen_dist,
+                    p_recomb: &p_recomb,
+                    al_match_1_bits: Vec::new(),
+                    al_match_2_bits: Vec::new(),
+                    states: BasicPhaseStates::new(&dummy_phase_ibs, max_states),
+                    fwd: vec![0.0f32; max_states],
+                    bwd: vec![0.0f32; max_states],
+                    chk_bwd: vec![0.0f32; n_chk * max_states],
+                    block_bwd: vec![0.0f32; block_len * max_states],
+                    em_probs,
+                    mismatch_cnt: 0,
+                    sum_mismatch_prob: 0.0,
+                    sum_gen_dist: 0.0,
+                    sum_switch_prob: 0.0,
+                };
+                hpd.get_param_data(&al_match_bits, n_states);
+                assert_eq!(
+                    hpd.mismatch_cnt, ref_cnt,
+                    "mismatch_cnt m={n_markers} k={n_states}"
+                );
+                assert_eq!(
+                    hpd.sum_mismatch_prob.to_bits(),
+                    ref_mm.to_bits(),
+                    "sum_mismatch_prob m={n_markers} k={n_states}"
+                );
+                assert_eq!(
+                    hpd.sum_gen_dist.to_bits(),
+                    ref_gd.to_bits(),
+                    "sum_gen_dist m={n_markers} k={n_states}"
+                );
+                assert_eq!(
+                    hpd.sum_switch_prob.to_bits(),
+                    ref_sw.to_bits(),
+                    "sum_switch_prob m={n_markers} k={n_states}"
+                );
+            }
+        }
     }
 }

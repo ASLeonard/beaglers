@@ -586,6 +586,8 @@ fn run_ref_gl_pipeline<R: RefRecordIter + 'static, G: GlRecordIter + 'static>(
             let do_impute =
                 cfg.impute && window.indices.n_markers() > window.indices.n_targ_markers();
             let w_stats = if do_impute {
+                let _ = gv;
+                gl_ctx.gv_buf = None;
                 impute_window(cfg, window, &phased_targ, ids, w)?
             } else {
                 emit_gv_window(cfg, window, &phased_targ, gv, ids, w)?
@@ -623,13 +625,31 @@ fn run_gl_only_pipeline<G: GlRecordIter + 'static>(
 ) -> Result<RunSummary> {
     let mut sw = {
         let _prof = profiler::guard_window_read();
-        GlSlidingWindow::new(
-            gl_it,
-            Arc::clone(&gen_map),
-            ped,
-            cfg.gl_window,
-            cfg.gl_overlap,
-        )?
+        if cfg.gl_window.is_some() || cfg.gl_overlap.is_some() {
+            let max_markers = cfg.gl_window.unwrap_or(100_000);
+            let overlap_markers = cfg
+                .gl_overlap
+                .unwrap_or_else(|| 3_000.min(max_markers.saturating_sub(1)));
+            GlSlidingWindow::new(
+                gl_it,
+                Arc::clone(&gen_map),
+                ped,
+                max_markers,
+                overlap_markers,
+            )?
+        } else {
+            let gl_win_markers = (130_000_000usize / gl_it.samples().len().max(1))
+                .clamp(32_000, 200_000)
+                .min(cfg.window_markers);
+            GlSlidingWindow::new_cm(
+                gl_it,
+                Arc::clone(&gen_map),
+                ped,
+                cfg.window,
+                gl_win_markers,
+                cfg.overlap,
+            )?
+        }
     };
 
     let ped_owned = sw.ped().clone();
@@ -826,39 +846,12 @@ pub(crate) fn emit_gv_window(
             if n_al == 2 && n_gt == 3 {
                 let mut af1_sum = 0.0f64;
                 for s in 0..n_samples {
-                    let raw = gv.raw_probs(m, s);
-                    let r0 = raw[0];
-                    let r1 = raw[1];
-                    let r2 = raw[2];
-                    let mut best_idx = 0usize;
-                    let mut best_val = f32::NEG_INFINITY;
-                    if r0 > best_val {
-                        best_val = r0;
-                        best_idx = 0;
-                    }
-                    if r1 > best_val {
-                        best_val = r1;
-                        best_idx = 1;
-                    }
-                    if r2 > best_val {
-                        best_idx = 2;
-                    }
-                    let (ba1, ba2) = match best_idx {
-                        0 => (0u8, 0u8),
-                        1 => (0u8, 1u8),
-                        _ => (1u8, 1u8),
-                    };
-
-                    let sum = (r0 as f64) + (r1 as f64) + (r2 as f64);
-                    let (p0, p1, p2, alt_dose) = if sum > 0.0 && sum.is_finite() {
-                        let inv = 1.0 / sum;
-                        let p0 = (r0 as f64) * inv;
-                        let p1 = (r1 as f64) * inv;
-                        let p2 = (r2 as f64) * inv;
-                        (p0, p1, p2, p1 + 2.0 * p2)
-                    } else {
-                        let u = 1.0 / 3.0;
-                        (u, u, u, 0.0)
+                    let (p0, p1, p2, alt_dose, ba1, ba2) = match gv.bi_gp_and_best_gt(m, s) {
+                        Some(([p0, p1, p2], (ba1, ba2))) => (p0, p1, p2, p1 + 2.0 * p2, ba1, ba2),
+                        None => {
+                            let u = 1.0 / 3.0;
+                            (u, u, u, 0.0, 0u8, 0u8)
+                        }
                     };
                     af1_sum += alt_dose;
                     dosages.push(alt_dose as f32);
@@ -888,30 +881,16 @@ pub(crate) fn emit_gv_window(
                 scratch.gp_buf.resize(n_gt, 0.0);
                 scratch.dose_buf.resize(n_al, 0.0);
                 for s in 0..n_samples {
-                    let raw = gv.raw_probs(m, s);
+                    let (valid_sum, _) = gv.fill_gp_and_best_gt(m, s, &mut scratch.gp_buf[..n_gt]);
                     let mut best_idx = 0usize;
-                    let mut best_val = f32::NEG_INFINITY;
-                    let mut sum = 0.0f64;
-                    for (gt_i, &v) in raw.iter().enumerate() {
+                    let mut best_val = f64::NEG_INFINITY;
+                    for (gt_i, &v) in scratch.gp_buf[..n_gt].iter().enumerate() {
                         if v > best_val {
                             best_val = v;
                             best_idx = gt_i;
                         }
-                        let vf = v as f64;
-                        scratch.gp_buf[gt_i] = vf;
-                        sum += vf;
                     }
                     scratch.dose_buf[..n_al].fill(0.0);
-                    let valid_sum = sum > 0.0 && sum.is_finite();
-                    if valid_sum {
-                        let inv = 1.0 / sum;
-                        for v in &mut scratch.gp_buf[..n_gt] {
-                            *v *= inv;
-                        }
-                    } else {
-                        let u = 1.0 / (n_gt as f64);
-                        scratch.gp_buf[..n_gt].fill(u);
-                    }
 
                     let mut gt3_1 = 0.0f64;
                     let mut gt3_2 = 0.0f64;

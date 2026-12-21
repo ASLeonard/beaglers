@@ -659,6 +659,8 @@ pub fn run_ref_gl_chunked(
         let (phased_targ, gv, next_overlap) =
             gl_phase_window_with_ctx(cfg, &ped_owned, &window, overlap_haps.as_ref(), &mut gl_ctx)?;
         overlap_haps = next_overlap;
+        // Release full-cohort input GL probabilities immediately after calling/phasing.
+        window.targ_gl = None;
 
         let do_impute =
             cfg.impute && window.indices.n_markers() > window.indices.n_targ_markers();
@@ -685,6 +687,9 @@ pub fn run_ref_gl_chunked(
             next_window = sw.next_window()?;
             continue;
         }
+        // Release full-cohort GenotypeValues before chunked imputation allocates state buffers.
+        let _ = gv;
+        gl_ctx.gv_buf = None;
 
         let mut shard_paths = Vec::with_capacity(n_chunks);
         let mut chunk_counts = Vec::with_capacity(n_chunks);
