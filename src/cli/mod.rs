@@ -138,17 +138,6 @@ pub fn run_with_config(cfg: Config, chrom_ids: SharedChromIds) -> Result<RunSumm
             filters,
             explicit_map,
             gl_path,
-            false,
-            io_opts,
-        )?
-    } else if let Some(ref gtgl_path) = cfg.gtgl {
-        open_gl_reader_and_dispatch(
-            &cfg,
-            chrom_ids,
-            filters,
-            explicit_map,
-            gtgl_path,
-            true,
             io_opts,
         )?
     } else {
@@ -168,13 +157,12 @@ fn validate_config(cfg: &Config) -> Result<()> {
     }
     let n_inputs = usize::from(cfg.gt.is_some())
         + usize::from(cfg.bed.is_some())
-        + usize::from(cfg.gl.is_some())
-        + usize::from(cfg.gtgl.is_some());
+        + usize::from(cfg.gl.is_some());
     if n_inputs == 0 {
-        bail!("missing target input: specify --gt, --bed, --gl, or --gtgl");
+        bail!("missing target input: specify --gt, --bed, or --gl");
     }
     if n_inputs > 1 {
-        bail!("specify only one target input among --gt, --bed, --gl, and --gtgl");
+        bail!("specify only one target input among --gt, --bed, and --gl");
     }
     if cfg.window < 1.1 * cfg.overlap {
         bail!(
@@ -189,7 +177,7 @@ fn validate_config(cfg: &Config) -> Result<()> {
         _ => None,
     };
     if let Some((fmt_label, out_file)) = seq_out {
-        for input in [&cfg.gt, &cfg.gl, &cfg.gtgl, &cfg.ref_panel]
+        for input in [&cfg.gt, &cfg.gl, &cfg.ref_panel]
             .into_iter()
             .flatten()
         {
@@ -354,7 +342,6 @@ fn open_gl_reader_and_dispatch(
     filters: ExcludeFilters,
     explicit_map: Option<GeneticMap>,
     path: &Path,
-    with_gt: bool,
     io_opts: IoOptions,
 ) -> Result<RunSummary> {
     let gen_map = Arc::new(explicit_map.unwrap_or_default());
@@ -366,8 +353,6 @@ fn open_gl_reader_and_dispatch(
                 Arc::clone(&chrom_ids),
                 filters.clone(),
                 cfg.ped.as_deref(),
-                with_gt,
-                true,
                 cfg.maxlr,
                 io_opts,
             )?;
@@ -384,8 +369,6 @@ fn open_gl_reader_and_dispatch(
                 Arc::clone(&chrom_ids),
                 filters.clone(),
                 cfg.ped.as_deref(),
-                with_gt,
-                true,
                 cfg.maxlr,
                 io_opts,
             )?;

@@ -121,7 +121,6 @@ fn run_ref_gl_loop<R: RefRecordIter, G: GlRecordIter>(
     impute: bool,
     tx: &Sender<Result<Window>>,
 ) -> Result<()> {
-    let with_gt = gl_it.has_gt();
     run_ref_synced_loop(
         ref_it,
         || gl_it.next_record(),
@@ -143,7 +142,7 @@ fn run_ref_gl_loop<R: RefRecordIter, G: GlRecordIter>(
         |_, _, _| {},
         |window_index, last_window, indices, gl_recs, ref_recs| {
             let ref_panel = build_ref_panel(ref_recs, Arc::clone(ref_samples))?;
-            let gl_matrix = build_gl_matrix(gl_recs, Arc::clone(targ_samples), with_gt)?;
+            let gl_matrix = build_gl_matrix(gl_recs, Arc::clone(targ_samples))?;
             Window::new(
                 Arc::clone(gen_map),
                 window_index,

@@ -822,7 +822,6 @@ fn run_gl_marker_loop<G: GlRecordIter>(
     overlap_markers: usize,
     tx: &crossbeam_channel::Sender<Result<Window>>,
 ) -> Result<()> {
-    let with_gt = gl_it.has_gt();
     let mut next_rec = gl_it.next_record()?;
     if next_rec.is_none() {
         bail!("no GL/PL records found");
@@ -878,7 +877,7 @@ fn run_gl_marker_loop<G: GlRecordIter>(
             idx
         };
 
-        let gl_mat = build_gl_matrix(&recs, Arc::clone(samples), with_gt)?;
+        let gl_mat = build_gl_matrix(&recs, Arc::clone(samples))?;
         let indices = MarkerIndices::target_only(overlap_end, overlap_start, recs.len())?;
         let window = Window::new(
             Arc::clone(gen_map),

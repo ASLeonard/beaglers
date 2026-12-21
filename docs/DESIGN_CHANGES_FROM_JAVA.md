@@ -1,6 +1,6 @@
 # Design Changes from Java Beagle (Beagle 4.1 & 5.5)
 
-`beaglers` is a pure-Rust reimplementation and unification of **Beagle 5.5** (`beagle.27Feb25.75f.jar`, hard-call `GT` phasing & `ImpLS` imputation) and **Beagle 4.1** (`beagle.27Jan18.7e1.jar`, genotype-likelihood `GL`/`PL`/`gtgl` haplotype-cluster DAG calling & phasing).
+`beaglers` is a pure-Rust reimplementation and unification of **Beagle 5.5** (`beagle.27Feb25.75f.jar`, hard-call `GT` phasing & `ImpLS` imputation) and **Beagle 4.1** (`beagle.27Jan18.7e1.jar`, genotype-likelihood `GL`/`PL` haplotype-cluster DAG calling & phasing).
 
 While the statistical models match the upstream Beagle papers and Java implementations, **`beaglers` deliberately diverges from Java Beagle's exact numerical quirks, data layouts, concurrency architecture, RNG stream, and I/O stack** whenever doing so improves numerical stability, algorithmic scaling, code clarity, or 96-core HPC throughput.
 
@@ -16,7 +16,7 @@ While the statistical models match the upstream Beagle papers and Java implement
 | **Bit-Exact Parity Mode** | Reference baseline | Removed `--exact`, `JavaRng`, `JavaMinHeap`, and `1e-18` exact-parity heuristics | [src/core/config.rs](src/core/config.rs), [src/core/rng.rs](src/core/rng.rs) |
 | **CLI Interface** | `key=value` Java argument parser (`Par.java`), requiring `.vcf.gz` conversion and Java `-Xmx` tuning | `clap` v4 derive CLI (`--flag value`), extension-inferred `--out-format`, grouped help, `--ne`, `--min-dr2`, `--min-maf`, `--profile` | [src/cli/cli.rs](src/cli/cli.rs) |
 | **Memory Lifecycle** | JVM heap + stop-the-world GC headroom (commonly 30–50% RSS overhead) | Deterministic Rust ownership + `mimalloc` global allocator | [src/main.rs](src/main.rs) |
-| **Scoped Non-Goals (v1)** | Refined IBD (`ibd/`), `.bref` v1/v2, arbitrary `INFO`/`FORMAT` pass-through | Focused strictly on phasing, GL calling, imputation, core VCF tags (`GT`, `DS`, `AP1`/`AP2`, `GP`, `DR2`, `AF`, `IMP`, `END`), and native PLINK1/PLINK2/BCF/BREF3 I/O | [README.md](README.md) |
+| **Scoped Non-Goals (v1)** | Refined IBD (`ibd/`), `.bref` v1/v2, hybrid `gtgl=` mode, arbitrary `INFO`/`FORMAT` pass-through | Focused strictly on dedicated `--gt`/`--bed` or `--gl` inputs, phasing, GL calling, imputation, core VCF tags (`GT`, `DS`, `AP1`/`AP2`, `GP`, `DR2`, `AF`, `IMP`, `END`), and native PLINK1/PLINK2/BCF/BREF3 I/O | [README.md](README.md) |
 
 ---
 
@@ -80,6 +80,7 @@ While the statistical models match the upstream Beagle papers and Java implement
 - **Fused & Register-Unrolled HMM Kernels (`src/gl/single_baum.rs`, `src/gl/recomb_baum.rs`):** Single-pass fused normalization + child accumulation (`normalize_and_sum_update_trace`), zero-materialization 3-rectangle `PermittedStates` + sweep-line `HapSweepCursor` + factored forward transitions, level-fused backward sampling + GP pass, `n_copies == 4` register-unrolled backward sampling, and a dense `GlView::biallelic_gl_4` fast path.
 - **Bounded Pruning & Underflow Guards:** `SingleBaum::forward_algorithm` applies relative beam pruning (`BEAM_REL_CUTOFF = 1e-6 * max_val`) when `nodes.size() > 1`; `RestrictedDag` caps empty-IBS fallback edges at `EMPTY_IBS_FALLBACK_CAP = 32` by edge probability; both kernels guard against zero reachable emissions (unmasked transition fallback) and `bwd_sum <= 0.0` / `gt_probs_sum <= 0.0` (uniform genotype fallback).
 - **Reference-Guided DAG (`--gl-ref-dag`, `src/gl/gl_pipeline.rs`):** Builds forward/reverse `MergeableDag` / `RestrictedDag` structures concurrently purely from `--ref` haplotypes and streams target GL chunks through `HapPairSampler` / `RecombHapPairSampler`.
+- **Hybrid `gtgl=` Input Omitted:** Beagle 4.1's `gtgl=` hybrid hard-call + `GL`/`PL` input mode is intentionally omitted in favor of dedicated `--gt`/`--bed` or `--gl` inputs, removing `GlMatrix` hard-call sidecars, `GenotypeCorrection`, and `MaskedEndsGL` plumbing while keeping `--gl` overlap splicing (`GlView::with_overlap` + `with_fuzzy_err`) intact.
 - **Stage Telemetry (`--profile`):** Emits `[PROFILE_GL]` breaking down DAG (`flat`, `chunks`, `stitch`, `arena`, `rdag`) and Baum (`single`, `recomb`, `post`, `sample_max`) wall/CPU timings.
 
 ### Sex-Aware Haploid / Hemizygous Region Enforcement (`src/core/marker.rs`, `src/core/sample.rs`, `src/phase/`, `src/gl/`, `src/imp/`)
@@ -87,7 +88,7 @@ While the statistical models match the upstream Beagle papers and Java implement
 - **Zero-Het & 1-Chromosome Biology:** `beaglers` accepts `--haploid-contigs` (alias `--haploid-regions`), optional `--par` (alias `--par-regions`) diploid carve-outs, and explicit sample sex/ploidy metadata via `--sex-map`, `--haploid-samples`, or `.fam`/`.ped` column 5 `SEX` (preserving `SEX` codes in output `.fam`/`.psam`). Named intervals resolve read-only against `ChromIds` per window so unused contigs never pollute `##contig` headers, and `--haploid-contigs` errors loudly if markers match without explicit sex metadata.
 - **Pipeline Coverage:**
   - **Hard-call phasing (`GT`, `BED`):** Sanitizes contradictory hemizygous non-PAR heterozygotes to missing before phasing and uses 1-allele biological weight (`n_bio_haps`) in MAF, PBWT candidate/EM, Stage-1 `PhaseBaum2`, Stage-2 `Stage2Baum`, and single-marker phasing.
-  - **GL calling (`GL`, `gtgl`, `--gl-ref-dag`):** Reads linear haploid likelihoods via `pl_gl` (ignoring contradictory het `GT`), weights hemizygous samples 1× in `LinkageEquilibriumDag` and DAG sampling, runs exact 1D $O(E)$ forward-backward HMMs (`SingleBaum::run_haploid_with_buffers`, `RecombSingleBaum::run_haploid_recomb_with_buffers`) on all-haploid windows, and projects posteriors strictly onto the homozygous diagonal (`genotype_index(a, a)`) on mixed PAR/non-PAR windows.
+  - **GL calling (`GL`, `--gl-ref-dag`):** Reads linear haploid likelihoods (`genotype_index(a, a)`), weights hemizygous samples 1× in `LinkageEquilibriumDag` and DAG sampling, runs exact 1D $O(E)$ forward-backward HMMs (`SingleBaum::run_haploid_with_buffers`, `RecombSingleBaum::run_haploid_recomb_with_buffers`) on all-haploid windows, and projects posteriors strictly onto the homozygous diagonal (`genotype_index(a, a)`) on mixed PAR/non-PAR windows.
   - **`ImpLS` emission & `--sample-chunk`:** Disables diploid-only `fast_tiled`/`can_use_sparse_emit` shortcuts when `cohort_samples.any_hemizygous()` and haploid markers are present (preserving chunked BCF `combined_flags` parity even when chunk 0 is all-female), allocates `genotype_probs` whenever `--ap` is active with hemizygous haploid sites so PLINK hardcalls prioritize homozygous-only `GP`, and emits diploid-compliant `0|0`/`1|1` (`k|k`), `DS = 2 * p`, `AP1 = AP2 = p`, `GP(a1 != a2) = 0.0`, and 1-allele biological `INFO/AF` / `--min-maf` / `INFO/DR2`.
 
 ---

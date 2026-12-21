@@ -153,7 +153,7 @@ fn parse_io_buffer_mb(s: &str) -> std::result::Result<usize, String> {
         clap::ArgGroup::new("target_input")
             .required(true)
             .multiple(false)
-            .args(["gt", "bed", "gl", "gtgl"])
+            .args(["gt", "bed", "gl"])
     )
 )]
 pub struct CliArgs {
@@ -169,10 +169,6 @@ pub struct CliArgs {
     /// Target genotype likelihoods (GL/PL in .vcf/.vcf.gz/.bcf)
     #[arg(long, value_name = "PATH", help_heading = "Input / Output")]
     pub gl: Option<PathBuf>,
-
-    /// Hybrid hard-call + GL/PL target genotypes (.vcf/.vcf.gz/.bcf)
-    #[arg(long, value_name = "PATH", help_heading = "Input / Output")]
-    pub gtgl: Option<PathBuf>,
 
     /// Phased reference panel (.bref3, .vcf, .vcf.gz, or .bcf)
     #[arg(
@@ -484,7 +480,7 @@ pub struct CliArgs {
     pub cluster: f32,
 
     // ── Genotype Likelihoods (GL) ────────────────────────────────────────────
-    /// Build reference-guided haplotype-cluster DAG in --gl/--gtgl mode
+    /// Build reference-guided haplotype-cluster DAG in --gl mode
     #[arg(long, help_heading = "Genotype Likelihoods (GL)")]
     pub gl_ref_dag: bool,
 
@@ -737,7 +733,6 @@ impl CliArgs {
         cfg.gt = self.gt;
         cfg.bed = self.bed;
         cfg.gl = self.gl;
-        cfg.gtgl = self.gtgl;
         cfg.ref_panel = self.ref_panel;
         cfg.map = self.map;
         cfg.out = self.out;
@@ -1023,6 +1018,7 @@ mod tests {
         assert!(parse(&["--gt", "in.vcf.gz"]).is_err());
         assert!(parse(&["--out", "imputed"]).is_err());
         assert!(parse(&["--gt", "in.vcf.gz", "--bed", "cohort", "--out", "imputed"]).is_err());
+        assert!(parse(&["--gtgl", "in.vcf.gz", "--out", "out"]).is_err());
         assert!(parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--ne", "0"]).is_err());
         assert!(parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--io-buffer-mb", "512"]).is_err());
         assert!(parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--bgzf-level", "0"]).is_err());

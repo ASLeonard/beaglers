@@ -4,7 +4,7 @@ use beaglers::core::{
     RefPanel, RefRecord, SampleTable, Window,
 };
 use beaglers::gl::{
-    ConsensusPhaser, Dag, GenotypeCorrection, GenotypeValues, GlPipelineContext, GlView, HapPair,
+    ConsensusPhaser, Dag, GenotypeValues, GlPipelineContext, GlView, HapPair,
     LinkageEquilibriumDag, MergeableDag, RecombSingleBaum, RecombSingleNodes, RestrictedDag,
     SingleBaum, SingleNodes, gl_phase_window_with_ctx,
 };
@@ -99,7 +99,7 @@ fn dag_mergeable_invariants_and_ref_panel() {
 fn linkage_equilibrium_dag_freqs_and_min_clamp() {
     let markers = make_markers(4, Some(3));
     let samples = Arc::new(SampleTable::all_diploid(vec!["S0".into(), "S1".into()]).unwrap());
-    let mut builder = GlMatrix::builder(markers.clone(), samples.clone(), false);
+    let mut builder = GlMatrix::builder(markers.clone(), samples.clone());
 
     let mut pl2 = [0u8; 6];
     let mut pl3 = [0u8; 12];
@@ -108,12 +108,12 @@ fn linkage_equilibrium_dag_freqs_and_min_clamp() {
             // Both samples confidently 0/0 -> allele 1 has frequency 0 -> clamped to 0.01
             quantize_pl_values(&[0, 40, 80], 5000.0, &mut pl2[0..3]);
             quantize_pl_values(&[0, 40, 80], 5000.0, &mut pl2[3..6]);
-            builder.push_marker_pls(Some(&pl2)).unwrap();
+            builder.push_marker_pls(&pl2).unwrap();
         } else {
             // S0: 0/2, S1: 1/2
             quantize_gl_values(&[-4.0, -4.0, -4.0, 0.0, -4.0, -4.0], 5000.0, &mut pl3[0..6]);
             quantize_gl_values(&[-4.0, -4.0, -4.0, -4.0, 0.0, -4.0], 5000.0, &mut pl3[6..12]);
-            builder.push_marker_pls(Some(&pl3)).unwrap();
+            builder.push_marker_pls(&pl3).unwrap();
         }
     }
     let gl_mat = builder.build().unwrap();
@@ -173,7 +173,7 @@ fn single_baum_and_recomb_baum_flat_trace_and_sweep_line_invariants() {
             hap_pairs.push(HapPair::new(s, a1, a2));
         }
 
-        let mut builder = GlMatrix::builder(markers.clone(), samples.clone(), false);
+        let mut builder = GlMatrix::builder(markers.clone(), samples.clone());
         let mut pls = Vec::new();
         for m in 0..n_markers {
             let n_gt = markers.n_genotypes(m) as usize;
@@ -183,7 +183,7 @@ fn single_baum_and_recomb_baum_flat_trace_and_sweep_line_invariants() {
                     pls[s * n_gt + g] = if g == (s + m) % n_gt { 0 } else { 10 };
                 }
             }
-            builder.push_marker_pls(Some(&pls)).unwrap();
+            builder.push_marker_pls(&pls).unwrap();
         }
         let gl_mat = builder.build().unwrap();
         let gl_view = GlView::new(&gl_mat);
@@ -248,7 +248,7 @@ fn single_baum_and_recomb_baum_flat_trace_and_sweep_line_invariants() {
 }
 
 #[test]
-fn consensus_phaser_genotype_correction_and_gv_accumulation() {
+fn consensus_phaser_and_gv_accumulation() {
     let markers = make_markers(6, Some(2));
     let samples = Arc::new(SampleTable::all_diploid(vec!["S0".into()]).unwrap());
 
@@ -259,7 +259,7 @@ fn consensus_phaser_genotype_correction_and_gv_accumulation() {
         HapPair::new(0, vec![1, 0, 1, 0, 1, 0], vec![0, 0, 0, 0, 0, 0]),
         HapPair::new(0, vec![0, 1, 0, 0, 0, 0], vec![0, 1, 1, 0, 1, 0]),
     ];
-    let mut consensus = ConsensusPhaser::run(&markers, &copies);
+    let consensus = ConsensusPhaser::run(&markers, &copies);
     assert_eq!(consensus.len(), 1);
     // Markers 0, 2, 4 must all be heterozygous in consistent cis phase (either 0|1 or 1|0 across all three)
     assert_ne!(consensus[0].allele1(0), consensus[0].allele2(0));
@@ -267,21 +267,6 @@ fn consensus_phaser_genotype_correction_and_gv_accumulation() {
     assert_eq!(consensus[0].allele1(2), consensus[0].allele1(4));
     assert_eq!(consensus[0].allele1(1), 0);
     assert_eq!(consensus[0].allele2(1), 0);
-
-    // GenotypeCorrection with MaskedEndsGL: set hard GT on markers 0..6 = 1/1 at marker 1 and 5,
-    // mask [1, 5) so marker 5 is outside active splice and MUST NOT be corrected while marker 1 IS corrected.
-    let mut builder = GlMatrix::builder(markers.clone(), samples.clone(), true);
-    for m in 0..6 {
-        builder.push_marker_pls(None).unwrap();
-        if m == 1 || m == 5 {
-            builder.set_gt(m, 0, 1, 1, false);
-        }
-    }
-    let gl_mat = builder.build().unwrap();
-    let masked = GlView::new(&gl_mat).with_mask_range(1, 5);
-    GenotypeCorrection::run(&mut consensus, &masked, -99999);
-    assert_eq!((consensus[0].allele1(1), consensus[0].allele2(1)), (1, 1));
-    assert_eq!((consensus[0].allele1(5), consensus[0].allele2(5)), (0, 0));
 
     // GenotypeValues forward vs reversed accumulation & dosage/GP checks
     let mut gv_fwd = GenotypeValues::new(markers.clone(), samples.clone());
@@ -614,7 +599,7 @@ fn gl_pipeline_context_reuses_shorter_tail_window_deterministically() {
 
     let build_gl_window = |window_index: usize, n_markers: usize, last_window: bool| {
         let markers = make_markers(n_markers, None);
-        let mut builder = GlMatrix::builder(markers, samples.clone(), false);
+        let mut builder = GlMatrix::builder(markers, samples.clone());
         let mut rng = BeagleRng::new(500 + window_index as i64);
         let mut pls = vec![0u8; n_samples * 3];
         for _ in 0..n_markers {
@@ -624,7 +609,7 @@ fn gl_pipeline_context_reuses_shorter_tail_window_deterministically() {
                     pls[s * 3 + gt] = if gt == g { 0 } else { 20 };
                 }
             }
-            builder.push_marker_pls(Some(&pls)).unwrap();
+            builder.push_marker_pls(&pls).unwrap();
         }
         let gl = builder.build().unwrap();
         let idx = MarkerIndices::target_only(0, n_markers, n_markers).unwrap();
@@ -763,7 +748,7 @@ fn fused_multicopy_baum_and_recomb_deterministic_across_threads() {
         SampleTable::all_diploid((0..n_samples).map(|i| format!("F{i}")).collect()).unwrap(),
     );
 
-    let mut gl_builder = GlMatrix::builder(markers.clone(), samples.clone(), false);
+    let mut gl_builder = GlMatrix::builder(markers.clone(), samples.clone());
     let mut rng = BeagleRng::new(88221);
     for m in 0..n_markers {
         let n_gt = markers.n_genotypes(m) as usize;
@@ -774,7 +759,7 @@ fn fused_multicopy_baum_and_recomb_deterministic_across_threads() {
                 pls[s * n_gt + g] = if g == g_best { 0 } else { 15 };
             }
         }
-        gl_builder.push_marker_pls(Some(&pls)).unwrap();
+        gl_builder.push_marker_pls(&pls).unwrap();
     }
     let gl = gl_builder.build().unwrap();
     let idx = MarkerIndices::target_only(0, n_markers, n_markers).unwrap();
@@ -834,12 +819,12 @@ fn gl_view_biallelic_gl_4_respects_fuzzy_err_and_overlap() {
     let markers = make_markers(4, None);
     let samples = Arc::new(SampleTable::all_diploid(vec!["S0".into()]).unwrap());
 
-    // 1. Pure-PL matrix: biallelic_gl_4 returns Some even with fuzzy_err and matches gl()
-    let mut builder = GlMatrix::builder(markers.clone(), samples.clone(), false);
-    builder.push_marker_pls(Some(&[0, 15, 60])).unwrap();
-    builder.push_marker_pls(Some(&[30, 0, 20])).unwrap();
-    builder.push_marker_pls(Some(&[10, 5, 0])).unwrap();
-    builder.push_marker_pls(Some(&[0, 255, 255])).unwrap();
+    // Pure-PL matrix: biallelic_gl_4 returns Some even with fuzzy_err and matches gl()
+    let mut builder = GlMatrix::builder(markers.clone(), samples.clone());
+    builder.push_marker_pls(&[0, 15, 60]).unwrap();
+    builder.push_marker_pls(&[30, 0, 20]).unwrap();
+    builder.push_marker_pls(&[10, 5, 0]).unwrap();
+    builder.push_marker_pls(&[0, 255, 255]).unwrap();
     let gl_pure = builder.build().unwrap();
     let ov = HaplotypeMatrix::from_phased_alleles(
         make_markers(1, None),
@@ -867,18 +852,6 @@ fn gl_view_biallelic_gl_4_respects_fuzzy_err_and_overlap() {
                 ]
             );
         }
-    }
-
-    // 2. gtgl matrix (gt_alleles = Some): biallelic_gl_4 must still return None
-    let mut gt_builder = GlMatrix::builder(markers, samples, true);
-    for _ in 0..4 {
-        gt_builder.push_marker_pls(Some(&[0, 10, 40])).unwrap();
-    }
-    gt_builder.set_gt(0, 0, 0, 1, false);
-    let gl_gtgl = gt_builder.build().unwrap();
-    let gt_view = GlView::new(&gl_gtgl).with_fuzzy_err(0.0001);
-    for m in 0..4 {
-        assert!(gt_view.biallelic_gl_4(m, 0).is_none());
     }
 }
 
@@ -1071,7 +1044,7 @@ fn single_baum_beam_preserves_low_prior_bottleneck_path() {
     // At marker 0: PL=[0, 20, 40] gives gl(1,1)=1e-4, so forward mass of (rare, rare)
     // is ~4e-8 relative to (maj, maj) — pruned by 1e-6, preserved by 1e-12.
     // At markers 1..5: decisive PL=[255, 255, 0] confirms homozygous rare (1/1).
-    let mut builder = GlMatrix::builder(markers.clone(), samples, false);
+    let mut builder = GlMatrix::builder(markers.clone(), samples);
     for m in 0..n_markers {
         let mut pls = vec![0u8; n_samples * 3];
         for s in 0..n_samples {
@@ -1090,7 +1063,7 @@ fn single_baum_beam_preserves_low_prior_bottleneck_path() {
             pls[s * 3 + 1] = p1;
             pls[s * 3 + 2] = p2;
         }
-        builder.push_marker_pls(Some(&pls)).unwrap();
+        builder.push_marker_pls(&pls).unwrap();
     }
     let gl_mat = builder.build().unwrap();
     let gl_view = GlView::new(&gl_mat);

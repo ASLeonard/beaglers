@@ -2363,20 +2363,15 @@ mod tests {
             SampleTable::all_diploid((0..n_samples).map(|i| format!("S{i}")).collect()).unwrap(),
         );
         let mut rng = BeagleRng::new(13579);
-        let mut gl_builder = GlMatrix::builder(markers.clone(), samples.clone(), true);
+        let mut gl_builder = GlMatrix::builder(markers.clone(), samples.clone());
+        let hom_alt_pls = [255u8, 255, 0].repeat(n_samples);
         for m in 0..n_markers {
             if m == 10 {
-                // GT-only marker where every sample has 1/1 while DAG haps carry 0/0 -> fallback path.
-                gl_builder.push_marker_pls(None).unwrap();
-                for s in 0..n_samples {
-                    gl_builder.set_gt(m, s, 1, 1, false);
-                }
+                // Hard hom-alt marker where every sample has PL=[255,255,0] while DAG haps carry 0/0 -> fallback path.
+                gl_builder.push_marker_pls(&hom_alt_pls).unwrap();
             } else if m == 7 {
-                // GT-only marker with 1/1 and both alleles in DAG -> active-allele valid_s1 mask.
-                gl_builder.push_marker_pls(None).unwrap();
-                for s in 0..n_samples {
-                    gl_builder.set_gt(m, s, 1, 1, false);
-                }
+                // Hard hom-alt marker with PL=[255,255,0] and both alleles in DAG -> active-allele valid_s1 mask.
+                gl_builder.push_marker_pls(&hom_alt_pls).unwrap();
             } else if m == 5 {
                 let mut pls = vec![0u8; n_samples * 6];
                 for s in 0..n_samples {
@@ -2385,7 +2380,7 @@ mod tests {
                         pls[s * 6 + gt] = if gt == g { 0 } else { 25 };
                     }
                 }
-                gl_builder.push_marker_pls(Some(&pls)).unwrap();
+                gl_builder.push_marker_pls(&pls).unwrap();
             } else {
                 let mut pls = vec![0u8; n_samples * 3];
                 for s in 0..n_samples {
@@ -2394,7 +2389,7 @@ mod tests {
                         pls[s * 3 + gt] = if gt == g { 0 } else { 20 };
                     }
                 }
-                gl_builder.push_marker_pls(Some(&pls)).unwrap();
+                gl_builder.push_marker_pls(&pls).unwrap();
             }
         }
         let gl = gl_builder.build().unwrap();

@@ -1,11 +1,10 @@
-//! `HapPair`, `ConsensusPhaser`, `GenotypeCorrection`, and `GenotypeValues`
-//! matching `beagle4/haplotype/{HapPair,ConsensusPhaser,GenotypeCorrection}.java`
+//! `HapPair`, `ConsensusPhaser`, and `GenotypeValues`
+//! matching `beagle4/haplotype/{HapPair,ConsensusPhaser}.java`
 //! and `beagle4/main/BasicGenotypeValues.java`.
 
-use crate::gl::gl_view::GlView;
 use anyhow::{Result, bail};
 use crate::core::{
-    BeagleRng, BitArray, GlMatrix, HaplotypeMatrix, MarkerTable, SampleTable, genotype_index,
+    BeagleRng, BitArray, HaplotypeMatrix, MarkerTable, SampleTable, genotype_index,
 };
 use rayon::prelude::*;
 use std::collections::VecDeque;
@@ -518,74 +517,6 @@ impl ConsensusPhaser {
     }
 }
 
-/// Resolves any inconsistencies between phased `HapPair`s and hard-called
-/// genotypes in `gl` (masked outside active window splice boundaries via `GlView::with_mask_range`),
-/// matching `beagle4/haplotype/GenotypeCorrection.java`.
-pub struct GenotypeCorrection;
-
-impl GenotypeCorrection {
-    pub fn run(hap_pairs: &mut [HapPair], gl: &GlView<'_>, seed: i64) {
-        if hap_pairs.is_empty() {
-            return;
-        }
-        let n_markers = gl.n_markers();
-        let correct_sample = |hp: &mut HapPair, rng: &mut BeagleRng| {
-            let sample = hp.sample_index;
-            for m in 0..n_markers {
-                if gl.is_hemi_haploid(m, sample) {
-                    let a1 = hp.alleles1[m] as usize;
-                    hp.alleles2[m] = a1 as u8;
-                    if gl.haploid_gl(m, sample, a1) <= 0.0 {
-                        let gl_a1 = gl.allele1(m, sample);
-                        let gl_a2 = gl.allele2(m, sample);
-                        if gl_a1 >= 0 && gl_a1 == gl_a2 {
-                            hp.alleles1[m] = gl_a1 as u8;
-                            hp.alleles2[m] = gl_a1 as u8;
-                        }
-                    }
-                    continue;
-                }
-                let a1 = hp.alleles1[m] as usize;
-                let a2 = hp.alleles2[m] as usize;
-                if gl.gl(m, sample, a1, a2) <= 0.0 {
-                    let mut gl_a1 = gl.allele1(m, sample);
-                    let mut gl_a2 = gl.allele2(m, sample);
-                    if gl_a1 >= 0 && gl_a2 >= 0 {
-                        if !gl.is_phased(m, sample) && rng.next_bool() {
-                            std::mem::swap(&mut gl_a1, &mut gl_a2);
-                        }
-                        hp.alleles1[m] = gl_a1 as u8;
-                        hp.alleles2[m] = gl_a2 as u8;
-                    }
-                }
-            }
-        };
-
-        let mut rng = BeagleRng::new(seed);
-        if hap_pairs.len() == 1 {
-            correct_sample(&mut hap_pairs[0], &mut rng);
-            return;
-        }
-        let seeds: Vec<i64> = (0..hap_pairs.len()).map(|_| rng.next_long()).collect();
-        if hap_pairs.len().saturating_mul(n_markers) >= 16_384 && rayon::current_num_threads() > 1
-        {
-            hap_pairs
-                .par_iter_mut()
-                .zip(seeds.par_iter())
-                .with_max_len(1)
-                .for_each(|(hp, &s_seed)| {
-                    let mut local_rng = BeagleRng::new(s_seed);
-                    correct_sample(hp, &mut local_rng);
-                });
-        } else {
-            for (hp, &s_seed) in hap_pairs.iter_mut().zip(seeds.iter()) {
-                let mut local_rng = BeagleRng::new(s_seed);
-                correct_sample(hp, &mut local_rng);
-            }
-        }
-    }
-}
-
 /// Thread-partitioned accumulator of posterior genotype probabilities (`GP`) and
 /// derived `GT` and dosage (`DS`) matching `beagle4/main/BasicGenotypeValues.java`.
 #[derive(Debug, Clone)]
@@ -654,58 +585,6 @@ impl GenotypeValues {
     #[inline]
     pub fn total_genotypes(&self) -> usize {
         self.total_genotypes
-    }
-
-    /// Initializes `GenotypeValues` with `1.0` at known genotypes in `gl`
-    /// (`gtgl=` mode, matching `Main.java:initializeGV`).
-    pub fn initialize_from_gt(&mut self, gl: &GlMatrix) {
-        self.initialize_from_gt_with_haploid(gl, None);
-    }
-
-    /// Initializes `GenotypeValues` with `1.0` at known genotypes in `gl`, skipping
-    /// contradictory heterozygous `GT` calls for hemizygous samples inside haploid regions.
-    pub fn initialize_from_gt_with_haploid(
-        &mut self,
-        gl: &GlMatrix,
-        haploid_mask: Option<&(BitArray, bool)>,
-    ) {
-        let n_markers = gl.n_markers();
-        let n_samples = gl.n_samples();
-        let total_gt = self.total_genotypes;
-        if n_samples == 0 || n_markers == 0 || total_gt == 0 {
-            return;
-        }
-        let markers = &self.markers;
-        let samples = gl.samples();
-        let init_sample = |s: usize, slice: &mut [f32]| {
-            let hemi = samples.is_hemizygous(s);
-            for m in 0..n_markers {
-                let a1 = gl.allele1(m, s);
-                let a2 = gl.allele2(m, s);
-                if a1 >= 0 && a2 >= 0 {
-                    if hemi
-                        && a1 != a2
-                        && haploid_mask.is_some_and(|(bits, all_h)| *all_h || bits.get(m))
-                    {
-                        continue;
-                    }
-                    let gt = genotype_index(a1 as usize, a2 as usize);
-                    let base = markers.cum_genotypes(m) as usize;
-                    slice[base + gt] += 1.0;
-                }
-            }
-        };
-        if n_samples.saturating_mul(n_markers) >= 32_768 && rayon::current_num_threads() > 1 {
-            self.values
-                .par_chunks_mut(total_gt)
-                .enumerate()
-                .with_max_len(1)
-                .for_each(|(s, slice)| init_sample(s, slice));
-        } else {
-            for (s, slice) in self.values.chunks_mut(total_gt).enumerate() {
-                init_sample(s, slice);
-            }
-        }
     }
 
     #[inline]

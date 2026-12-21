@@ -784,36 +784,6 @@ fn gl_ref_guided_no_impute_and_impute_to_vcf_and_bed() {
 }
 
 #[test]
-fn gtgl_hybrid_input_calling() {
-    let tmp = TempDir::new().unwrap();
-    let gl = fixture("targ_chr22_gl.vcf.gz");
-    let bref = fixture("ref_chr22.bref3");
-    let map = fixture("plink_chr22.map");
-
-    let out_gtgl = tmp.path().join("gtgl_out");
-    let res = run_beaglers(&[
-        "--gtgl",
-        gl.to_str().unwrap(),
-        "--ref",
-        bref.to_str().unwrap(),
-        "--map",
-        map.to_str().unwrap(),
-        "--no-impute",
-        "--out",
-        out_gtgl.to_str().unwrap(),
-        "--threads",
-        "2",
-    ]);
-    assert!(
-        res.status.success(),
-        "--gtgl calling failed: {}",
-        String::from_utf8_lossy(&res.stderr)
-    );
-    let (m_out, _) = read_vcf_positions_and_dosages(&tmp.path().join("gtgl_out.vcf.gz"));
-    assert_eq!(m_out.len(), 250);
-}
-
-#[test]
 fn sample_chunk_15_bed_byte_identical_to_unchunked() {
     let tmp = TempDir::new().unwrap();
     let gt = fixture("targ_chr22_phased.vcf.gz");

@@ -21,8 +21,8 @@
 - **Hard-Call (`GT`) Phasing & Imputation (Beagle 5.5 Engine)**
   - Two-stage PBWT + Li & Stephens phasing (`PhaseBaum2` / `Stage2Baum`) and `ImpLS` imputation.
   - Accepts `VCF` / `VCF.GZ` / `BCF` (`--gt`) as well as native PLINK1 `.bed`/`.bim`/`.fam` (`--bed`), with configurable `--ne` (effective population size) for non-human / livestock cohorts.
-- **Genotype-Likelihood (`GL` / `PL` / `gtgl`) Calling & Phasing (Beagle 4.1 Front-End)**
-  - Localized haplotype-cluster DAG phasing and genotype calling (`MergeableDag` + `SingleBaum` / `RecombSingleBaum`) from `VCF` / `VCF.GZ` / `BCF` (`--gl`, `--gtgl`).
+- **Genotype-Likelihood (`GL` / `PL`) Calling & Phasing (Beagle 4.1 Front-End)**
+  - Localized haplotype-cluster DAG phasing and genotype calling (`MergeableDag` + `SingleBaum` / `RecombSingleBaum`) from `VCF` / `VCF.GZ` / `BCF` (`--gl`).
   - Supports `--gl-ref-dag` for reference-guided DAG construction and feeds directly into the Beagle 5.5 `ImpLS` imputation engine.
 - **Sex-Aware Haploid / Hemizygous Regions (`X` / `Y` + PAR)**
   - Enforces 1-chromosome haploid biology in hemizygous regions (`--haploid-contigs`, optional `--par` carve-outs) using explicit sample sex/ploidy metadata (`--sex-map`, `--haploid-samples`, or `.fam`/`.ped` column 5), keeping VCF/BCF/PLINK files diploid-compliant (`0|0`/`1|1`, `GP(a1 != a2) == 0.0`, `DS` in `[0, 2]`, `AP1 = AP2`, 1-allele biological `AF`/`MAF`/`DR2`).

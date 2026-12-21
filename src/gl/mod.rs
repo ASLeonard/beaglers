@@ -1,6 +1,6 @@
 //! Beagle 4.1 GL front-end: arena-flattened CSR `MergeableDag`/`ImmutableDag`,
 //! `LinkageEquilibriumDag`, `SingleBaum`, `RecombSingleBaum`, `ConsensusPhaser`,
-//! `GenotypeCorrection`, `GenotypeValues`, and `gl_phase_window`.
+//! `GenotypeValues`, and `gl_phase_window`.
 
 pub mod consensus;
 pub mod dag;
@@ -10,9 +10,7 @@ pub mod recomb_baum;
 pub mod sampler;
 pub mod single_baum;
 
-pub use consensus::{
-    ConsensusPhaser, GenotypeCorrection, GenotypeValues, HapPair, hap_pairs_to_matrix,
-};
+pub use consensus::{ConsensusPhaser, GenotypeValues, HapPair, hap_pairs_to_matrix};
 pub use dag::{
     Dag, ImmutableDag, ImmutableLevelSlices, LinkageEquilibriumDag, MergeableDag, MergeableDagLevel,
 };

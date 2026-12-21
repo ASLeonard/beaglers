@@ -80,7 +80,7 @@ fn simulate_cohort_and_pls(
     }
 
     let mut true_gt = vec![vec![(0u8, 0u8); n_targ_samples]; n_markers];
-    let mut gl_builder = GlMatrix::builder(markers.clone(), targ_samples, false);
+    let mut gl_builder = GlMatrix::builder(markers.clone(), targ_samples);
     let mut marker_pls = vec![0u8; n_targ_samples * 3];
     for m in 0..n_markers {
         for s in 0..n_targ_samples {
@@ -112,7 +112,7 @@ fn simulate_cohort_and_pls(
             };
             quantize_pl_values(&raw_pl, 5000.0, &mut marker_pls[s * 3..(s + 1) * 3]);
         }
-        gl_builder.push_marker_pls(Some(&marker_pls)).unwrap();
+        gl_builder.push_marker_pls(&marker_pls).unwrap();
     }
     let gl_matrix = gl_builder.build().unwrap();
     (markers, ref_panel, gl_matrix, true_gt)
@@ -267,7 +267,6 @@ fn multi_window_overlap_alignment_preserves_phase_across_splice() {
     let mut w0_gl_b = GlMatrix::builder(
         w0_markers.clone(),
         gl_matrix.samples_arc().clone(),
-        false,
     );
     let mut pls = vec![0u8; n_targ * 3];
     for m in 0..50 {
@@ -279,7 +278,7 @@ fn multi_window_overlap_alignment_preserves_phase_across_splice() {
             ];
             beaglers::core::gl::quantize_likelihoods(&raw, 5000.0, &mut pls[s * 3..(s + 1) * 3]);
         }
-        w0_gl_b.push_marker_pls(Some(&pls)).unwrap();
+        w0_gl_b.push_marker_pls(&pls).unwrap();
     }
     let w0_gl = w0_gl_b.build().unwrap();
     let w0_idx = MarkerIndices::target_only(0, 30, 50).unwrap();
@@ -302,7 +301,6 @@ fn multi_window_overlap_alignment_preserves_phase_across_splice() {
     let mut w1_gl_b = GlMatrix::builder(
         w1_markers.clone(),
         gl_matrix.samples_arc().clone(),
-        false,
     );
     for m in 30..80 {
         for s in 0..n_targ {
@@ -313,7 +311,7 @@ fn multi_window_overlap_alignment_preserves_phase_across_splice() {
             ];
             beaglers::core::gl::quantize_likelihoods(&raw, 5000.0, &mut pls[s * 3..(s + 1) * 3]);
         }
-        w1_gl_b.push_marker_pls(Some(&pls)).unwrap();
+        w1_gl_b.push_marker_pls(&pls).unwrap();
     }
     let w1_gl = w1_gl_b.build().unwrap();
     let w1_idx = MarkerIndices::target_only(20, 50, 50).unwrap();
@@ -431,70 +429,6 @@ fn chr22_fixture_gl_calling_concordance() {
     assert!(ser_rd < 0.07, "chr22 fixture --gl-ref-dag switch error {ser_rd:.4} too high");
 }
 
-#[test]
-fn gtgl_mode_preserves_known_gts_and_calls_gl_sites() {
-    let n_markers = 40;
-    let n_targ = 24;
-    let (markers, _ref_panel, gl_raw, true_gt) =
-        simulate_cohort_and_pls(n_markers, 10, n_targ, 6, 9001, 0.15);
-
-    // Build gtgl GlMatrix: even markers have unphased known GT, odd markers have PL only
-    let mut builder = GlMatrix::builder(markers.clone(), gl_raw.samples_arc().clone(), true);
-    let mut pls = vec![0u8; n_targ * 3];
-    for (m, marker_gt) in true_gt.iter().enumerate().take(n_markers) {
-        if m % 2 == 0 {
-            builder.push_marker_pls(None).unwrap();
-            for (s, &(a1, a2)) in marker_gt.iter().enumerate().take(n_targ) {
-                builder.set_gt(m, s, a1 as i16, a2 as i16, false);
-            }
-        } else {
-            for s in 0..n_targ {
-                let raw = [
-                    gl_raw.gl(m, s, 0, 0) as f64,
-                    gl_raw.gl(m, s, 0, 1) as f64,
-                    gl_raw.gl(m, s, 1, 1) as f64,
-                ];
-                beaglers::core::gl::quantize_likelihoods(&raw, 5000.0, &mut pls[s * 3..(s + 1) * 3]);
-            }
-            builder.push_marker_pls(Some(&pls)).unwrap();
-        }
-    }
-    let gtgl_mat = builder.build().unwrap();
-    let indices = MarkerIndices::target_only(0, n_markers, n_markers).unwrap();
-    let window = Window::new(
-        Arc::new(GeneticMap::default()),
-        0,
-        true,
-        indices,
-        None,
-        Some(gtgl_mat),
-        None,
-    )
-    .unwrap();
-
-    let cfg = Config {
-        gtgl: Some(std::path::PathBuf::from("synthetic.gtgl.vcf")),
-        ..Config::default()
-    };
-    let ped = Pedigree::unrelated(n_targ);
-    let (phased, gv, _) = gl_phase_window(&cfg, &ped, &window, None).unwrap();
-
-    // Known GT sites must be 100% consistent with input genotypes
-    for m in (0..n_markers).step_by(2) {
-        for (s, &(ta1, ta2)) in true_gt[m].iter().enumerate().take(n_targ) {
-            let pa1 = phased.allele(m, 2 * s);
-            let pa2 = phased.allele(m, 2 * s + 1);
-            assert!(
-                (pa1 == ta1 && pa2 == ta2) || (pa1 == ta2 && pa2 == ta1),
-                "gtgl GT mismatch at m={m}, s={s}"
-            );
-        }
-    }
-    let (conc, ser) = eval_concordance_and_switch(&phased, &gv, &true_gt, 0, n_markers);
-    assert!(conc > 0.985, "gtgl concordance {conc:.4} <= 0.985");
-    assert!(ser < 0.05, "gtgl switch error {ser:.4} too high");
-}
-
 fn parse_vcf_gl(path: &Path, chrom_ids: &mut beaglers::core::ChromIds) -> (GlMatrix, Arc<MarkerTable>) {
     let reader = BufReader::new(MultiGzReader::new(File::open(path).unwrap()));
     let mut mt = MarkerTable::new();
@@ -547,9 +481,9 @@ fn parse_vcf_gl(path: &Path, chrom_ids: &mut beaglers::core::ChromIds) -> (GlMat
 
     let markers = Arc::new(mt);
     let samples = samples_opt.unwrap();
-    let mut b = GlMatrix::builder(markers.clone(), samples, false);
+    let mut b = GlMatrix::builder(markers.clone(), samples);
     for r in &pl_rows {
-        b.push_marker_pls(Some(r)).unwrap();
+        b.push_marker_pls(r).unwrap();
     }
     (b.build().unwrap(), markers)
 }

@@ -1,8 +1,6 @@
 //! High-level Beagle 4.1 GL window phasing & calling entrypoint (`gl_phase_window`).
 
-use crate::gl::consensus::{
-    ConsensusPhaser, GenotypeCorrection, GenotypeValues, HapPair, hap_pairs_to_matrix,
-};
+use crate::gl::consensus::{ConsensusPhaser, GenotypeValues, HapPair, hap_pairs_to_matrix};
 use crate::gl::dag::{Dag, ImmutableDag, MergeableDag};
 use crate::gl::gl_view::GlView;
 use crate::gl::recomb_baum::RestrictedDag;
@@ -88,72 +86,20 @@ pub fn gl_phase_window_with_ctx<'a>(
         .get_or_insert_with(|| GenotypeValues::new(Arc::new(MarkerTable::new()), samples.clone()));
     gv.reset_for_window(markers.clone(), samples.clone());
     let haploid_mask = config.haploid_regions.marker_mask(&markers);
-    if config.gtgl.is_some() {
-        gv.initialize_from_gt_with_haploid(targ_gl, haploid_mask.as_ref());
-    }
-
     let gl_fwd = GlView::new(targ_gl)
         .with_overlap(overlap_haps)
         .with_haploid_mask(haploid_mask.as_ref());
 
-    let has_hemi_gt_het = haploid_mask.as_ref().is_some_and(|(bits, all_h)| {
-        samples.any_hemizygous()
-            && (0..n_markers).any(|m| {
-                (*all_h || bits.get(m))
-                    && (0..n_samples).any(|s| {
-                        samples.is_hemizygous(s)
-                            && targ_gl.allele1(m, s) >= 0
-                            && targ_gl.allele2(m, s) >= 0
-                            && targ_gl.allele1(m, s) != targ_gl.allele2(m, s)
-                    })
-            })
-    });
-
-    // Fast path when all genotypes in target GL are already phased hard calls
-    if gl_fwd.is_ref_data() && overlap_haps.is_none() && !has_hemi_gt_het {
-        let mut alleles = vec![0u8; n_markers * 2 * n_samples];
-        for m in 0..n_markers {
-            for s in 0..n_samples {
-                let a1 = targ_gl.allele1(m, s).max(0) as u8;
-                let a2 = targ_gl.allele2(m, s).max(0) as u8;
-                alleles[m * 2 * n_samples + 2 * s] = a1;
-                alleles[m * 2 * n_samples + 2 * s + 1] = a2;
-            }
-        }
-        if config.gtgl.is_none() {
-            gv.initialize_from_gt_with_haploid(targ_gl, haploid_mask.as_ref());
-        }
-        let phased = HaplotypeMatrix::from_phased_alleles(markers, samples, &alleles)?;
-        let next_ov = extract_next_overlap(&phased, window)?;
-        return Ok((phased, &*gv, next_ov));
-    }
-
-    let prev_splice = overlap_haps.map_or(0, |ov| ov.n_markers());
-    let next_splice = if window.last_window {
-        n_markers
-    } else {
-        window.indices.targ_next_splice
-    };
-
     let consensus = match (config.gl_ref_dag, window.restrict_ref_gt.as_ref()) {
-        (true, Some(ref_panel)) => run_ref_dag_chunked(
-            config,
-            window,
-            &gl_fwd,
-            ref_panel,
-            prev_splice,
-            next_splice,
-            gv,
-            &ctx.baum_pool,
-        )?,
+        (true, Some(ref_panel)) => {
+            run_ref_dag_chunked(config, window, &gl_fwd, ref_panel, gv, &ctx.baum_pool)?
+        }
         _ => run_standard_gl_phasing(
             config,
             ped,
             window,
             &gl_fwd,
             window.restrict_ref_gt.as_ref(),
-            prev_splice,
-            next_splice,
             gv,
             &ctx.baum_pool,
         )?,
@@ -164,15 +110,12 @@ pub fn gl_phase_window_with_ctx<'a>(
     Ok((phased, &*gv, next_ov))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_standard_gl_phasing(
     config: &Config,
     ped: &Pedigree,
     window: &Window,
     gl_fwd: &GlView<'_>,
     ref_panel: Option<&RefPanel>,
-    prev_splice: usize,
-    next_splice: usize,
     gv: &mut GenotypeValues,
     pool: &GlBaumPool,
 ) -> Result<Vec<HapPair>> {
@@ -274,17 +217,11 @@ fn run_standard_gl_phasing(
         }
         let _prof = profiler::guard_gl_baum();
         let _prof_post = profiler::guard_gl_baum_post();
-        let mut consensus = ConsensusPhaser::run_with_gv(markers, &cum_recomb, gv);
-        let masked_gl = gl_fwd.with_mask_range(prev_splice, next_splice);
-        GenotypeCorrection::run(&mut consensus, &masked_gl, config.seed);
-        Ok(consensus)
+        Ok(ConsensusPhaser::run_with_gv(markers, &cum_recomb, gv))
     } else {
         let _prof = profiler::guard_gl_baum();
         let _prof_post = profiler::guard_gl_baum_post();
-        let mut consensus = ConsensusPhaser::run_with_gv(markers, &hap_pairs, gv);
-        let masked_gl = gl_fwd.with_mask_range(prev_splice, next_splice);
-        GenotypeCorrection::run(&mut consensus, &masked_gl, config.seed);
-        Ok(consensus)
+        Ok(ConsensusPhaser::run_with_gv(markers, &hap_pairs, gv))
     }
 }
 
@@ -337,14 +274,11 @@ impl RefDagModel {
 
 /// `--gl-ref-dag` mode: builds the DAG once from `ref_panel` and evaluates target
 /// samples in independent `--sample-chunk` batches (`O(N_ref + N_chunk)` memory).
-#[allow(clippy::too_many_arguments)]
 fn run_ref_dag_chunked(
     config: &Config,
     window: &Window,
     gl_fwd: &GlView<'_>,
     ref_panel: &RefPanel,
-    prev_splice: usize,
-    next_splice: usize,
     gv: &mut GenotypeValues,
     pool: &GlBaumPool,
 ) -> Result<Vec<HapPair>> {
@@ -376,7 +310,6 @@ fn run_ref_dag_chunked(
     let gl_rev = gl_fwd.with_reversed(true);
     let gl_fuzzy_fwd = gl_fwd.with_fuzzy_err(config.gl_err);
     let gl_fuzzy_rev = gl_fuzzy_fwd.with_reversed(true);
-    let masked_gl = gl_fwd.with_mask_range(prev_splice, next_splice);
 
     let mut all_consensus = Vec::with_capacity(n_samples);
 
@@ -421,9 +354,7 @@ fn run_ref_dag_chunked(
             }
             let _prof = profiler::guard_gl_baum();
             let _prof_post = profiler::guard_gl_baum_post();
-            let mut final_chunk = ConsensusPhaser::run_with_gv(markers, &cum_recomb, gv);
-            GenotypeCorrection::run(&mut final_chunk, &masked_gl, config.seed);
-            final_chunk
+            ConsensusPhaser::run_with_gv(markers, &cum_recomb, gv)
         };
 
         let mut chunk_consensus = if use_full_recomb_init {

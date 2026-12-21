@@ -1,11 +1,10 @@
 //! Unified zero-allocation view over `GlMatrix` supporting overlap splicing
-//! (`SplicedGL`), allele error rate (`FuzzyGL`), end masking (`MaskedEndsGL`),
-//! and marker order reversal (`RevGL`).
+//! (`SplicedGL`), allele error rate (`FuzzyGL`), and marker order reversal (`RevGL`).
 
 use crate::core::{BitArray, GlMatrix, HaplotypeMatrix};
 
 /// Lightweight view over a `GlMatrix` supporting Beagle 4's `SplicedGL`,
-/// `FuzzyGL`, `MaskedEndsGL`, `RevGL`, and sex-aware haploid regions without heap allocation.
+/// `FuzzyGL`, `RevGL`, and sex-aware haploid regions without heap allocation.
 #[derive(Debug, Clone, Copy)]
 pub struct GlView<'a> {
     base: &'a GlMatrix,
@@ -13,7 +12,6 @@ pub struct GlView<'a> {
     reversed: bool,
     fuzzy_err: Option<(f32, f32, f32)>, // (ee, ef, ff)
     raw_fuzzy_err: Option<f32>,
-    mask_range: Option<(usize, usize)>, // in forward marker coordinates
     haploid_mask: Option<&'a BitArray>, // in forward marker coordinates
     all_haploid: bool,
 }
@@ -28,7 +26,6 @@ impl<'a> GlView<'a> {
             reversed: false,
             fuzzy_err: None,
             raw_fuzzy_err: None,
-            mask_range: None,
             haploid_mask: None,
             all_haploid: false,
         }
@@ -108,14 +105,6 @@ impl<'a> GlView<'a> {
         self.haploid_mask.is_some() && self.base.samples().is_hemizygous(sample)
     }
 
-    /// Masks genotype likelihoods outside forward marker range `[start, end)`.
-    #[inline]
-    pub fn with_mask_range(mut self, start: usize, end: usize) -> Self {
-        assert!(start <= end && end <= self.base.n_markers());
-        self.mask_range = Some((start, end));
-        self
-    }
-
     #[inline]
     pub fn base(&self) -> &'a GlMatrix {
         self.base
@@ -165,104 +154,26 @@ impl<'a> GlView<'a> {
         self.base.markers().total_genotypes() as usize
     }
 
-    #[inline]
-    pub fn is_ref_data(&self) -> bool {
-        if let Some((start, end)) = self.mask_range
-            && (start > 0 || end < self.base.n_markers())
-        {
-            return false;
-        }
-        self.base.is_ref_data()
-    }
-
-    #[inline]
-    pub fn is_phased(&self, marker: usize, sample: usize) -> bool {
-        let pm = self.phys_marker(marker);
-        if let Some((start, end)) = self.mask_range
-            && (pm < start || pm >= end)
-        {
-            return false;
-        }
-        if let Some(ov) = self.overlap
-            && pm < ov.n_markers()
-        {
-            return true;
-        }
-        self.base.is_phased(pm, sample)
-    }
-
-    #[inline]
-    pub fn allele1(&self, marker: usize, sample: usize) -> i16 {
-        let pm = self.phys_marker(marker);
-        if let Some((start, end)) = self.mask_range
-            && (pm < start || pm >= end)
-        {
-            return -1;
-        }
-        if let Some(ov) = self.overlap
-            && pm < ov.n_markers()
-        {
-            return ov.allele(pm, sample << 1) as i16;
-        }
-        self.base.allele1(pm, sample)
-    }
-
-    #[inline]
-    pub fn allele2(&self, marker: usize, sample: usize) -> i16 {
-        let pm = self.phys_marker(marker);
-        if let Some((start, end)) = self.mask_range
-            && (pm < start || pm >= end)
-        {
-            return -1;
-        }
-        if let Some(ov) = self.overlap
-            && pm < ov.n_markers()
-        {
-            return ov.allele(pm, (sample << 1) | 1) as i16;
-        }
-        self.base.allele2(pm, sample)
-    }
-
     /// Linear 1-chromosome emission likelihood `P(data | allele)` for a hemizygous sample.
-    /// Contradictory heterozygous `GT` calls in `gtgl=` mode are ignored in favor of `PL`/`GL`.
     #[inline]
     pub fn haploid_gl(&self, marker: usize, sample: usize, allele: usize) -> f32 {
         let pm = self.phys_marker(marker);
-        if let Some((start, end)) = self.mask_range
-            && (pm < start || pm >= end)
-        {
-            return 1.0;
-        }
-
-        let (obs1, obs2) = if let Some(ov) = self.overlap
+        if let Some(ov) = self.overlap
             && pm < ov.n_markers()
         {
-            (
-                ov.allele(pm, sample << 1) as i16,
-                ov.allele(pm, (sample << 1) | 1) as i16,
-            )
-        } else {
-            (
-                self.base.allele1(pm, sample),
-                self.base.allele2(pm, sample),
-            )
-        };
-
-        if obs1 >= 0 && obs1 == obs2 {
-            let matched = obs1 as usize == allele;
-            return if let Some(err) = self.raw_fuzzy_err {
-                if matched { 1.0 - err } else { err }
-            } else if matched {
-                1.0
-            } else {
-                0.0
-            };
+            let obs1 = ov.allele(pm, sample << 1);
+            let obs2 = ov.allele(pm, (sample << 1) | 1);
+            if obs1 == obs2 {
+                let matched = obs1 as usize == allele;
+                return if let Some(err) = self.raw_fuzzy_err {
+                    if matched { 1.0 - err } else { err }
+                } else if matched {
+                    1.0
+                } else {
+                    0.0
+                };
+            }
         }
-
-        if obs1 >= 0 && obs2 >= 0 && obs1 != obs2 {
-            return self.base.pl_gl(pm, sample, allele, allele);
-        }
-
         self.base.gl(pm, sample, allele, allele)
     }
 
@@ -272,76 +183,33 @@ impl<'a> GlView<'a> {
             return self.haploid_gl(marker, sample, a1);
         }
         let pm = self.phys_marker(marker);
-        if let Some((start, end)) = self.mask_range
-            && (pm < start || pm >= end)
-        {
-            return 1.0;
-        }
-
-        let (obs1, obs2, phased) = if let Some(ov) = self.overlap
-            && pm < ov.n_markers()
-        {
-            (
-                ov.allele(pm, sample << 1) as i16,
-                ov.allele(pm, (sample << 1) | 1) as i16,
-                true,
-            )
-        } else {
-            (
-                self.base.allele1(pm, sample),
-                self.base.allele2(pm, sample),
-                self.base.is_phased(pm, sample),
-            )
-        };
-
-        if let Some((ee, ef, ff)) = self.fuzzy_err
-            && obs1 >= 0
-            && obs2 >= 0
-        {
-            let o1 = obs1 as usize;
-            let o2 = obs2 as usize;
-            let phased_gl = |x: usize, y: usize| -> f32 {
-                if x == a1 {
-                    if y == a2 { ff } else { ef }
-                } else if y == a2 {
-                    ef
-                } else {
-                    ee
-                }
-            };
-            return if o1 == o2 || phased {
-                phased_gl(o1, o2)
-            } else {
-                phased_gl(o1, o2) + phased_gl(o2, o1)
-            };
-        }
-
         if let Some(ov) = self.overlap
             && pm < ov.n_markers()
         {
-            return if (obs1 as usize) == a1 && (obs2 as usize) == a2 {
-                1.0
-            } else {
-                0.0
-            };
+            let o1 = ov.allele(pm, sample << 1) as usize;
+            let o2 = ov.allele(pm, (sample << 1) | 1) as usize;
+            if let Some((ee, ef, ff)) = self.fuzzy_err {
+                return if o1 == a1 {
+                    if o2 == a2 { ff } else { ef }
+                } else if o2 == a2 {
+                    ef
+                } else {
+                    ee
+                };
+            }
+            return if o1 == a1 && o2 == a2 { 1.0 } else { 0.0 };
         }
-
         self.base.gl(pm, sample, a1, a2)
     }
 
-    /// Fast path returning `[gl(0,0), gl(0,1), gl(1,0), gl(1,1)]` for unmasked
-    /// dense biallelic `PL` sites.
+    /// Fast path returning `[gl(0,0), gl(0,1), gl(1,0), gl(1,1)]` for dense biallelic
+    /// `PL` sites outside the overlap prefix.
     #[inline]
     pub fn biallelic_gl_4(&self, marker: usize, sample: usize) -> Option<[f32; 4]> {
         if self.is_hemi_haploid(marker, sample) {
             return None;
         }
         let pm = self.phys_marker(marker);
-        if let Some((start, end)) = self.mask_range
-            && (pm < start || pm >= end)
-        {
-            return Some([1.0; 4]);
-        }
         if self.overlap.is_some_and(|ov| pm < ov.n_markers()) {
             return None;
         }

@@ -162,62 +162,30 @@ fn write_sex_map(path: &Path) {
     fs::write(path, "IID\tSEX\nF1\t2\nF2\t2\nM1\t1\nM2\t1\n").unwrap();
 }
 
-fn write_gl_target_vcf(path: &Path, include_gt: bool) {
+fn write_gl_target_vcf(path: &Path) {
     let mut out = String::new();
     out.push_str("##fileformat=VCFv4.2\n");
     out.push_str("##contig=<ID=X,length=4000000>\n");
-    if include_gt {
-        out.push_str("##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n");
-    }
     out.push_str("##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Phred-scaled likelihoods\">\n");
     out.push_str("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tF1\tF2\tM1\tM2\n");
 
     for m in x_markers().iter().filter(|m| m.typed) {
-        let fmt = if include_gt { "GT:PL" } else { "PL" };
-        let (gts, pls): ([&str; 4], [&str; 4]) = match m.id {
-            "p1_t1" => (
-                ["0/1", "0/0", "0/1", "0/0"],
-                ["90,0,90", "0,90,180", "90,0,90", "0,90,180"],
-            ),
-            "np_san" => (
-                ["0/0", "0/1", "0/1", "0/1"],
-                ["0,90,180", "90,0,90", "0,5,10", "10,5,0"], // weak het penalty + bad 0/1 GT
-            ),
-            "np_miss_s1" => (
-                ["0/1", "0/0", "./.", "./."],
-                ["90,0,90", "0,90,180", ".", "0,0,0"], // missing & flat PL
-            ),
-            "np_flank_l" | "np_flank_r" => (
-                ["0/0", "0/0", "./.", "./."],
-                ["0,0,0", "0,0,0", "0,0,0", "0,0,0"], // uninformative flanking sites for rare prior test
-            ),
-            "np_rare" => (
-                ["0/0", "0/0", "0/1", "1/1"],
-                ["0,90,180", "0,90,180", "20,25,0", "180,255,0"], // M1 tests linear p=0.05 prior vs p^2=0.0025
-            ),
-            "np_miss_m2" => (
-                ["0/1", "1/1", "1/1", "0/1"],
-                ["90,0,90", "180,90,0", "180,255,0", "0,5,10"],
-            ),
-            "p2_t1" => (
-                ["0/0", "0/1", "0/0", "0/1"],
-                ["0,90,180", "90,0,90", "0,90,180", "90,0,90"],
-            ),
-            _ => (
-                ["0/0", "0/1", "0/0", "1/1"],
-                ["0,90,180", "90,0,90", "0,90,180", "180,90,0"],
-            ),
+        let pls: [&str; 4] = match m.id {
+            "p1_t1" => ["90,0,90", "0,90,180", "90,0,90", "0,90,180"],
+            "np_san" => ["0,90,180", "90,0,90", "0,5,10", "10,5,0"], // weak het penalty
+            "np_miss_s1" => ["90,0,90", "0,90,180", ".", "0,0,0"], // missing & flat PL
+            "np_flank_l" | "np_flank_r" => ["0,0,0", "0,0,0", "0,0,0", "0,0,0"], // uninformative flanking sites for rare prior test
+            "np_rare" => ["0,90,180", "0,90,180", "20,25,0", "180,255,0"], // M1 tests linear p=0.05 prior vs p^2=0.0025
+            "np_miss_m2" => ["90,0,90", "180,90,0", "180,255,0", "0,5,10"],
+            "p2_t1" => ["0,90,180", "90,0,90", "0,90,180", "90,0,90"],
+            _ => ["0,90,180", "90,0,90", "0,90,180", "180,90,0"],
         };
         out.push_str(&format!(
-            "X\t{}\t{}\t{}\t{}\t.\tPASS\t.\t{fmt}",
+            "X\t{}\t{}\t{}\t{}\t.\tPASS\t.\tPL",
             m.pos, m.id, m.ref_al, m.alt_al
         ));
-        for s in 0..4 {
-            if include_gt {
-                out.push_str(&format!("\t{}:{}", gts[s], pls[s]));
-            } else {
-                out.push_str(&format!("\t{}", pls[s]));
-            }
+        for pl in pls {
+            out.push_str(&format!("\t{pl}"));
         }
         out.push('\n');
     }
@@ -827,33 +795,22 @@ fn bed_input_preserves_fam_sex_and_emits_zero_nonpar_male_hets() {
 }
 
 #[test]
-fn gl_and_gtgl_zero_nonpar_male_hets_and_linear_haploid_prior() {
+fn gl_zero_nonpar_male_hets_and_linear_haploid_prior() {
     let tmp = TempDir::new().unwrap();
     let ref_vcf = tmp.path().join("ref.vcf");
     let gl_vcf = tmp.path().join("targ_gl.vcf");
-    let gtgl_vcf = tmp.path().join("targ_gtgl.vcf");
     let sex_map = tmp.path().join("sex.tsv");
     write_ref_vcf(&ref_vcf);
-    write_gl_target_vcf(&gl_vcf, false);
-    write_gl_target_vcf(&gtgl_vcf, true);
+    write_gl_target_vcf(&gl_vcf);
     write_sex_map(&sex_map);
 
     let cases: &[(&str, &str, &Path, &[&str], bool)] = &[
         ("gl_reffree", "--gl", &gl_vcf, &[], false),
-        ("gtgl_reffree", "--gtgl", &gtgl_vcf, &[], false),
         ("gl_ref", "--gl", &gl_vcf, &["--ref", ref_vcf.to_str().unwrap()], true),
-        ("gtgl_ref", "--gtgl", &gtgl_vcf, &["--ref", ref_vcf.to_str().unwrap()], true),
         (
             "gl_ref_dag",
             "--gl",
             &gl_vcf,
-            &["--ref", ref_vcf.to_str().unwrap(), "--gl-ref-dag"],
-            true,
-        ),
-        (
-            "gtgl_ref_dag",
-            "--gtgl",
-            &gtgl_vcf,
             &["--ref", ref_vcf.to_str().unwrap(), "--gl-ref-dag"],
             true,
         ),

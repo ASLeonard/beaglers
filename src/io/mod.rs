@@ -319,12 +319,8 @@ pub struct RefMarkerRecord {
 #[derive(Debug, Clone)]
 pub struct GlMarkerRecord {
     pub marker: MarkerMeta,
-    /// Quantized PL bytes (`n_samples * n_genotypes`), or `None` for GT-only records in `gtgl=`.
-    pub pls: Option<Vec<u8>>,
-    /// Optional per-sample GT calls (`(a1, a2)`, `-1` if missing) for `gtgl=` mode.
-    pub gt_alleles: Option<Vec<(i16, i16)>>,
-    /// Optional per-sample GT phase flags for `gtgl=` mode.
-    pub gt_phased: Option<Vec<bool>>,
+    /// Quantized PL bytes (`n_samples * n_genotypes`).
+    pub pls: Vec<u8>,
 }
 
 /// Streaming record-level iterator for target genotype datasets.
@@ -370,8 +366,6 @@ pub trait GlRecordIter: Send {
     }
 
     fn chrom_ids(&self) -> &SharedChromIds;
-
-    fn has_gt(&self) -> bool;
 
     fn next_record(&mut self) -> Result<Option<GlMarkerRecord>>;
 }
@@ -501,7 +495,6 @@ pub fn build_ref_panel(records: &[RefMarkerRecord], samples: Arc<SampleTable>) -
 pub fn build_gl_matrix(
     records: &[GlMarkerRecord],
     samples: Arc<SampleTable>,
-    with_gt: bool,
 ) -> Result<GlMatrix> {
     let mut mt = MarkerTable::with_capacity(records.len());
     let mut biallelic_bytes = 0usize;
@@ -517,26 +510,16 @@ pub fn build_gl_matrix(
             mm.n_alleles,
             mm.meta.as_deref(),
         )?;
-        if let Some(ref pls) = rec.pls {
-            if mm.n_alleles == 2 {
-                biallelic_bytes += pls.len();
-            } else {
-                sidecar_bytes += pls.len();
-            }
+        if mm.n_alleles == 2 {
+            biallelic_bytes += rec.pls.len();
+        } else {
+            sidecar_bytes += rec.pls.len();
         }
     }
-    let mut builder = GlMatrix::builder(Arc::new(mt), samples.clone(), with_gt);
+    let mut builder = GlMatrix::builder(Arc::new(mt), samples);
     builder.reserve_pls(biallelic_bytes, sidecar_bytes);
-    for (m, rec) in records.iter().enumerate() {
-        builder.push_marker_pls(rec.pls.as_deref())?;
-        if with_gt
-            && let (Some(gt_al), Some(gt_ph)) = (&rec.gt_alleles, &rec.gt_phased)
-        {
-            for s in 0..samples.len() {
-                let (a1, a2) = gt_al[s];
-                builder.set_gt(m, s, a1, a2, gt_ph[s]);
-            }
-        }
+    for rec in records {
+        builder.push_marker_pls(&rec.pls)?;
     }
     builder.build()
 }

@@ -3789,7 +3789,7 @@ mod tests {
             SampleTable::all_diploid((0..n_samples).map(|i| format!("T{i}")).collect()).unwrap(),
         );
         let mut rng = BeagleRng::new(424242);
-        let mut gl_builder = GlMatrix::builder(markers.clone(), samples.clone(), false);
+        let mut gl_builder = GlMatrix::builder(markers.clone(), samples.clone());
         let mut hap_pairs = Vec::with_capacity(n_samples);
         for _ in 0..n_markers {
             let mut pls = vec![0u8; n_samples * 3];
@@ -3799,7 +3799,7 @@ mod tests {
                     pls[s * 3 + gt] = if gt == g { 0 } else { 20 };
                 }
             }
-            gl_builder.push_marker_pls(Some(&pls)).unwrap();
+            gl_builder.push_marker_pls(&pls).unwrap();
         }
         for s in 0..n_samples {
             let a1: Vec<u8> = (0..n_markers).map(|_| rng.next_int(2) as u8).collect();

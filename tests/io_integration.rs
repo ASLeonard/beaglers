@@ -11,7 +11,6 @@ use beaglers::io::sliding_window::{GlSlidingWindow, RefTargSlidingWindow, TargSl
 use beaglers::io::vcf::{VcfGlReader, VcfImputedWriter, VcfRefReader, VcfTargetReader};
 use beaglers::io::{ExcludeFilters, ImputedWriter, new_shared_chrom_ids};
 use std::collections::HashSet;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::tempdir;
@@ -422,15 +421,12 @@ fn gl_pl_vcf_reading_and_gl_sliding_window() {
         shared_ids.clone(),
         ExcludeFilters::default(),
         None,
-        false,
-        true,
         5000.0,
     )
     .unwrap();
     let gl_mat = gl_reader.read_all().unwrap();
     assert_eq!(gl_mat.n_markers(), 250);
     assert_eq!(gl_mat.n_samples(), 40);
-    assert!(!gl_mat.is_ref_data());
 
     let mut saw_multiallelic = false;
     for m in 0..gl_mat.n_markers() {
@@ -461,8 +457,6 @@ fn gl_pl_vcf_reading_and_gl_sliding_window() {
         shared_ids.clone(),
         ExcludeFilters::default(),
         None,
-        false,
-        true,
         5000.0,
     )
     .unwrap();
@@ -478,29 +472,10 @@ fn gl_pl_vcf_reading_and_gl_sliding_window() {
 }
 
 #[test]
-fn gtgl_mode_and_fam_pedigree_and_target_reader_trait() {
+fn fam_pedigree_and_target_reader_trait() {
     let tmp = tempdir().unwrap();
 
-    // 1. gtgl= VCF test (GT preferred when present; ./. falls back to PL)
-    let gtgl_path = tmp.path().join("gtgl.vcf");
-    {
-        let mut f = std::fs::File::create(&gtgl_path).unwrap();
-        writeln!(f, "##fileformat=VCFv4.2").unwrap();
-        writeln!(f, "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2").unwrap();
-        writeln!(f, "22\t100\tm0\tA\tG\t.\tPASS\t.\tGT:PL\t0|1:0,100,100\t./.:30,0,40").unwrap();
-    }
-    let mut gtgl_reader = VcfGlReader::open_gtgl(&gtgl_path, 5000.0).unwrap();
-    let mat = gtgl_reader.read_all().unwrap();
-    // S1 uses phased GT 0|1 (ignoring PL=[0,100,100])
-    assert_eq!(mat.gl(0, 0, 0, 1), 1.0);
-    assert_eq!(mat.gl(0, 0, 0, 0), 0.0);
-    assert_eq!(mat.gl(0, 0, 1, 0), 0.0);
-    // S2 has ./. -> falls back to PL=[30,0,40]
-    assert_eq!(mat.gl(0, 1, 0, 1), 1.0);
-    assert!((mat.gl(0, 1, 0, 0) - 0.001).abs() < 1e-4);
-    assert_eq!(mat.gl(0, 1, 1, 1), 0.0); // 10^-4 < 1/5000 clamped to 255 -> 0.0
-
-    // 2. .fam Pedigree PAT/MAT test + TargSlidingWindow test
+    // .fam Pedigree PAT/MAT test + TargSlidingWindow test
     let bed_prefix = tmp.path().join("ped_test");
     std::fs::write(
         bed_prefix.with_extension("fam"),
