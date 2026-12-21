@@ -239,8 +239,8 @@ pub struct Config {
     pub gl_err: f32,
     pub gprobs: bool,
     pub mapscale: f32,
-    pub gl_window: usize,
-    pub gl_overlap: usize,
+    pub gl_window: Option<usize>,
+    pub gl_overlap: Option<usize>,
 
     // beaglers-specific QC, PLINK, scaling & testing parameters
     pub min_dr2: f32,
@@ -321,8 +321,8 @@ impl Default for Config {
             gl_err: 0.0001,
             gprobs: false,
             mapscale: 1.0,
-            gl_window: 100_000,
-            gl_overlap: 3_000,
+            gl_window: None,
+            gl_overlap: None,
 
             // beaglers extensions
             min_dr2: 0.0,
@@ -396,7 +396,8 @@ mod tests {
         assert_eq!(cfg.seed, -99999);
 
         assert_eq!(cfg.maxlr, 5000.0);
-        assert_eq!(cfg.gl_window, 100_000);
+        assert_eq!(cfg.gl_window, None);
+        assert_eq!(cfg.gl_overlap, None);
         assert_eq!(cfg.gl_burnin_its, 5);
         assert_eq!(cfg.gl_phase_its, 5);
         assert_eq!(cfg.gl_niterations, 5);

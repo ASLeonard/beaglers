@@ -3,7 +3,7 @@
 
 use crate::phase::phase_data::{ClustType, MarkerCluster, SamplePhase};
 use crate::phase::phase_ibs::PbwtPhaseIbs;
-use crate::core::{BeagleRng, BitArray, HaplotypeMatrix, MarkerTable, Steps};
+use crate::core::{BeagleRng, HaplotypeMatrix, MarkerTable, Steps};
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 
@@ -60,12 +60,13 @@ pub struct BasicPhaseStates<'a> {
     markers: &'a MarkerTable,
     n_markers: usize,
     n_bits: usize,
+    n_bit_words: usize,
     max_states: usize,
     min_steps: usize,
     cur_gen: u32,
     hap_state: Vec<(u32, u32)>,
     q: BinaryHeap<Reverse<CompHapSegment>>,
-    comp_haps: Vec<BitArray>,
+    comp_haps_words: Vec<u64>,
     comp_planes: Vec<u64>,
 }
 
@@ -81,7 +82,8 @@ impl<'a> BasicPhaseStates<'a> {
         let phase_step = fpd.ibs_step;
         let min_steps = 200usize.max((1.0f32 / phase_step).ceil() as usize);
         let n_bits = markers.total_hap_bits() as usize;
-        let comp_haps = vec![BitArray::new(n_bits); max_states];
+        let n_bit_words = n_bits.div_ceil(64);
+        let comp_haps_words = vec![0u64; max_states * n_bit_words];
         let max_plane_words = max_states.div_ceil(64);
 
         Self {
@@ -91,12 +93,13 @@ impl<'a> BasicPhaseStates<'a> {
             markers,
             n_markers,
             n_bits,
+            n_bit_words,
             max_states,
             min_steps,
             cur_gen: 1,
             hap_state: vec![(0u32, 0u32); n_haps],
             q: BinaryHeap::with_capacity(max_states),
-            comp_haps,
+            comp_haps_words,
             comp_planes: Vec::with_capacity(n_bits * max_plane_words),
         }
     }
@@ -197,14 +200,16 @@ impl<'a> BasicPhaseStates<'a> {
         if n_comp_haps == 0 || self.n_bits == 0 {
             return;
         }
-        let n_bit_words = self.n_bits.div_ceil(64);
+        let n_bit_words = self.n_bit_words;
         for w in 0..n_plane_words {
             let j_base = w << 6;
             let block_states = (n_comp_haps - j_base).min(64);
             for word_idx in 0..n_bit_words {
                 let mut tile = [0u64; 64];
-                for (r, slot) in tile[..block_states].iter_mut().enumerate() {
-                    *slot = self.comp_haps[j_base + r].words()[word_idx];
+                let mut row_off = j_base * n_bit_words + word_idx;
+                for slot in &mut tile[..block_states] {
+                    *slot = self.comp_haps_words[row_off];
+                    row_off += n_bit_words;
                 }
                 transpose_64x64(&mut tile);
                 let b_base = word_idx << 6;
@@ -235,9 +240,13 @@ impl<'a> BasicPhaseStates<'a> {
                 self.hap_state[prev_hap].0 = 0;
                 let start_bit = self.markers.cum_hap_bits(prev_start) as usize;
                 let end_bit = self.markers.cum_hap_bits(next_start) as usize;
-                self.comp_haps[index]
-                    .copy_from(self.all_haps.hap_bits(prev_hap), start_bit, end_bit)
-                    .expect("valid copy_from bit range");
+                let row_off = index * self.n_bit_words;
+                copy_bits_same_range(
+                    &mut self.comp_haps_words[row_off..row_off + self.n_bit_words],
+                    self.all_haps.hap_bits(prev_hap).words(),
+                    start_bit,
+                    end_bit,
+                );
 
                 head.hap = ibs_hap;
                 head.start_marker = next_start;
@@ -272,9 +281,13 @@ impl<'a> BasicPhaseStates<'a> {
         let end_bit = self.markers.cum_hap_bits(self.n_markers) as usize;
         while let Some(Reverse(head)) = self.q.pop() {
             let start_bit = self.markers.cum_hap_bits(head.start_marker) as usize;
-            self.comp_haps[head.comp_hap_index]
-                .copy_from(self.all_haps.hap_bits(head.hap), start_bit, end_bit)
-                .expect("valid final copy_from bit range");
+            let row_off = head.comp_hap_index * self.n_bit_words;
+            copy_bits_same_range(
+                &mut self.comp_haps_words[row_off..row_off + self.n_bit_words],
+                self.all_haps.hap_bits(head.hap).words(),
+                start_bit,
+                end_bit,
+            );
         }
         n_comp_haps
     }
@@ -327,8 +340,14 @@ impl<'a> BasicPhaseStates<'a> {
                 } else if bpa == 1 {
                     let plane = &self.comp_planes
                         [bit_start * n_plane_words..(bit_start + 1) * n_plane_words];
-                    for (j, slot) in ref_alleles.iter_mut().enumerate() {
-                        *slot = ((plane[j >> 6] >> (j & 63)) & 1) as u8;
+                    for (w, &word_val) in plane.iter().enumerate() {
+                        let base = w << 6;
+                        let cnt = (n_comp_haps - base).min(64);
+                        let mut word = word_val;
+                        for slot in &mut ref_alleles[base..base + cnt] {
+                            *slot = (word & 1) as u8;
+                            word >>= 1;
+                        }
                     }
                 } else {
                     ref_alleles.fill(0);
@@ -418,9 +437,9 @@ impl<'a> BasicPhaseStates<'a> {
         }
         let h1 = sample << 1;
         let h2 = h1 | 1;
+        let hap1 = self.all_haps.hap_bits(h1);
+        let hap2 = self.all_haps.hap_bits(h2);
         for m in 0..self.n_markers {
-            let a1 = self.all_haps.allele(m, h1);
-            let a2 = self.all_haps.allele(m, h2);
             let bit_start = self.markers.cum_hap_bits(m) as usize;
             let bpa = self.markers.bits_per_allele(m) as usize;
             let row_off = m * plane_stride;
@@ -430,8 +449,8 @@ impl<'a> BasicPhaseStates<'a> {
                 mm1.fill(0);
                 mm2.fill(0);
             } else {
-                let mask1 = 0u64.wrapping_sub(u64::from(a1 & 1));
-                let mask2 = 0u64.wrapping_sub(u64::from(a2 & 1));
+                let mask1 = 0u64.wrapping_sub(u64::from(hap1.get(bit_start)));
+                let mask2 = 0u64.wrapping_sub(u64::from(hap2.get(bit_start)));
                 let plane =
                     &self.comp_planes[bit_start * n_plane_words..(bit_start + 1) * n_plane_words];
                 for w in 0..n_plane_words {
@@ -439,15 +458,17 @@ impl<'a> BasicPhaseStates<'a> {
                     mm1[w] = p ^ mask1;
                     mm2[w] = p ^ mask2;
                 }
-                for bit in 1..bpa {
-                    let b = bit_start + bit;
-                    let mask1 = 0u64.wrapping_sub(u64::from((a1 >> bit) & 1));
-                    let mask2 = 0u64.wrapping_sub(u64::from((a2 >> bit) & 1));
-                    let plane = &self.comp_planes[b * n_plane_words..(b + 1) * n_plane_words];
-                    for w in 0..n_plane_words {
-                        let p = plane[w];
-                        mm1[w] |= p ^ mask1;
-                        mm2[w] |= p ^ mask2;
+                if bpa > 1 {
+                    for bit in 1..bpa {
+                        let b = bit_start + bit;
+                        let mask1 = 0u64.wrapping_sub(u64::from(hap1.get(b)));
+                        let mask2 = 0u64.wrapping_sub(u64::from(hap2.get(b)));
+                        let plane = &self.comp_planes[b * n_plane_words..(b + 1) * n_plane_words];
+                        for w in 0..n_plane_words {
+                            let p = plane[w];
+                            mm1[w] |= p ^ mask1;
+                            mm2[w] |= p ^ mask2;
+                        }
                     }
                 }
             }
@@ -479,6 +500,32 @@ impl<'a> BasicPhaseStates<'a> {
                 self.hap_state[h] = (self.cur_gen, 0);
             }
         }
+    }
+}
+
+/// Copies bits `[from, to)` from `src` into the same indices `[from, to)` of `dst`
+/// (matching `BitArray::copy_from`).
+#[inline]
+fn copy_bits_same_range(dst: &mut [u64], src: &[u64], from: usize, to: usize) {
+    if from == to {
+        return;
+    }
+    let start_word = from >> 6;
+    let end_word = (to - 1) >> 6;
+    let start_word_mask = u64::MAX << (from & 63);
+    let rem = to & 63;
+    let end_word_mask = if rem == 0 {
+        u64::MAX
+    } else {
+        (1u64 << rem) - 1
+    };
+    if start_word == end_word {
+        let mask = start_word_mask & end_word_mask;
+        dst[start_word] ^= (dst[start_word] ^ src[start_word]) & mask;
+    } else {
+        dst[start_word] ^= (dst[start_word] ^ src[start_word]) & start_word_mask;
+        dst[start_word + 1..end_word].copy_from_slice(&src[start_word + 1..end_word]);
+        dst[end_word] ^= (dst[end_word] ^ src[end_word]) & end_word_mask;
     }
 }
 

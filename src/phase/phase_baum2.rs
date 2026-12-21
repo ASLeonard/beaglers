@@ -71,7 +71,6 @@ impl<'a> PhaseBaum2<'a> {
         let burnin = phase_ibs.it() < fpd.config.burnin;
         let mask_trailing_hets = lr_threshold < 50.0f32;
         let markers = fpd.stage1_targ_gt.markers_arc().clone();
-        let n_markers = markers.len();
         let max_states = fpd.config.phase_states;
         let plane_stride = max_states.div_ceil(64);
         let states = BasicPhaseStates::new(phase_ibs, max_states);
@@ -91,10 +90,10 @@ impl<'a> PhaseBaum2<'a> {
             n_states: 0,
             mc: MarkerCluster::empty(),
             ref_alleles: Vec::new(),
-            mismatches_0_bits: vec![0u64; n_markers * plane_stride],
-            mismatches_1_bits: vec![0u64; n_markers * plane_stride],
-            mismatches_2_bits: vec![0u64; n_markers * plane_stride],
-            chains_equal: vec![false; n_markers],
+            mismatches_0_bits: Vec::new(),
+            mismatches_1_bits: Vec::new(),
+            mismatches_2_bits: Vec::new(),
+            chains_equal: Vec::new(),
             fwd: [
                 vec![0.0f32; max_states],
                 vec![0.0f32; max_states],
@@ -153,8 +152,15 @@ impl<'a> PhaseBaum2<'a> {
             self.swap_haps = false;
             let mut mc = std::mem::replace(&mut self.mc, MarkerCluster::empty());
             mc.reset_from(sample_phase, self.p_recomb);
-            if self.chains_equal.len() < mc.n_clusters() {
-                self.chains_equal.resize(mc.n_clusters(), false);
+            let n_clusters = mc.n_clusters();
+            if self.chains_equal.len() < n_clusters {
+                self.chains_equal.resize(n_clusters, false);
+            }
+            let needed_bits = n_clusters * self.plane_stride;
+            if self.mismatches_0_bits.len() < needed_bits {
+                self.mismatches_0_bits.resize(needed_bits, 0u64);
+                self.mismatches_1_bits.resize(needed_bits, 0u64);
+                self.mismatches_2_bits.resize(needed_bits, 0u64);
             }
             self.n_states = self.states.ibs_states_for_baum(
                 &mc,
