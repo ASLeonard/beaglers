@@ -1945,3 +1945,562 @@ fn target_only_bed_phasing_with_sample_chunk_vcf_and_bed() {
     assert_eq!(out_bed_gt.n_markers(), expected_markers);
     assert_eq!(out_bed_gt.n_samples(), expected_samples);
 }
+
+fn read_vcf_or_bcf_data_lines(path: &Path) -> Vec<String> {
+    if path.extension().is_some_and(|e| e == "bcf") {
+        let bcftools_bin = find_cli_tool("bcftools");
+        let out = Command::new(&bcftools_bin)
+            .args(["view", "-H", path.to_str().unwrap()])
+            .output()
+            .expect("run bcftools view on .bcf");
+        assert!(
+            out.status.success(),
+            "bcftools view failed on {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    } else {
+        let mut r = beaglers::io::bgzip::open_maybe_gzip(path).unwrap();
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut r, &mut text).unwrap();
+        text.lines()
+            .filter(|l| !l.starts_with('#'))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+fn parse_info_f64(info: &str, key: &str) -> f64 {
+    info.split(';')
+        .find_map(|tok| tok.strip_prefix(key).and_then(|v| v.strip_prefix('=')))
+        .and_then(|v| v.split(',').next())
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or_else(|| panic!("missing INFO/{key} in {info}"))
+}
+
+fn parse_info_max_f64(info: &str, key: &str) -> f64 {
+    info.split(';')
+        .find_map(|tok| tok.strip_prefix(key).and_then(|v| v.strip_prefix('=')))
+        .map(|v| {
+            v.split(',')
+                .map(|x| x.parse::<f64>().unwrap())
+                .fold(f64::NEG_INFINITY, f64::max)
+        })
+        .unwrap_or_else(|| panic!("missing INFO/{key} in {info}"))
+}
+
+#[test]
+fn gl_ref_dag_sample_chunk_invariance_vcf_and_bcf() {
+    let tmp = TempDir::new().unwrap();
+    let gl = fixture("targ_chr22_gl.vcf.gz");
+    let bref = fixture("ref_chr22.bref3");
+    let map = fixture("plink_chr22.map");
+
+    for (fmt, ext) in [("vcf", "vcf.gz"), ("bcf", "bcf")] {
+        let out0 = tmp.path().join(format!("dag_{fmt}_c0"));
+        let out7 = tmp.path().join(format!("dag_{fmt}_c7"));
+        for (out, chunk) in [(&out0, "0"), (&out7, "7")] {
+            let r = run_beaglers(&[
+                "--gl",
+                gl.to_str().unwrap(),
+                "--ref",
+                bref.to_str().unwrap(),
+                "--map",
+                map.to_str().unwrap(),
+                "--gl-ref-dag",
+                "--window",
+                "1.5",
+                "--overlap",
+                "0.4",
+                "--ap",
+                "--gp",
+                "--sample-chunk",
+                chunk,
+                "--out",
+                out.to_str().unwrap(),
+                "--out-format",
+                fmt,
+                "--nthreads",
+                "2",
+            ]);
+            assert!(
+                r.status.success(),
+                "--gl-ref-dag {fmt} chunk={chunk} failed: {}",
+                String::from_utf8_lossy(&r.stderr)
+            );
+        }
+
+        let lines0 = read_vcf_or_bcf_data_lines(&tmp.path().join(format!("dag_{fmt}_c0.{ext}")));
+        let lines7 = read_vcf_or_bcf_data_lines(&tmp.path().join(format!("dag_{fmt}_c7.{ext}")));
+        assert_eq!(lines0.len(), 600, "{fmt} marker count");
+        assert_eq!(lines0.len(), lines7.len(), "{fmt} line count mismatch");
+
+        for (i, (l0, l7)) in lines0.iter().zip(lines7.iter()).enumerate() {
+            let c0: Vec<&str> = l0.split('\t').collect();
+            let c7: Vec<&str> = l7.split('\t').collect();
+            assert_eq!(&c0[..5], &c7[..5], "{fmt} site metadata mismatch at row {i}");
+            assert_eq!(c0[8], c7[8], "{fmt} FORMAT mismatch at row {i}");
+            assert_eq!(
+                &c0[9..],
+                &c7[9..],
+                "{fmt} sample GT/DS/AP1/AP2/GP mismatch at site {} pos {}",
+                c0[0],
+                c0[1]
+            );
+            let af0 = parse_info_f64(c0[7], "AF");
+            let af7 = parse_info_f64(c7[7], "AF");
+            assert!(
+                (af0 - af7).abs() <= 0.01,
+                "{fmt} AF diff at pos {}: {af0} vs {af7}",
+                c0[1]
+            );
+            if c0[7].contains("DR2=") && c7[7].contains("DR2=") {
+                let dr2_0 = parse_info_f64(c0[7], "DR2");
+                let dr2_7 = parse_info_f64(c7[7], "DR2");
+                assert!(
+                    (dr2_0 - dr2_7).abs() <= 0.01,
+                    "{fmt} DR2 diff at pos {}: {dr2_0} vs {dr2_7}",
+                    c0[1]
+                );
+            }
+        }
+    }
+
+    // Also verify byte-identical PGEN dosages (mode 0x10) under --gl-ref-dag --sample-chunk 7
+    let pg0 = tmp.path().join("dag_pgen_c0");
+    let pg7 = tmp.path().join("dag_pgen_c7");
+    for (out, chunk) in [(&pg0, "0"), (&pg7, "7")] {
+        let r = run_beaglers(&[
+            "--gl",
+            gl.to_str().unwrap(),
+            "--ref",
+            bref.to_str().unwrap(),
+            "--map",
+            map.to_str().unwrap(),
+            "--gl-ref-dag",
+            "--window",
+            "1.5",
+            "--overlap",
+            "0.4",
+            "--sample-chunk",
+            chunk,
+            "--out",
+            out.to_str().unwrap(),
+            "--out-format",
+            "pgen-dosages",
+            "--nthreads",
+            "2",
+        ]);
+        assert!(
+            r.status.success(),
+            "--gl-ref-dag pgen-dosages chunk={chunk} failed: {}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+    }
+    assert_eq!(
+        fs::read(tmp.path().join("dag_pgen_c0.pgen")).unwrap(),
+        fs::read(tmp.path().join("dag_pgen_c7.pgen")).unwrap(),
+        "--gl-ref-dag pgen-dosages .pgen must be byte-identical under --sample-chunk 7"
+    );
+}
+
+#[test]
+fn gl_ref_free_sample_chunk_vcf_and_pgen_dosages() {
+    let tmp = TempDir::new().unwrap();
+    let gl = fixture("targ_chr22_gl.vcf.gz");
+    let map = fixture("plink_chr22.map");
+    let truth = fixture("targ_chr22_truth.vcf.gz");
+
+    // VCF.GZ unchunked vs --sample-chunk 20 (two balanced 20-sample ref-free chunks)
+    let vcf0 = tmp.path().join("gl_rf_vcf_c0");
+    let vcf20 = tmp.path().join("gl_rf_vcf_c20");
+    for (out, chunk) in [(&vcf0, "0"), (&vcf20, "20")] {
+        let r = run_beaglers(&[
+            "--gl",
+            gl.to_str().unwrap(),
+            "--map",
+            map.to_str().unwrap(),
+            "--gl-window",
+            "140",
+            "--gl-overlap",
+            "25",
+            "--sample-chunk",
+            chunk,
+            "--out",
+            out.to_str().unwrap(),
+            "--out-format",
+            "vcf",
+            "--nthreads",
+            "2",
+        ]);
+        assert!(
+            r.status.success(),
+            "ref-free GL VCF chunk={chunk} failed: {}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+    }
+    let l0 = read_vcf_or_bcf_data_lines(&tmp.path().join("gl_rf_vcf_c0.vcf.gz"));
+    let l20 = read_vcf_or_bcf_data_lines(&tmp.path().join("gl_rf_vcf_c20.vcf.gz"));
+    assert_eq!(l0.len(), 250);
+    assert_eq!(l20.len(), 250);
+    let (m0, d0) = read_vcf_positions_and_dosages(&tmp.path().join("gl_rf_vcf_c0.vcf.gz"));
+    let (m20, d20) = read_vcf_positions_and_dosages(&tmp.path().join("gl_rf_vcf_c20.vcf.gz"));
+    assert_eq!(m0, m20);
+    let extract_ds = |lines: &[String]| -> Vec<f64> {
+        let mut out = Vec::new();
+        for line in lines {
+            let cols: Vec<&str> = line.split('\t').collect();
+            let di = cols[8].split(':').position(|k| k == "DS").unwrap();
+            for s in &cols[9..] {
+                let ds_str = s.split(':').nth(di).unwrap().split(',').next().unwrap();
+                out.push(ds_str.parse::<f64>().unwrap());
+            }
+        }
+        out
+    };
+    let ds0 = extract_ds(&l0);
+    let ds20 = extract_ds(&l20);
+    let ds_r2_chunk = pearson_r2(&ds0, &ds20);
+    assert!(ds_r2_chunk > 0.90, "ref-free GL chunked vs unchunked DS r2 too low: {ds_r2_chunk}");
+    let gt_r2_chunk = pearson_r2(&d0, &d20);
+    assert!(gt_r2_chunk > 0.85, "ref-free GL chunked vs unchunked GT r2 too low: {gt_r2_chunk}");
+
+    let (m_t, d_t) = read_vcf_positions_and_dosages(&truth);
+    let mut truth_sub = Vec::with_capacity(d20.len());
+    let n_samples = 40usize;
+    let mut ti = 0usize;
+    for &(pos, _) in &m20 {
+        while m_t[ti].0 != pos {
+            ti += 1;
+        }
+        truth_sub.extend_from_slice(&d_t[ti * n_samples..(ti + 1) * n_samples]);
+    }
+    let r2_truth = pearson_r2(&d20, &truth_sub);
+    assert!(r2_truth > 0.80, "ref-free GL chunked truth r2 too low: {r2_truth}");
+
+    // PGEN dosages (mode 0x10) --sample-chunk 20
+    let pgen0 = tmp.path().join("gl_rf_pgen_c0");
+    let pgen20 = tmp.path().join("gl_rf_pgen_c20");
+    for (out, chunk) in [(&pgen0, "0"), (&pgen20, "20")] {
+        let r = run_beaglers(&[
+            "--gl",
+            gl.to_str().unwrap(),
+            "--map",
+            map.to_str().unwrap(),
+            "--gl-window",
+            "140",
+            "--gl-overlap",
+            "25",
+            "--sample-chunk",
+            chunk,
+            "--out",
+            out.to_str().unwrap(),
+            "--out-format",
+            "pgen-dosages",
+            "--nthreads",
+            "2",
+        ]);
+        assert!(
+            r.status.success(),
+            "ref-free GL pgen-dosages chunk={chunk} failed: {}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+    }
+    let bytes20 = fs::read(tmp.path().join("gl_rf_pgen_c20.pgen")).unwrap();
+    assert_eq!(&bytes20[0..3], &[0x6c, 0x1b, 0x10]);
+    let n_vars = u32::from_le_bytes(bytes20[3..7].try_into().unwrap()) as usize;
+    let n_samp = u32::from_le_bytes(bytes20[7..11].try_into().unwrap()) as usize;
+    // Default BedMultiallelic::Skip omits the 2 triallelic sites in targ_chr22_gl.vcf.gz.
+    assert_eq!(n_vars, 248);
+    assert_eq!(n_samp, 40);
+    assert_eq!(
+        fs::read(tmp.path().join("gl_rf_pgen_c0.psam")).unwrap(),
+        fs::read(tmp.path().join("gl_rf_pgen_c20.psam")).unwrap(),
+        "pgen-dosages .psam mismatch"
+    );
+}
+
+#[test]
+fn gl_ref_imputation_preserves_posteriors_on_uninformative_pl_sites() {
+    let tmp = TempDir::new().unwrap();
+    let gl_in = fixture("targ_chr22_gl.vcf.gz");
+    let bref = fixture("ref_chr22.bref3");
+    let map = fixture("plink_chr22.map");
+
+    // Create a copy where the first 5 biallelic markers have all-sample PL=0,0,0.
+    let mut raw = String::new();
+    {
+        let mut r = beaglers::io::bgzip::open_maybe_gzip(&gl_in).unwrap();
+        std::io::Read::read_to_string(&mut r, &mut raw).unwrap();
+    }
+    let uninfo_path = tmp.path().join("uninfo_gl.vcf");
+    let mut out_f = File::create(&uninfo_path).unwrap();
+    let mut uninfo_positions = Vec::new();
+    for line in raw.lines() {
+        if line.starts_with('#') {
+            writeln!(out_f, "{line}").unwrap();
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        if uninfo_positions.len() < 5 && !cols[4].contains(',') {
+            uninfo_positions.push(cols[1].to_owned());
+            let mut prefix = cols[..8].join("\t");
+            prefix.push_str("\tPL");
+            write!(out_f, "{prefix}").unwrap();
+            for _ in 9..cols.len() {
+                write!(out_f, "\t0,0,0").unwrap();
+            }
+            writeln!(out_f).unwrap();
+        } else {
+            writeln!(out_f, "{line}").unwrap();
+        }
+    }
+    drop(out_f);
+    assert_eq!(uninfo_positions.len(), 5);
+
+    // 1. Run GL+ImpLS with --ap --gp
+    let out_raw = tmp.path().join("gl_post_raw");
+    let r1 = run_beaglers(&[
+        "--gl",
+        uninfo_path.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--ap",
+        "--gp",
+        "--out",
+        out_raw.to_str().unwrap(),
+        "--nthreads",
+        "2",
+    ]);
+    assert!(
+        r1.status.success(),
+        "GL+ImpLS uninformative PL test failed: {}",
+        String::from_utf8_lossy(&r1.stderr)
+    );
+    let lines = read_vcf_or_bcf_data_lines(&tmp.path().join("gl_post_raw.vcf.gz"));
+    assert_eq!(lines.len(), 600);
+
+    let mut checked = 0usize;
+    let mut saw_continuous_ds = false;
+    let mut saw_nondeg_gp = false;
+    for line in &lines {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if !uninfo_positions.iter().any(|p| p == cols[1]) {
+            continue;
+        }
+        checked += 1;
+        assert!(
+            !cols[7].split(';').any(|t| t == "IMP"),
+            "typed GL site at pos {} must not be tagged IMP",
+            cols[1]
+        );
+        let dr2 = parse_info_f64(cols[7], "DR2");
+        assert!(
+            dr2 < 1.0,
+            "uninformative PL=0,0,0 site at pos {} must preserve DR2 < 1.0, got {dr2}",
+            cols[1]
+        );
+        let fmt_keys: Vec<&str> = cols[8].split(':').collect();
+        let ds_idx = fmt_keys.iter().position(|&k| k == "DS").unwrap();
+        let gp_idx = fmt_keys.iter().position(|&k| k == "GP").unwrap();
+        for s in &cols[9..] {
+            let vals: Vec<&str> = s.split(':').collect();
+            let ds: f64 = vals[ds_idx].parse().unwrap();
+            let frac = ds - ds.floor();
+            if frac > 0.01 && frac < 0.99 {
+                saw_continuous_ds = true;
+            }
+            for gp_s in vals[gp_idx].split(',') {
+                let gp: f64 = gp_s.parse().unwrap();
+                if gp > 0.01 && gp < 0.99 {
+                    saw_nondeg_gp = true;
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 5);
+    assert!(saw_continuous_ds, "expected continuous posterior DS on PL=0,0,0 typed GL sites");
+    assert!(saw_nondeg_gp, "expected non-degenerate posterior GP on PL=0,0,0 typed GL sites");
+
+    // 2. Verify --min-dr2 and --hardcall-thresh apply cleanly to preserved GL posteriors
+    let out_qc = tmp.path().join("gl_post_qc");
+    let r2 = run_beaglers(&[
+        "--gl",
+        uninfo_path.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--min-dr2",
+        "0.5",
+        "--hardcall-thresh",
+        "0.9",
+        "--out",
+        out_qc.to_str().unwrap(),
+        "--nthreads",
+        "2",
+    ]);
+    assert!(
+        r2.status.success(),
+        "GL+ImpLS QC test failed: {}",
+        String::from_utf8_lossy(&r2.stderr)
+    );
+    let qc_lines = read_vcf_or_bcf_data_lines(&tmp.path().join("gl_post_qc.vcf.gz"));
+    assert!(qc_lines.len() < 600);
+    for line in &qc_lines {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols[7].contains("DR2=") {
+            assert!(
+                parse_info_max_f64(cols[7], "DR2") >= 0.5,
+                "site at pos {} failed max DR2 >= 0.5: {}",
+                cols[1],
+                cols[7]
+            );
+        }
+    }
+
+    // 3. Verify --hardcall-thresh masks low-confidence calls on preserved GL posteriors in BED
+    let out_bed = tmp.path().join("gl_post_bed_hc");
+    let r3 = run_beaglers(&[
+        "--gl",
+        uninfo_path.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out-format",
+        "bed",
+        "--hardcall-thresh",
+        "0.95",
+        "--out",
+        out_bed.to_str().unwrap(),
+        "--nthreads",
+        "2",
+    ]);
+    assert!(
+        r3.status.success(),
+        "GL+ImpLS BED hardcall-thresh failed: {}",
+        String::from_utf8_lossy(&r3.stderr)
+    );
+    let mut bed_r = PlinkBedReader::open(&out_bed).unwrap();
+    let bed_gt = bed_r.read_all().unwrap();
+    let mut missing_calls = 0usize;
+    for m in 0..bed_gt.n_markers() {
+        for h in 0..bed_gt.n_haps() {
+            if bed_gt.allele(m, h) < 0 {
+                missing_calls += 1;
+            }
+        }
+    }
+    assert!(
+        missing_calls > 0,
+        "expected missing hardcalls under --hardcall-thresh 0.95 on preserved GL posteriors"
+    );
+}
+
+#[test]
+fn gt_ref_multi_window_with_zero_untyped_window_emits_consistent_schema() {
+    let tmp = TempDir::new().unwrap();
+    let ref_path = tmp.path().join("zero_untyped_ref.vcf");
+    let targ_path = tmp.path().join("zero_untyped_targ.vcf");
+
+    let n_ref = 10usize;
+    let n_targ = 12usize;
+    {
+        let mut rf = File::create(&ref_path).unwrap();
+        let mut tf = File::create(&targ_path).unwrap();
+        for f in [&mut rf, &mut tf] {
+            writeln!(f, "##fileformat=VCFv4.2").unwrap();
+            writeln!(f, "##contig=<ID=chr1,length=5000000>").unwrap();
+            writeln!(
+                f,
+                "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">"
+            )
+            .unwrap();
+        }
+        write!(rf, "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT").unwrap();
+        for i in 0..n_ref {
+            write!(rf, "\tR{i}").unwrap();
+        }
+        writeln!(rf).unwrap();
+        write!(tf, "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT").unwrap();
+        for i in 0..n_targ {
+            write!(tf, "\tT{i}").unwrap();
+        }
+        writeln!(tf).unwrap();
+
+        // Window 1 (100 kb..900 kb): all 9 markers typed in target (0 untyped markers)
+        // Window 2 (1.2 Mb..2.0 Mb): only 3 of 9 markers typed in target (6 untyped markers)
+        for (i, pos) in (1..=9)
+            .map(|k| k * 100_000u32)
+            .chain((12..=20).map(|k| k * 100_000u32))
+            .enumerate()
+        {
+            write!(rf, "chr1\t{pos}\tvar{i}\tA\tG\t.\tPASS\t.\tGT").unwrap();
+            for s in 0..n_ref {
+                let a = usize::from((s + i) % 3 == 0);
+                let b = usize::from((s + 2 * i) % 4 == 0);
+                write!(rf, "\t{a}|{b}").unwrap();
+            }
+            writeln!(rf).unwrap();
+
+            let is_typed = pos <= 900_000 || (pos / 100_000) % 3 == 0;
+            if is_typed {
+                write!(tf, "chr1\t{pos}\tvar{i}\tA\tG\t.\tPASS\t.\tGT").unwrap();
+                for s in 0..n_targ {
+                    let a = usize::from((s + i) % 3 == 0);
+                    let b = usize::from((s + 2 * i) % 4 == 0);
+                    write!(tf, "\t{a}|{b}").unwrap();
+                }
+                writeln!(tf).unwrap();
+            }
+        }
+    }
+
+    for (fmt, ext, chunk) in [("vcf", "vcf.gz", "0"), ("bcf", "bcf", "5")] {
+        let out = tmp.path().join(format!("zero_untyped_{fmt}"));
+        let r = run_beaglers(&[
+            "--gt",
+            targ_path.to_str().unwrap(),
+            "--ref",
+            ref_path.to_str().unwrap(),
+            "--window",
+            "1.0",
+            "--overlap",
+            "0.2",
+            "--sample-chunk",
+            chunk,
+            "--out",
+            out.to_str().unwrap(),
+            "--out-format",
+            fmt,
+            "--nthreads",
+            "2",
+        ]);
+        assert!(
+            r.status.success(),
+            "zero-untyped window {fmt} chunk={chunk} failed: {}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+        let lines = read_vcf_or_bcf_data_lines(&tmp.path().join(format!("zero_untyped_{fmt}.{ext}")));
+        assert_eq!(lines.len(), 18, "{fmt} expected all 18 markers");
+        for line in &lines {
+            let cols: Vec<&str> = line.split('\t').collect();
+            assert_eq!(
+                cols[8], "GT:DS",
+                "{fmt} expected consistent GT:DS schema at pos {}",
+                cols[1]
+            );
+            for s in &cols[9..] {
+                assert_eq!(s.split(':').count(), 2, "{fmt} missing DS column at pos {}", cols[1]);
+            }
+        }
+    }
+}

@@ -6,6 +6,7 @@ use anyhow::{Result, bail};
 use crate::core::{
     BeagleRng, BitArray, HaplotypeMatrix, MarkerTable, SampleTable, genotype_index,
 };
+use crate::io::ImputedSiteSummary;
 use rayon::prelude::*;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -161,9 +162,39 @@ impl Phase {
 /// (`beagle4/haplotype/ConsensusPhaser.java`).
 pub struct ConsensusPhaser;
 
+fn draw_consensus_seeds(
+    groups: &[&[usize]],
+    hap_pairs: &[HapPair],
+    base_seed: i64,
+    sample_offset: usize,
+) -> Vec<i64> {
+    let max_idx = groups
+        .iter()
+        .map(|&grp| sample_offset + hap_pairs[grp[0]].sample_index)
+        .max()
+        .unwrap_or(0);
+    let mut rng = BeagleRng::new(base_seed);
+    let all_seeds: Vec<i64> = (0..=max_idx).map(|_| rng.next_long()).collect();
+    groups
+        .iter()
+        .map(|&grp| all_seeds[sample_offset + hap_pairs[grp[0]].sample_index])
+        .collect()
+}
+
 impl ConsensusPhaser {
     /// Computes one consensus `HapPair` per sample, sorted by `sample_index`.
     pub fn run(markers: &MarkerTable, hap_pairs: &[HapPair]) -> Vec<HapPair> {
+        Self::run_with_sample_offset(markers, hap_pairs, hap_pairs.len() as i64, 0)
+    }
+
+    /// Computes one consensus `HapPair` per sample with deterministic per-sample
+    /// seeding indexed by `sample_offset + sample_index` for chunk invariance.
+    pub fn run_with_sample_offset(
+        markers: &MarkerTable,
+        hap_pairs: &[HapPair],
+        base_seed: i64,
+        sample_offset: usize,
+    ) -> Vec<HapPair> {
         if hap_pairs.is_empty() {
             return Vec::new();
         }
@@ -173,16 +204,16 @@ impl ConsensusPhaser {
             .chunk_by(|&a, &b| hap_pairs[a].sample_index == hap_pairs[b].sample_index)
             .collect();
 
-        let mut rng = BeagleRng::new(hap_pairs.len() as i64);
+        let seeds = draw_consensus_seeds(&groups, hap_pairs, base_seed, sample_offset);
         if groups.len() == 1 {
             let grp = groups[0];
             if grp.len() == 1 {
                 return vec![hap_pairs[grp[0]].clone()];
             }
-            return vec![Self::consensus_for_sample(markers, hap_pairs, grp, &mut rng)];
+            let mut local_rng = BeagleRng::new(seeds[0]);
+            return vec![Self::consensus_for_sample(markers, hap_pairs, grp, &mut local_rng)];
         }
 
-        let seeds: Vec<i64> = (0..groups.len()).map(|_| rng.next_long()).collect();
         let run_group = |grp: &[usize], seed: i64| -> HapPair {
             if grp.len() == 1 {
                 hap_pairs[grp[0]].clone()
@@ -216,6 +247,18 @@ impl ConsensusPhaser {
         hap_pairs: &[HapPair],
         gv: &GenotypeValues,
     ) -> Vec<HapPair> {
+        Self::run_with_gv_and_sample_offset(markers, hap_pairs, gv, hap_pairs.len() as i64, 0)
+    }
+
+    /// Like [`Self::run_with_gv`], with deterministic per-sample seeding indexed by
+    /// `sample_offset + sample_index` for chunk invariance.
+    pub fn run_with_gv_and_sample_offset(
+        markers: &MarkerTable,
+        hap_pairs: &[HapPair],
+        gv: &GenotypeValues,
+        base_seed: i64,
+        sample_offset: usize,
+    ) -> Vec<HapPair> {
         if hap_pairs.is_empty() {
             return Vec::new();
         }
@@ -225,14 +268,15 @@ impl ConsensusPhaser {
             .chunk_by(|&a, &b| hap_pairs[a].sample_index == hap_pairs[b].sample_index)
             .collect();
 
-        let mut rng = BeagleRng::new(hap_pairs.len() as i64);
+        let seeds = draw_consensus_seeds(&groups, hap_pairs, base_seed, sample_offset);
         if groups.len() == 1 {
+            let grp = groups[0];
+            let mut local_rng = BeagleRng::new(seeds[0]);
             return vec![Self::consensus_for_sample_with_gv(
-                markers, hap_pairs, groups[0], gv, &mut rng,
+                markers, hap_pairs, grp, gv, &mut local_rng,
             )];
         }
 
-        let seeds: Vec<i64> = (0..groups.len()).map(|_| rng.next_long()).collect();
         let run_group = |grp: &[usize], seed: i64| -> HapPair {
             let mut local_rng = BeagleRng::new(seed);
             Self::consensus_for_sample_with_gv(markers, hap_pairs, grp, gv, &mut local_rng)
@@ -719,6 +763,450 @@ impl GenotypeValues {
             self.all_dosages(marker, sample, &mut dose);
             if n_alleles > 1 { dose[1] } else { 0.0 }
         }
+    }
+
+    /// Computes marker-level Beagle 4.1 `R2Estimator` DR2, max MAF, and `af_sums` without
+    /// allocating per-sample output vectors.
+    pub fn compute_marker_qc_stats(
+        &self,
+        marker: usize,
+        is_haploid_site: bool,
+        n_bio_haps: usize,
+        scratch: &mut GvSiteScratch,
+    ) -> GvSiteStats {
+        self.process_marker(marker, is_haploid_site, n_bio_haps, None, scratch)
+    }
+
+    /// Populates `site.hap_alleles`, optional `dosages`/`genotype_probs`/`hap_allele_probs`,
+    /// `af`, `dr2`, and `allele_dr2` from posterior `GenotypeValues` and phased target haplotypes,
+    /// leaving `scratch.af_sums[0..n_al]` populated for chunked accumulation.
+    pub fn populate_site_summary(
+        &self,
+        marker: usize,
+        phased_targ: &HaplotypeMatrix,
+        is_haploid_site: bool,
+        n_bio_haps: usize,
+        site: &mut ImputedSiteSummary,
+        scratch: &mut GvSiteScratch,
+    ) -> GvSiteStats {
+        self.process_marker(
+            marker,
+            is_haploid_site,
+            n_bio_haps,
+            Some((phased_targ, site)),
+            scratch,
+        )
+    }
+
+    fn process_marker(
+        &self,
+        marker: usize,
+        is_haploid_site: bool,
+        n_bio_haps: usize,
+        mut out: Option<(&HaplotypeMatrix, &mut ImputedSiteSummary)>,
+        scratch: &mut GvSiteScratch,
+    ) -> GvSiteStats {
+        let n_samples = self.n_samples();
+        let n_al = self.markers.n_alleles(marker) as usize;
+        let n_alt = n_al.saturating_sub(1);
+        let n_gt = self.markers.n_genotypes(marker) as usize;
+        let gv_samples = &self.samples;
+
+        scratch.af_sums.clear();
+        scratch.af_sums.resize(n_al, 0.0);
+        let mut sum_expected = 0.0f64;
+        let mut sum_expected_sq = 0.0f64;
+        let mut sum_sq_expected = 0.0f64;
+
+        if let Some((_, ref mut site)) = out {
+            site.hap_alleles.clear();
+            site.hap_alleles.reserve(2 * n_samples);
+            if let Some(ref mut ds) = site.dosages {
+                ds.clear();
+                ds.reserve(n_samples * n_alt);
+            }
+            if let Some(ref mut gp) = site.genotype_probs {
+                gp.clear();
+                gp.reserve(n_samples * n_gt);
+            }
+            if let Some(ref mut ap) = site.hap_allele_probs {
+                ap.clear();
+                ap.resize(2 * n_samples * n_al, 0.0);
+            }
+        }
+
+        if n_al == 2 && n_gt == 3 {
+            let mut af0_sum = 0.0f64;
+            let mut af1_sum = 0.0f64;
+            for s in 0..n_samples {
+                let raw = self.raw_probs(marker, s);
+                let r0 = raw[0];
+                let r1 = raw[1];
+                let r2 = raw[2];
+                let is_hemi = is_haploid_site && gv_samples.is_hemizygous(s);
+
+                if is_hemi {
+                    let ba = if r2 > r0 { 1u8 } else { 0u8 };
+                    let sum = (r0 as f64) + (r2 as f64);
+                    let (p0, p2) = if sum > 0.0 && sum.is_finite() {
+                        let inv = 1.0 / sum;
+                        ((r0 as f64) * inv, (r2 as f64) * inv)
+                    } else {
+                        (0.5, 0.5)
+                    };
+                    af0_sum += p0;
+                    af1_sum += p2;
+                    sum_expected += p2;
+                    sum_expected_sq += p2;
+                    sum_sq_expected += p2 * p2;
+                    if let Some((_, ref mut site)) = out {
+                        site.hap_alleles.push(ba);
+                        site.hap_alleles.push(ba);
+                        if let Some(ref mut ds) = site.dosages {
+                            ds.push((2.0 * p2) as f32);
+                        }
+                        if let Some(ref mut gp) = site.genotype_probs {
+                            gp.push(p0 as f32);
+                            gp.push(0.0);
+                            gp.push(p2 as f32);
+                        }
+                        if let Some(ref mut ap) = site.hap_allele_probs {
+                            let h1 = s << 1;
+                            ap[h1 * 2] = p0 as f32;
+                            ap[h1 * 2 + 1] = p2 as f32;
+                            ap[(h1 + 1) * 2] = p0 as f32;
+                            ap[(h1 + 1) * 2 + 1] = p2 as f32;
+                        }
+                    }
+                    continue;
+                }
+
+                let mut best_idx = 0usize;
+                let mut best_val = f32::NEG_INFINITY;
+                if r0 > best_val {
+                    best_val = r0;
+                    best_idx = 0;
+                }
+                if r1 > best_val {
+                    best_val = r1;
+                    best_idx = 1;
+                }
+                if r2 > best_val {
+                    best_idx = 2;
+                }
+                let (ba1, ba2) = match best_idx {
+                    0 => (0u8, 0u8),
+                    1 => (0u8, 1u8),
+                    _ => (1u8, 1u8),
+                };
+
+                let sum = (r0 as f64) + (r1 as f64) + (r2 as f64);
+                let (p0, p1, p2) = if sum > 0.0 && sum.is_finite() {
+                    let inv = 1.0 / sum;
+                    ((r0 as f64) * inv, (r1 as f64) * inv, (r2 as f64) * inv)
+                } else {
+                    let u = 1.0 / 3.0;
+                    (u, u, u)
+                };
+                let alt_dose = p1 + 2.0 * p2;
+                af0_sum += 2.0 * p0 + p1;
+                af1_sum += alt_dose;
+                let exp2 = p1 + 4.0 * p2;
+                sum_expected += alt_dose;
+                sum_expected_sq += 0.5 * exp2;
+                sum_sq_expected += 0.5 * alt_dose * alt_dose;
+
+                if let Some((phased_targ, ref mut site)) = out {
+                    let pa1 = phased_targ.allele(marker, 2 * s);
+                    let pa2 = phased_targ.allele(marker, 2 * s + 1);
+                    let (oa1, oa2) = if (pa1 == ba1 && pa2 == ba2) || (pa1 == ba2 && pa2 == ba1) {
+                        (pa1, pa2)
+                    } else {
+                        (ba1, ba2)
+                    };
+                    site.hap_alleles.push(oa1);
+                    site.hap_alleles.push(oa2);
+                    if let Some(ref mut ds) = site.dosages {
+                        ds.push(alt_dose as f32);
+                    }
+                    if let Some(ref mut gp) = site.genotype_probs {
+                        gp.push(p0 as f32);
+                        gp.push(p1 as f32);
+                        gp.push(p2 as f32);
+                    }
+                    if let Some(ref mut ap) = site.hap_allele_probs {
+                        let (ap1_1, ap2_1) = match (oa1, oa2) {
+                            (0, 1) => (p2, p1 + p2),
+                            (1, 0) => (p1 + p2, p2),
+                            _ => {
+                                let half_het = 0.5 * p1 + p2;
+                                (half_het, half_het)
+                            }
+                        };
+                        let h1 = s << 1;
+                        ap[h1 * 2] = (1.0 - ap1_1).max(0.0) as f32;
+                        ap[h1 * 2 + 1] = ap1_1 as f32;
+                        ap[(h1 + 1) * 2] = (1.0 - ap2_1).max(0.0) as f32;
+                        ap[(h1 + 1) * 2 + 1] = ap2_1 as f32;
+                    }
+                }
+            }
+            scratch.af_sums[0] = af0_sum;
+            scratch.af_sums[1] = af1_sum;
+        } else {
+            scratch.gp_buf.resize(n_gt, 0.0);
+            scratch.dose_buf.resize(n_al, 0.0);
+            for s in 0..n_samples {
+                let raw = self.raw_probs(marker, s);
+                let is_hemi = is_haploid_site && gv_samples.is_hemizygous(s);
+                if is_hemi {
+                    scratch.gp_buf[..n_gt].fill(0.0);
+                    let mut best_a = 0usize;
+                    let mut best_val = f32::NEG_INFINITY;
+                    let mut sum = 0.0f64;
+                    for a in 0..n_al {
+                        let gi = genotype_index(a, a);
+                        let v = raw[gi];
+                        if v > best_val {
+                            best_val = v;
+                            best_a = a;
+                        }
+                        let vf = v as f64;
+                        scratch.gp_buf[gi] = vf;
+                        sum += vf;
+                    }
+                    if sum > 0.0 && sum.is_finite() {
+                        let inv = 1.0 / sum;
+                        for a in 0..n_al {
+                            scratch.gp_buf[genotype_index(a, a)] *= inv;
+                        }
+                    } else {
+                        let u = 1.0 / (n_al.max(1) as f64);
+                        for a in 0..n_al {
+                            scratch.gp_buf[genotype_index(a, a)] = u;
+                        }
+                    }
+                    let mut alt_p = 0.0f64;
+                    for a in 0..n_al {
+                        let p = scratch.gp_buf[genotype_index(a, a)];
+                        scratch.dose_buf[a] = 2.0 * p;
+                        scratch.af_sums[a] += p;
+                        if a > 0 {
+                            alt_p += p;
+                        }
+                    }
+                    sum_expected += alt_p;
+                    sum_expected_sq += alt_p;
+                    sum_sq_expected += alt_p * alt_p;
+                    if let Some((_, ref mut site)) = out {
+                        let ba = best_a as u8;
+                        site.hap_alleles.push(ba);
+                        site.hap_alleles.push(ba);
+                        if let Some(ref mut ds) = site.dosages {
+                            for &d in &scratch.dose_buf[1..n_al] {
+                                ds.push(d as f32);
+                            }
+                        }
+                        if let Some(ref mut gp) = site.genotype_probs {
+                            for &p in &scratch.gp_buf[..n_gt] {
+                                gp.push(p as f32);
+                            }
+                        }
+                        if let Some(ref mut ap) = site.hap_allele_probs {
+                            let h1 = s << 1;
+                            let h2 = h1 | 1;
+                            for a in 0..n_al {
+                                let p = scratch.gp_buf[genotype_index(a, a)] as f32;
+                                ap[h1 * n_al + a] = p;
+                                ap[h2 * n_al + a] = p;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                let mut best_idx = 0usize;
+                let mut best_val = f32::NEG_INFINITY;
+                let mut sum = 0.0f64;
+                for (gt_i, &v) in raw.iter().enumerate() {
+                    if v > best_val {
+                        best_val = v;
+                        best_idx = gt_i;
+                    }
+                    let vf = v as f64;
+                    scratch.gp_buf[gt_i] = vf;
+                    sum += vf;
+                }
+                scratch.dose_buf[..n_al].fill(0.0);
+                if sum > 0.0 && sum.is_finite() {
+                    let inv = 1.0 / sum;
+                    for v in &mut scratch.gp_buf[..n_gt] {
+                        *v *= inv;
+                    }
+                } else {
+                    let u = 1.0 / (n_gt as f64);
+                    scratch.gp_buf[..n_gt].fill(u);
+                }
+
+                let mut gt3_1 = 0.0f64;
+                let mut gt3_2 = 0.0f64;
+                let mut gt = 0usize;
+                let mut ba1 = 0u8;
+                let mut ba2 = 0u8;
+                for a2 in 0..n_al {
+                    for a1 in 0..=a2 {
+                        let p = scratch.gp_buf[gt];
+                        scratch.dose_buf[a1] += p;
+                        scratch.dose_buf[a2] += p;
+                        if gt == best_idx {
+                            ba1 = a1 as u8;
+                            ba2 = a2 as u8;
+                        }
+                        if a2 > 0 {
+                            if a1 == 0 {
+                                gt3_1 += p;
+                            } else {
+                                gt3_2 += p;
+                            }
+                        }
+                        gt += 1;
+                    }
+                }
+                for a in 0..n_al {
+                    scratch.af_sums[a] += scratch.dose_buf[a];
+                }
+                let exp = gt3_1 + 2.0 * gt3_2;
+                let exp2 = gt3_1 + 4.0 * gt3_2;
+                sum_expected += exp;
+                sum_expected_sq += 0.5 * exp2;
+                sum_sq_expected += 0.5 * exp * exp;
+
+                if let Some((phased_targ, ref mut site)) = out {
+                    let pa1 = phased_targ.allele(marker, 2 * s);
+                    let pa2 = phased_targ.allele(marker, 2 * s + 1);
+                    let (oa1, oa2) = if (pa1 == ba1 && pa2 == ba2) || (pa1 == ba2 && pa2 == ba1) {
+                        (pa1, pa2)
+                    } else {
+                        (ba1, ba2)
+                    };
+                    site.hap_alleles.push(oa1);
+                    site.hap_alleles.push(oa2);
+                    if let Some(ref mut ds) = site.dosages {
+                        for &d in &scratch.dose_buf[1..n_al] {
+                            ds.push(d as f32);
+                        }
+                    }
+                    if let Some(ref mut gp) = site.genotype_probs {
+                        for &p in &scratch.gp_buf[..n_gt] {
+                            gp.push(p as f32);
+                        }
+                    }
+                    if let Some(ref mut ap) = site.hap_allele_probs {
+                        let h1 = s << 1;
+                        let h2 = h1 | 1;
+                        let ap1_base = h1 * n_al;
+                        let ap2_base = h2 * n_al;
+                        let oa1u = oa1 as usize;
+                        let oa2u = oa2 as usize;
+                        let mut gt_ap = 0usize;
+                        for a2 in 0..n_al {
+                            for a1 in 0..=a2 {
+                                let p = scratch.gp_buf[gt_ap] as f32;
+                                if a1 == a2 {
+                                    ap[ap1_base + a1] += p;
+                                    ap[ap2_base + a1] += p;
+                                } else if a1 == oa1u && a2 == oa2u {
+                                    ap[ap1_base + a1] += p;
+                                    ap[ap2_base + a2] += p;
+                                } else if a2 == oa1u && a1 == oa2u {
+                                    ap[ap1_base + a2] += p;
+                                    ap[ap2_base + a1] += p;
+                                } else {
+                                    let half = 0.5 * p;
+                                    ap[ap1_base + a1] += half;
+                                    ap[ap1_base + a2] += half;
+                                    ap[ap2_base + a1] += half;
+                                    ap[ap2_base + a2] += half;
+                                }
+                                gt_ap += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let dr2_sums = [sum_expected, sum_expected_sq, sum_sq_expected];
+        let dr2 = r2_estimator_dr2(dr2_sums, n_bio_haps as f64, n_alt > 0);
+        let mut max_maf = 0.0f32;
+        if let Some((_, ref mut site)) = out {
+            site.af.clear();
+            if n_bio_haps == 0 {
+                site.af.resize(n_alt, 0.0);
+            } else {
+                let inv = 1.0 / (n_bio_haps as f64);
+                for &af_sum in &scratch.af_sums[1..n_al] {
+                    let f = (af_sum * inv) as f32;
+                    site.af.push(f);
+                    let maf = f.min(1.0 - f);
+                    if maf > max_maf {
+                        max_maf = maf;
+                    }
+                }
+            }
+            site.dr2 = dr2;
+            site.allele_dr2.clear();
+            site.allele_dr2.resize(n_alt, dr2);
+        } else if n_bio_haps > 0 {
+            let inv = 1.0 / (n_bio_haps as f64);
+            for &af_sum in &scratch.af_sums[1..n_al] {
+                let f = (af_sum * inv) as f32;
+                let maf = f.min(1.0 - f);
+                if maf > max_maf {
+                    max_maf = maf;
+                }
+            }
+        }
+
+        GvSiteStats {
+            dr2,
+            max_maf,
+            dr2_sums,
+        }
+    }
+}
+
+/// Reusable scratch buffers for [`GenotypeValues::compute_marker_qc_stats`] and
+/// [`GenotypeValues::populate_site_summary`].
+#[derive(Debug, Default)]
+pub struct GvSiteScratch {
+    pub gp_buf: Vec<f64>,
+    pub dose_buf: Vec<f64>,
+    pub af_sums: Vec<f64>,
+}
+
+/// Summary QC metrics and raw Beagle 4.1 `R2Estimator` accumulators returned by `GenotypeValues`.
+#[derive(Debug, Clone, Copy)]
+pub struct GvSiteStats {
+    pub dr2: f32,
+    pub max_maf: f32,
+    pub dr2_sums: [f64; 3],
+}
+
+/// Computes Beagle 4.1 `R2Estimator` DR2 from `[sum_expected, sum_expected_sq, sum_sq_expected]`.
+#[inline]
+pub fn r2_estimator_dr2(dr2_sums: [f64; 3], n_bio_haps: f64, has_alt: bool) -> f32 {
+    if n_bio_haps <= 0.0 || !has_alt {
+        return 0.0;
+    }
+    let [sum_expected, sum_expected_sq, sum_sq_expected] = dr2_sums;
+    let f = 1.0 / n_bio_haps;
+    let num = (sum_sq_expected - sum_expected * sum_expected * f).max(0.0);
+    let den = sum_expected_sq - sum_expected * sum_expected * f;
+    if den < 1e-8 {
+        0.0
+    } else {
+        (num / den).clamp(0.0, 1.0) as f32
     }
 }
 

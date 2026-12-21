@@ -10,7 +10,7 @@ use crate::gl::sampler::{
 };
 use anyhow::{Result, bail};
 use crate::core::{
-    BeagleRng, Config, HaplotypeMatrix, MarkerTable, Pedigree, RefPanel, Window, profiler,
+    BeagleRng, Config, GlMatrix, HaplotypeMatrix, MarkerTable, Pedigree, RefPanel, Window, profiler,
 };
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -92,7 +92,23 @@ pub fn gl_phase_window_with_ctx<'a>(
 
     let consensus = match (config.gl_ref_dag, window.restrict_ref_gt.as_ref()) {
         (true, Some(ref_panel)) => {
-            run_ref_dag_chunked(config, window, &gl_fwd, ref_panel, gv, &ctx.baum_pool)?
+            let prebuilt = PrebuiltRefDagModel::build(config, window, ref_panel)?;
+            let chunk_size = config.sample_chunk.unwrap_or(n_samples).max(1);
+            let mut all_consensus = Vec::with_capacity(n_samples);
+            for chunk_start in (0..n_samples).step_by(chunk_size) {
+                let chunk_end = (chunk_start + chunk_size).min(n_samples);
+                let mut chunk_consensus = run_ref_dag_chunk_range(
+                    config,
+                    &gl_fwd,
+                    &prebuilt,
+                    chunk_start..chunk_end,
+                    0,
+                    gv,
+                    &ctx.baum_pool,
+                );
+                all_consensus.append(&mut chunk_consensus);
+            }
+            all_consensus
         }
         _ => run_standard_gl_phasing(
             config,
@@ -105,6 +121,58 @@ pub fn gl_phase_window_with_ctx<'a>(
         )?,
     };
 
+    let phased = hap_pairs_to_matrix(markers, samples, &consensus)?;
+    let next_ov = extract_next_overlap(&phased, window)?;
+    Ok((phased, &*gv, next_ov))
+}
+
+/// Evaluates an externally sliced `chunk_gl` against a window-shared [`PrebuiltRefDagModel`]
+/// using `global_sample_offset` so output is invariant to `--sample-chunk` size (`O(N_ref + N_chunk)` RAM).
+pub fn gl_phase_chunk_with_ref_dag<'a>(
+    config: &Config,
+    window: &Window,
+    chunk_gl: &GlMatrix,
+    overlap_haps: Option<&HaplotypeMatrix>,
+    prebuilt: &PrebuiltRefDagModel,
+    global_sample_offset: usize,
+    ctx: &'a mut GlPipelineContext,
+) -> Result<(HaplotypeMatrix, &'a GenotypeValues, Option<HaplotypeMatrix>)> {
+    let n_samples = chunk_gl.n_samples();
+    let n_markers = chunk_gl.n_markers();
+    if let Some(ov) = overlap_haps {
+        if ov.n_samples() != n_samples {
+            bail!(
+                "overlap_haps.n_samples() ({}) != chunk_gl.n_samples() ({n_samples})",
+                ov.n_samples()
+            );
+        }
+        if ov.n_markers() >= n_markers {
+            bail!(
+                "overlap_haps.n_markers() ({}) >= chunk_gl.n_markers() ({n_markers})",
+                ov.n_markers()
+            );
+        }
+    }
+    let markers = chunk_gl.markers_arc().clone();
+    let samples = chunk_gl.samples_arc().clone();
+    ctx.baum_pool.reset_costs();
+    let gv = ctx
+        .gv_buf
+        .get_or_insert_with(|| GenotypeValues::new(Arc::new(MarkerTable::new()), samples.clone()));
+    gv.reset_for_window(markers.clone(), samples.clone());
+    let haploid_mask = config.haploid_regions.marker_mask(&markers);
+    let gl_fwd = GlView::new(chunk_gl)
+        .with_overlap(overlap_haps)
+        .with_haploid_mask(haploid_mask.as_ref());
+    let consensus = run_ref_dag_chunk_range(
+        config,
+        &gl_fwd,
+        prebuilt,
+        0..n_samples,
+        global_sample_offset,
+        gv,
+        &ctx.baum_pool,
+    );
     let phased = hap_pairs_to_matrix(markers, samples, &consensus)?;
     let next_ov = extract_next_overlap(&phased, window)?;
     Ok((phased, &*gv, next_ov))
@@ -272,137 +340,173 @@ impl RefDagModel {
     }
 }
 
-/// `--gl-ref-dag` mode: builds the DAG once from `ref_panel` and evaluates target
-/// samples in independent `--sample-chunk` batches (`O(N_ref + N_chunk)` memory).
-fn run_ref_dag_chunked(
+/// Pre-built forward/reverse reference haplotype-cluster DAGs and deterministic window
+/// iteration seeds shared across `--sample-chunk` batches in `--gl-ref-dag` mode.
+pub struct PrebuiltRefDagModel {
+    model_fwd: RefDagModel,
+    model_rev: Option<RefDagModel>,
+    single_pass_seeds: Vec<i64>,
+    recomb_iter_seeds: Vec<i64>,
+    consensus_base_seed: i64,
+}
+
+impl PrebuiltRefDagModel {
+    /// Builds forward (and if needed reverse) DAG/RestrictedDag models once for a window.
+    pub fn build(config: &Config, window: &Window, ref_panel: &RefPanel) -> Result<Self> {
+        let with_recomb = config.gl_niterations > 0;
+        let n_dag_passes = config.gl_phase_its.clamp(1, 2);
+        let need_rev = n_dag_passes > 1 || config.gl_niterations > 1;
+        let (model_fwd, model_rev) = {
+            let _prof = profiler::guard_gl_dag();
+            if need_rev {
+                let (fwd_res, rev_res) = rayon::join(
+                    || RefDagModel::build(config, window, ref_panel, false, with_recomb),
+                    || RefDagModel::build(config, window, ref_panel, true, with_recomb),
+                );
+                (fwd_res?, Some(rev_res?))
+            } else {
+                (
+                    RefDagModel::build(config, window, ref_panel, false, with_recomb)?,
+                    None,
+                )
+            }
+        };
+        let mut iter_rng = BeagleRng::new(config.seed ^ ((window.window_index as i64) << 16));
+        let single_pass_seeds = (0..n_dag_passes).map(|_| iter_rng.next_long()).collect();
+        let recomb_iter_seeds = (0..config.gl_niterations)
+            .map(|_| iter_rng.next_long())
+            .collect();
+        let consensus_base_seed = iter_rng.next_long();
+        Ok(Self {
+            model_fwd,
+            model_rev,
+            single_pass_seeds,
+            recomb_iter_seeds,
+            consensus_base_seed,
+        })
+    }
+}
+
+fn run_ref_dag_chunk_range(
     config: &Config,
-    window: &Window,
     gl_fwd: &GlView<'_>,
-    ref_panel: &RefPanel,
+    prebuilt: &PrebuiltRefDagModel,
+    sample_range: std::ops::Range<usize>,
+    global_sample_offset: usize,
     gv: &mut GenotypeValues,
     pool: &GlBaumPool,
-) -> Result<Vec<HapPair>> {
-    let n_samples = gl_fwd.n_samples();
+) -> Vec<HapPair> {
     let markers = gl_fwd.base().markers();
-    let chunk_size = config.sample_chunk.unwrap_or(n_samples).max(1);
-    let mut iter_rng = BeagleRng::new(config.seed ^ ((window.window_index as i64) << 16));
-
     let with_recomb = config.gl_niterations > 0;
-    let n_dag_passes = config.gl_phase_its.clamp(1, 2);
-    let need_rev = n_dag_passes > 1 || config.gl_niterations > 1;
-
-    let (model_fwd, model_rev) = {
-        let _prof = profiler::guard_gl_dag();
-        if need_rev {
-            let (fwd_res, rev_res) = rayon::join(
-                || RefDagModel::build(config, window, ref_panel, false, with_recomb),
-                || RefDagModel::build(config, window, ref_panel, true, with_recomb),
-            );
-            (fwd_res?, Some(rev_res?))
-        } else {
-            (
-                RefDagModel::build(config, window, ref_panel, false, with_recomb)?,
-                None,
-            )
-        }
-    };
-
     let gl_rev = gl_fwd.with_reversed(true);
     let gl_fuzzy_fwd = gl_fwd.with_fuzzy_err(config.gl_err);
     let gl_fuzzy_rev = gl_fuzzy_fwd.with_reversed(true);
+    let use_full_recomb_init = with_recomb && prebuilt.model_fwd.dag().max_edges() <= 64;
 
-    let mut all_consensus = Vec::with_capacity(n_samples);
-
-    let use_full_recomb_init = with_recomb && model_fwd.dag().max_edges() <= 64;
-
-    for chunk_start in (0..n_samples).step_by(chunk_size) {
-        let chunk_end = (chunk_start + chunk_size).min(n_samples);
-
-        let run_recomb_iters = |mut cur_consensus: Option<Vec<HapPair>>,
-                                iter_rng: &mut BeagleRng,
-                                gv: &mut GenotypeValues|
-         -> Vec<HapPair> {
-            let mut cum_recomb = Vec::new();
-            for j in 0..config.gl_niterations {
-                let use_rev = !j.is_multiple_of(2) && model_rev.is_some();
-                let (model, gl_view) = if use_rev {
-                    (model_rev.as_ref().unwrap(), &gl_fuzzy_rev)
-                } else {
-                    (&model_fwd, &gl_fuzzy_fwd)
-                };
-                if let RefDagModel::Restricted { rdag, p_recomb } = model {
-                    let gv_weight = (j + 1) as f32;
-                    let sampled = RecombHapPairSampler::sample_chunk_with_ref_rdag_and_pool_weighted(
+    let run_recomb_iters = |mut cur_consensus: Option<Vec<HapPair>>,
+                            gv: &mut GenotypeValues|
+     -> Vec<HapPair> {
+        let mut cum_recomb = Vec::new();
+        for (j, &iter_seed) in prebuilt.recomb_iter_seeds.iter().enumerate() {
+            let use_rev = !j.is_multiple_of(2) && prebuilt.model_rev.is_some();
+            let (model, gl_view) = if use_rev {
+                (prebuilt.model_rev.as_ref().unwrap(), &gl_fuzzy_rev)
+            } else {
+                (&prebuilt.model_fwd, &gl_fuzzy_fwd)
+            };
+            if let RefDagModel::Restricted { rdag, p_recomb } = model {
+                let gv_weight = (j + 1) as f32;
+                let sampled =
+                    RecombHapPairSampler::sample_chunk_with_ref_rdag_and_pool_weighted_offset(
                         rdag,
                         gl_view,
                         p_recomb,
                         cur_consensus.as_deref(),
                         config.nsamples,
-                        iter_rng.next_long(),
-                        chunk_start..chunk_end,
+                        iter_seed,
+                        sample_range.clone(),
+                        global_sample_offset,
                         Some(&mut *gv),
                         gv_weight,
                         pool,
                     );
-                    if cur_consensus.is_some() {
-                        let _prof = profiler::guard_gl_baum();
-                        let _prof_post = profiler::guard_gl_baum_post();
-                        cur_consensus = Some(ConsensusPhaser::run(markers, &sampled));
-                    }
-                    cum_recomb.par_extend(sampled.into_par_iter());
-                }
-            }
-            let _prof = profiler::guard_gl_baum();
-            let _prof_post = profiler::guard_gl_baum_post();
-            ConsensusPhaser::run_with_gv(markers, &cum_recomb, gv)
-        };
-
-        let mut chunk_consensus = if use_full_recomb_init {
-            run_recomb_iters(None, &mut iter_rng, gv)
-        } else {
-            let mut chunk_haps = Vec::new();
-            let est_gv_in_single = !with_recomb;
-            for pass in 0..n_dag_passes {
-                let use_rev = !pass.is_multiple_of(2) && model_rev.is_some();
-                let (dag, gl_view) = if use_rev {
-                    (model_rev.as_ref().unwrap().dag(), &gl_rev)
-                } else {
-                    (model_fwd.dag(), gl_fwd)
-                };
-                let gv_opt = if est_gv_in_single {
-                    Some(&mut *gv)
-                } else {
-                    None
-                };
-                let sampled = HapPairSampler::sample_with_dag_and_pool(
-                    dag,
-                    gl_view,
-                    config.nsamples,
-                    iter_rng.next_long(),
-                    chunk_start..chunk_end,
-                    gv_opt,
-                    pool,
-                );
-                chunk_haps.par_extend(sampled.into_par_iter());
-            }
-            if with_recomb {
-                let cur_consensus = {
+                if cur_consensus.is_some() {
                     let _prof = profiler::guard_gl_baum();
                     let _prof_post = profiler::guard_gl_baum_post();
-                    ConsensusPhaser::run(markers, &chunk_haps)
-                };
-                run_recomb_iters(Some(cur_consensus), &mut iter_rng, gv)
+                    cur_consensus = Some(ConsensusPhaser::run_with_sample_offset(
+                        markers,
+                        &sampled,
+                        prebuilt.consensus_base_seed,
+                        global_sample_offset,
+                    ));
+                }
+                cum_recomb.par_extend(sampled.into_par_iter());
+            }
+        }
+        let _prof = profiler::guard_gl_baum();
+        let _prof_post = profiler::guard_gl_baum_post();
+        ConsensusPhaser::run_with_gv_and_sample_offset(
+            markers,
+            &cum_recomb,
+            gv,
+            prebuilt.consensus_base_seed,
+            global_sample_offset,
+        )
+    };
+
+    if use_full_recomb_init {
+        run_recomb_iters(None, gv)
+    } else {
+        let mut chunk_haps = Vec::new();
+        let est_gv_in_single = !with_recomb;
+        for (pass, &iter_seed) in prebuilt.single_pass_seeds.iter().enumerate() {
+            let use_rev = !pass.is_multiple_of(2) && prebuilt.model_rev.is_some();
+            let (dag, gl_view) = if use_rev {
+                (prebuilt.model_rev.as_ref().unwrap().dag(), &gl_rev)
             } else {
+                (prebuilt.model_fwd.dag(), gl_fwd)
+            };
+            let gv_opt = if est_gv_in_single {
+                Some(&mut *gv)
+            } else {
+                None
+            };
+            let sampled = HapPairSampler::sample_with_dag_and_pool_offset(
+                dag,
+                gl_view,
+                config.nsamples,
+                iter_seed,
+                sample_range.clone(),
+                global_sample_offset,
+                gv_opt,
+                pool,
+            );
+            chunk_haps.par_extend(sampled.into_par_iter());
+        }
+        if with_recomb {
+            let cur_consensus = {
                 let _prof = profiler::guard_gl_baum();
                 let _prof_post = profiler::guard_gl_baum_post();
-                ConsensusPhaser::run_with_gv(markers, &chunk_haps, gv)
-            }
-        };
-
-        all_consensus.append(&mut chunk_consensus);
+                ConsensusPhaser::run_with_sample_offset(
+                    markers,
+                    &chunk_haps,
+                    prebuilt.consensus_base_seed,
+                    global_sample_offset,
+                )
+            };
+            run_recomb_iters(Some(cur_consensus), gv)
+        } else {
+            let _prof = profiler::guard_gl_baum();
+            let _prof_post = profiler::guard_gl_baum_post();
+            ConsensusPhaser::run_with_gv_and_sample_offset(
+                markers,
+                &chunk_haps,
+                gv,
+                prebuilt.consensus_base_seed,
+                global_sample_offset,
+            )
+        }
     }
-
-    Ok(all_consensus)
 }
 
 fn extract_next_overlap(

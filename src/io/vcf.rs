@@ -201,10 +201,8 @@ fn parse_gt_subfield(gt: &[u8], n_alleles: u16, is_diploid: bool) -> Result<(i16
             }
         }
         let Some(sp) = sep_pos else {
-            bail!(
-                "diploid sample missing genotype separator in {:?}",
-                std::str::from_utf8(gt)
-            );
+            let a1 = parse_allele_bytes(gt, n_alleles)?;
+            return Ok((a1, a1, a1 >= 0));
         };
         let mut a1 = parse_allele_bytes(&gt[..sp], n_alleles)?;
         let mut a2 = parse_allele_bytes(&gt[sp + 1..], n_alleles)?;
@@ -477,16 +475,22 @@ fn detect_diploid_flags(
         return Ok(vec![true; included_orig_indices.len()]);
     };
 
-    let mut raw_diploid = Vec::with_capacity(unfiltered_n_samples);
+    let mut raw_diploid: Vec<Option<bool>> = Vec::with_capacity(unfiltered_n_samples);
     for _ in 0..unfiltered_n_samples {
         let cell = next_tab_slice(line, &mut cur)?;
         let gt = extract_colon_subfield(cell, gt_idx);
-        let has_sep = gt.iter().any(|&b| b == b'|' || b == b'/');
-        raw_diploid.push(has_sep);
+        let flag = if gt.is_empty() || gt == b"." {
+            None
+        } else {
+            Some(gt.iter().any(|&b| b == b'|' || b == b'/'))
+        };
+        raw_diploid.push(flag);
     }
+    let default_dip = raw_diploid.contains(&Some(true))
+        || !raw_diploid.contains(&Some(false));
     Ok(included_orig_indices
         .iter()
-        .map(|&idx| raw_diploid[idx])
+        .map(|&idx| raw_diploid[idx].unwrap_or(default_dip))
         .collect())
 }
 
@@ -820,8 +824,8 @@ pub struct VcfGlReader {
 
 #[derive(Default)]
 struct VcfGlDecodeScratch {
-    gl_vals: Vec<f64>,
-    pl_vals: Vec<i32>,
+    gl_vals: Vec<Option<f64>>,
+    pl_vals: Vec<Option<i32>>,
 }
 
 impl VcfGlReader {
@@ -1012,14 +1016,15 @@ fn decode_vcf_gl_record(
         );
     }
 
+    let n_alleles = marker.n_alleles as usize;
     let n_gt = crate::core::n_genotypes(marker.n_alleles) as usize;
     let mut pls = vec![0u8; n_out * n_gt];
 
     if scratch.gl_vals.len() < n_gt {
-        scratch.gl_vals.resize(n_gt, 0.0);
+        scratch.gl_vals.resize(n_gt, None);
     }
     if scratch.pl_vals.len() < n_gt {
-        scratch.pl_vals.resize(n_gt, 0);
+        scratch.pl_vals.resize(n_gt, None);
     }
 
     let mut out_s = 0usize;
@@ -1035,6 +1040,8 @@ fn decode_vcf_gl_record(
             let gl_tok = extract_colon_subfield(cell, gl_idx);
             parse_gl_tokens(
                 gl_tok,
+                marker.pos,
+                n_alleles,
                 n_gt,
                 quantizer,
                 &mut scratch.gl_vals[..n_gt],
@@ -1044,6 +1051,8 @@ fn decode_vcf_gl_record(
             let pl_tok = extract_colon_subfield(cell, pl_idx);
             parse_pl_tokens(
                 pl_tok,
+                marker.pos,
+                n_alleles,
                 n_gt,
                 quantizer,
                 &mut scratch.pl_vals[..n_gt],
@@ -1087,14 +1096,17 @@ fn parse_ascii_i32(sub: &[u8]) -> Option<i32> {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn parse_likelihood_tokens<T: Copy>(
     kind: &str,
+    pos: u32,
     tok: &[u8],
+    n_alleles: usize,
     n_gt: usize,
-    vals_scratch: &mut [T],
+    vals_scratch: &mut [Option<T>],
     out_pls: &mut [u8],
     parse_val: impl Fn(&[u8]) -> Result<T>,
-    quantize: impl FnOnce(&[T], &mut [u8]),
+    quantize: impl FnOnce(&[Option<T>], usize, &mut [u8]),
 ) -> Result<()> {
     if tok.is_empty() || tok == b"." {
         out_pls.fill(0);
@@ -1105,37 +1117,46 @@ fn parse_likelihood_tokens<T: Copy>(
     while start <= tok.len() {
         let end = memchr(b',', &tok[start..]).map_or(tok.len(), |rel| start + rel);
         if k >= n_gt {
-            bail!("too many {kind} subfields (expected {n_gt})");
+            bail!("too many {kind} subfields at pos {pos} (expected {n_gt})");
         }
         let sub = &tok[start..end];
-        if sub == b"." {
-            bail!("missing subfield inside {kind} tuple");
-        }
-        vals_scratch[k] = parse_val(sub)?;
+        vals_scratch[k] = if sub.is_empty() || sub == b"." {
+            None
+        } else {
+            Some(parse_val(sub)?)
+        };
         k += 1;
         if end == tok.len() {
             break;
         }
         start = end + 1;
     }
-    if k != n_gt {
-        bail!("unexpected number of {kind} subfields: got {k}, expected {n_gt}");
+    if k == 0 {
+        out_pls.fill(0);
+        return Ok(());
     }
-    quantize(vals_scratch, out_pls);
+    if k != n_gt && !(n_alleles >= 2 && k == n_alleles) {
+        bail!("unexpected number of {kind} subfields at pos {pos}: got {k}, expected {n_gt}");
+    }
+    quantize(&vals_scratch[..k], n_alleles, out_pls);
     Ok(())
 }
 
 #[inline]
 fn parse_gl_tokens(
     tok: &[u8],
+    pos: u32,
+    n_alleles: usize,
     n_gt: usize,
     quantizer: &PlQuantizer,
-    gl_scratch: &mut [f64],
+    gl_scratch: &mut [Option<f64>],
     out_pls: &mut [u8],
 ) -> Result<()> {
     parse_likelihood_tokens(
         "GL",
+        pos,
         tok,
+        n_alleles,
         n_gt,
         gl_scratch,
         out_pls,
@@ -1143,21 +1164,25 @@ fn parse_gl_tokens(
             lexical_core::parse(sub)
                 .map_err(|_| anyhow::anyhow!("invalid GL float {:?}", std::str::from_utf8(sub)))
         },
-        |gls, out| quantizer.quantize_gls(gls, out),
+        |gls, na, out| quantizer.quantize_opt_gls(gls, na, out),
     )
 }
 
 #[inline]
 fn parse_pl_tokens(
     tok: &[u8],
+    pos: u32,
+    n_alleles: usize,
     n_gt: usize,
     quantizer: &PlQuantizer,
-    pl_scratch: &mut [i32],
+    pl_scratch: &mut [Option<i32>],
     out_pls: &mut [u8],
 ) -> Result<()> {
     parse_likelihood_tokens(
         "PL",
+        pos,
         tok,
+        n_alleles,
         n_gt,
         pl_scratch,
         out_pls,
@@ -1169,7 +1194,7 @@ fn parse_pl_tokens(
                     .map_err(|_| anyhow::anyhow!("invalid PL integer {:?}", std::str::from_utf8(sub)))
             }
         },
-        |pls, out| quantizer.quantize_pls(pls, out),
+        |pls, na, out| quantizer.quantize_opt_pls(pls, na, out),
     )
 }
 

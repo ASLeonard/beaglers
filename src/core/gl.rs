@@ -203,6 +203,109 @@ impl PlQuantizer {
             }
         }
     }
+
+    /// Quantizes optional `PL` entries (length `n_gt` for diploid or `n_alleles` for haploid),
+    /// treating all-missing tuples as uniform (`0`), partially missing slots as likelihood `0` (`255`),
+    /// and haploid-length tuples as homozygous-diagonal likelihoods (`255` off-diagonal).
+    #[inline]
+    pub fn quantize_opt_pls(&self, vals: &[Option<i32>], n_alleles: usize, out_pls: &mut [u8]) {
+        let k = vals.len();
+        let n_gt = out_pls.len();
+        debug_assert!(k == n_gt || (n_alleles >= 2 && k == n_alleles));
+        let Some(min_p) = vals.iter().copied().flatten().min() else {
+            out_pls.fill(0);
+            return;
+        };
+        let sentinel = min_p.saturating_add(10_000);
+        let fill_and_quantize = |dst: &mut [u8], buf: &mut [i32]| {
+            for (d, v) in buf.iter_mut().zip(vals.iter()) {
+                *d = v.unwrap_or(sentinel);
+            }
+            self.quantize_pls(buf, dst);
+            for (d, v) in dst.iter_mut().zip(vals.iter()) {
+                if v.is_none() {
+                    *d = 255;
+                }
+            }
+        };
+        if k == n_gt {
+            if k <= 16 {
+                let mut buf = [0i32; 16];
+                fill_and_quantize(out_pls, &mut buf[..k]);
+            } else {
+                let mut buf = vec![0i32; k];
+                fill_and_quantize(out_pls, &mut buf);
+            }
+        } else {
+            out_pls.fill(255);
+            if k <= 16 {
+                let mut buf = [0i32; 16];
+                let mut q = [0u8; 16];
+                fill_and_quantize(&mut q[..k], &mut buf[..k]);
+                for a in 0..k {
+                    out_pls[genotype_index(a, a)] = q[a];
+                }
+            } else {
+                let mut buf = vec![0i32; k];
+                let mut q = vec![0u8; k];
+                fill_and_quantize(&mut q, &mut buf);
+                for (a, &qa) in q.iter().enumerate() {
+                    out_pls[genotype_index(a, a)] = qa;
+                }
+            }
+        }
+    }
+
+    /// Quantizes optional log10 `GL` entries (length `n_gt` for diploid or `n_alleles` for haploid),
+    /// treating all-missing tuples as uniform (`0`), partially missing slots as likelihood `0` (`255`),
+    /// and haploid-length tuples as homozygous-diagonal likelihoods (`255` off-diagonal).
+    #[inline]
+    pub fn quantize_opt_gls(&self, vals: &[Option<f64>], n_alleles: usize, out_pls: &mut [u8]) {
+        let k = vals.len();
+        let n_gt = out_pls.len();
+        debug_assert!(k == n_gt || (n_alleles >= 2 && k == n_alleles));
+        if !vals.iter().any(Option::is_some) {
+            out_pls.fill(0);
+            return;
+        }
+        let fill_and_quantize = |dst: &mut [u8], buf: &mut [f64]| {
+            for (d, v) in buf.iter_mut().zip(vals.iter()) {
+                *d = v.unwrap_or(f64::NEG_INFINITY);
+            }
+            self.quantize_gls(buf, dst);
+            for (d, v) in dst.iter_mut().zip(vals.iter()) {
+                if v.is_none() {
+                    *d = 255;
+                }
+            }
+        };
+        if k == n_gt {
+            if k <= 16 {
+                let mut buf = [0.0f64; 16];
+                fill_and_quantize(out_pls, &mut buf[..k]);
+            } else {
+                let mut buf = vec![0.0f64; k];
+                fill_and_quantize(out_pls, &mut buf);
+            }
+        } else {
+            out_pls.fill(255);
+            if k <= 16 {
+                let mut buf = [0.0f64; 16];
+                let mut q = [0u8; 16];
+                fill_and_quantize(&mut q[..k], &mut buf[..k]);
+                for a in 0..k {
+                    out_pls[genotype_index(a, a)] = q[a];
+                }
+            } else {
+                let mut buf = vec![0.0f64; k];
+                let mut q = vec![0u8; k];
+                fill_and_quantize(&mut q, &mut buf);
+                for (a, &qa) in q.iter().enumerate() {
+                    out_pls[genotype_index(a, a)] = qa;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,6 +408,53 @@ impl GlMatrix {
         } else {
             None
         }
+    }
+
+    /// Slices a contiguous sample range `start..end`, preserving compact inline biallelic
+    /// and sidecar multiallelic quantized PL storage.
+    pub fn slice_samples(&self, start: usize, end: usize) -> Result<Self> {
+        let n_old = self.n_samples();
+        if start > end || end > n_old {
+            bail!("invalid sample slice {start}..{end} for n_samples={n_old}");
+        }
+        let sub_samples = Arc::new(self.samples.restrict_range(start..end)?);
+        let n_new = end - start;
+        let n_markers = self.n_markers();
+        let mut marker_slots = Vec::with_capacity(n_markers);
+        let mut biallelic_pls = Vec::with_capacity(
+            self.biallelic_pls.len() * n_new / n_old.max(1),
+        );
+        let mut sidecar_pls = Vec::with_capacity(
+            self.sidecar_pls.len() * n_new / n_old.max(1),
+        );
+        for (m, &slot) in self.marker_slots.iter().enumerate() {
+            match slot {
+                MarkerSlot::Biallelic(s_idx) => {
+                    let new_slot = if n_new == 0 {
+                        0
+                    } else {
+                        biallelic_pls.len() / (3 * n_new)
+                    };
+                    let base = s_idx * 3 * n_old + start * 3;
+                    biallelic_pls.extend_from_slice(&self.biallelic_pls[base..base + 3 * n_new]);
+                    marker_slots.push(MarkerSlot::Biallelic(new_slot));
+                }
+                MarkerSlot::Sidecar(off) => {
+                    let n_gt = self.markers.n_genotypes(m) as usize;
+                    let new_off = sidecar_pls.len();
+                    let base = off + start * n_gt;
+                    sidecar_pls.extend_from_slice(&self.sidecar_pls[base..base + n_gt * n_new]);
+                    marker_slots.push(MarkerSlot::Sidecar(new_off));
+                }
+            }
+        }
+        Ok(Self {
+            markers: Arc::clone(&self.markers),
+            samples: sub_samples,
+            marker_slots,
+            biallelic_pls,
+            sidecar_pls,
+        })
     }
 }
 
@@ -453,5 +603,52 @@ mod tests {
             q.quantize_gls(gls, &mut got);
             assert_eq!(got, expected, "GL mismatch for {gls:?}");
         }
+    }
+
+    #[test]
+    fn gl_matrix_slice_samples_and_opt_quantizer() {
+        let mut mt = MarkerTable::new();
+        mt.push(0, 100, -1, "m0", "A", &["G"], None).unwrap(); // biallelic
+        mt.push(0, 200, -1, "m1", "C", &["T", "A"], None).unwrap(); // triallelic
+        let markers = Arc::new(mt);
+        let samples = Arc::new(
+            SampleTable::all_diploid(vec!["S0".into(), "S1".into(), "S2".into(), "S3".into()])
+                .unwrap(),
+        );
+        let mut builder = GlMatrix::builder(markers, samples);
+        builder
+            .push_marker_pls(&[0, 10, 40, 15, 0, 25, 30, 5, 0, 0, 0, 0])
+            .unwrap();
+        let m1_pls: Vec<u8> = (0u8..24).collect();
+        builder.push_marker_pls(&m1_pls).unwrap();
+        let mat = builder.build().unwrap();
+
+        let sub = mat.slice_samples(1, 3).unwrap();
+        assert_eq!(sub.n_samples(), 2);
+        assert_eq!(sub.samples().ids(), &["S1", "S2"]);
+        for s in 0..2 {
+            assert_eq!(sub.biallelic_gl_4(0, s), mat.biallelic_gl_4(0, s + 1));
+            for a1 in 0..3 {
+                for a2 in 0..3 {
+                    assert_eq!(sub.gl(1, s, a1, a2), mat.gl(1, s + 1, a1, a2));
+                }
+            }
+        }
+
+        let q = PlQuantizer::new(5000.0);
+        let mut out3 = [0u8; 3];
+        q.quantize_opt_pls(&[None, None, None], 2, &mut out3);
+        assert_eq!(out3, [0, 0, 0]);
+        q.quantize_opt_pls(&[Some(0), None, Some(10)], 2, &mut out3);
+        assert_eq!(out3, [0, 255, 10]);
+        q.quantize_opt_pls(&[Some(0), Some(10)], 2, &mut out3);
+        assert_eq!(out3, [0, 255, 10]);
+        q.quantize_opt_gls(&[Some(-0.1), None, Some(-1.1)], 2, &mut out3);
+        assert_eq!(out3, [0, 255, 10]);
+        q.quantize_opt_gls(&[Some(0.0), Some(-1.0)], 2, &mut out3);
+        assert_eq!(out3, [0, 255, 10]);
+        let mut out6 = [0u8; 6];
+        q.quantize_opt_pls(&[Some(0), Some(20), Some(10)], 3, &mut out6);
+        assert_eq!(out6, [0, 255, 20, 255, 255, 10]);
     }
 }

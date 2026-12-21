@@ -17,6 +17,7 @@ pub struct ImpData<'a> {
     marker_indices: &'a MarkerIndices,
     ref_gt: &'a RefPanel,
     phased_targ: &'a HaplotypeMatrix,
+    targ_gv: Option<&'a crate::gl::GenotypeValues>,
     targ_clust_start_end: Vec<usize>,
     ref_cluster_start: Vec<usize>,
     ref_cluster_end: Vec<usize>,
@@ -178,6 +179,7 @@ impl<'a> ImpData<'a> {
             marker_indices: &window.indices,
             ref_gt,
             phased_targ,
+            targ_gv: None,
             targ_clust_start_end,
             ref_cluster_start,
             ref_cluster_end,
@@ -197,6 +199,39 @@ impl<'a> ImpData<'a> {
             has_hemizygous_haploid_sites,
             n_haps,
         })
+    }
+
+    /// Attaches target GL posterior `GenotypeValues` so typed markers preserve continuous
+    /// posteriors (`DS`, `AP1`/`AP2`, `GP`, `AF`, `DR2`) during `ImpLS` emission.
+    pub fn with_targ_gv(mut self, targ_gv: Option<&'a crate::gl::GenotypeValues>) -> Result<Self> {
+        if let Some(gv) = targ_gv {
+            if gv.n_markers() != self.phased_targ.n_markers() {
+                bail!(
+                    "ImpData: targ_gv.n_markers() ({}) != phased_targ.n_markers() ({})",
+                    gv.n_markers(),
+                    self.phased_targ.n_markers()
+                );
+            }
+            if gv.n_samples() != self.phased_targ.n_samples() {
+                bail!(
+                    "ImpData: targ_gv.n_samples() ({}) != phased_targ.n_samples() ({})",
+                    gv.n_samples(),
+                    self.phased_targ.n_samples()
+                );
+            }
+        }
+        self.targ_gv = targ_gv;
+        Ok(self)
+    }
+
+    #[inline]
+    pub fn targ_gv(&self) -> Option<&'a crate::gl::GenotypeValues> {
+        self.targ_gv
+    }
+
+    #[inline]
+    pub fn phased_targ(&self) -> &'a HaplotypeMatrix {
+        self.phased_targ
     }
 
     #[inline]

@@ -161,7 +161,20 @@ pub fn impute_window(
     chrom_ids: &ChromIds,
     writer: &mut dyn ImputedWriter,
 ) -> Result<EmitStats> {
-    let imp_data = ImpData::new(config, window, phased_targ)?;
+    impute_window_with_gv(config, window, phased_targ, None, chrom_ids, writer)
+}
+
+/// Runs full Beagle 5.5 `ImpLS` imputation on `window`, optionally preserving continuous
+/// `targ_gv` posteriors on typed GL markers instead of overwriting them with hard calls.
+pub fn impute_window_with_gv(
+    config: &Config,
+    window: &Window,
+    phased_targ: &HaplotypeMatrix,
+    targ_gv: Option<&crate::gl::GenotypeValues>,
+    chrom_ids: &ChromIds,
+    writer: &mut dyn ImputedWriter,
+) -> Result<EmitStats> {
+    let imp_data = ImpData::new(config, window, phased_targ)?.with_targ_gv(targ_gv)?;
     let win_start = window.indices.prev_splice;
     let win_end = window.indices.next_splice;
     let active = active_cluster_range(&imp_data, win_start, win_end);

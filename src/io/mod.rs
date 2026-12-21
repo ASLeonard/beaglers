@@ -48,7 +48,9 @@ pub use plink_pgen::{
     encode_pgen_biallelic_row, encode_raw_pgen_biallelic_row, quantize_pgen_dosage,
     quantize_pgen_dosage_slice, resolve_pgen_output_paths, sample_pgen_gt_and_dosage,
 };
-pub use sliding_window::{GlSlidingWindow, RefTargSlidingWindow, TargSlidingWindow};
+pub use sliding_window::{
+    GlSlidingWindow, RefGlSlidingWindow, RefTargSlidingWindow, TargSlidingWindow,
+};
 pub use vcf::{
     RawSiteMeta, VcfFusedEncoder, VcfGlReader, VcfImputedWriter, VcfRefReader, VcfTargetReader,
     VcfWorkerBufs, format_raw_vcf_prefix, format_raw_vcf_sample_cells, format_vcf_record_prefix,

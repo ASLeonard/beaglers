@@ -839,12 +839,14 @@ fn gl_zero_nonpar_male_hets_and_linear_haploid_prior() {
 
         if check_rare_prior {
             // At np_rare (ref ALT freq = 4/80 = 0.05), M1 has PL=20,25,0 (L0=0.01, L1=1.0).
-            // Linear haploid prior -> P(1) = 0.05 / (0.05 + 0.95*0.01) = 0.840 > 0.8 -> 1|1.
+            // Linear haploid prior gives ~0.840 marginal (and ~0.72 conditional along M1's
+            // ref-DAG background, now preserved via `impute_window_with_gv` rather than
+            // overwritten with hardcall [0, 0, 1]), vs < 0.22 under a diploid p^2 prior.
             let rare = sites.iter().find(|s| s.id == "np_rare").unwrap();
             let m1 = &rare.samples[2];
             let gp = m1.gp.as_ref().unwrap();
             assert_eq!(m1.gt, "1|1", "{label}: expected 1|1 at np_rare (linear prior), got {} GP={gp:?}", m1.gt);
-            assert!(gp[2] > 0.8, "{label}: expected GP(1/1) > 0.8 at np_rare, got {gp:?}");
+            assert!(gp[2] > 0.65, "{label}: expected GP(1/1) > 0.65 at np_rare, got {gp:?}");
         }
     }
 }

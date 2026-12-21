@@ -273,8 +273,16 @@ pub fn compute_recomb_rate(
 
 #[inline]
 fn per_sample_seeds(seed: i64, n_samples: usize) -> Vec<i64> {
+    per_sample_seeds_offset(seed, 0, n_samples)
+}
+
+#[inline]
+fn per_sample_seeds_offset(seed: i64, sample_offset: usize, count: usize) -> Vec<i64> {
     let mut rng = BeagleRng::new(seed);
-    (0..n_samples).map(|_| rng.next_long()).collect()
+    for _ in 0..sample_offset {
+        let _ = rng.next_long();
+    }
+    (0..count).map(|_| rng.next_long()).collect()
 }
 
 fn run_parallel_sampling(
@@ -475,13 +483,42 @@ impl HapPairSampler {
         gv: Option<&mut GenotypeValues>,
         pool: &GlBaumPool,
     ) -> Vec<HapPair> {
+        Self::sample_with_dag_and_pool_offset(
+            dag,
+            gl,
+            n_copies,
+            iter_seed,
+            sample_range,
+            0,
+            gv,
+            pool,
+        )
+    }
+
+    /// Like [`Self::sample_with_dag_and_pool`], offsetting RNG stream selection by
+    /// `global_sample_offset` so sliced chunks draw the exact same per-sample seeds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_with_dag_and_pool_offset<D: Dag>(
+        dag: &D,
+        gl: &GlView<'_>,
+        n_copies: usize,
+        iter_seed: i64,
+        sample_range: std::ops::Range<usize>,
+        global_sample_offset: usize,
+        gv: Option<&mut GenotypeValues>,
+        pool: &GlBaumPool,
+    ) -> Vec<HapPair> {
         let _prof = profiler::guard_gl_baum();
         let _prof_single = profiler::guard_gl_baum_single();
         let n_markers = dag.n_levels();
         let max_nodes = dag.max_nodes().max(1);
-        let seeds = per_sample_seeds(iter_seed, gl.n_samples());
-        run_parallel_sampling(gl, sample_range, max_nodes, pool, gv, |ws, sample, _offset, gv_slice| {
-            ws.prepare_single(seeds[sample], n_copies, n_markers);
+        let seeds = per_sample_seeds_offset(
+            iter_seed,
+            global_sample_offset + sample_range.start,
+            sample_range.len(),
+        );
+        run_parallel_sampling(gl, sample_range, max_nodes, pool, gv, |ws, sample, offset, gv_slice| {
+            ws.prepare_single(seeds[offset], n_copies, n_markers);
             let sink = match gv_slice {
                 Some(slice) => GtProbSink::AddGvF32(slice),
                 None => GtProbSink::None,
@@ -733,12 +770,47 @@ impl RecombHapPairSampler {
         gv_weight: f32,
         pool: &GlBaumPool,
     ) -> Vec<HapPair> {
+        Self::sample_chunk_with_ref_rdag_and_pool_weighted_offset(
+            rdag,
+            gl,
+            p_recomb,
+            chunk_consensus,
+            n_copies,
+            iter_seed,
+            sample_range,
+            0,
+            gv,
+            gv_weight,
+            pool,
+        )
+    }
+
+    /// Like [`Self::sample_chunk_with_ref_rdag_and_pool_weighted`], offsetting RNG stream
+    /// selection by `global_sample_offset` so sliced chunks draw the exact same per-sample seeds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_chunk_with_ref_rdag_and_pool_weighted_offset(
+        rdag: &RestrictedDag,
+        gl: &GlView<'_>,
+        p_recomb: &[f32],
+        chunk_consensus: Option<&[HapPair]>,
+        n_copies: usize,
+        iter_seed: i64,
+        sample_range: std::ops::Range<usize>,
+        global_sample_offset: usize,
+        gv: Option<&mut GenotypeValues>,
+        gv_weight: f32,
+        pool: &GlBaumPool,
+    ) -> Vec<HapPair> {
         let _prof = profiler::guard_gl_baum();
         let _prof_recomb = profiler::guard_gl_baum_recomb();
         let reversed = gl.is_reversed();
         let n_markers = gl.n_markers();
         let max_nodes = rdag.dag().max_nodes().max(1);
-        let seeds = per_sample_seeds(iter_seed, gl.n_samples());
+        let seeds = per_sample_seeds_offset(
+            iter_seed,
+            global_sample_offset + sample_range.start,
+            sample_range.len(),
+        );
 
         run_parallel_sampling(
             gl,
@@ -747,7 +819,7 @@ impl RecombHapPairSampler {
             pool,
             gv,
             |ws, sample, offset, gv_slice| {
-                ws.prepare_recomb(seeds[sample], n_copies, n_markers);
+                ws.prepare_recomb(seeds[offset], n_copies, n_markers);
                 match chunk_consensus {
                     None => ws.permitted.reset_all_dag_edges(),
                     Some(consensus) => {
