@@ -16,7 +16,7 @@ While the statistical models match the upstream Beagle papers and Java implement
 | **Bit-Exact Parity Mode** | Reference baseline | Removed `--exact`, `JavaRng`, `JavaMinHeap`, and `1e-18` exact-parity heuristics | [src/core/config.rs](src/core/config.rs), [src/core/rng.rs](src/core/rng.rs) |
 | **CLI Interface** | `key=value` Java argument parser (`Par.java`), requiring `.vcf.gz` conversion and Java `-Xmx` tuning | `clap` v4 derive CLI (`--flag value`), extension-inferred `--out-format`, grouped help, `--ne`, `--min-dr2`, `--min-maf`, `--profile` | [src/cli/cli.rs](src/cli/cli.rs) |
 | **Memory Lifecycle** | JVM heap + stop-the-world GC headroom (commonly 30–50% RSS overhead) | Deterministic Rust ownership + `mimalloc` global allocator | [src/main.rs](src/main.rs) |
-| **Scoped Non-Goals (v1)** | Refined IBD (`ibd/`), `.bref` v1/v2, hybrid `gtgl=` mode, arbitrary `INFO`/`FORMAT` pass-through | Focused strictly on dedicated `--gt`/`--bed` or `--gl` inputs, phasing, GL calling, imputation, core VCF tags (`GT`, `DS`, `AP1`/`AP2`, `GP`, `DR2`, `AF`, `IMP`, `END`), and native PLINK1/PLINK2/BCF/BREF3 I/O | [README.md](README.md) |
+| **Scoped Non-Goals (v1)** | Refined IBD (`ibd/`), `.bref` v1/v2, hybrid `gtgl=` mode, per-sample non-core `FORMAT` pass-through | Focused on dedicated `--gt`/`--bed` or `--gl` inputs, phasing, GL calling, imputation, core VCF tags (`GT`, `DS`, `AP1`/`AP2`, `GP`, `DR2`, `AF`, `IMP`, `END`), opt-in `--keep-info` variant metadata propagation (`Panel_`-prefixed panel conflicts, stale cohort tags stripped), and native PLINK1/PLINK2/BCF/BREF3 I/O | [README.md](README.md) |
 
 ---
 

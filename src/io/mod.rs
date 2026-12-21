@@ -12,6 +12,7 @@ pub mod plink_pgen;
 pub(crate) mod seq_coder;
 pub mod sliding_window;
 pub mod vcf;
+pub mod vcf_meta;
 
 use anyhow::{Context, Result, bail};
 use crate::core::{
@@ -56,6 +57,7 @@ pub use vcf::{
     VcfWorkerBufs, format_raw_vcf_prefix, format_raw_vcf_sample_cells, format_vcf_record_prefix,
     format_vcf_sample_cells, site_rlen,
 };
+pub use vcf_meta::{VcfFilterDef, VcfHeaderMeta, VcfInfoDef, VcfInfoType};
 
 /// Thread-safe shared chromosome interner across readers, genetic maps, and writers.
 pub type SharedChromIds = Arc<RwLock<ChromIds>>;
@@ -92,6 +94,8 @@ pub struct ImputedSiteSummary {
     pub hap_allele_probs: Option<Vec<f32>>,
     /// Optional per-sample posterior genotype probabilities (`GP`), flattened `(sample * n_gt + gt)`.
     pub genotype_probs: Option<Vec<f32>>,
+    /// Optional propagated `QUAL\tFILTER\tINFO` string when `--keep-info` is enabled.
+    pub raw_meta: Option<String>,
 }
 
 /// Pre-encoded worker output chunk drained in task order by [`ImputedWriter::write_preencoded_chunk`].
@@ -293,13 +297,16 @@ impl MarkerMeta {
         }
     }
 
-    /// Returns `true` if `self` and `other` have identical `(chrom_idx, pos, alleles, end_pos)`.
+    /// Returns `true` if `self` and `other` have identical `(chrom_idx, pos, alleles)` and
+    /// compatible `end_pos` (exact equality for symbolic `<...>` alleles, or allowing one side
+    /// to omit `INFO/END` for sequence-resolved alleles).
     #[inline]
     pub fn same_marker(&self, other: &Self) -> bool {
         self.chrom_idx == other.chrom_idx
             && self.pos == other.pos
             && self.alleles == other.alleles
-            && self.end_pos == other.end_pos
+            && (self.end_pos == other.end_pos
+                || (!self.alleles.contains('<') && (self.end_pos < 0 || other.end_pos < 0)))
     }
 }
 
@@ -337,6 +344,10 @@ pub trait TargetRecordIter: Send {
 
     fn chrom_ids(&self) -> &SharedChromIds;
 
+    fn header_meta(&self) -> Option<&VcfHeaderMeta> {
+        None
+    }
+
     fn is_plink_bed(&self) -> bool {
         false
     }
@@ -354,6 +365,10 @@ pub trait RefRecordIter: Send {
 
     fn chrom_ids(&self) -> &SharedChromIds;
 
+    fn header_meta(&self) -> Option<&VcfHeaderMeta> {
+        None
+    }
+
     fn next_record(&mut self) -> Result<Option<RefMarkerRecord>>;
 }
 
@@ -369,6 +384,10 @@ pub trait GlRecordIter: Send {
 
     fn chrom_ids(&self) -> &SharedChromIds;
 
+    fn header_meta(&self) -> Option<&VcfHeaderMeta> {
+        None
+    }
+
     fn next_record(&mut self) -> Result<Option<GlMarkerRecord>>;
 }
 
@@ -378,6 +397,7 @@ pub struct ExcludeFilters {
     pub exclude_samples: FxHashSet<String>,
     pub exclude_markers: FxHashSet<String>,
     pub chrom_int: Option<ChromInterval>,
+    pub keep_info: bool,
 }
 
 impl ExcludeFilters {
@@ -398,6 +418,7 @@ impl ExcludeFilters {
             exclude_samples,
             exclude_markers,
             chrom_int,
+            keep_info: false,
         })
     }
 

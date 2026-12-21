@@ -201,6 +201,7 @@ fn compute_cm_overlap_start<T>(
 
 pub(crate) trait HasMarkerMeta {
     fn marker(&self) -> &crate::io::MarkerMeta;
+    fn marker_mut(&mut self) -> &mut crate::io::MarkerMeta;
 }
 
 impl HasMarkerMeta for TargetRecord {
@@ -208,12 +209,22 @@ impl HasMarkerMeta for TargetRecord {
     fn marker(&self) -> &crate::io::MarkerMeta {
         &self.marker
     }
+
+    #[inline]
+    fn marker_mut(&mut self) -> &mut crate::io::MarkerMeta {
+        &mut self.marker
+    }
 }
 
 impl HasMarkerMeta for GlMarkerRecord {
     #[inline]
     fn marker(&self) -> &crate::io::MarkerMeta {
         &self.marker
+    }
+
+    #[inline]
+    fn marker_mut(&mut self) -> &mut crate::io::MarkerMeta {
+        &mut self.marker
     }
 }
 
@@ -320,13 +331,14 @@ where
                 && cr.marker.chrom_idx == chrom_idx
                 && cr.marker.pos < targ_pos
             {
-                let r = next_ref.take().unwrap();
+                let mut r = next_ref.take().unwrap();
                 next_ref = ref_it.next_record()?;
                 if impute {
                     if targ_recs.is_empty() && ref_recs.len() >= window_markers {
                         ref_recs.clear();
                         in_targ.clear();
                     }
+                    crate::io::vcf_meta::sanitize_panel_only_marker(&mut r.marker);
                     ref_recs.push(r);
                     in_targ.push(false);
                 }
@@ -347,13 +359,17 @@ where
             }
 
             let mut targ_used = vec![false; pos_targ_buf.len()];
-            for r_rec in pos_ref_buf.drain(..) {
+            for mut r_rec in pos_ref_buf.drain(..) {
                 let mut matched = false;
                 for (ti, t_rec) in pos_targ_buf.iter().enumerate() {
                     if !targ_used[ti]
-                        && let Some(adj_t) = try_match(ctx, &r_rec, t_rec)
+                        && let Some(mut adj_t) = try_match(ctx, &r_rec, t_rec)
                     {
                         targ_used[ti] = true;
+                        crate::io::vcf_meta::merge_panel_and_target_marker(
+                            &mut r_rec.marker,
+                            adj_t.marker_mut(),
+                        );
                         targ_recs.push(adj_t);
                         matched = true;
                         break;
@@ -363,6 +379,7 @@ where
                     ref_recs.push(r_rec);
                     in_targ.push(true);
                 } else if impute {
+                    crate::io::vcf_meta::sanitize_panel_only_marker(&mut r_rec.marker);
                     ref_recs.push(r_rec);
                     in_targ.push(false);
                 }
@@ -394,8 +411,9 @@ where
                 && (targ_chrom_end || (cr.marker.pos as i64) < end_pos)
                 && ref_recs.len() < window_markers
             {
-                let r = next_ref.take().unwrap();
+                let mut r = next_ref.take().unwrap();
                 next_ref = ref_it.next_record()?;
+                crate::io::vcf_meta::sanitize_panel_only_marker(&mut r.marker);
                 ref_recs.push(r);
                 in_targ.push(false);
             }
@@ -496,7 +514,9 @@ fn run_targ_loop<T: TargetRecordIter>(
             && (recs.is_empty() || (c.marker.pos as i64) < end_pos)
             && recs.len() < window_markers
         {
-            recs.push(next_rec.take().unwrap());
+            let mut r = next_rec.take().unwrap();
+            crate::io::vcf_meta::sanitize_target_only_marker(r.marker_mut());
+            recs.push(r);
             next_rec = targ_it.next_record()?;
         }
         if let Some(last) = recs.last() {
@@ -505,7 +525,9 @@ fn run_targ_loop<T: TargetRecordIter>(
                 && c.marker.chrom_idx == chrom_idx
                 && c.marker.pos == last_pos
             {
-                recs.push(next_rec.take().unwrap());
+                let mut r = next_rec.take().unwrap();
+                crate::io::vcf_meta::sanitize_target_only_marker(r.marker_mut());
+                recs.push(r);
                 next_rec = targ_it.next_record()?;
             }
         }
@@ -723,6 +745,11 @@ fn run_ref_targ_loop<R: RefRecordIter, T: TargetRecordIter>(
                     stats.record(m_res);
                     let mut adj_t = t_rec.clone();
                     adj_t.marker = r_ref.marker.clone();
+                    if r_ref.marker.meta.is_some() {
+                        // Preserve PLINK .bim ID so merge_panel_and_target_marker records Panel_ID if differing.
+                        adj_t.marker.id = t_rec.marker.id.clone();
+                        adj_t.marker.meta = None;
+                    }
                     if m_res.needs_dosage_flip() {
                         adj_t.row = Arc::new(t_rec.row.flip_biallelic(n_targ_samples));
                     }
@@ -894,7 +921,9 @@ fn run_gl_marker_loop<G: GlRecordIter>(
             && recs.len() < max_markers
             && c.marker.chrom_idx == chrom_idx
         {
-            recs.push(next_rec.take().unwrap());
+            let mut r = next_rec.take().unwrap();
+            crate::io::vcf_meta::sanitize_target_only_marker(r.marker_mut());
+            recs.push(r);
             next_rec = gl_it.next_record()?;
         }
         if let Some(last) = recs.last() {
@@ -903,7 +932,9 @@ fn run_gl_marker_loop<G: GlRecordIter>(
                 && c.marker.chrom_idx == chrom_idx
                 && c.marker.pos == last_pos
             {
-                recs.push(next_rec.take().unwrap());
+                let mut r = next_rec.take().unwrap();
+                crate::io::vcf_meta::sanitize_target_only_marker(r.marker_mut());
+                recs.push(r);
                 next_rec = gl_it.next_record()?;
             }
         }

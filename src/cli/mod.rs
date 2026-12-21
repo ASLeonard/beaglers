@@ -18,7 +18,7 @@ use crate::io::{
     BcfGlReader, BcfRefReader, BcfTargetReader, Bref3Reader, ExcludeFilters, GlRecordIter,
     GlSlidingWindow, ImputedSiteSummary, ImputedWriter, IoOptions, PlinkBedReader, RefGlSlidingWindow,
     RefRecordIter, RefTargSlidingWindow, SharedChromIds, TargSlidingWindow, TargetRecordIter,
-    VcfGlReader, VcfRefReader, VcfTargetReader, is_bcf_path, load_optional_pedigree,
+    VcfGlReader, VcfHeaderMeta, VcfRefReader, VcfTargetReader, is_bcf_path, load_optional_pedigree,
     new_shared_chrom_ids,
 };
 use crate::phase::phase_window;
@@ -69,11 +69,12 @@ pub fn run_with_config(cfg: Config, chrom_ids: SharedChromIds) -> Result<RunSumm
 
     let (filters, explicit_map) = {
         let _prof = profiler::guard_window_read();
-        let filters = ExcludeFilters::from_paths(
+        let mut filters = ExcludeFilters::from_paths(
             cfg.exclude_samples.as_deref(),
             cfg.exclude_markers.as_deref(),
             cfg.chrom_int,
         )?;
+        filters.keep_info = cfg.keep_info;
         let explicit_map = load_explicit_genetic_map(&cfg, &chrom_ids)?;
         (filters, explicit_map)
     };
@@ -269,6 +270,14 @@ impl RefRecordIter for AnyRefReader {
         }
     }
 
+    fn header_meta(&self) -> Option<&VcfHeaderMeta> {
+        match self {
+            Self::Bref3(r) => r.header_meta(),
+            Self::Bcf(r) => r.header_meta(),
+            Self::Vcf(r) => r.header_meta(),
+        }
+    }
+
     fn next_record(&mut self) -> Result<Option<crate::io::RefMarkerRecord>> {
         match self {
             Self::Bref3(r) => r.next_record(),
@@ -409,6 +418,30 @@ fn open_gl_reader_and_dispatch(
     }
 }
 
+fn build_output_header_meta(
+    cfg: &Config,
+    ref_path: Option<&Path>,
+    ref_hdr: Option<&VcfHeaderMeta>,
+    targ_hdr: Option<&VcfHeaderMeta>,
+) -> Option<Arc<VcfHeaderMeta>> {
+    if !cfg.keep_info {
+        return None;
+    }
+    if let Some(p) = ref_path
+        && is_bref3_path(p)
+    {
+        log::warn!(
+            "--keep-info is enabled with .bref3 reference panel {}; .bref3 stores only ID and END, so other reference INFO/FILTER/QUAL metadata cannot be propagated (use .vcf.gz or .bcf for full propagation)",
+            p.display()
+        );
+    }
+    Some(Arc::new(VcfHeaderMeta::merge_for_output(
+        ref_hdr,
+        targ_hdr,
+        ref_path.is_some(),
+    )))
+}
+
 fn dispatch_ref_and_run_gt<T: TargetRecordIter + 'static>(
     cfg: &Config,
     chrom_ids: SharedChromIds,
@@ -420,9 +453,16 @@ fn dispatch_ref_and_run_gt<T: TargetRecordIter + 'static>(
     let io_opts = io_options_from_config(cfg);
     if let Some(ref ref_path) = cfg.ref_panel {
         let ref_it = open_ref_reader(ref_path, Arc::clone(&chrom_ids), filters, io_opts)?;
-        run_ref_targ_pipeline(cfg, chrom_ids, gen_map, ped, ref_it, targ_it)
+        let header_meta = build_output_header_meta(
+            cfg,
+            Some(ref_path),
+            ref_it.header_meta(),
+            targ_it.header_meta(),
+        );
+        run_ref_targ_pipeline(cfg, chrom_ids, gen_map, ped, header_meta, ref_it, targ_it)
     } else {
-        run_targ_only_pipeline(cfg, chrom_ids, gen_map, ped, targ_it)
+        let header_meta = build_output_header_meta(cfg, None, None, targ_it.header_meta());
+        run_targ_only_pipeline(cfg, chrom_ids, gen_map, ped, header_meta, targ_it)
     }
 }
 
@@ -437,9 +477,16 @@ fn dispatch_ref_and_run_gl<G: GlRecordIter + 'static>(
     let io_opts = io_options_from_config(cfg);
     if let Some(ref ref_path) = cfg.ref_panel {
         let ref_it = open_ref_reader(ref_path, Arc::clone(&chrom_ids), filters, io_opts)?;
-        run_ref_gl_pipeline(cfg, chrom_ids, gen_map, ped, ref_it, gl_it)
+        let header_meta = build_output_header_meta(
+            cfg,
+            Some(ref_path),
+            ref_it.header_meta(),
+            gl_it.header_meta(),
+        );
+        run_ref_gl_pipeline(cfg, chrom_ids, gen_map, ped, header_meta, ref_it, gl_it)
     } else {
-        run_gl_only_pipeline(cfg, chrom_ids, gen_map, ped, gl_it)
+        let header_meta = build_output_header_meta(cfg, None, None, gl_it.header_meta());
+        run_gl_only_pipeline(cfg, chrom_ids, gen_map, ped, header_meta, gl_it)
     }
 }
 
@@ -483,6 +530,7 @@ fn run_ref_targ_pipeline<R: RefRecordIter + 'static, T: TargetRecordIter + 'stat
     chrom_ids: SharedChromIds,
     gen_map: Arc<GeneticMap>,
     ped: Option<Pedigree>,
+    header_meta: Option<Arc<VcfHeaderMeta>>,
     ref_it: R,
     targ_it: T,
 ) -> Result<RunSummary> {
@@ -504,12 +552,19 @@ fn run_ref_targ_pipeline<R: RefRecordIter + 'static, T: TargetRecordIter + 'stat
     if let Some(chunk_size) = cfg.sample_chunk
         && chunk_size < sw.targ_samples().len()
     {
-        return chunked::run_ref_targ_chunked(cfg, &chrom_ids, &gen_map, sw, chunk_size);
+        return chunked::run_ref_targ_chunked(
+            cfg,
+            &chrom_ids,
+            &gen_map,
+            header_meta,
+            sw,
+            chunk_size,
+        );
     }
 
     let ped_owned = sw.ped().clone();
     let targ_samples = Arc::clone(sw.targ_samples_arc());
-    let writer = create_writer(cfg, &ped_owned, &gen_map, false)?;
+    let writer = create_writer(cfg, &ped_owned, &gen_map, false, header_meta)?;
     let mut phased_overlap: Option<Arc<HaplotypeMatrix>> = None;
 
     let mut summary = run_window_loop(
@@ -564,6 +619,7 @@ fn run_targ_only_pipeline<T: TargetRecordIter + 'static>(
     chrom_ids: SharedChromIds,
     gen_map: Arc<GeneticMap>,
     ped: Option<Pedigree>,
+    header_meta: Option<Arc<VcfHeaderMeta>>,
     targ_it: T,
 ) -> Result<RunSummary> {
     let mut sw = {
@@ -581,12 +637,19 @@ fn run_targ_only_pipeline<T: TargetRecordIter + 'static>(
     if let Some(chunk_size) = cfg.sample_chunk
         && chunk_size < sw.targ_samples().len()
     {
-        return chunked::run_targ_only_chunked(cfg, &chrom_ids, &gen_map, sw, chunk_size);
+        return chunked::run_targ_only_chunked(
+            cfg,
+            &chrom_ids,
+            &gen_map,
+            header_meta,
+            sw,
+            chunk_size,
+        );
     }
 
     let ped_owned = sw.ped().clone();
     let targ_samples = Arc::clone(sw.targ_samples_arc());
-    let writer = create_writer(cfg, &ped_owned, &gen_map, false)?;
+    let writer = create_writer(cfg, &ped_owned, &gen_map, false, header_meta)?;
     let mut phased_overlap: Option<Arc<HaplotypeMatrix>> = None;
 
     let mut summary = run_window_loop(
@@ -633,6 +696,7 @@ fn run_ref_gl_pipeline<R: RefRecordIter + 'static, G: GlRecordIter + 'static>(
     chrom_ids: SharedChromIds,
     gen_map: Arc<GeneticMap>,
     ped: Option<Pedigree>,
+    header_meta: Option<Arc<VcfHeaderMeta>>,
     ref_it: R,
     gl_it: G,
 ) -> Result<RunSummary> {
@@ -653,12 +717,19 @@ fn run_ref_gl_pipeline<R: RefRecordIter + 'static, G: GlRecordIter + 'static>(
     if let Some(chunk_size) = cfg.sample_chunk
         && chunk_size < sw.targ_samples().len()
     {
-        return chunked::run_ref_gl_chunked(cfg, &chrom_ids, &gen_map, sw, chunk_size);
+        return chunked::run_ref_gl_chunked(
+            cfg,
+            &chrom_ids,
+            &gen_map,
+            header_meta,
+            sw,
+            chunk_size,
+        );
     }
 
     let ped_owned = sw.ped().clone();
     let targ_samples = Arc::clone(sw.targ_samples_arc());
-    let writer = create_writer(cfg, &ped_owned, &gen_map, !cfg.impute)?;
+    let writer = create_writer(cfg, &ped_owned, &gen_map, !cfg.impute, header_meta)?;
     let mut overlap_haps: Option<HaplotypeMatrix> = None;
     let mut gl_ctx = GlPipelineContext::default();
 
@@ -714,6 +785,7 @@ fn run_gl_only_pipeline<G: GlRecordIter + 'static>(
     chrom_ids: SharedChromIds,
     gen_map: Arc<GeneticMap>,
     ped: Option<Pedigree>,
+    header_meta: Option<Arc<VcfHeaderMeta>>,
     gl_it: G,
 ) -> Result<RunSummary> {
     let mut sw = {
@@ -730,12 +802,19 @@ fn run_gl_only_pipeline<G: GlRecordIter + 'static>(
     if let Some(chunk_size) = cfg.sample_chunk
         && chunk_size < sw.targ_samples().len()
     {
-        return chunked::run_gl_only_chunked(cfg, &chrom_ids, &gen_map, sw, chunk_size);
+        return chunked::run_gl_only_chunked(
+            cfg,
+            &chrom_ids,
+            &gen_map,
+            header_meta,
+            sw,
+            chunk_size,
+        );
     }
 
     let ped_owned = sw.ped().clone();
     let targ_samples = Arc::clone(sw.targ_samples_arc());
-    let writer = create_writer(cfg, &ped_owned, &gen_map, true)?;
+    let writer = create_writer(cfg, &ped_owned, &gen_map, true, header_meta)?;
     let mut overlap_haps: Option<HaplotypeMatrix> = None;
     let mut gl_ctx = GlPipelineContext::default();
 
@@ -920,6 +999,7 @@ pub(crate) fn emit_gv_window(
                 dr2: 0.0,
                 allele_dr2: Vec::with_capacity(n_alt),
                 imputed: false,
+                raw_meta: mt.meta_raw(m).map(str::to_owned),
                 hap_alleles: Vec::new(),
                 dosages: has_alt.then(|| Vec::with_capacity(n_samples * n_alt)),
                 hap_allele_probs: (include_ap && has_alt)
@@ -1094,6 +1174,7 @@ fn emit_phased_target_window(
                 dr2: 1.0,
                 allele_dr2,
                 imputed: false,
+                raw_meta: mt.meta_raw(m).map(str::to_owned),
                 hap_alleles,
                 dosages,
                 hap_allele_probs,
@@ -1108,8 +1189,12 @@ fn create_writer(
     pedigree: &Pedigree,
     gen_map: &GeneticMap,
     default_write_gp: bool,
+    header_meta: Option<Arc<VcfHeaderMeta>>,
 ) -> Result<Box<dyn ImputedWriter>> {
-    Ok(ChunkAssemblyWriter::from_config(cfg, pedigree, gen_map, default_write_gp).into_writer())
+    Ok(
+        ChunkAssemblyWriter::from_config(cfg, pedigree, gen_map, default_write_gp, header_meta)
+            .into_writer(),
+    )
 }
 
 pub(crate) fn format_window_span(window: &Window, chrom_ids: &ChromIds) -> String {

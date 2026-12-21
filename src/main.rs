@@ -51,7 +51,7 @@ fn main() -> Result<()> {
         format!("window={} cM, overlap={} cM", cfg.window, cfg.overlap)
     };
     log::info!(
-        "Starting beaglers: out='{}', format={:?}, threads={}, seed={}, sample_chunk={}, imp_mem={}, ne={}, cluster={}, {window_desc}, bgzf_level={}, direct_io={}",
+        "Starting beaglers: out='{}', format={:?}, threads={}, seed={}, sample_chunk={}, imp_mem={}, ne={}, cluster={}, {window_desc}, bgzf_level={}, direct_io={}, keep_info={}",
         cfg.out,
         cfg.out_format,
         cfg.threads,
@@ -62,7 +62,8 @@ fn main() -> Result<()> {
         cfg.ne,
         cfg.cluster,
         cfg.bgzf_level,
-        cfg.direct_io
+        cfg.direct_io,
+        cfg.keep_info
     );
 
     let summary = beaglers::cli::run_with_config(cfg, chrom_ids)?;

@@ -11,9 +11,10 @@ use crate::io::vcf::{RawSiteMeta, site_rlen};
 use crate::io::{
     DirectBufReader, ExcludeFilters, FusedEncoder, GlMarkerRecord, GlRecordIter,
     ImputedSiteSummary, ImputedWriter, IncludedSamples, IoOptions, MarkerMeta, RefMarkerRecord,
-    RefRecordIter, SharedChromIds, TargetRecord, TargetRecordIter, build_gl_matrix,
-    build_ref_panel, build_target_gt, filter_included_samples, intern_chrom,
-    load_optional_pedigree, new_shared_chrom_ids, passes_site_qc, push_f32_le_slice,
+    RefRecordIter, SharedChromIds, TargetRecord, TargetRecordIter, VcfFilterDef, VcfHeaderMeta,
+    VcfInfoDef, VcfInfoType, build_gl_matrix, build_ref_panel, build_target_gt,
+    filter_included_samples, intern_chrom, load_optional_pedigree, new_shared_chrom_ids,
+    passes_site_qc, push_f32_le_slice,
 };
 use anyhow::{Context, Result, bail};
 use crate::core::gl::PlQuantizer;
@@ -94,6 +95,7 @@ impl BcfReaderInner {
 struct BcfStream {
     reader: BcfReaderInner,
     header: vcf::Header,
+    header_meta: VcfHeaderMeta,
     record_buf: bcf::Record,
     pending_first_record: Option<bcf::Record>,
     samples: Arc<SampleTable>,
@@ -150,9 +152,15 @@ impl BcfStream {
         };
 
         let samples = Arc::new(SampleTable::new(filtered_ids, is_diploid)?);
+        let header_meta = if filters.keep_info {
+            extract_bcf_header_meta(&header)
+        } else {
+            VcfHeaderMeta::default()
+        };
         Ok(Self {
             reader,
             header,
+            header_meta,
             record_buf: bcf::Record::default(),
             pending_first_record,
             samples,
@@ -237,17 +245,17 @@ impl BcfStream {
             let n_alleles = u16::try_from(1 + alt_count)
                 .map_err(|_| anyhow::anyhow!("too many alleles in BCF record"))?;
 
-            let end_pos = match self.record_buf.info().get(&self.header, "END") {
-                Some(res) => match res? {
-                    Some(InfoValue::Integer(end_val)) => end_val,
-                    _ => -1,
-                },
-                None => -1,
-            };
-            let meta = if end_pos >= 0 {
-                Some(format!(".\t.\tEND={end_pos}"))
+            let (end_pos, meta) = if self.filters.keep_info {
+                extract_bcf_record_meta(&self.record_buf, &self.header)?
             } else {
-                None
+                let end_pos = match self.record_buf.info().get(&self.header, "END") {
+                    Some(res) => match res? {
+                        Some(InfoValue::Integer(end_val)) => end_val,
+                        _ => -1,
+                    },
+                    None => -1,
+                };
+                (end_pos, None)
             };
 
             return Ok(Some(MarkerMeta {
@@ -435,6 +443,10 @@ impl TargetRecordIter for BcfTargetReader {
         &self.stream.chrom_ids
     }
 
+    fn header_meta(&self) -> Option<&VcfHeaderMeta> {
+        Some(&self.stream.header_meta)
+    }
+
     fn next_record(&mut self) -> Result<Option<TargetRecord>> {
         let Some(marker) = self.stream.next_accepted_record()? else {
             return Ok(None);
@@ -612,6 +624,10 @@ impl RefRecordIter for BcfRefReader {
 
     fn chrom_ids(&self) -> &SharedChromIds {
         &self.stream.chrom_ids
+    }
+
+    fn header_meta(&self) -> Option<&VcfHeaderMeta> {
+        Some(&self.stream.header_meta)
     }
 
     fn next_record(&mut self) -> Result<Option<RefMarkerRecord>> {
@@ -809,6 +825,10 @@ impl GlRecordIter for BcfGlReader {
         &self.stream.chrom_ids
     }
 
+    fn header_meta(&self) -> Option<&VcfHeaderMeta> {
+        Some(&self.stream.header_meta)
+    }
+
     fn next_record(&mut self) -> Result<Option<GlMarkerRecord>> {
         if self.decoded_queue.is_empty() {
             self.fill_decoded_queue()?;
@@ -974,6 +994,7 @@ struct BcfHeaderDict {
     idx_ap1: u8,
     idx_ap2: u8,
     idx_gp: u8,
+    next_free_idx: u8,
 }
 
 impl BcfHeaderDict {
@@ -996,7 +1017,13 @@ impl BcfHeaderDict {
         } else {
             (0, 0)
         };
-        let idx_gp = if write_gp { next_idx } else { 0 };
+        let idx_gp = if write_gp {
+            let g = next_idx;
+            next_idx += 1;
+            g
+        } else {
+            0
+        };
         Self {
             idx_pass: 0,
             idx_end: 1,
@@ -1008,8 +1035,330 @@ impl BcfHeaderDict {
             idx_ap1,
             idx_ap2,
             idx_gp,
+            next_free_idx: next_idx,
         }
     }
+}
+
+#[derive(Debug)]
+struct BcfExtraDict {
+    filter_idx: rustc_hash::FxHashMap<String, i32>,
+    info_map: rustc_hash::FxHashMap<String, (i32, VcfInfoType)>,
+    header_lines: String,
+}
+
+impl BcfExtraDict {
+    fn build(core: BcfHeaderDict, meta: &VcfHeaderMeta) -> Self {
+        let mut filter_idx = rustc_hash::FxHashMap::default();
+        let mut info_map = rustc_hash::FxHashMap::default();
+        let mut header_lines = String::new();
+        let mut next_idx = i32::from(core.next_free_idx);
+
+        filter_idx.insert("PASS".to_owned(), i32::from(core.idx_pass));
+        for f in &meta.filters {
+            if filter_idx.contains_key(&f.id) {
+                continue;
+            }
+            let idx = next_idx;
+            next_idx += 1;
+            filter_idx.insert(f.id.clone(), idx);
+            header_lines.push_str(&f.format_vcf_line(Some(idx)));
+        }
+        for info in &meta.infos {
+            if matches!(info.id.as_str(), "END" | "IMP" | "AF" | "DR2")
+                || info_map.contains_key(&info.id)
+            {
+                continue;
+            }
+            let idx = next_idx;
+            next_idx += 1;
+            info_map.insert(info.id.clone(), (idx, info.ty));
+            header_lines.push_str(&info.format_vcf_line(Some(idx)));
+        }
+        Self {
+            filter_idx,
+            info_map,
+            header_lines,
+        }
+    }
+}
+
+fn extract_bcf_header_meta(header: &vcf::Header) -> VcfHeaderMeta {
+    use noodles_vcf::header::record::value::map::info::Number;
+
+    let mut out = VcfHeaderMeta::default();
+    for (id, f) in header.filters() {
+        out.filters.push(VcfFilterDef {
+            id: id.clone(),
+            description: f.description().to_owned(),
+        });
+    }
+    for (id, info) in header.infos() {
+        let number = match info.number() {
+            Number::Count(n) => n.to_string(),
+            Number::AlternateBases => "A".to_owned(),
+            Number::ReferenceAlternateBases => "R".to_owned(),
+            Number::Samples => "G".to_owned(),
+            Number::Unknown => ".".to_owned(),
+        };
+        if let Some(ty) = VcfInfoType::from_vcf_type_str(info.ty().as_ref()) {
+            out.infos.push(VcfInfoDef {
+                id: id.clone(),
+                number,
+                ty,
+                description: info.description().to_owned(),
+            });
+        }
+    }
+    out
+}
+
+fn format_bcf_info_array_val(arr: noodles_vcf::variant::record::info::field::value::Array<'_>) -> Result<String> {
+    use noodles_vcf::variant::record::info::field::value::Array;
+    let mut s = String::new();
+    match arr {
+        Array::Integer(vals) => {
+            for (i, v) in vals.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                match v? {
+                    Some(n) => s.push_str(&n.to_string()),
+                    None => s.push('.'),
+                }
+            }
+        }
+        Array::Float(vals) => {
+            for (i, v) in vals.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                match v? {
+                    Some(f) if f.is_finite() => s.push_str(&f.to_string()),
+                    _ => s.push('.'),
+                }
+            }
+        }
+        Array::Character(vals) => {
+            for (i, v) in vals.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                match v? {
+                    Some(c) => s.push(c),
+                    None => s.push('.'),
+                }
+            }
+        }
+        Array::String(vals) => {
+            for (i, v) in vals.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                match v? {
+                    Some(st) => s.push_str(&st),
+                    None => s.push('.'),
+                }
+            }
+        }
+    }
+    Ok(s)
+}
+
+fn extract_bcf_record_meta(
+    rec: &bcf::Record,
+    header: &vcf::Header,
+) -> Result<(i32, Option<String>)> {
+    use noodles_vcf::variant::record::{Filters as _, Info as _};
+    let qual_s = match rec.quality_score()? {
+        Some(q) if q.is_finite() => q.to_string(),
+        _ => ".".to_owned(),
+    };
+    let mut filter_s = String::new();
+    for (i, f_res) in rec.filters().iter(header).enumerate() {
+        if i > 0 {
+            filter_s.push(';');
+        }
+        filter_s.push_str(f_res?);
+    }
+    if filter_s.is_empty() {
+        filter_s.push('.');
+    }
+
+    let mut end_pos = -1i32;
+    let mut info_s = String::new();
+    for entry_res in rec.info().iter(header) {
+        let (k, val_opt) = entry_res?;
+        if k == "END" {
+            if let Some(InfoValue::Integer(ev)) = val_opt {
+                end_pos = ev;
+            }
+            continue;
+        }
+        if !info_s.is_empty() {
+            info_s.push(';');
+        }
+        match val_opt {
+            Some(InfoValue::Flag) => info_s.push_str(k),
+            Some(InfoValue::Integer(n)) => {
+                info_s.push_str(k);
+                info_s.push('=');
+                info_s.push_str(&n.to_string());
+            }
+            Some(InfoValue::Float(f)) => {
+                info_s.push_str(k);
+                info_s.push('=');
+                if f.is_finite() {
+                    info_s.push_str(&f.to_string());
+                } else {
+                    info_s.push('.');
+                }
+            }
+            Some(InfoValue::Character(c)) => {
+                info_s.push_str(k);
+                info_s.push('=');
+                info_s.push(c);
+            }
+            Some(InfoValue::String(st)) => {
+                info_s.push_str(k);
+                info_s.push('=');
+                info_s.push_str(&st);
+            }
+            Some(InfoValue::Array(arr)) => {
+                info_s.push_str(k);
+                info_s.push('=');
+                info_s.push_str(&format_bcf_info_array_val(arr)?);
+            }
+            None => {
+                info_s.push_str(k);
+                info_s.push_str("=.");
+            }
+        }
+    }
+    Ok((
+        end_pos,
+        Some(crate::io::vcf_meta::format_raw_meta_triple(
+            &qual_s, &filter_s, &info_s,
+        )),
+    ))
+}
+
+fn push_bcf_int_vec(vals: &[Option<i32>], out: &mut Vec<u8>) {
+    if vals.is_empty() {
+        out.push(BCF_TYPE_INT8);
+        return;
+    }
+    let all_i8 = vals.iter().all(|v| match v {
+        None => true,
+        Some(n) => (-120..=127).contains(n),
+    });
+    if all_i8 {
+        push_bcf_type_len(BCF_TYPE_INT8, vals.len(), out);
+        for v in vals {
+            out.push(v.map_or(0x80u8, |n| n as i8 as u8));
+        }
+        return;
+    }
+    let all_i16 = vals.iter().all(|v| match v {
+        None => true,
+        Some(n) => (-32760..=32767).contains(n),
+    });
+    if all_i16 {
+        push_bcf_type_len(BCF_TYPE_INT16, vals.len(), out);
+        for v in vals {
+            let enc = v.map_or(i16::MIN, |n| n as i16);
+            out.extend_from_slice(&enc.to_le_bytes());
+        }
+        return;
+    }
+    push_bcf_type_len(3, vals.len(), out); // BCF_TYPE_INT32
+    for v in vals {
+        let enc = v.unwrap_or(i32::MIN);
+        out.extend_from_slice(&enc.to_le_bytes());
+    }
+}
+
+fn encode_extra_info_fields(
+    extra_info: &str,
+    dict: &BcfExtraDict,
+    out: &mut Vec<u8>,
+) -> u16 {
+    let mut count = 0u16;
+    let mut int_vals: Vec<Option<i32>> = Vec::new();
+    let mut flt_vals: Vec<Option<f32>> = Vec::new();
+    for (k, val_opt) in crate::io::vcf_meta::iter_info_entries(extra_info) {
+        let Some(&(idx, ty)) = dict.info_map.get(k) else {
+            continue;
+        };
+        match ty {
+            VcfInfoType::Flag => {
+                push_bcf_int_scalar(idx, out);
+                out.push(0x00);
+                count += 1;
+            }
+            VcfInfoType::String | VcfInfoType::Character => {
+                push_bcf_int_scalar(idx, out);
+                match val_opt {
+                    None | Some(".") | Some("") => out.push(BCF_TYPE_CHAR),
+                    Some(s) => push_bcf_str(s.as_bytes(), out),
+                }
+                count += 1;
+            }
+            VcfInfoType::Integer => {
+                int_vals.clear();
+                let mut ok = true;
+                if let Some(s) = val_opt {
+                    for tok in s.split(',') {
+                        if tok.is_empty() || tok == "." {
+                            int_vals.push(None);
+                        } else if let Ok(n) = tok.parse::<i32>() {
+                            int_vals.push(Some(n));
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                } else {
+                    ok = false;
+                }
+                if ok && !int_vals.is_empty() {
+                    push_bcf_int_scalar(idx, out);
+                    push_bcf_int_vec(&int_vals, out);
+                    count += 1;
+                }
+            }
+            VcfInfoType::Float => {
+                flt_vals.clear();
+                let mut ok = true;
+                if let Some(s) = val_opt {
+                    for tok in s.split(',') {
+                        if tok.is_empty() || tok == "." {
+                            flt_vals.push(None);
+                        } else if let Ok(f) = tok.parse::<f32>() {
+                            flt_vals.push(f.is_finite().then_some(f));
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                } else {
+                    ok = false;
+                }
+                if ok && !flt_vals.is_empty() {
+                    push_bcf_int_scalar(idx, out);
+                    push_bcf_type_len(BCF_TYPE_FLOAT, flt_vals.len(), out);
+                    for v in &flt_vals {
+                        match v {
+                            Some(f) => out.extend_from_slice(&f.to_le_bytes()),
+                            None => out.extend_from_slice(&BCF_MISSING_FLOAT_BITS.to_le_bytes()),
+                        }
+                    }
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
 }
 
 #[inline]
@@ -1179,6 +1528,8 @@ fn encode_bcf_diploid_gt_int8(haps: &[u8], n_samples: usize, out: &mut Vec<u8>) 
 /// Thread-local reusable buffers for fused binary BCF encoding + BGZF compression.
 pub struct BcfWorkerBufs {
     shared_buf: Vec<u8>,
+    extra_info_buf: Vec<u8>,
+    filter_ids_buf: Vec<Option<i32>>,
     indiv_buf: Vec<u8>,
     ds_hdr_buf: Vec<u8>,
     stage: Vec<u8>,
@@ -1189,6 +1540,8 @@ impl BcfWorkerBufs {
     fn new(level: BgzfLevel, n_samples: usize) -> Self {
         Self {
             shared_buf: Vec::with_capacity(256),
+            extra_info_buf: Vec::new(),
+            filter_ids_buf: Vec::new(),
             indiv_buf: Vec::with_capacity(n_samples.saturating_mul(2).saturating_add(32)),
             ds_hdr_buf: Vec::with_capacity(16),
             stage: Vec::with_capacity(BGZF_MAX_BLOCK_SIZE),
@@ -1203,6 +1556,7 @@ pub struct BcfFusedEncoder {
     samples: Arc<SampleTable>,
     n_header_contigs: usize,
     dict: BcfHeaderDict,
+    extra_dict: Option<Arc<BcfExtraDict>>,
     write_ds: bool,
     write_ap: bool,
     write_gp: bool,
@@ -1222,6 +1576,7 @@ impl BcfFusedEncoder {
         passes_site_qc(dr2, self.min_dr2, has_alt, af, self.min_maf)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_shared_header(
         &self,
         meta: &RawSiteMeta<'_>,
@@ -1229,6 +1584,8 @@ impl BcfFusedEncoder {
         emit_ds: bool,
         n_fmt: usize,
         shared_buf: &mut Vec<u8>,
+        extra_info_buf: &mut Vec<u8>,
+        filter_ids_buf: &mut Vec<Option<i32>>,
     ) -> Result<()> {
         if (meta.chrom_idx as usize) >= self.n_header_contigs {
             bail!(
@@ -1243,9 +1600,31 @@ impl BcfFusedEncoder {
             bail!("BCF supports at most 16,777,215 samples, got {n_samples}");
         }
         let n_alt = meta.n_alleles.saturating_sub(1);
-        let has_dosage_payload = emit_ds || (self.write_ds && !has_alt && meta.imputed);
+        let default_pass = self.write_ds && (emit_ds || (!has_alt && meta.imputed));
 
-        let mut n_info = 0u16;
+        let (qual_bits, raw_flt, extra_n_info) = match (meta.raw_meta, self.extra_dict.as_deref()) {
+            (Some(raw), Some(ed)) => {
+                let (q, f, extra_s) = crate::io::vcf_meta::split_raw_meta_triple(raw);
+                let qb = if q != "." {
+                    q.parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .map_or(BCF_MISSING_FLOAT_BITS, f32::to_bits)
+                } else {
+                    BCF_MISSING_FLOAT_BITS
+                };
+                extra_info_buf.clear();
+                let n_ex = if !extra_s.is_empty() && extra_s != "." {
+                    encode_extra_info_fields(extra_s, ed, extra_info_buf)
+                } else {
+                    0
+                };
+                (qb, Some(f), n_ex)
+            }
+            _ => (BCF_MISSING_FLOAT_BITS, None, 0),
+        };
+
+        let mut n_info = extra_n_info;
         if meta.end_pos >= 0 {
             n_info += 1;
         }
@@ -1255,7 +1634,6 @@ impl BcfFusedEncoder {
         if meta.imputed {
             n_info += 1;
         }
-        let _ = has_dosage_payload;
 
         let rid = i32::from(meta.chrom_idx);
         let pos0 = meta.pos.saturating_sub(1) as i32;
@@ -1267,7 +1645,7 @@ impl BcfFusedEncoder {
         shared_buf.extend_from_slice(&rid.to_le_bytes());
         shared_buf.extend_from_slice(&pos0.to_le_bytes());
         shared_buf.extend_from_slice(&rlen.to_le_bytes());
-        shared_buf.extend_from_slice(&BCF_MISSING_FLOAT_BITS.to_le_bytes());
+        shared_buf.extend_from_slice(&qual_bits.to_le_bytes());
         shared_buf.extend_from_slice(&n_info.to_le_bytes());
         shared_buf.extend_from_slice(&(u16::try_from(n_allele_out)?).to_le_bytes());
         shared_buf.extend_from_slice(&n_fmt_sample.to_le_bytes());
@@ -1286,10 +1664,33 @@ impl BcfFusedEncoder {
             }
         }
         // FILTER
-        if self.write_ds && (emit_ds || (!has_alt && meta.imputed)) {
-            push_bcf_key(self.dict.idx_pass, shared_buf);
-        } else {
-            shared_buf.push(0x00);
+        match (raw_flt, self.extra_dict.as_deref()) {
+            (Some(f), Some(ed)) if f != "." => {
+                filter_ids_buf.clear();
+                for tok in f.split(';') {
+                    if !tok.is_empty()
+                        && let Some(&idx) = ed.filter_idx.get(tok)
+                    {
+                        filter_ids_buf.push(Some(idx));
+                    }
+                }
+                if filter_ids_buf.is_empty() {
+                    if default_pass {
+                        push_bcf_key(self.dict.idx_pass, shared_buf);
+                    } else {
+                        shared_buf.push(0x00);
+                    }
+                } else {
+                    push_bcf_int_vec(filter_ids_buf, shared_buf);
+                }
+            }
+            _ => {
+                if default_pass {
+                    push_bcf_key(self.dict.idx_pass, shared_buf);
+                } else {
+                    shared_buf.push(0x00);
+                }
+            }
         }
         // INFO
         if self.write_ds && has_alt && emit_ds {
@@ -1313,6 +1714,9 @@ impl BcfFusedEncoder {
         if meta.imputed {
             push_bcf_key(self.dict.idx_imp, shared_buf);
             shared_buf.push(0x00);
+        }
+        if extra_n_info > 0 {
+            shared_buf.extend_from_slice(extra_info_buf);
         }
         Ok(())
     }
@@ -1420,7 +1824,15 @@ impl BcfFusedEncoder {
         let ds_slice = dosages.filter(|_| self.write_ds && has_alt);
         let n_fmt = 1 + usize::from(ds_slice.is_some());
 
-        self.encode_shared_header(meta, has_alt, ds_slice.is_some(), n_fmt, &mut bufs.shared_buf)?;
+        self.encode_shared_header(
+            meta,
+            has_alt,
+            ds_slice.is_some(),
+            n_fmt,
+            &mut bufs.shared_buf,
+            &mut bufs.extra_info_buf,
+            &mut bufs.filter_ids_buf,
+        )?;
         bufs.indiv_buf.clear();
         self.encode_gt_into(hap_alleles, meta.n_alleles, &mut bufs.indiv_buf)?;
 
@@ -1546,8 +1958,17 @@ impl BcfFusedEncoder {
             dr2: site.dr2,
             allele_dr2: &site.allele_dr2,
             imputed: site.imputed,
+            raw_meta: site.raw_meta.as_deref(),
         };
-        self.encode_shared_header(&meta, has_alt, emit_ds, n_fmt, &mut bufs.shared_buf)?;
+        self.encode_shared_header(
+            &meta,
+            has_alt,
+            emit_ds,
+            n_fmt,
+            &mut bufs.shared_buf,
+            &mut bufs.extra_info_buf,
+            &mut bufs.filter_ids_buf,
+        )?;
         bufs.indiv_buf.clear();
         self.encode_gt_into(&site.hap_alleles, n_al, &mut bufs.indiv_buf)?;
 
@@ -1683,6 +2104,8 @@ pub struct BcfImputedWriter {
     samples: Option<Arc<SampleTable>>,
     chrom_ids: ChromIds,
     dict: BcfHeaderDict,
+    header_meta: Option<Arc<VcfHeaderMeta>>,
+    extra_dict: Option<Arc<BcfExtraDict>>,
     write_ds: bool,
     write_ap: bool,
     write_gp: bool,
@@ -1729,6 +2152,8 @@ impl BcfImputedWriter {
             samples: None,
             chrom_ids: ChromIds::new(),
             dict,
+            header_meta: None,
+            extra_dict: None,
             write_ds,
             write_ap,
             write_gp,
@@ -1764,6 +2189,12 @@ impl BcfImputedWriter {
     /// Configures Lustre-aware buffer sizing and Linux `O_DIRECT` / macOS `F_NOCACHE` I/O.
     pub fn with_io_options(mut self, io_opts: IoOptions) -> Self {
         self.io_opts = io_opts;
+        self
+    }
+
+    /// Configures propagated `##FILTER` / `##INFO` header definitions (`--keep-info`).
+    pub fn with_header_meta(mut self, header_meta: Option<Arc<VcfHeaderMeta>>) -> Self {
+        self.header_meta = header_meta;
         self
     }
 
@@ -1805,6 +2236,7 @@ impl BcfImputedWriter {
             samples,
             n_header_contigs: self.chrom_ids.len(),
             dict: self.dict,
+            extra_dict: self.extra_dict.clone(),
             write_ds: self.write_ds,
             write_ap: self.write_ap,
             write_gp: self.write_gp,
@@ -1919,6 +2351,13 @@ impl ImputedWriter for BcfImputedWriter {
                 "##FORMAT=<ID=GP,Number=G,Type=Float,Description=\"Estimated Genotype Probability\",IDX={}>\n",
                 self.dict.idx_gp
             ));
+        }
+        if let Some(ref hm) = self.header_meta {
+            let extra = BcfExtraDict::build(self.dict, hm);
+            text.push_str(&extra.header_lines);
+            self.extra_dict = Some(Arc::new(extra));
+        } else {
+            self.extra_dict = None;
         }
         text.push_str("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT");
         for id in samples.ids() {
@@ -2357,6 +2796,7 @@ mod tests {
             dosages: Some(ds1.clone()),
             hap_allele_probs: None,
             genotype_probs: None,
+            raw_meta: None,
         };
         let s2 = ImputedSiteSummary {
             chrom_idx: c1,
@@ -2374,6 +2814,7 @@ mod tests {
             dosages: None,
             hap_allele_probs: None,
             genotype_probs: None,
+            raw_meta: None,
         };
 
         let mut writer = BcfImputedWriter::with_options(&out_bcf, true, false, false, 0.0, 0.0, 2);
@@ -2443,6 +2884,7 @@ mod tests {
                 dosages: Some(ds),
                 hap_allele_probs: None,
                 genotype_probs: None,
+                raw_meta: None,
             };
             writer.write_site(&site).unwrap();
         }

@@ -2570,3 +2570,469 @@ fn gt_ref_multi_window_with_zero_untyped_window_emits_consistent_schema() {
         }
     }
 }
+
+fn bcftools_view_checked(args: &[&str]) -> String {
+    let out = Command::new("bcftools")
+        .arg("view")
+        .args(args)
+        .output()
+        .expect("failed to execute bcftools view");
+    assert!(
+        out.status.success(),
+        "bcftools view {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.trim().is_empty(),
+        "bcftools view {:?} emitted warnings:\n{stderr}",
+        args
+    );
+    String::from_utf8(out.stdout).expect("bcftools output utf8")
+}
+
+fn info_map(info_col: &str) -> std::collections::BTreeMap<&str, Option<&str>> {
+    let mut map = std::collections::BTreeMap::new();
+    for tok in info_col.split(';') {
+        if tok.is_empty() || tok == "." {
+            continue;
+        }
+        match tok.split_once('=') {
+            Some((k, v)) => {
+                map.insert(k, Some(v));
+            }
+            None => {
+                map.insert(tok, None);
+            }
+        }
+    }
+    map
+}
+
+#[test]
+fn keep_info_propagates_sv_tags_panel_prefix_and_bcf_pvar_chunk_parity() {
+    let tmp = TempDir::new().unwrap();
+    let ref_vcf = tmp.path().join("ref.vcf");
+    let targ_gt_vcf = tmp.path().join("targ_gt.vcf");
+    let targ_gl_vcf = tmp.path().join("targ_gl.vcf");
+
+    let n_ref = 6usize;
+    let n_targ = 4usize;
+
+    {
+        let mut rf = File::create(&ref_vcf).unwrap();
+        let mut tf = File::create(&targ_gt_vcf).unwrap();
+        let mut gf = File::create(&targ_gl_vcf).unwrap();
+
+        let common_hdr = "\
+##fileformat=VCFv4.2\n\
+##contig=<ID=chr1,length=2000000>\n\
+##FILTER=<ID=MONOALLELIC,Description=\"Site is monoallelic\">\n\
+##FILTER=<ID=LOWQ,Description=\"Low quality site\">\n\
+##INFO=<ID=SVTYPE,Number=1,Type=String,Description=\"Type of structural variant\">\n\
+##INFO=<ID=SVLEN,Number=A,Type=Integer,Description=\"Difference in length between REF and ALT\">\n\
+##INFO=<ID=HOMLEN,Number=1,Type=Integer,Description=\"Length of base pair identical micro-homology\">\n\
+##INFO=<ID=HOMSEQ,Number=1,Type=String,Description=\"Sequence of base pair identical micro-homology\">\n\
+##INFO=<ID=IMPRECISE,Number=0,Type=Flag,Description=\"Imprecise structural variation\">\n\
+##INFO=<ID=END,Number=1,Type=Integer,Description=\"End position of the variant\">\n\
+##INFO=<ID=AQ,Number=1,Type=Float,Description=\"Allele quality\">\n\
+##INFO=<ID=AF,Number=A,Type=Float,Description=\"Allele Frequency\">\n\
+##INFO=<ID=DR2,Number=1,Type=Float,Description=\"Panel DR2 scalar\">\n\
+##INFO=<ID=AR2,Number=1,Type=Float,Description=\"Panel AR2 scalar\">\n\
+##INFO=<ID=IMP,Number=0,Type=Flag,Description=\"Imputed marker\">\n\
+##INFO=<ID=AC,Number=A,Type=Integer,Description=\"Allele count\">\n\
+##INFO=<ID=AN,Number=1,Type=Integer,Description=\"Total alleles\">\n\
+##INFO=<ID=NS,Number=1,Type=Integer,Description=\"Number of samples\">\n\
+##INFO=<ID=F_MISSING,Number=1,Type=Float,Description=\"Missingness\">\n\
+##INFO=<ID=MAF,Number=1,Type=Float,Description=\"MAF\">\n\
+##INFO=<ID=AC_Hom,Number=A,Type=Integer,Description=\"Hom alt count\">\n\
+##INFO=<ID=AC_Het,Number=A,Type=Integer,Description=\"Het count\">\n\
+##INFO=<ID=AC_Hemi,Number=A,Type=Integer,Description=\"Hemi count\">\n\
+##INFO=<ID=HWE,Number=1,Type=Float,Description=\"HWE p-value\">\n\
+##INFO=<ID=ExcHet,Number=1,Type=Float,Description=\"Excess het p-value\">\n";
+        writeln!(rf, "{common_hdr}##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">").unwrap();
+        writeln!(tf, "{common_hdr}##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">").unwrap();
+        write!(
+            gf,
+            "{common_hdr}##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Phred-scaled genotype likelihoods\">\n"
+        )
+        .unwrap();
+
+        write!(rf, "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT").unwrap();
+        for i in 0..n_ref {
+            write!(rf, "\tR{i}").unwrap();
+        }
+        writeln!(rf).unwrap();
+
+        for f in [&mut tf, &mut gf] {
+            write!(f, "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT").unwrap();
+            for i in 0..n_targ {
+                write!(f, "\tT{i}").unwrap();
+            }
+            writeln!(f).unwrap();
+        }
+
+        let write_haps = |f: &mut File, n: usize, seed: usize| {
+            for s in 0..n {
+                let a = usize::from((s + seed).is_multiple_of(2));
+                let b = usize::from((s + seed + 1).is_multiple_of(3));
+                write!(f, "\t{a}|{b}").unwrap();
+            }
+            writeln!(f).unwrap();
+        };
+        let write_pls = |f: &mut File, n: usize, seed: usize| {
+            for s in 0..n {
+                let a = usize::from((s + seed).is_multiple_of(2));
+                let b = usize::from((s + seed + 1).is_multiple_of(3));
+                let pl = match a + b {
+                    0 => "0,30,60",
+                    1 => "30,0,30",
+                    _ => "60,30,0",
+                };
+                write!(f, "\t{pl}").unwrap();
+            }
+            writeln!(f).unwrap();
+        };
+
+        // 1. Matched SNP with conflicting ID/AQ, target QUAL & FILTER=MONOALLELIC, stale cohort tags
+        write!(
+            rf,
+            "chr1\t100000\tpanel_snp1\tA\tG\t99.5\tLOWQ\tAQ=99.0;AF=0.33;DR2=0.91;AR2=0.88;AC=5;AN=12;NS=6;HWE=0.5;ExcHet=0.2\tGT"
+        )
+        .unwrap();
+        write_haps(&mut rf, n_ref, 1);
+        for (f, is_gl) in [(&mut tf, false), (&mut gf, true)] {
+            write!(
+                f,
+                "chr1\t100000\ttarg_snp1\tA\tG\t22.5\tMONOALLELIC\tAQ=41.5;AC=0;AN=148386\t{}",
+                if is_gl { "PL" } else { "GT" }
+            )
+            .unwrap();
+            if is_gl {
+                write_pls(f, n_targ, 1);
+            } else {
+                write_haps(f, n_targ, 1);
+            }
+        }
+
+        // 2. Panel-only untyped SV (<DEL>) with SVTYPE, SVLEN, HOMLEN, HOMSEQ, IMPRECISE, END, stale tags
+        write!(
+            rf,
+            "chr1\t200000\tpanel_sv1\tC\t<DEL>\t55.0\tLOWQ\tEND=200500;SVTYPE=DEL;SVLEN=-500;HOMLEN=4;HOMSEQ=ACGT;IMPRECISE;AQ=87.5;AF=0.2;DR2=0.85;AR2=0.81;IMP;AC=2;AN=12;NS=6;F_MISSING=0.0;MAF=0.2;AC_Hom=0;AC_Het=2;AC_Hemi=0;HWE=0.9;ExcHet=0.4\tGT"
+        )
+        .unwrap();
+        write_haps(&mut rf, n_ref, 2);
+
+        // 3. Matched SNP with missing target ID and equal AQ (panel ID fallback, no redundant Panel_AQ)
+        write!(
+            rf,
+            "chr1\t300000\tpanel_snp3\tG\tT\t60.0\tPASS\tAQ=50.0;AF=0.42;DR2=0.95;AR2=0.92;AC=4;AN=12\tGT"
+        )
+        .unwrap();
+        write_haps(&mut rf, n_ref, 3);
+        for (f, is_gl) in [(&mut tf, false), (&mut gf, true)] {
+            write!(
+                f,
+                "chr1\t300000\t.\tG\tT\t.\t.\tAQ=50.0\t{}",
+                if is_gl { "PL" } else { "GT" }
+            )
+            .unwrap();
+            if is_gl {
+                write_pls(f, n_targ, 3);
+            } else {
+                write_haps(f, n_targ, 3);
+            }
+        }
+
+        // 4. Extra typed anchor SNPs for window phasing stability
+        for (k, pos) in [400_000u32, 500_000, 600_000].into_iter().enumerate() {
+            write!(rf, "chr1\t{pos}\tanchor{k}\tA\tC\t.\tPASS\tAF=0.5\tGT").unwrap();
+            write_haps(&mut rf, n_ref, 4 + k);
+            for (f, is_gl) in [(&mut tf, false), (&mut gf, true)] {
+                write!(
+                    f,
+                    "chr1\t{pos}\tanchor{k}\tA\tC\t.\tPASS\t.\t{}",
+                    if is_gl { "PL" } else { "GT" }
+                )
+                .unwrap();
+                if is_gl {
+                    write_pls(f, n_targ, 4 + k);
+                } else {
+                    write_haps(f, n_targ, 4 + k);
+                }
+            }
+        }
+    }
+
+    // Convert ref/targ to BCF to also verify BCF->BCF propagation
+    let ref_bcf = tmp.path().join("ref.bcf");
+    let targ_gt_bcf = tmp.path().join("targ_gt.bcf");
+    for (src, dst) in [(&ref_vcf, &ref_bcf), (&targ_gt_vcf, &targ_gt_bcf)] {
+        let status = Command::new("bcftools")
+            .args(["view", "-Ob", "-o", dst.to_str().unwrap(), src.to_str().unwrap()])
+            .status()
+            .expect("bcftools view -Ob");
+        assert!(status.success(), "bcftools failed converting {:?}", src);
+    }
+
+    let stale_tags = [
+        "AC",
+        "AN",
+        "NS",
+        "F_MISSING",
+        "MAF",
+        "AC_Hom",
+        "AC_Het",
+        "AC_Hemi",
+        "HWE",
+        "ExcHet",
+    ];
+
+    let check_vcf_or_bcf = |path: &Path, label: &str| {
+        let hdr = bcftools_view_checked(&["-h", path.to_str().unwrap()]);
+        assert!(hdr.contains("##FILTER=<ID=MONOALLELIC,"), "{label}: missing MONOALLELIC header");
+        assert!(hdr.contains("##FILTER=<ID=LOWQ,"), "{label}: missing LOWQ header");
+        assert!(hdr.contains("##INFO=<ID=SVTYPE,"), "{label}: missing SVTYPE header");
+        assert!(hdr.contains("##INFO=<ID=SVLEN,"), "{label}: missing SVLEN header");
+        assert!(hdr.contains("##INFO=<ID=Panel_AF,"), "{label}: missing Panel_AF header");
+        assert!(hdr.contains("##INFO=<ID=Panel_DR2,"), "{label}: missing Panel_DR2 header");
+        assert!(hdr.contains("##INFO=<ID=Panel_AR2,"), "{label}: missing Panel_AR2 header");
+        assert!(hdr.contains("##INFO=<ID=Panel_ID,"), "{label}: missing Panel_ID header");
+        assert!(hdr.contains("##INFO=<ID=Panel_AQ,"), "{label}: missing Panel_AQ header");
+        for stale in stale_tags {
+            assert!(
+                !hdr.contains(&format!("##INFO=<ID={stale},")),
+                "{label}: stale tag {stale} leaked into header"
+            );
+        }
+
+        let body = bcftools_view_checked(&["-H", path.to_str().unwrap()]);
+        let rows: Vec<Vec<&str>> = body.lines().map(|l| l.split('\t').collect()).collect();
+        assert_eq!(rows.len(), 6, "{label}: expected 6 records");
+
+        // Row 0 (pos 100000): matched SNP with conflicts
+        let r0 = &rows[0];
+        assert_eq!(r0[1], "100000");
+        assert_eq!(r0[2], "targ_snp1", "{label}: expected downstream ID");
+        assert_eq!(r0[5], "22.5", "{label}: expected target QUAL");
+        assert_eq!(r0[6], "MONOALLELIC", "{label}: expected downstream FILTER");
+        let i0 = info_map(r0[7]);
+        assert_eq!(i0.get("AQ"), Some(&Some("41.5")), "{label}: expected target AQ");
+        assert_eq!(i0.get("Panel_AQ"), Some(&Some("99")), "{label}: expected Panel_AQ");
+        assert_eq!(i0.get("Panel_ID"), Some(&Some("panel_snp1")), "{label}: expected Panel_ID");
+        assert_eq!(i0.get("Panel_AF"), Some(&Some("0.33")), "{label}: expected Panel_AF");
+        assert_eq!(i0.get("Panel_DR2"), Some(&Some("0.91")), "{label}: expected Panel_DR2");
+        assert_eq!(i0.get("Panel_AR2"), Some(&Some("0.88")), "{label}: expected Panel_AR2");
+        assert!(i0.contains_key("AF") && i0.contains_key("DR2"), "{label}: missing core AF/DR2");
+        for stale in stale_tags {
+            assert!(!i0.contains_key(stale), "{label}: stale {stale} leaked on row 0");
+        }
+
+        // Row 1 (pos 200000): untyped SV (<DEL>)
+        let r1 = &rows[1];
+        assert_eq!(r1[1], "200000");
+        assert_eq!(r1[2], "panel_sv1");
+        assert_eq!(r1[5], "55");
+        assert_eq!(r1[6], "LOWQ");
+        let i1 = info_map(r1[7]);
+        assert_eq!(i1.get("END"), Some(&Some("200500")), "{label}: missing END");
+        assert_eq!(i1.get("SVTYPE"), Some(&Some("DEL")), "{label}: missing SVTYPE");
+        assert_eq!(i1.get("SVLEN"), Some(&Some("-500")), "{label}: missing SVLEN");
+        assert_eq!(i1.get("HOMLEN"), Some(&Some("4")), "{label}: missing HOMLEN");
+        assert_eq!(i1.get("HOMSEQ"), Some(&Some("ACGT")), "{label}: missing HOMSEQ");
+        assert_eq!(i1.get("IMPRECISE"), Some(&None), "{label}: missing IMPRECISE flag");
+        assert_eq!(i1.get("AQ"), Some(&Some("87.5")), "{label}: missing panel AQ");
+        assert_eq!(i1.get("Panel_AF"), Some(&Some("0.2")), "{label}: missing Panel_AF on SV");
+        assert_eq!(i1.get("Panel_DR2"), Some(&Some("0.85")), "{label}: missing Panel_DR2 on SV");
+        assert_eq!(i1.get("Panel_AR2"), Some(&Some("0.81")), "{label}: missing Panel_AR2 on SV");
+        assert!(i1.contains_key("IMP"), "{label}: missing downstream IMP flag on SV");
+        for stale in stale_tags {
+            assert!(!i1.contains_key(stale), "{label}: stale {stale} leaked on SV");
+        }
+
+        // Row 2 (pos 300000): missing target ID -> panel fallback; equal AQ -> no Panel_AQ
+        let r2 = &rows[2];
+        assert_eq!(r2[1], "300000");
+        assert_eq!(r2[2], "panel_snp3", "{label}: expected panel ID fallback");
+        assert_eq!(r2[6], "PASS", "{label}: expected PASS when target FILTER is '.'");
+        let i2 = info_map(r2[7]);
+        assert_eq!(i2.get("AQ"), Some(&Some("50")), "{label}: expected AQ=50");
+        assert!(!i2.contains_key("Panel_AQ"), "{label}: unexpected Panel_AQ when values equal");
+        assert!(!i2.contains_key("Panel_ID"), "{label}: unexpected Panel_ID when target ID was '.'");
+
+        body
+    };
+
+    let mut gt_vcf_unchunked_body = String::new();
+    let mut gt_bcf_unchunked_body = String::new();
+    for (label, flag, mode_flag, targ, ref_p, fmt, ext, chunk) in [
+        ("gt_vcf_unchunked", "--keep-info", "--gt", &targ_gt_vcf, &ref_vcf, "vcf", "vcf.gz", "0"),
+        ("gt_vcf_chunked", "--keep-info", "--gt", &targ_gt_vcf, &ref_vcf, "vcf", "vcf.gz", "2"),
+        ("gt_bcf_unchunked", "--propagate-info", "--gt", &targ_gt_vcf, &ref_vcf, "bcf", "bcf", "0"),
+        ("gt_bcf_chunked", "--propagate-info", "--gt", &targ_gt_vcf, &ref_vcf, "bcf", "bcf", "2"),
+        ("gt_bcf_in_bcf_out", "--keep-info", "--gt", &targ_gt_bcf, &ref_bcf, "bcf", "bcf", "0"),
+        ("gl_vcf_unchunked", "--keep-info", "--gl", &targ_gl_vcf, &ref_vcf, "vcf", "vcf.gz", "0"),
+        ("gl_bcf_chunked", "--keep-info", "--gl", &targ_gl_vcf, &ref_vcf, "bcf", "bcf", "2"),
+    ] {
+        let out_prefix = tmp.path().join(label);
+        let res = run_beaglers(&[
+            mode_flag,
+            targ.to_str().unwrap(),
+            "--ref",
+            ref_p.to_str().unwrap(),
+            flag,
+            "--seed",
+            "42",
+            "--sample-chunk",
+            chunk,
+            "--out",
+            out_prefix.to_str().unwrap(),
+            "--out-format",
+            fmt,
+            "--nthreads",
+            "2",
+        ]);
+        assert!(
+            res.status.success(),
+            "{label} failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let body = check_vcf_or_bcf(&tmp.path().join(format!("{label}.{ext}")), label);
+        match label {
+            "gt_vcf_unchunked" => gt_vcf_unchunked_body = body,
+            "gt_vcf_chunked" => assert_eq!(
+                body, gt_vcf_unchunked_body,
+                "gt_vcf_chunked diverged from gt_vcf_unchunked"
+            ),
+            "gt_bcf_unchunked" => {
+                // Compare BCF vs VCF on exact metadata/ID/QUAL/FILTER/INFO (non-core) + GT + rounded DR2/AF/DS.
+                for (bl, vl) in body.lines().zip(gt_vcf_unchunked_body.lines()) {
+                    let bc: Vec<&str> = bl.split('\t').collect();
+                    let vc: Vec<&str> = vl.split('\t').collect();
+                    assert_eq!(&bc[0..7], &vc[0..7], "BCF vs VCF mismatch in cols 0..7");
+                    assert_eq!(bc[8], vc[8], "BCF vs VCF mismatch in FORMAT");
+                    let bi = info_map(bc[7]);
+                    let vi = info_map(vc[7]);
+                    let b_keys: Vec<&&str> = bi.keys().collect();
+                    let v_keys: Vec<&&str> = vi.keys().collect();
+                    assert_eq!(b_keys, v_keys, "BCF vs VCF INFO key set mismatch");
+                    for k in bi.keys() {
+                        if *k == "DR2" || *k == "AF" {
+                            let bv: f64 = bi[k].unwrap().parse().unwrap();
+                            let vv: f64 = vi[k].unwrap().parse().unwrap();
+                            let tol = if *k == "DR2" { 0.01 } else { 0.001 };
+                            assert!(
+                                (bv - vv).abs() <= tol,
+                                "BCF vs VCF {k} mismatch: {bv} vs {vv}"
+                            );
+                        } else {
+                            assert_eq!(bi[k], vi[k], "BCF vs VCF INFO/{k} mismatch");
+                        }
+                    }
+                    for (bs, vs) in bc[9..].iter().zip(vc[9..].iter()) {
+                        let bparts: Vec<&str> = bs.split(':').collect();
+                        let vparts: Vec<&str> = vs.split(':').collect();
+                        assert_eq!(bparts[0], vparts[0], "BCF vs VCF GT mismatch");
+                        let bd: f64 = bparts[1].parse().unwrap();
+                        let vd: f64 = vparts[1].parse().unwrap();
+                        assert!((bd - vd).abs() <= 0.01, "BCF vs VCF DS mismatch: {bd} vs {vd}");
+                    }
+                }
+                gt_bcf_unchunked_body = body;
+            }
+            "gt_bcf_chunked" | "gt_bcf_in_bcf_out" => assert_eq!(
+                body, gt_bcf_unchunked_body,
+                "{label} diverged from gt_bcf_unchunked"
+            ),
+            _ => {}
+        }
+    }
+
+    // Check PLINK2 .pvar 8-column output with --keep-info (unchunked + chunked) vs 6-column default
+    for (label, keep, chunk) in [
+        ("pgen_keep_unchunked", true, "0"),
+        ("pgen_keep_chunked", true, "2"),
+        ("pgen_default", false, "0"),
+    ] {
+        let out_prefix = tmp.path().join(label);
+        let mut args = vec![
+            "--gt",
+            targ_gt_vcf.to_str().unwrap(),
+            "--ref",
+            ref_vcf.to_str().unwrap(),
+            "--seed",
+            "42",
+            "--sample-chunk",
+            chunk,
+            "--out",
+            out_prefix.to_str().unwrap(),
+            "--out-format",
+            "pgen",
+            "--nthreads",
+            "2",
+        ];
+        if keep {
+            args.push("--keep-info");
+        }
+        let res = run_beaglers(&args);
+        assert!(
+            res.status.success(),
+            "{label} failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let pvar = fs::read_to_string(tmp.path().join(format!("{label}.pvar"))).unwrap();
+        if keep {
+            assert!(
+                pvar.contains("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO"),
+                "{label}: expected 8-col pvar header"
+            );
+            assert!(pvar.contains("MONOALLELIC"), "{label}: missing MONOALLELIC in pvar");
+            assert!(pvar.contains("SVTYPE=DEL;SVLEN=-500"), "{label}: missing SV tags in pvar");
+            assert!(pvar.contains("Panel_AF=0.33"), "{label}: missing Panel_AF in pvar");
+            assert!(pvar.contains("Panel_ID=panel_snp1"), "{label}: missing Panel_ID in pvar");
+        } else {
+            assert!(
+                pvar.contains("#CHROM\tPOS\tID\tREF\tALT\tINFO"),
+                "{label}: default pvar must stay 6-col"
+            );
+            assert!(!pvar.contains("SVTYPE="), "{label}: default pvar must not contain SVTYPE");
+            assert!(!pvar.contains("Panel_AF="), "{label}: default pvar must not contain Panel_AF");
+        }
+    }
+
+    // Smoke-check --keep-info with .bref3 panel logs a warning and still succeeds cleanly
+    let bref_out = tmp.path().join("bref_keep");
+    let bref_res = Command::new(beaglers_bin())
+        .env("RUST_LOG", "warn")
+        .args([
+            "--gt",
+            fixture("targ_chr22_phased.vcf.gz").to_str().unwrap(),
+            "--ref",
+            fixture("ref_chr22.bref3").to_str().unwrap(),
+            "--map",
+            fixture("plink_chr22.map").to_str().unwrap(),
+            "--keep-info",
+            "--seed",
+            "42",
+            "--out",
+            bref_out.to_str().unwrap(),
+            "--out-format",
+            "vcf",
+            "--nthreads",
+            "2",
+        ])
+        .output()
+        .expect("run beaglers bref3 --keep-info");
+    assert!(
+        bref_res.status.success(),
+        "bref3 --keep-info failed: {}",
+        String::from_utf8_lossy(&bref_res.stderr)
+    );
+    let bref_stderr = String::from_utf8_lossy(&bref_res.stderr);
+    assert!(
+        bref_stderr.contains(".bref3"),
+        "expected .bref3 warning with --keep-info, got stderr:\n{bref_stderr}"
+    );
+}

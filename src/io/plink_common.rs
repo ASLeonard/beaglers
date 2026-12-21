@@ -321,7 +321,7 @@ pub(crate) fn write_dr2_record(
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-pub(crate) fn write_pvar_record(
+pub(crate) fn write_pvar_record_with_meta(
     out: &mut impl Write,
     chrom: &str,
     pos: u32,
@@ -330,14 +330,36 @@ pub(crate) fn write_pvar_record(
     alt_str: &str,
     af_val: f32,
     dr2_val: f32,
+    end_pos: i32,
     imputed: bool,
+    raw_meta: Option<&str>,
 ) -> io::Result<()> {
     let id_str = if id.is_empty() { "." } else { id };
     let imp_suffix = if imputed { ";IMP" } else { "" };
-    writeln!(
-        out,
-        "{chrom}\t{pos}\t{id_str}\t{ref_allele}\t{alt_str}\tDR2={dr2_val:.2};AF={af_val:.4}{imp_suffix}"
-    )
+    match raw_meta {
+        None => writeln!(
+            out,
+            "{chrom}\t{pos}\t{id_str}\t{ref_allele}\t{alt_str}\tDR2={dr2_val:.2};AF={af_val:.4}{imp_suffix}"
+        ),
+        Some(raw) => {
+            let (q, f, extra) = crate::io::vcf_meta::split_raw_meta_triple(raw);
+            let eff_flt = if f != "." { f } else { "PASS" };
+            let end_suffix = if end_pos >= 0 {
+                format!(";END={end_pos}")
+            } else {
+                String::new()
+            };
+            let extra_suffix = if !extra.is_empty() && extra != "." {
+                format!(";{extra}")
+            } else {
+                String::new()
+            };
+            writeln!(
+                out,
+                "{chrom}\t{pos}\t{id_str}\t{ref_allele}\t{alt_str}\t{q}\t{eff_flt}\tDR2={dr2_val:.2};AF={af_val:.4}{end_suffix}{imp_suffix}{extra_suffix}"
+            )
+        }
+    }
 }
 
 /// Encodes hard-call genotype probabilities `(p00, p01, p11)` to PLINK 2-bit code.

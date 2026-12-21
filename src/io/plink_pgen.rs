@@ -8,8 +8,10 @@ use anyhow::{Context, Result, bail};
 use crate::core::{BedMultiallelic, ChromIds, Pedigree, SampleTable, profiler};
 use crate::io::plink_common::{
     PlinkAlts, for_each_plink_alt, sample_2bit_gt_and_dosage, write_plink_sample_table,
-    write_pvar_record,
+    write_pvar_record_with_meta,
 };
+use crate::io::vcf_meta::VcfHeaderMeta;
+use std::sync::Arc;
 use rayon::prelude::*;
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
@@ -717,6 +719,7 @@ pub struct PlinkPgenWriter {
     pedigree: Option<Pedigree>,
     tmp_dir: Option<PathBuf>,
     io_opts: IoOptions,
+    header_meta: Option<Arc<VcfHeaderMeta>>,
     n_samples: usize,
     bytes_per_gt_row: usize,
     pvar_out: Option<BufWriter<File>>,
@@ -753,6 +756,7 @@ pub struct PgenFusedEncoder {
     multiallelic: BedMultiallelic,
     min_dr2: f32,
     min_maf: f32,
+    keep_info: bool,
 }
 
 impl PgenFusedEncoder {
@@ -769,18 +773,25 @@ impl PgenFusedEncoder {
         &self,
         chrom: &str,
         pos: u32,
+        end_pos: i32,
         id: &str,
         ref_allele: &str,
         alt_str: &str,
         af_val: f32,
         dr2_val: f32,
         imputed: bool,
+        raw_meta: Option<&str>,
         gt_2bit_row: &[u8],
         ds_u16_le_bytes: Option<&[u8]>,
         compress: &mut PgenCompressScratch,
         chunk: &mut PreencodedChunk,
     ) -> Result<()> {
-        write_pvar_record(
+        let pvar_meta = if self.keep_info {
+            Some(raw_meta.unwrap_or(".\t.\t"))
+        } else {
+            None
+        };
+        write_pvar_record_with_meta(
             &mut chunk.sidecar_primary,
             chrom,
             pos,
@@ -789,7 +800,9 @@ impl PgenFusedEncoder {
             alt_str,
             af_val,
             dr2_val,
+            end_pos,
             imputed,
+            pvar_meta,
         )?;
 
         if self.mode == PgenWriteMode::HardcallOnly {
@@ -864,12 +877,14 @@ impl PgenFusedEncoder {
                 self.push_biallelic_record(
                     meta.chrom,
                     meta.pos,
+                    meta.end_pos,
                     meta.id,
                     meta.ref_allele,
                     alt_str,
                     af,
                     dr2_val,
                     meta.imputed,
+                    meta.raw_meta,
                     &bufs.gt_buf,
                     ds_slice,
                     &mut bufs.compress,
@@ -921,12 +936,14 @@ impl PgenFusedEncoder {
                 self.push_biallelic_record(
                     &site.chrom,
                     site.pos,
+                    site.end_pos,
                     &site.id,
                     &site.ref_allele,
                     alt_str,
                     af_val,
                     dr2_val,
                     site.imputed,
+                    site.raw_meta.as_deref(),
                     &bufs.gt_buf,
                     ds_slice,
                     &mut bufs.compress,
@@ -975,6 +992,7 @@ impl PlinkPgenWriter {
             pedigree: None,
             tmp_dir: None,
             io_opts: IoOptions::default(),
+            header_meta: None,
             n_samples: 0,
             bytes_per_gt_row: 0,
             pvar_out: None,
@@ -1013,6 +1031,12 @@ impl PlinkPgenWriter {
         self
     }
 
+    /// Attaches propagated VCF/BCF header metadata (`--keep-info`), upgrading `.pvar` to 8 columns.
+    pub fn with_header_meta(mut self, header_meta: Option<Arc<VcfHeaderMeta>>) -> Self {
+        self.header_meta = header_meta;
+        self
+    }
+
     pub fn written_sites(&self) -> usize {
         self.written_sites
     }
@@ -1041,6 +1065,39 @@ impl PlinkPgenWriter {
         gt_2bit_row: &[u8],
         ds_u16_le_bytes: Option<&[u8]>,
     ) -> Result<()> {
+        self.write_prebuilt_biallelic_row_with_meta(
+            chrom,
+            pos,
+            -1,
+            id,
+            ref_allele,
+            alt_allele,
+            af_val,
+            dr2,
+            imputed,
+            None,
+            gt_2bit_row,
+            ds_u16_le_bytes,
+        )
+    }
+
+    /// Writes a prebuilt biallelic variant row with optional `END` and raw `QUAL\tFILTER\tINFO` metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_prebuilt_biallelic_row_with_meta(
+        &mut self,
+        chrom: &str,
+        pos: u32,
+        end_pos: i32,
+        id: &str,
+        ref_allele: &str,
+        alt_allele: &str,
+        af_val: f32,
+        dr2: f32,
+        imputed: bool,
+        raw_meta: Option<&str>,
+        gt_2bit_row: &[u8],
+        ds_u16_le_bytes: Option<&[u8]>,
+    ) -> Result<()> {
         let _prof = profiler::guard_output_write();
         if gt_2bit_row.len() != self.bytes_per_gt_row {
             bail!(
@@ -1061,12 +1118,27 @@ impl PlinkPgenWriter {
             );
         }
 
+        let pvar_meta = if self.header_meta.is_some() {
+            Some(raw_meta.unwrap_or(".\t.\t"))
+        } else {
+            None
+        };
         let pvar = self
             .pvar_out
             .as_mut()
             .context("PlinkPgenWriter::write_header must be called before write_site")?;
-        write_pvar_record(
-            pvar, chrom, pos, id, ref_allele, alt_allele, af_val, dr2, imputed,
+        write_pvar_record_with_meta(
+            pvar,
+            chrom,
+            pos,
+            id,
+            ref_allele,
+            alt_allele,
+            af_val,
+            dr2,
+            end_pos,
+            imputed,
+            pvar_meta,
         )?;
 
         if let Some(ref mut direct) = self.direct_pgen_out {
@@ -1133,15 +1205,17 @@ impl PlinkPgenWriter {
         } else {
             site.dr2
         };
-        let res = self.write_prebuilt_biallelic_row(
+        let res = self.write_prebuilt_biallelic_row_with_meta(
             &site.chrom,
             site.pos,
+            site.end_pos,
             &site.id,
             &site.ref_allele,
             alt_str,
             af_val,
             dr2_val,
             site.imputed,
+            site.raw_meta.as_deref(),
             &gt_bytes,
             ds_slice,
         );
@@ -1191,7 +1265,25 @@ impl ImputedWriter for PlinkPgenWriter {
                 pvar,
                 "##INFO=<ID=IMP,Number=0,Type=Flag,Description=\"Imputed marker\">"
             )?;
-            writeln!(pvar, "#CHROM\tPOS\tID\tREF\tALT\tINFO")?;
+            if let Some(ref hm) = self.header_meta {
+                writeln!(
+                    pvar,
+                    "##FILTER=<ID=PASS,Description=\"All filters passed\">"
+                )?;
+                for f in &hm.filters {
+                    pvar.write_all(f.format_vcf_line(None).as_bytes())?;
+                }
+                writeln!(
+                    pvar,
+                    "##INFO=<ID=END,Number=1,Type=Integer,Description=\"End position of the variant described in this record\">"
+                )?;
+                for info in &hm.infos {
+                    pvar.write_all(info.format_vcf_line(None).as_bytes())?;
+                }
+                writeln!(pvar, "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO")?;
+            } else {
+                writeln!(pvar, "#CHROM\tPOS\tID\tREF\tALT\tINFO")?;
+            }
             self.pvar_out = Some(pvar);
         }
 
@@ -1317,6 +1409,7 @@ impl ImputedWriter for PlinkPgenWriter {
         let bytes_per_gt_row = self.bytes_per_gt_row;
         let hardcall_thresh = self.hardcall_thresh;
         let mode = self.mode;
+        let keep_info = self.header_meta.is_some();
 
         struct EncodedPgenRow {
             bytes: Vec<u8>,
@@ -1351,7 +1444,12 @@ impl ImputedWriter for PlinkPgenWriter {
                     );
 
                     let mut pvar_line = Vec::with_capacity(64);
-                    let _ = write_pvar_record(
+                    let pvar_meta = if keep_info {
+                        Some(site.raw_meta.as_deref().unwrap_or(".\t.\t"))
+                    } else {
+                        None
+                    };
+                    let _ = write_pvar_record_with_meta(
                         &mut pvar_line,
                         &site.chrom,
                         site.pos,
@@ -1360,7 +1458,9 @@ impl ImputedWriter for PlinkPgenWriter {
                         alt_str,
                         af_val,
                         dr2_val,
+                        site.end_pos,
                         site.imputed,
+                        pvar_meta,
                     );
 
                     if mode == PgenWriteMode::HardcallOnly {
@@ -1444,6 +1544,7 @@ impl ImputedWriter for PlinkPgenWriter {
             multiallelic: self.multiallelic,
             min_dr2: self.min_dr2,
             min_maf: self.min_maf,
+            keep_info: self.header_meta.is_some(),
         }))
     }
 
@@ -1629,6 +1730,7 @@ mod tests {
             dr2: 1.0,
             allele_dr2: vec![1.0],
             imputed: false,
+            raw_meta: None,
             hap_alleles: vec![0, 0, 0, 1, 1, 1, u8::MAX, u8::MAX, 1, 0],
             dosages: None,
             hap_allele_probs: None,
@@ -1968,6 +2070,7 @@ mod tests {
             dr2: 0.92,
             allele_dr2: vec![0.92],
             imputed: true,
+            raw_meta: None,
             hap_alleles: vec![0, 0, 0, 1, 1, 1, 0, 0, u8::MAX, u8::MAX],
             dosages: Some(vec![0.0, 1.0, 2.0, 0.25, f32::NAN]),
             hap_allele_probs: None,
@@ -2029,6 +2132,7 @@ mod tests {
             dr2: 0.90,
             allele_dr2: vec![0.90],
             imputed: true,
+            raw_meta: None,
             hap_alleles: vec![
                 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, u8::MAX, u8::MAX,
             ],
@@ -2148,6 +2252,7 @@ mod tests {
             dr2: 1.0,
             allele_dr2: vec![1.0],
             imputed: false,
+            raw_meta: None,
             hap_alleles: vec![0; n_sparse * 2],
             dosages: Some(vec![0.0; n_sparse]),
             hap_allele_probs: None,
@@ -2176,6 +2281,7 @@ mod tests {
             dr2: 0.9,
             allele_dr2: vec![0.9],
             imputed: true,
+            raw_meta: None,
             hap_alleles: h1,
             dosages: Some(d1),
             hap_allele_probs: None,
@@ -2204,6 +2310,7 @@ mod tests {
             dr2: 0.91,
             allele_dr2: vec![0.91],
             imputed: true,
+            raw_meta: None,
             hap_alleles: h2,
             dosages: Some(d2),
             hap_allele_probs: None,
@@ -2227,6 +2334,7 @@ mod tests {
             dr2: 0.92,
             allele_dr2: vec![0.92],
             imputed: true,
+            raw_meta: None,
             hap_alleles: h3,
             dosages: Some(d3),
             hap_allele_probs: None,
@@ -2293,6 +2401,7 @@ mod tests {
                 dr2: s.dr2,
                 allele_dr2: &s.allele_dr2,
                 imputed: s.imputed,
+                raw_meta: None,
             };
             enc.encode_raw_site(
                 &meta,

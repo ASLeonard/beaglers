@@ -10,8 +10,8 @@ use crate::io::seq_coder::RefSeqCoder;
 use crate::io::{
     ExcludeFilters, GlMarkerRecord, GlRecordIter, ImputedSiteSummary, ImputedWriter, IoOptions,
     MarkerMeta, RefMarkerRecord, RefRecordIter, SharedChromIds, TargetRecord, TargetRecordIter,
-    build_gl_matrix, build_ref_panel, build_target_gt, filter_included_samples, intern_chrom,
-    load_optional_pedigree, new_shared_chrom_ids, passes_site_qc, IncludedSamples,
+    VcfHeaderMeta, build_gl_matrix, build_ref_panel, build_target_gt, filter_included_samples,
+    intern_chrom, load_optional_pedigree, new_shared_chrom_ids, passes_site_qc, IncludedSamples,
 };
 use anyhow::{Context, Result, bail};
 use crate::core::gl::PlQuantizer;
@@ -264,6 +264,7 @@ struct VcfLineStream {
     reader: Box<dyn BufRead + Send>,
     samples: Arc<SampleTable>,
     chrom_ids: SharedChromIds,
+    header_meta: VcfHeaderMeta,
     filters: ExcludeFilters,
     unfiltered_n_samples: usize,
     included_sample_mask: Vec<bool>,
@@ -295,9 +296,13 @@ impl VcfLineStream {
     ) -> Result<Self> {
         let mut line_buf = Vec::with_capacity(64 * 1024);
         let mut header_line: Option<Vec<u8>> = None;
+        let mut header_meta = VcfHeaderMeta::default();
 
         while read_line_bytes(&mut *reader, &mut line_buf)? {
             if line_buf.starts_with(b"##") {
+                if filters.keep_info {
+                    header_meta.parse_vcf_header_line(&line_buf);
+                }
                 if let Some(rest) = line_buf.strip_prefix(b"##contig=<") {
                     let body = rest.strip_suffix(b">").unwrap_or(rest);
                     if let Ok(s) = std::str::from_utf8(body) {
@@ -364,6 +369,7 @@ impl VcfLineStream {
             reader,
             samples,
             chrom_ids,
+            header_meta,
             filters,
             unfiltered_n_samples,
             included_sample_mask,
@@ -397,8 +403,8 @@ impl VcfLineStream {
             let id_b = next_tab_slice(line, &mut cur)?;
             let ref_b = next_tab_slice(line, &mut cur)?;
             let alt_b = next_tab_slice(line, &mut cur)?;
-            let _qual_b = next_tab_slice(line, &mut cur)?;
-            let _filter_b = next_tab_slice(line, &mut cur)?;
+            let qual_b = next_tab_slice(line, &mut cur)?;
+            let filter_b = next_tab_slice(line, &mut cur)?;
             let info_b = next_tab_slice(line, &mut cur)?;
             let fmt_b = next_tab_slice(line, &mut cur)?;
 
@@ -436,8 +442,13 @@ impl VcfLineStream {
             alleles_str.push('\t');
             alleles_str.push_str(alt_s);
 
-            let meta = if end_pos >= 0 {
-                Some(format!(".\t.\tEND={end_pos}"))
+            let meta = if self.filters.keep_info {
+                let qual_s = std::str::from_utf8(qual_b)?;
+                let filter_s = std::str::from_utf8(filter_b)?;
+                let info_s = std::str::from_utf8(info_b)?;
+                Some(crate::io::vcf_meta::format_raw_meta_triple(
+                    qual_s, filter_s, info_s,
+                ))
             } else {
                 None
             };
@@ -560,6 +571,10 @@ impl TargetRecordIter for VcfTargetReader {
 
     fn chrom_ids(&self) -> &SharedChromIds {
         &self.stream.chrom_ids
+    }
+
+    fn header_meta(&self) -> Option<&VcfHeaderMeta> {
+        Some(&self.stream.header_meta)
     }
 
     fn next_record(&mut self) -> Result<Option<TargetRecord>> {
@@ -785,6 +800,10 @@ impl RefRecordIter for VcfRefReader {
         &self.stream.chrom_ids
     }
 
+    fn header_meta(&self) -> Option<&VcfHeaderMeta> {
+        Some(&self.stream.header_meta)
+    }
+
     fn next_record(&mut self) -> Result<Option<RefMarkerRecord>> {
         loop {
             if let Some(rec) = self.seq_coder.pop_ready() {
@@ -986,6 +1005,10 @@ impl GlRecordIter for VcfGlReader {
 
     fn chrom_ids(&self) -> &SharedChromIds {
         &self.stream.chrom_ids
+    }
+
+    fn header_meta(&self) -> Option<&VcfHeaderMeta> {
+        Some(&self.stream.header_meta)
     }
 
     fn next_record(&mut self) -> Result<Option<GlMarkerRecord>> {
@@ -1261,6 +1284,7 @@ pub struct RawSiteMeta<'a> {
     pub dr2: f32,
     pub allele_dr2: &'a [f32],
     pub imputed: bool,
+    pub raw_meta: Option<&'a str>,
 }
 
 /// Thread-local reusable buffers for fused VCF formatting + BGZF compression.
@@ -1479,6 +1503,7 @@ pub struct VcfImputedWriter {
     csi_index: bool,
     io_opts: IoOptions,
     source: String,
+    header_meta: Option<Arc<VcfHeaderMeta>>,
     line_buf: Vec<u8>,
     written_sites: usize,
     skipped_qc: usize,
@@ -1527,6 +1552,7 @@ impl VcfImputedWriter {
             csi_index: false,
             io_opts: IoOptions::default(),
             source: "beaglers".to_owned(),
+            header_meta: None,
             line_buf: Vec::with_capacity(64 * 1024),
             written_sites: 0,
             skipped_qc: 0,
@@ -1550,6 +1576,12 @@ impl VcfImputedWriter {
     /// Configures Lustre-aware buffer sizing and Linux `O_DIRECT` / macOS `F_NOCACHE` I/O.
     pub fn with_io_options(mut self, io_opts: IoOptions) -> Self {
         self.io_opts = io_opts;
+        self
+    }
+
+    /// Configures propagated `##FILTER` / `##INFO` header definitions (`--keep-info`).
+    pub fn with_header_meta(mut self, header_meta: Option<Arc<VcfHeaderMeta>>) -> Self {
+        self.header_meta = header_meta;
         self
     }
 
@@ -1658,6 +1690,7 @@ impl VcfImputedWriter {
                 dosages: None,
                 hap_allele_probs: None,
                 genotype_probs: None,
+                raw_meta: mt.meta_raw(m).map(str::to_owned),
             });
         }
         self.write_sites_batch(&batch)?;
@@ -1711,6 +1744,13 @@ impl ImputedWriter for VcfImputedWriter {
         for cidx in 0..chrom_ids.len() {
             hdr.push_str(&format!("##contig=<ID={}>\n", chrom_ids.id(cidx as u16)));
         }
+        if let Some(ref hm) = self.header_meta {
+            hdr.push_str("##FILTER=<ID=PASS,Description=\"All filters passed\">\n");
+            for f in &hm.filters {
+                hdr.push_str(&f.format_vcf_line(None));
+            }
+            hdr.push_str("##INFO=<ID=END,Number=1,Type=Integer,Description=\"End position of the variant described in this record\">\n");
+        }
         if self.write_ds {
             hdr.push_str(
                 "##INFO=<ID=AF,Number=A,Type=Float,Description=\"Estimated ALT Allele Frequencies\">\n",
@@ -1719,6 +1759,11 @@ impl ImputedWriter for VcfImputedWriter {
                 "##INFO=<ID=DR2,Number=A,Type=Float,Description=\"Dosage R-Squared: estimated squared correlation between estimated REF dose [P(RA) + 2*P(RR)] and true REF dose\">\n",
             );
             hdr.push_str("##INFO=<ID=IMP,Number=0,Type=Flag,Description=\"Imputed marker\">\n");
+        }
+        if let Some(ref hm) = self.header_meta {
+            for info in &hm.infos {
+                hdr.push_str(&info.format_vcf_line(None));
+            }
         }
         hdr.push_str("##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n");
         if self.write_ds {
@@ -1897,23 +1942,50 @@ fn format_vcf_info_and_format(
     has_dosage_payload: bool,
     has_ap: bool,
     has_gp: bool,
+    raw_meta: Option<&str>,
     ibuf: &mut itoa::Buffer,
     out: &mut Vec<u8>,
 ) {
     let has_dosage = write_ds && has_dosage_payload;
-    if has_dosage {
-        out.extend_from_slice(b"\t.\tPASS\t");
-    } else {
-        out.extend_from_slice(b"\t.\t.\t");
-    }
+    let extra_info = match raw_meta {
+        None => {
+            if has_dosage {
+                out.extend_from_slice(b"\t.\tPASS\t");
+            } else {
+                out.extend_from_slice(b"\t.\t.\t");
+            }
+            None
+        }
+        Some(raw) => {
+            let (q, f, extra) = crate::io::vcf_meta::split_raw_meta_triple(raw);
+            let eff_flt = if f != "." {
+                f
+            } else if has_dosage {
+                "PASS"
+            } else {
+                "."
+            };
+            out.push(b'\t');
+            out.extend_from_slice(q.as_bytes());
+            out.push(b'\t');
+            out.extend_from_slice(eff_flt.as_bytes());
+            out.push(b'\t');
+            (!extra.is_empty() && extra != ".").then_some(extra)
+        }
+    };
+    let mut wrote_any = false;
     if !has_alt {
-        if imputed {
-            out.extend_from_slice(b"IMP");
-        } else if end_pos >= 0 {
+        if end_pos >= 0 {
             out.extend_from_slice(b"END=");
             out.extend_from_slice(ibuf.format(end_pos).as_bytes());
-        } else {
-            out.push(b'.');
+            wrote_any = true;
+        }
+        if imputed {
+            if wrote_any {
+                out.push(b';');
+            }
+            out.extend_from_slice(b"IMP");
+            wrote_any = true;
         }
     } else if has_dosage {
         let r2_vals = r2_lut();
@@ -1936,15 +2008,27 @@ fn format_vcf_info_and_format(
         if imputed {
             out.extend_from_slice(b";IMP");
         }
-    } else if end_pos >= 0 {
-        out.extend_from_slice(b"END=");
-        out.extend_from_slice(ibuf.format(end_pos).as_bytes());
-        if imputed {
-            out.extend_from_slice(b";IMP");
-        }
-    } else if imputed {
-        out.extend_from_slice(b"IMP");
+        wrote_any = true;
     } else {
+        if end_pos >= 0 {
+            out.extend_from_slice(b"END=");
+            out.extend_from_slice(ibuf.format(end_pos).as_bytes());
+            wrote_any = true;
+        }
+        if imputed {
+            if wrote_any {
+                out.push(b';');
+            }
+            out.extend_from_slice(b"IMP");
+            wrote_any = true;
+        }
+    }
+    if let Some(extra) = extra_info {
+        if wrote_any {
+            out.push(b';');
+        }
+        out.extend_from_slice(extra.as_bytes());
+    } else if !wrote_any {
         out.push(b'.');
     }
 
@@ -2009,6 +2093,7 @@ pub fn format_raw_vcf_prefix(
         has_dosage_payload,
         has_ap,
         has_gp,
+        meta.raw_meta,
         &mut ibuf,
         out,
     );
@@ -2065,6 +2150,7 @@ pub fn format_vcf_record_prefix(
         has_dosage_payload,
         has_ap,
         has_gp,
+        site.raw_meta.as_deref(),
         &mut ibuf,
         out,
     );
@@ -3053,6 +3139,7 @@ mod tests {
             dosages: Some(vec![1.0, 1.9]),
             hap_allele_probs: Some(vec![0.95, 0.05, 0.05, 0.95, 0.1, 0.9, 0.0, 1.0]),
             genotype_probs: None,
+            raw_meta: None,
         };
         writer.write_sites_batch(&[site]).unwrap();
         writer.finish().unwrap();
@@ -3109,6 +3196,7 @@ mod tests {
             dosages: Some(dosages),
             hap_allele_probs: None,
             genotype_probs: None,
+            raw_meta: None,
         };
         let _ = samples;
 
@@ -3241,6 +3329,7 @@ mod tests {
                 dosages: Some(ds),
                 hap_allele_probs: None,
                 genotype_probs: None,
+                raw_meta: None,
             });
         }
 

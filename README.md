@@ -30,6 +30,7 @@
   - **Reference inputs (`--ref` / `-r`):** Native `.bref3`, `.vcf`, `.vcf.gz`, and `.bcf`.
   - **Outputs (`--out-format` / `-F`):** BGZF-compressed `.vcf.gz` and `.bcf` (pure-Rust `sirocco`, with on-the-fly `.tbi`/`.csi` indexing), native PLINK1 `.bed`/`.bim`/`.fam` (with `REF`/`ALT` allele reconciliation, optional `--allow-strand-flip`, `--bed-multiallelic <skip|split>`, `--hardcall-thresh`, and `<out>.dr2.tsv` QC sidecar), and PLINK2 `.pgen` (`pgen` hardcall-only mode `0x02`, or `pgen-dosages` mode `0x10`).
   - **Inline QC filtering:** Filter variants on `--min-dr2` and `--min-maf` prior to serialization.
+- **Optional metadata propagation (`--keep-info` / `--propagate-info`):** Preserves upstream `ID`, `QUAL`, `FILTER`, and non-misleading `INFO` annotations (e.g., `SVTYPE`, `SVLEN`, `HOMLEN`, `HOMSEQ`, `IMPRECISE`, `END`, `AQ`) across `.vcf`/`.vcf.gz`, `.bcf`, and 8-column `.pvar` outputs. Strips stale cohort-count/distribution tags (`AC`, `AN`, `NS`, `F_MISSING`, `MAF`, `AC_Hom`, `AC_Het`, `AC_Hemi`, `HWE`, `ExcHet`), keeps downstream recomputed `AF`/`DR2`/`IMP`/`END`, and prefixes upstream panel tags/conflicts with `Panel_` (`Panel_AF`, `Panel_DR2`, `Panel_AR2`, `Panel_ID`, `Panel_END`, `Panel_<KEY>`). Note that `.bref3` panels store only `ID` and `END`; use `.vcf.gz`/`.bcf` panels to propagate full variant metadata.
 - **Memory & Throughput Engineering**
   - Deterministic memory lifecycle (`mimalloc` global allocator), Structure-of-Arrays `MarkerTable`, flat CSR `StateProbs`, quantized `u8` `GlMatrix`, persistent `rayon` thread pool, SIMD-accelerated HMM kernels, bounded-RSS `--sample-chunk` streaming, and Lustre-friendly `--direct-io`.
 
@@ -38,7 +39,7 @@
 - **No Beagle 4 refined IBD (`ibd/`):** Focuses strictly on phasing, genotype calling, and imputation.
 - **No legacy `.bref` v1/v2 readers:** Reference binary input supports `.bref3` only.
 - **No general-purpose PLINK replacement:** Native `.bed`/`.bim`/`.fam` and `.pgen` support is scoped to phasing/imputation I/O.
-- **No arbitrary non-core VCF `INFO`/`FORMAT` preservation:** Output emission focuses on core phasing and imputation tags (`GT`, `DS`, `AP1`/`AP2`, `GP`, `DR2`, `AF`, `IMP`, `END`).
+- **No arbitrary non-core VCF `INFO`/`FORMAT` preservation by default:** Output emission focuses on core phasing and imputation tags (`GT`, `DS`, `AP1`/`AP2`, `GP`, `DR2`, `AF`, `IMP`, `END`); opt in to variant-level `ID`/`QUAL`/`FILTER`/`INFO` propagation with `--keep-info` (alias `--propagate-info`). Per-sample non-core `FORMAT` tags are not carried through.
 
 ## Module Structure
 

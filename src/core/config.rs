@@ -214,6 +214,7 @@ pub struct Config {
     pub cluster: f32,
     pub ap: bool,
     pub gp: bool,
+    pub keep_info: bool,
 
     // General Beagle 5.5 parameters
     pub em: bool,
@@ -295,6 +296,7 @@ impl Default for Config {
             cluster: 0.0,
             ap: false,
             gp: false,
+            keep_info: false,
             em: true,
             ne: 100_000.0,
             err: None,
@@ -403,6 +405,7 @@ mod tests {
         assert!(!cfg.csi_index);
         assert_eq!(cfg.sample_chunk, Some(DEFAULT_SAMPLE_CHUNK));
         assert_eq!(cfg.max_state_probs, None);
+        assert!(!cfg.keep_info);
         assert!(cfg.imp_state_mem_gb >= 4.0);
     }
 

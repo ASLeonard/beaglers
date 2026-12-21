@@ -263,6 +263,14 @@ pub struct CliArgs {
     )]
     pub gp: bool,
 
+    /// Propagate variant ID, QUAL, FILTER, and non-misleading INFO annotations from VCF/BCF inputs (prefixing conflicting reference panel tags with Panel_)
+    #[arg(
+        long = "keep-info",
+        visible_alias = "propagate-info",
+        help_heading = "Input / Output"
+    )]
+    pub keep_info: bool,
+
     // ── Population & Model ───────────────────────────────────────────────────
     /// Li & Stephens recombination scaling parameter Ne (not literal recent pedigree Ne; keep >= 10000 even for low-Ne livestock panels unless explicitly tuned)
     #[arg(
@@ -771,6 +779,7 @@ impl CliArgs {
         cfg.exclude_markers = self.exclude_markers;
         cfg.ap = self.ap;
         cfg.gp = self.gp;
+        cfg.keep_info = self.keep_info;
 
         cfg.ne = self.ne;
         cfg.err = self.err;
@@ -1089,5 +1098,15 @@ mod tests {
         .unwrap();
         assert!(alias_cfg.haploid_regions.has_any_configured());
         assert!(parse(&["--gt", "in.vcf.gz", "--out", "out", "--par", "X:1-1000"]).is_err());
+    }
+
+    #[test]
+    fn keep_info_flag_and_alias_parse() {
+        let def = parse(&["--gt", "in.vcf.gz", "--out", "out"]).unwrap();
+        assert!(!def.keep_info);
+        let on = parse(&["--gt", "in.vcf.gz", "--out", "out", "--keep-info"]).unwrap();
+        assert!(on.keep_info);
+        let alias = parse(&["--gt", "in.vcf.gz", "--out", "out", "--propagate-info"]).unwrap();
+        assert!(alias.keep_info);
     }
 }

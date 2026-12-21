@@ -1224,6 +1224,7 @@ impl PlinkBedWriter {
                 dr2: 1.0,
                 allele_dr2: vec![1.0; alt_alleles.len()],
                 imputed: false,
+                raw_meta: None,
                 hap_alleles,
                 dosages: None,
                 hap_allele_probs: None,
@@ -1768,6 +1769,7 @@ mod tests {
             dr2: 0.88,
             allele_dr2: vec![0.88, 0.88],
             imputed: true,
+            raw_meta: None,
             hap_alleles: vec![0, 2, 0, 1],
             dosages: Some(vec![0.04, 0.98, 0.9, 0.1]),
             hap_allele_probs: Some(vec![
@@ -1854,6 +1856,7 @@ mod tests {
                         dr2: 0.9,
                         allele_dr2: vec![0.9],
                         imputed: m % 2 == 0,
+                        raw_meta: None,
                         hap_alleles,
                         dosages: None,
                         hap_allele_probs: None,
@@ -2027,6 +2030,7 @@ mod tests {
                 dr2: 0.95,
                 allele_dr2: vec![0.95],
                 imputed: true,
+                raw_meta: None,
                 hap_alleles: (0..n_samples * 2)
                     .map(|i| if i % 13 == 0 { u8::MAX } else { (i % 3 == 0) as u8 })
                     .collect(),
@@ -2046,6 +2050,7 @@ mod tests {
                 dr2: 0.88,
                 allele_dr2: vec![0.88, 0.72],
                 imputed: false,
+                raw_meta: None,
                 hap_alleles: (0..n_samples * 2).map(|i| (i % 3) as u8).collect(),
                 dosages: None,
                 hap_allele_probs: None,
@@ -2063,6 +2068,7 @@ mod tests {
                 dr2: 0.1,
                 allele_dr2: vec![0.1],
                 imputed: true,
+                raw_meta: None,
                 hap_alleles: vec![0; n_samples * 2],
                 dosages: None,
                 hap_allele_probs: None,
@@ -2113,6 +2119,7 @@ mod tests {
                     dr2: s.dr2,
                     allele_dr2: &s.allele_dr2,
                     imputed: s.imputed,
+                    raw_meta: None,
                 };
                 enc.encode_raw_site(&meta, &s.hap_alleles, &mut bufs, &mut chunk)
                     .unwrap();

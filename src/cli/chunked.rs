@@ -17,7 +17,7 @@ use crate::imp::{
 };
 use crate::io::{
     BcfImputedWriter, GlSlidingWindow, ImputedSiteSummary, ImputedWriter, PlinkBedWriter,
-    PlinkPgenWriter, TargSlidingWindow, VcfImputedWriter, bit_interleave_2bit_rows,
+    PlinkPgenWriter, TargSlidingWindow, VcfHeaderMeta, VcfImputedWriter, bit_interleave_2bit_rows,
     encode_pgen_biallelic_row, encode_raw_pgen_biallelic_row, format_raw_vcf_sample_cells,
     format_vcf_record_prefix, format_vcf_sample_cells, push_f32_le_slice,
 };
@@ -75,6 +75,7 @@ impl ChunkAssemblyWriter {
         pedigree: &Pedigree,
         gen_map: &GeneticMap,
         default_write_gp: bool,
+        header_meta: Option<Arc<VcfHeaderMeta>>,
     ) -> Self {
         let io_opts = io_options_from_config(cfg);
         match cfg.out_format {
@@ -94,7 +95,8 @@ impl ChunkAssemblyWriter {
                         )
                         .with_bgzf_level(cfg.bgzf_level)
                         .with_indexing(cfg.write_index, cfg.csi_index)
-                        .with_io_options(io_opts),
+                        .with_io_options(io_opts)
+                        .with_header_meta(header_meta),
                     ),
                     write_ds: true,
                     write_ap: cfg.ap,
@@ -119,7 +121,8 @@ impl ChunkAssemblyWriter {
                         )
                         .with_bgzf_level(cfg.bgzf_level)
                         .with_indexing(cfg.write_index)
-                        .with_io_options(io_opts),
+                        .with_io_options(io_opts)
+                        .with_header_meta(header_meta),
                     ),
                     min_dr2: cfg.min_dr2,
                     min_maf: cfg.min_maf,
@@ -162,7 +165,8 @@ impl ChunkAssemblyWriter {
                         )
                         .with_pedigree(pedigree.clone())
                         .with_tmp_dir(cfg.tmp_dir.clone())
-                        .with_io_options(io_opts),
+                        .with_io_options(io_opts)
+                        .with_header_meta(header_meta),
                     ),
                     hardcall_only,
                     hardcall_thresh: cfg.hardcall_thresh,
@@ -297,6 +301,7 @@ struct WindowSiteMeta {
     ref_allele: String,
     alt_alleles: Vec<String>,
     imputed: bool,
+    raw_meta: Option<String>,
     has_dosage: bool,
     has_ap: bool,
     has_gp: bool,
@@ -484,10 +489,12 @@ fn run_gt_chunked_windows(
     full_samples: &Arc<SampleTable>,
     chunk_size: usize,
     has_ref: bool,
+    header_meta: Option<Arc<VcfHeaderMeta>>,
     mut next_win: impl FnMut() -> Result<Option<Window>>,
 ) -> Result<crate::cli::RunSummary> {
     let (n_samples, total_targ_haps, n_chunks) = init_chunk_layout(full_samples, chunk_size);
-    let mut out_writer = ChunkAssemblyWriter::from_config(cfg, ped_owned, gen_map, false);
+    let mut out_writer =
+        ChunkAssemblyWriter::from_config(cfg, ped_owned, gen_map, false, header_meta);
     let mut next_window = next_win()?;
     out_writer.write_header(full_samples, &*read_chrom_ids(chrom_ids)?)?;
     let shard_fmt = out_writer.shard_format();
@@ -634,6 +641,7 @@ pub fn run_ref_targ_chunked(
     cfg: &Config,
     chrom_ids: &crate::io::SharedChromIds,
     gen_map: &Arc<GeneticMap>,
+    header_meta: Option<Arc<VcfHeaderMeta>>,
     mut sw: RefTargSlidingWindow,
     chunk_size: usize,
 ) -> Result<crate::cli::RunSummary> {
@@ -647,6 +655,7 @@ pub fn run_ref_targ_chunked(
         &full_samples,
         chunk_size,
         true,
+        header_meta,
         || sw.next_window(),
     )?;
     summary.cum_targ_markers = sw.cum_targ_markers();
@@ -663,12 +672,13 @@ fn run_gl_chunked_windows(
     full_samples: &Arc<SampleTable>,
     chunk_size: usize,
     has_ref: bool,
+    header_meta: Option<Arc<VcfHeaderMeta>>,
     mut next_win: impl FnMut() -> Result<Option<Window>>,
 ) -> Result<crate::cli::RunSummary> {
     let (n_samples, total_targ_haps, n_chunks) = init_chunk_layout(full_samples, chunk_size);
     let default_write_gp = !has_ref || !cfg.impute;
     let mut out_writer =
-        ChunkAssemblyWriter::from_config(cfg, ped_owned, gen_map, default_write_gp);
+        ChunkAssemblyWriter::from_config(cfg, ped_owned, gen_map, default_write_gp, header_meta);
     let mut next_window = next_win()?;
     out_writer.write_header(full_samples, &*read_chrom_ids(chrom_ids)?)?;
     let shard_fmt = out_writer.shard_format();
@@ -853,6 +863,7 @@ pub fn run_ref_gl_chunked(
     cfg: &Config,
     chrom_ids: &crate::io::SharedChromIds,
     gen_map: &Arc<GeneticMap>,
+    header_meta: Option<Arc<VcfHeaderMeta>>,
     mut sw: RefGlSlidingWindow,
     chunk_size: usize,
 ) -> Result<crate::cli::RunSummary> {
@@ -866,6 +877,7 @@ pub fn run_ref_gl_chunked(
         &full_samples,
         chunk_size,
         true,
+        header_meta,
         || sw.next_window(),
     )?;
     summary.cum_targ_markers = sw.cum_targ_markers();
@@ -878,6 +890,7 @@ pub fn run_gl_only_chunked(
     cfg: &Config,
     chrom_ids: &crate::io::SharedChromIds,
     gen_map: &Arc<GeneticMap>,
+    header_meta: Option<Arc<VcfHeaderMeta>>,
     mut sw: GlSlidingWindow,
     chunk_size: usize,
 ) -> Result<crate::cli::RunSummary> {
@@ -891,6 +904,7 @@ pub fn run_gl_only_chunked(
         &full_samples,
         chunk_size,
         false,
+        header_meta,
         || sw.next_window(),
     )?;
     summary.cum_targ_markers = sw.cum_markers();
@@ -903,6 +917,7 @@ pub fn run_targ_only_chunked(
     cfg: &Config,
     chrom_ids: &crate::io::SharedChromIds,
     gen_map: &Arc<GeneticMap>,
+    header_meta: Option<Arc<VcfHeaderMeta>>,
     mut sw: TargSlidingWindow,
     chunk_size: usize,
 ) -> Result<crate::cli::RunSummary> {
@@ -916,6 +931,7 @@ pub fn run_targ_only_chunked(
         &full_samples,
         chunk_size,
         false,
+        header_meta,
         || sw.next_window(),
     )?;
     summary.cum_targ_markers = sw.cum_targ_markers();
@@ -1099,6 +1115,7 @@ fn emit_gv_chunk_to_shard(
                         dr2: 0.0,
                         allele_dr2: Vec::with_capacity(n_alt),
                         imputed: false,
+                        raw_meta: mt.meta_raw(m).map(str::to_owned),
                         hap_alleles: Vec::new(),
                         dosages: emit_ds.then(|| Vec::with_capacity(n_samples * n_alt)),
                         hap_allele_probs: emit_ap
@@ -1277,6 +1294,7 @@ fn emit_phased_chunk_to_shard(
                         dr2: 1.0,
                         allele_dr2: vec![1.0; alt_alleles.len()],
                         imputed: false,
+                        raw_meta: mt.meta_raw(m).map(str::to_owned),
                         hap_alleles,
                         dosages,
                         hap_allele_probs,
@@ -1355,6 +1373,7 @@ fn record_or_accum_marker_meta(
             ref_allele: markers.ref_allele(m).to_owned(),
             alt_alleles,
             imputed,
+            raw_meta: markers.meta_raw(m).map(str::to_owned),
             has_dosage,
             has_ap,
             has_gp,
@@ -2090,15 +2109,17 @@ fn assemble_open_shards(
                     } else {
                         None
                     };
-                    w.write_prebuilt_biallelic_row(
+                    w.write_prebuilt_biallelic_row_with_meta(
                         &meta.chrom,
                         meta.pos,
+                        meta.end_pos,
                         &meta.id,
                         &meta.ref_allele,
                         alt,
                         af_val,
                         dr2_val,
                         meta.imputed,
+                        meta.raw_meta.as_deref(),
                         row_gt,
                         ds_slice,
                     )?;
@@ -2145,6 +2166,7 @@ fn assemble_open_shards(
                     dr2,
                     allele_dr2,
                     imputed: meta.imputed,
+                    raw_meta: meta.raw_meta.clone(),
                     hap_alleles: Vec::new(),
                     dosages: if meta.has_dosage { Some(Vec::new()) } else { None },
                     hap_allele_probs: if meta.has_ap { Some(Vec::new()) } else { None },
@@ -2262,6 +2284,7 @@ fn assemble_open_shards(
                     dr2,
                     allele_dr2,
                     imputed: meta.imputed,
+                    raw_meta: meta.raw_meta.clone(),
                     hap_alleles,
                     dosages: ((combined_flags & 1) != 0).then_some(dosages),
                     hap_allele_probs: ((combined_flags & 2) != 0).then_some(hap_allele_probs),

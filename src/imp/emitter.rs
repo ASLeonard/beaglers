@@ -1469,6 +1469,7 @@ fn emit_and_encode_task<S: StateProbsAccess + ?Sized>(
             dr2: max_dr2,
             allele_dr2: &scratch.allele_dr2_buf,
             imputed: scratch.targ_m[mm].is_none(),
+            raw_meta: ref_markers.meta_raw(m),
         };
         let hap_slice = &scratch.slab_hap[slot * hap_stride..(slot + 1) * hap_stride];
         let ds_slice = if options.include_ds && n_alt > 0 {
@@ -2527,6 +2528,7 @@ fn allocate_site_summaries(
             dr2: 0.0,
             allele_dr2: vec![0.0; na.saturating_sub(1)],
             imputed: targ_m[mm].is_none(),
+            raw_meta: ref_markers.meta_raw(m).map(str::to_owned),
             hap_alleles: vec![0u8; n_haps],
             dosages: if options.include_ds && na >= 2 {
                 Some(vec![0.0; n_samples * (na - 1)])

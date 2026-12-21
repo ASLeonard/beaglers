@@ -255,11 +255,6 @@ impl<R: Read + Send> Bref3Reader<R> {
             let n_alleles = u16::try_from(str_alleles.len())
                 .map_err(|_| anyhow::anyhow!("too many alleles in bref3 marker: {}", str_alleles.len()))?;
             let alleles = format_ref_alt(&str_alleles);
-            let meta = if end_pos >= 0 {
-                Some(format!(".\t.\tEND={end_pos}"))
-            } else {
-                None
-            };
             Ok(MarkerMeta {
                 chrom_idx,
                 pos,
@@ -267,7 +262,7 @@ impl<R: Read + Send> Bref3Reader<R> {
                 id,
                 alleles,
                 n_alleles,
-                meta,
+                meta: None,
             })
         } else {
             let code = allele_code as u8;
