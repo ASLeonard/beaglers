@@ -1,7 +1,6 @@
-//! Quantized Phred `GlMatrix`, `gtgl=` support, `MaskedEndsGL`, and
-//! `genotype_index(a1, a2)` matching `beagle4/vcf/{BasicGL,VcfRecord,BitSetGT,MaskedEndsGL}.java`.
+//! Quantized Phred `GlMatrix` and `genotype_index(a1, a2)` matching
+//! `beagle4/vcf/{BasicGL,VcfRecord}.java`.
 
-use crate::core::gt::BitArray;
 use crate::core::marker::MarkerTable;
 use crate::core::sample::SampleTable;
 use anyhow::{Result, bail};
@@ -204,17 +203,119 @@ impl PlQuantizer {
             }
         }
     }
+
+    /// Quantizes optional `PL` entries (length `n_gt` for diploid or `n_alleles` for haploid),
+    /// treating all-missing tuples as uniform (`0`), partially missing slots as likelihood `0` (`255`),
+    /// and haploid-length tuples as homozygous-diagonal likelihoods (`255` off-diagonal).
+    #[inline]
+    pub fn quantize_opt_pls(&self, vals: &[Option<i32>], n_alleles: usize, out_pls: &mut [u8]) {
+        let k = vals.len();
+        let n_gt = out_pls.len();
+        debug_assert!(k == n_gt || (n_alleles >= 2 && k == n_alleles));
+        let Some(min_p) = vals.iter().copied().flatten().min() else {
+            out_pls.fill(0);
+            return;
+        };
+        let sentinel = min_p.saturating_add(10_000);
+        let fill_and_quantize = |dst: &mut [u8], buf: &mut [i32]| {
+            for (d, v) in buf.iter_mut().zip(vals.iter()) {
+                *d = v.unwrap_or(sentinel);
+            }
+            self.quantize_pls(buf, dst);
+            for (d, v) in dst.iter_mut().zip(vals.iter()) {
+                if v.is_none() {
+                    *d = 255;
+                }
+            }
+        };
+        if k == n_gt {
+            if k <= 16 {
+                let mut buf = [0i32; 16];
+                fill_and_quantize(out_pls, &mut buf[..k]);
+            } else {
+                let mut buf = vec![0i32; k];
+                fill_and_quantize(out_pls, &mut buf);
+            }
+        } else {
+            out_pls.fill(255);
+            if k <= 16 {
+                let mut buf = [0i32; 16];
+                let mut q = [0u8; 16];
+                fill_and_quantize(&mut q[..k], &mut buf[..k]);
+                for a in 0..k {
+                    out_pls[genotype_index(a, a)] = q[a];
+                }
+            } else {
+                let mut buf = vec![0i32; k];
+                let mut q = vec![0u8; k];
+                fill_and_quantize(&mut q, &mut buf);
+                for (a, &qa) in q.iter().enumerate() {
+                    out_pls[genotype_index(a, a)] = qa;
+                }
+            }
+        }
+    }
+
+    /// Quantizes optional log10 `GL` entries (length `n_gt` for diploid or `n_alleles` for haploid),
+    /// treating all-missing tuples as uniform (`0`), partially missing slots as likelihood `0` (`255`),
+    /// and haploid-length tuples as homozygous-diagonal likelihoods (`255` off-diagonal).
+    #[inline]
+    pub fn quantize_opt_gls(&self, vals: &[Option<f64>], n_alleles: usize, out_pls: &mut [u8]) {
+        let k = vals.len();
+        let n_gt = out_pls.len();
+        debug_assert!(k == n_gt || (n_alleles >= 2 && k == n_alleles));
+        if !vals.iter().any(Option::is_some) {
+            out_pls.fill(0);
+            return;
+        }
+        let fill_and_quantize = |dst: &mut [u8], buf: &mut [f64]| {
+            for (d, v) in buf.iter_mut().zip(vals.iter()) {
+                *d = v.unwrap_or(f64::NEG_INFINITY);
+            }
+            self.quantize_gls(buf, dst);
+            for (d, v) in dst.iter_mut().zip(vals.iter()) {
+                if v.is_none() {
+                    *d = 255;
+                }
+            }
+        };
+        if k == n_gt {
+            if k <= 16 {
+                let mut buf = [0.0f64; 16];
+                fill_and_quantize(out_pls, &mut buf[..k]);
+            } else {
+                let mut buf = vec![0.0f64; k];
+                fill_and_quantize(out_pls, &mut buf);
+            }
+        } else {
+            out_pls.fill(255);
+            if k <= 16 {
+                let mut buf = [0.0f64; 16];
+                let mut q = [0u8; 16];
+                fill_and_quantize(&mut q[..k], &mut buf[..k]);
+                for a in 0..k {
+                    out_pls[genotype_index(a, a)] = q[a];
+                }
+            } else {
+                let mut buf = vec![0.0f64; k];
+                let mut q = vec![0u8; k];
+                fill_and_quantize(&mut q, &mut buf);
+                for (a, &qa) in q.iter().enumerate() {
+                    out_pls[genotype_index(a, a)] = qa;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MarkerSlot {
-    GtOnly,
     Biallelic(usize),
     Sidecar(usize),
 }
 
 /// Quantized genotype likelihood matrix (`GlMatrix`) supporting biallelic inline storage
-/// (3 bytes/sample), sidecar multiallelic storage, and optional known/phased `GT` (`gtgl=` mode).
+/// (3 bytes/sample) and sidecar multiallelic storage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GlMatrix {
     markers: Arc<MarkerTable>,
@@ -222,33 +323,18 @@ pub struct GlMatrix {
     marker_slots: Vec<MarkerSlot>,
     biallelic_pls: Vec<u8>,
     sidecar_pls: Vec<u8>,
-    /// Optional known GT for `gtgl=` mode: `(a1, a2)` per `(marker, sample)`, `-1` if missing.
-    gt_alleles: Option<Vec<(i16, i16)>>,
-    gt_phased: Option<BitArray>,
-    is_ref_data: bool,
 }
 
 impl GlMatrix {
     /// Builder helper to construct a `GlMatrix` marker-by-marker.
-    pub fn builder(markers: Arc<MarkerTable>, samples: Arc<SampleTable>, with_gt: bool) -> GlMatrixBuilder {
+    pub fn builder(markers: Arc<MarkerTable>, samples: Arc<SampleTable>) -> GlMatrixBuilder {
         let n_markers = markers.len();
-        let n_samples = samples.len();
         GlMatrixBuilder {
             markers,
             samples,
             marker_slots: Vec::with_capacity(n_markers),
             biallelic_pls: Vec::new(),
             sidecar_pls: Vec::new(),
-            gt_alleles: if with_gt {
-                Some(vec![(-1, -1); n_markers * n_samples])
-            } else {
-                None
-            },
-            gt_phased: if with_gt {
-                Some(BitArray::new(n_markers * n_samples))
-            } else {
-                None
-            },
         }
     }
 
@@ -287,87 +373,12 @@ impl GlMatrix {
         &self.samples
     }
 
-    #[inline]
-    pub fn is_ref_data(&self) -> bool {
-        self.is_ref_data
-    }
-
-    #[inline]
-    pub fn is_phased(&self, marker: usize, sample: usize) -> bool {
-        match &self.gt_phased {
-            Some(p) => p.get(marker * self.samples.len() + sample),
-            None => false,
-        }
-    }
-
-    #[inline]
-    pub fn allele1(&self, marker: usize, sample: usize) -> i16 {
-        match &self.gt_alleles {
-            Some(gt) => gt[marker * self.samples.len() + sample].0,
-            None => -1,
-        }
-    }
-
-    #[inline]
-    pub fn allele2(&self, marker: usize, sample: usize) -> i16 {
-        match &self.gt_alleles {
-            Some(gt) => gt[marker * self.samples.len() + sample].1,
-            None => -1,
-        }
-    }
-
-    #[inline]
-    pub fn allele(&self, marker: usize, hap: usize) -> i16 {
-        let sample = hap >> 1;
-        if (hap & 1) == 0 {
-            self.allele1(marker, sample)
-        } else {
-            self.allele2(marker, sample)
-        }
-    }
-
     /// Returns the genotype likelihood `P(data | ordered genotype (a1, a2))` matching
-    /// `beagle4/vcf/VcfRecord.java:gl` and `BitSetGT.java:gl`.
+    /// `beagle4/vcf/VcfRecord.java:gl`.
     #[inline]
     pub fn gl(&self, marker: usize, sample: usize, a1: usize, a2: usize) -> f32 {
         let n_alleles = self.markers.n_alleles(marker) as usize;
         debug_assert!(a1 < n_alleles && a2 < n_alleles);
-
-        if let Some(ref gt) = self.gt_alleles {
-            let idx = marker * self.samples.len() + sample;
-            let (obs_a1, obs_a2) = gt[idx];
-            if obs_a1 >= 0 && obs_a2 >= 0 {
-                let phased = self
-                    .gt_phased
-                    .as_ref()
-                    .is_some_and(|p| p.get(idx));
-                let ok = if phased {
-                    obs_a1 as usize == a1 && obs_a2 as usize == a2
-                } else {
-                    (obs_a1 as usize == a1 && obs_a2 as usize == a2)
-                        || (obs_a1 as usize == a2 && obs_a2 as usize == a1)
-                };
-                return if ok { 1.0 } else { 0.0 };
-            }
-            // If no PLs stored for this marker (GT-only mode) and partially/fully missing:
-            if matches!(self.marker_slots[marker], MarkerSlot::GtOnly) {
-                if obs_a1 < 0 && obs_a2 < 0 {
-                    return 1.0;
-                }
-                let phased = self
-                    .gt_phased
-                    .as_ref()
-                    .is_some_and(|p| p.get(idx));
-                let mut consistent = (obs_a1 < 0 || obs_a1 as usize == a1)
-                    && (obs_a2 < 0 || obs_a2 as usize == a2);
-                if !phased && !consistent {
-                    consistent = (obs_a1 < 0 || obs_a1 as usize == a2)
-                        && (obs_a2 < 0 || obs_a2 as usize == a1);
-                }
-                return if consistent { 1.0 } else { 0.0 };
-            }
-        }
-
         let gt_idx = genotype_index(a1, a2);
         let pl = match self.marker_slots[marker] {
             MarkerSlot::Biallelic(slot) => {
@@ -379,20 +390,14 @@ impl GlMatrix {
                 let base = off + sample * n_gt;
                 self.sidecar_pls[base + gt_idx]
             }
-            MarkerSlot::GtOnly => {
-                unreachable!("GtOnly marker missing gt_alleles or uncalled unphased/missing path")
-            }
         };
         PL_TO_LIKE_LUT[pl as usize]
     }
 
     /// Fast path returning `[gl(0,0), gl(0,1), gl(1,0), gl(1,1)]` for dense biallelic
-    /// `PL` markers without `gt_alleles`.
+    /// `PL` markers.
     #[inline]
     pub fn biallelic_gl_4(&self, marker: usize, sample: usize) -> Option<[f32; 4]> {
-        if self.gt_alleles.is_some() {
-            return None;
-        }
         if let MarkerSlot::Biallelic(slot) = self.marker_slots[marker] {
             let base = slot * 3 * self.samples.len() + sample * 3;
             let pls = &self.biallelic_pls[base..base + 3];
@@ -404,6 +409,53 @@ impl GlMatrix {
             None
         }
     }
+
+    /// Slices a contiguous sample range `start..end`, preserving compact inline biallelic
+    /// and sidecar multiallelic quantized PL storage.
+    pub fn slice_samples(&self, start: usize, end: usize) -> Result<Self> {
+        let n_old = self.n_samples();
+        if start > end || end > n_old {
+            bail!("invalid sample slice {start}..{end} for n_samples={n_old}");
+        }
+        let sub_samples = Arc::new(self.samples.restrict_range(start..end)?);
+        let n_new = end - start;
+        let n_markers = self.n_markers();
+        let mut marker_slots = Vec::with_capacity(n_markers);
+        let mut biallelic_pls = Vec::with_capacity(
+            self.biallelic_pls.len() * n_new / n_old.max(1),
+        );
+        let mut sidecar_pls = Vec::with_capacity(
+            self.sidecar_pls.len() * n_new / n_old.max(1),
+        );
+        for (m, &slot) in self.marker_slots.iter().enumerate() {
+            match slot {
+                MarkerSlot::Biallelic(s_idx) => {
+                    let new_slot = if n_new == 0 {
+                        0
+                    } else {
+                        biallelic_pls.len() / (3 * n_new)
+                    };
+                    let base = s_idx * 3 * n_old + start * 3;
+                    biallelic_pls.extend_from_slice(&self.biallelic_pls[base..base + 3 * n_new]);
+                    marker_slots.push(MarkerSlot::Biallelic(new_slot));
+                }
+                MarkerSlot::Sidecar(off) => {
+                    let n_gt = self.markers.n_genotypes(m) as usize;
+                    let new_off = sidecar_pls.len();
+                    let base = off + start * n_gt;
+                    sidecar_pls.extend_from_slice(&self.sidecar_pls[base..base + n_gt * n_new]);
+                    marker_slots.push(MarkerSlot::Sidecar(new_off));
+                }
+            }
+        }
+        Ok(Self {
+            markers: Arc::clone(&self.markers),
+            samples: sub_samples,
+            marker_slots,
+            biallelic_pls,
+            sidecar_pls,
+        })
+    }
 }
 
 /// Incremental builder for `GlMatrix`.
@@ -413,8 +465,6 @@ pub struct GlMatrixBuilder {
     marker_slots: Vec<MarkerSlot>,
     biallelic_pls: Vec<u8>,
     sidecar_pls: Vec<u8>,
-    gt_alleles: Option<Vec<(i16, i16)>>,
-    gt_phased: Option<BitArray>,
 }
 
 impl GlMatrixBuilder {
@@ -425,57 +475,34 @@ impl GlMatrixBuilder {
     }
 
     /// Pushes quantized PL bytes for the next marker (`n_samples * n_genotypes` bytes).
-    /// Pass `None` if this marker is GT-only (requires `with_gt == true`).
-    pub fn push_marker_pls(&mut self, pls: Option<&[u8]>) -> Result<()> {
+    pub fn push_marker_pls(&mut self, pls: &[u8]) -> Result<()> {
         let m = self.marker_slots.len();
         if m >= self.markers.len() {
             bail!("pushed more markers than MarkerTable length");
         }
         let n_samples = self.samples.len();
         let n_gt = self.markers.n_genotypes(m) as usize;
-        match pls {
-            None => {
-                if self.gt_alleles.is_none() {
-                    bail!("GT-only marker requires GlMatrix with_gt=true");
-                }
-                self.marker_slots.push(MarkerSlot::GtOnly);
-            }
-            Some(bytes) => {
-                if bytes.len() != n_samples * n_gt {
-                    bail!(
-                        "marker {m}: expected {} PL bytes, got {}",
-                        n_samples * n_gt,
-                        bytes.len()
-                    );
-                }
-                if self.markers.n_alleles(m) == 2 {
-                    let slot = if n_samples == 0 {
-                        0
-                    } else {
-                        self.biallelic_pls.len() / (3 * n_samples)
-                    };
-                    self.biallelic_pls.extend_from_slice(bytes);
-                    self.marker_slots.push(MarkerSlot::Biallelic(slot));
-                } else {
-                    let off = self.sidecar_pls.len();
-                    self.sidecar_pls.extend_from_slice(bytes);
-                    self.marker_slots.push(MarkerSlot::Sidecar(off));
-                }
-            }
+        if pls.len() != n_samples * n_gt {
+            bail!(
+                "marker {m}: expected {} PL bytes, got {}",
+                n_samples * n_gt,
+                pls.len()
+            );
+        }
+        if self.markers.n_alleles(m) == 2 {
+            let slot = if n_samples == 0 {
+                0
+            } else {
+                self.biallelic_pls.len() / (3 * n_samples)
+            };
+            self.biallelic_pls.extend_from_slice(pls);
+            self.marker_slots.push(MarkerSlot::Biallelic(slot));
+        } else {
+            let off = self.sidecar_pls.len();
+            self.sidecar_pls.extend_from_slice(pls);
+            self.marker_slots.push(MarkerSlot::Sidecar(off));
         }
         Ok(())
-    }
-
-    /// Sets a known GT call for `(marker, sample)` in `gtgl=` mode.
-    pub fn set_gt(&mut self, marker: usize, sample: usize, a1: i16, a2: i16, phased: bool) {
-        let n_samples = self.samples.len();
-        let idx = marker * n_samples + sample;
-        if let Some(ref mut gt) = self.gt_alleles {
-            gt[idx] = (a1, a2);
-        }
-        if let Some(ref mut p) = self.gt_phased {
-            p.set_to(idx, phased);
-        }
     }
 
     pub fn build(self) -> Result<GlMatrix> {
@@ -486,21 +513,12 @@ impl GlMatrixBuilder {
                 self.markers.len()
             );
         }
-        let is_ref_data = match (&self.gt_alleles, &self.gt_phased) {
-            (Some(gt), Some(p)) => {
-                (0..gt.len()).all(|i| gt[i].0 >= 0 && gt[i].1 >= 0 && p.get(i))
-            }
-            _ => false,
-        };
         Ok(GlMatrix {
             markers: self.markers,
             samples: self.samples,
             marker_slots: self.marker_slots,
             biallelic_pls: self.biallelic_pls,
             sidecar_pls: self.sidecar_pls,
-            gt_alleles: self.gt_alleles,
-            gt_phased: self.gt_phased,
-            is_ref_data,
         })
     }
 }
@@ -523,58 +541,35 @@ mod tests {
     }
 
     #[test]
-    fn gl_matrix_quantization_and_gtgl() {
+    fn gl_matrix_quantization_biallelic_and_multiallelic() {
         let mut mt = MarkerTable::new();
         mt.push(0, 100, -1, "g0", "A", &["G"], None).unwrap(); // biallelic
         mt.push(0, 200, -1, "g1", "C", &["T", "A"], None).unwrap(); // triallelic
         let markers = Arc::new(mt);
         let samples = Arc::new(SampleTable::all_diploid(vec!["S1".into()]).unwrap());
 
-        let mut builder = GlMatrix::builder(markers, samples, true);
+        let mut builder = GlMatrix::builder(markers, samples);
 
         // Marker 0: PL = [0, 10, 50] -> 10^-5 < 1/5000 (0.0002), so PL[2] clamped to 255 (0.0)
         let mut pl0 = [0u8; 3];
         quantize_pl_values(&[0, 10, 50], 5000.0, &mut pl0);
         assert_eq!(pl0, [0, 10, 255]);
-        builder.push_marker_pls(Some(&pl0)).unwrap();
+        builder.push_marker_pls(&pl0).unwrap();
 
-        // Marker 1: triallelic (6 genotypes), GL with missing GT
+        // Marker 1: triallelic (6 genotypes), GL
         let mut pl1 = [0u8; 6];
         quantize_gl_values(&[-2.0, -0.3, -1.0, 0.0, -3.0, -5.0], 5000.0, &mut pl1);
-        builder.push_marker_pls(Some(&pl1)).unwrap();
-
-        // Set known phased GT on marker 0 for S1: 0|1 (leaves marker 1 missing GT)
-        builder.set_gt(0, 0, 0, 1, true);
+        builder.push_marker_pls(&pl1).unwrap();
 
         let mat = builder.build().unwrap();
-        assert!(!mat.is_ref_data());
-        // Marker 0 uses GT (phased 0|1)
-        assert_eq!(mat.gl(0, 0, 0, 1), 1.0);
-        assert_eq!(mat.gl(0, 0, 1, 0), 0.0);
-        // Marker 1 falls back to sidecar quantized PL
+        // Marker 0 uses inline biallelic quantized PL
+        assert_eq!(mat.gl(0, 0, 0, 0), 1.0);
+        assert!((mat.gl(0, 0, 0, 1) - 0.1).abs() < 1e-6);
+        assert_eq!(mat.gl(0, 0, 1, 1), 0.0);
+        // Marker 1 uses sidecar quantized PL
         assert!((mat.gl(1, 0, 0, 2) - 1.0).abs() < 1e-6);
         assert!((mat.gl(1, 0, 0, 1) - 10f32.powf(-0.3)).abs() < 0.01);
         assert_eq!(mat.gl(1, 0, 2, 2), 0.0); // 10^-5 clamped
-    }
-
-    #[test]
-    fn gl_matrix_gtgl_missing_and_half_missing() {
-        let mut mt = MarkerTable::new();
-        mt.push(0, 100, -1, "g0", "A", &["G"], None).unwrap();
-        let markers = Arc::new(mt);
-        let samples = Arc::new(SampleTable::all_diploid(vec!["S1".into(), "S2".into()]).unwrap());
-        let mut builder = GlMatrix::builder(markers, samples, true);
-        builder.push_marker_pls(None).unwrap();
-        // S1: unphased ./1, S2: ./.
-        builder.set_gt(0, 0, -1, 1, false);
-        builder.set_gt(0, 1, -1, -1, false);
-        let mat = builder.build().unwrap();
-
-        assert_eq!(mat.gl(0, 0, 0, 0), 0.0);
-        assert_eq!(mat.gl(0, 0, 0, 1), 1.0);
-        assert_eq!(mat.gl(0, 0, 1, 0), 1.0);
-        assert_eq!(mat.gl(0, 0, 1, 1), 1.0);
-        assert_eq!(mat.gl(0, 1, 0, 0), 1.0);
     }
 
     #[test]
@@ -608,5 +603,52 @@ mod tests {
             q.quantize_gls(gls, &mut got);
             assert_eq!(got, expected, "GL mismatch for {gls:?}");
         }
+    }
+
+    #[test]
+    fn gl_matrix_slice_samples_and_opt_quantizer() {
+        let mut mt = MarkerTable::new();
+        mt.push(0, 100, -1, "m0", "A", &["G"], None).unwrap(); // biallelic
+        mt.push(0, 200, -1, "m1", "C", &["T", "A"], None).unwrap(); // triallelic
+        let markers = Arc::new(mt);
+        let samples = Arc::new(
+            SampleTable::all_diploid(vec!["S0".into(), "S1".into(), "S2".into(), "S3".into()])
+                .unwrap(),
+        );
+        let mut builder = GlMatrix::builder(markers, samples);
+        builder
+            .push_marker_pls(&[0, 10, 40, 15, 0, 25, 30, 5, 0, 0, 0, 0])
+            .unwrap();
+        let m1_pls: Vec<u8> = (0u8..24).collect();
+        builder.push_marker_pls(&m1_pls).unwrap();
+        let mat = builder.build().unwrap();
+
+        let sub = mat.slice_samples(1, 3).unwrap();
+        assert_eq!(sub.n_samples(), 2);
+        assert_eq!(sub.samples().ids(), &["S1", "S2"]);
+        for s in 0..2 {
+            assert_eq!(sub.biallelic_gl_4(0, s), mat.biallelic_gl_4(0, s + 1));
+            for a1 in 0..3 {
+                for a2 in 0..3 {
+                    assert_eq!(sub.gl(1, s, a1, a2), mat.gl(1, s + 1, a1, a2));
+                }
+            }
+        }
+
+        let q = PlQuantizer::new(5000.0);
+        let mut out3 = [0u8; 3];
+        q.quantize_opt_pls(&[None, None, None], 2, &mut out3);
+        assert_eq!(out3, [0, 0, 0]);
+        q.quantize_opt_pls(&[Some(0), None, Some(10)], 2, &mut out3);
+        assert_eq!(out3, [0, 255, 10]);
+        q.quantize_opt_pls(&[Some(0), Some(10)], 2, &mut out3);
+        assert_eq!(out3, [0, 255, 10]);
+        q.quantize_opt_gls(&[Some(-0.1), None, Some(-1.1)], 2, &mut out3);
+        assert_eq!(out3, [0, 255, 10]);
+        q.quantize_opt_gls(&[Some(0.0), Some(-1.0)], 2, &mut out3);
+        assert_eq!(out3, [0, 255, 10]);
+        let mut out6 = [0u8; 6];
+        q.quantize_opt_pls(&[Some(0), Some(20), Some(10)], 3, &mut out6);
+        assert_eq!(out6, [0, 255, 20, 255, 255, 10]);
     }
 }

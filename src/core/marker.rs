@@ -73,57 +73,216 @@ impl ChromInterval {
             end,
         })
     }
+}
 
-    /// Parses a chromosome interval string in Beagle's format:
-    /// `[chrom]`, `[chrom]:`, `[chrom]:[start]-[end]`, `[chrom]:[start]-`, `[chrom]:-[end]`.
+/// Parses `[chrom]`, `[chrom]:`, `[chrom]:[start]-[end]`, `[chrom]:[start]-`, `[chrom]:-[end]`
+/// into `(chrom, start, end)`.
+fn parse_chrom_interval_parts(s: &str) -> Result<(&str, i32, i32)> {
+    let s = s.trim();
+    if s.is_empty() {
+        bail!("empty chromosome interval");
+    }
+    let Some(chr_delim) = s.rfind(':') else {
+        if s == "." || s.chars().any(char::is_whitespace) {
+            bail!("invalid chromosome identifier: {s:?}");
+        }
+        return Ok((s, i32::MIN, i32::MAX));
+    };
+    let chrom = &s[..chr_delim];
+    if chrom.is_empty() || chrom == "." || chrom.chars().any(char::is_whitespace) {
+        bail!("invalid chromosome identifier: {chrom:?}");
+    }
+    if chr_delim == s.len() - 1 {
+        return Ok((chrom, i32::MIN, i32::MAX));
+    }
+    let pos_delim = s
+        .rfind('-')
+        .ok_or_else(|| anyhow::anyhow!("invalid chrom interval: {s}"))?;
+    if pos_delim <= chr_delim || chr_delim + 2 == s.len() {
+        bail!("invalid chrom interval: {s}");
+    }
+    let start_str = &s[chr_delim + 1..pos_delim];
+    let end_str = &s[pos_delim + 1..];
+    let start = if start_str.is_empty() {
+        i32::MIN
+    } else {
+        start_str
+            .parse::<i32>()
+            .map_err(|_| anyhow::anyhow!("invalid interval start in {s}"))?
+    };
+    let end = if end_str.is_empty() {
+        i32::MAX
+    } else {
+        end_str
+            .parse::<i32>()
+            .map_err(|_| anyhow::anyhow!("invalid interval end in {s}"))?
+    };
+    if start > end {
+        bail!("invalid chrom interval (start > end): {s}");
+    }
+    Ok((chrom, start, end))
+}
+
+/// Chromosome interval keyed by chromosome name prior to read-only resolution against `ChromIds`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NamedChromInterval {
+    pub chrom: String,
+    pub start: i32,
+    pub end: i32,
+}
+
+impl NamedChromInterval {
+    /// Parses a named interval string (`[chrom]`, `[chrom]:`, `[chrom]:[start]-[end]`, `[chrom]:[start]-`, `[chrom]:-[end]`).
+    pub fn parse(s: &str) -> Result<Self> {
+        let (chrom, start, end) = parse_chrom_interval_parts(s)?;
+        Ok(Self {
+            chrom: chrom.to_owned(),
+            start,
+            end,
+        })
+    }
+}
+
+/// Haploid genomic regions (e.g., `Y`, non-PAR `X`) with optional diploid PAR carve-outs.
+///
+/// Named intervals are kept unresolved until read-only lookup against `ChromIds`, ensuring
+/// VCF/BCF `##contig` headers are never polluted with unused contig names.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HaploidRegions {
+    named_include: Vec<NamedChromInterval>,
+    named_par: Vec<NamedChromInterval>,
+    include: Vec<ChromInterval>,
+    exclude_par: Vec<ChromInterval>,
+}
+
+impl HaploidRegions {
+    /// Parses comma-separated or repeated haploid and optional PAR interval specs.
+    pub fn from_specs(haploid_specs: &[String], par_specs: &[String]) -> Result<Self> {
+        let mut named_include = Vec::new();
+        for spec in haploid_specs {
+            for tok in spec.split(',') {
+                let t = tok.trim();
+                if t.is_empty() {
+                    bail!("empty interval token in --haploid-contigs specification: {spec:?}");
+                }
+                named_include.push(NamedChromInterval::parse(t)?);
+            }
+        }
+        let mut named_par = Vec::new();
+        for spec in par_specs {
+            for tok in spec.split(',') {
+                let t = tok.trim();
+                if t.is_empty() {
+                    bail!("empty interval token in --par specification: {spec:?}");
+                }
+                named_par.push(NamedChromInterval::parse(t)?);
+            }
+        }
+        if !named_par.is_empty() && named_include.is_empty() {
+            bail!("--par requires --haploid-contigs / --haploid-regions");
+        }
+        Ok(Self {
+            named_include,
+            named_par,
+            include: Vec::new(),
+            exclude_par: Vec::new(),
+        })
+    }
+
+    /// Constructs directly from already-resolved `ChromInterval` lists (primarily for tests).
+    pub fn from_intervals(include: Vec<ChromInterval>, exclude_par: Vec<ChromInterval>) -> Self {
+        Self {
+            named_include: Vec::new(),
+            named_par: Vec::new(),
+            include,
+            exclude_par,
+        }
+    }
+
+    /// Returns `true` if any haploid regions are configured (named or resolved).
+    #[inline]
+    pub fn has_any_configured(&self) -> bool {
+        !self.named_include.is_empty() || !self.include.is_empty()
+    }
+
+    /// Returns `true` if no resolved haploid intervals match any active chromosome.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.include.is_empty()
+    }
+
+    /// Resolves named intervals read-only against `chrom_ids` without mutating `chrom_ids`.
+    pub fn resolve_with_chrom_ids(&self, chrom_ids: &ChromIds) -> Self {
+        let mut include = self.include.clone();
+        for iv in &self.named_include {
+            if let Some(chrom_idx) = chrom_ids.get(&iv.chrom) {
+                let ci = ChromInterval {
+                    chrom_idx,
+                    start: iv.start,
+                    end: iv.end,
+                };
+                if !include.contains(&ci) {
+                    include.push(ci);
+                }
+            }
+        }
+        let mut exclude_par = self.exclude_par.clone();
+        for iv in &self.named_par {
+            if let Some(chrom_idx) = chrom_ids.get(&iv.chrom) {
+                let ci = ChromInterval {
+                    chrom_idx,
+                    start: iv.start,
+                    end: iv.end,
+                };
+                if !exclude_par.contains(&ci) {
+                    exclude_par.push(ci);
+                }
+            }
+        }
+        Self {
+            named_include: Vec::new(),
+            named_par: Vec::new(),
+            include,
+            exclude_par,
+        }
+    }
+
+    /// Returns `true` if `(chrom_idx, pos)` falls in an included haploid interval and not in PAR.
+    #[inline]
+    pub fn contains(&self, chrom_idx: u16, pos: u32) -> bool {
+        !self.include.is_empty()
+            && self.include.iter().any(|iv| iv.contains(chrom_idx, pos))
+            && !self.exclude_par.iter().any(|iv| iv.contains(chrom_idx, pos))
+    }
+
+    /// Builds a per-marker bitmask over `markers`.
+    /// Returns `None` if zero markers fall in haploid regions; otherwise `Some((mask, all_haploid))`.
+    pub fn marker_mask(&self, markers: &MarkerTable) -> Option<(crate::core::gt::BitArray, bool)> {
+        let n = markers.len();
+        if self.include.is_empty() || n == 0 {
+            return None;
+        }
+        let mut mask = crate::core::gt::BitArray::new(n);
+        let mut set_count = 0usize;
+        for m in 0..n {
+            if self.contains(markers.chrom_idx(m), markers.pos(m)) {
+                mask.set(m);
+                set_count += 1;
+            }
+        }
+        if set_count == 0 {
+            None
+        } else {
+            Some((mask, set_count == n))
+        }
+    }
+}
+
+/// Parses a chromosome interval string in Beagle's format:
+/// `[chrom]`, `[chrom]:`, `[chrom]:[start]-[end]`, `[chrom]:[start]-`, `[chrom]:-[end]`.
+impl ChromInterval {
     pub fn parse(s: &str, chrom_ids: &mut ChromIds) -> Result<Self> {
-        let s = s.trim();
-        if s.is_empty() {
-            bail!("empty chromosome interval");
-        }
-        let Some(chr_delim) = s.rfind(':') else {
-            let chrom_idx = chrom_ids.get_or_insert(s)?;
-            return Ok(Self {
-                chrom_idx,
-                start: i32::MIN,
-                end: i32::MAX,
-            });
-        };
-        if chr_delim == s.len() - 1 {
-            let chrom = &s[..chr_delim];
-            let chrom_idx = chrom_ids.get_or_insert(chrom)?;
-            return Ok(Self {
-                chrom_idx,
-                start: i32::MIN,
-                end: i32::MAX,
-            });
-        }
-        let pos_delim = s
-            .rfind('-')
-            .ok_or_else(|| anyhow::anyhow!("invalid chrom interval: {s}"))?;
-        if pos_delim <= chr_delim || chr_delim + 2 == s.len() {
-            bail!("invalid chrom interval: {s}");
-        }
-        let start_str = &s[chr_delim + 1..pos_delim];
-        let end_str = &s[pos_delim + 1..];
-        let start = if start_str.is_empty() {
-            i32::MIN
-        } else {
-            start_str
-                .parse::<i32>()
-                .map_err(|_| anyhow::anyhow!("invalid interval start in {s}"))?
-        };
-        let end = if end_str.is_empty() {
-            i32::MAX
-        } else {
-            end_str
-                .parse::<i32>()
-                .map_err(|_| anyhow::anyhow!("invalid interval end in {s}"))?
-        };
-        if start > end {
-            bail!("invalid chrom interval (start > end): {s}");
-        }
-        let chrom = &s[..chr_delim];
+        let (chrom, start, end) = parse_chrom_interval_parts(s)?;
         let chrom_idx = chrom_ids.get_or_insert(chrom)?;
         Ok(Self {
             chrom_idx,
@@ -658,5 +817,54 @@ mod tests {
         assert!(mt.push(0, 100, -1, "b", "A", &["G"], None).is_err());
         mt.push(1, 100, -1, "c", "A", &["G"], None).unwrap();
         assert!(mt.push(0, 300, -1, "d", "A", &["G"], None).is_err());
+    }
+
+    #[test]
+    fn haploid_regions_parse_par_and_no_chrom_pollution() {
+        // PAR without haploid contigs must fail.
+        assert!(HaploidRegions::from_specs(&[], &["X:1-200000".into()]).is_err());
+
+        let hr = HaploidRegions::from_specs(
+            &["Y,X".into(), "chrX:2781480-155701382".into(), "chr1:100-".into(), "chr2:-50".into()],
+            &["X:10001-2781479,X:155701383-156030895".into()],
+        )
+        .unwrap();
+        assert!(hr.has_any_configured());
+        assert!(hr.is_empty());
+
+        // Resolving against ChromIds containing only chr22 must NOT insert X, Y, chrX, etc.
+        let mut ids = ChromIds::new();
+        let c22 = ids.get_or_insert("chr22").unwrap();
+        assert_eq!(ids.len(), 1);
+        let resolved_22 = hr.resolve_with_chrom_ids(&ids);
+        assert_eq!(ids.len(), 1);
+        assert!(resolved_22.is_empty());
+        assert!(!resolved_22.contains(c22, 500_000));
+
+        // Now resolve against ChromIds containing X and Y.
+        let cx = ids.get_or_insert("X").unwrap();
+        let cy = ids.get_or_insert("Y").unwrap();
+        let resolved = hr.resolve_with_chrom_ids(&ids);
+        assert_eq!(ids.len(), 3); // chr22, X, Y — chrX/chr1/chr2 not polluted
+        assert!(!resolved.is_empty());
+        assert!(resolved.contains(cy, 100));
+        assert!(!resolved.contains(cx, 10_001)); // PAR1 start
+        assert!(!resolved.contains(cx, 2_781_479)); // PAR1 end
+        assert!(resolved.contains(cx, 2_781_480)); // non-PAR
+        assert!(resolved.contains(cx, 155_701_382)); // non-PAR end
+        assert!(!resolved.contains(cx, 155_701_383)); // PAR2 start
+        assert!(!resolved.contains(cx, 156_030_895)); // PAR2 end
+        assert!(resolved.contains(cx, 156_030_896)); // beyond PAR2
+        assert!(!resolved.contains(c22, 500_000));
+
+        let mut mt = MarkerTable::new();
+        mt.push(cx, 50_000, -1, "par1", "A", &["G"], None).unwrap();
+        mt.push(cx, 5_000_000, -1, "nonpar", "A", &["G"], None).unwrap();
+        mt.push(cx, 155_800_000, -1, "par2", "A", &["G"], None).unwrap();
+        let (mask, all_hap) = resolved.marker_mask(&mt).unwrap();
+        assert!(!all_hap);
+        assert!(!mask.get(0));
+        assert!(mask.get(1));
+        assert!(!mask.get(2));
     }
 }

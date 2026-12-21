@@ -356,7 +356,7 @@ pub struct RefPbwtIbs {
     last_word_mask: u64,
     targ_is_1bit_per_marker: bool,
     n_haps_per_step: usize,
-    seed: i64,
+    seed: u64,
     step_cluster_starts: Vec<usize>,
     step_m_start: Vec<usize>,
     step_m_end: Vec<usize>,
@@ -1442,7 +1442,7 @@ fn select_neighbors<const FWD: bool>(
     ckpt_marker: i32,
     min_match_len: usize,
     quota: usize,
-    seed: i64,
+    seed: u64,
     step: usize,
     skip: &[u32],
     score_opp: impl Fn(u32) -> i32,
@@ -1536,7 +1536,7 @@ fn select_neighbors<const FWD: bool>(
                 let idx = (offset + (k * block_len) / n_cands) % block_len;
                 let h = eligible[idx];
                 let opp = score_opp(h);
-                let tie_h = splitmix64((seed as u64) ^ ((step as u64) << 32) ^ (h as u64));
+                let tie_h = splitmix64(seed ^ ((step as u64) << 32) ^ (h as u64));
                 tie_scored.push((opp, tie_h, h));
             }
             tie_scored.sort_unstable_by(|x, y| {
@@ -1554,7 +1554,7 @@ fn select_neighbors<const FWD: bool>(
 
 #[inline]
 fn plateau_offset(
-    seed: i64,
+    seed: u64,
     step: usize,
     p: usize,
     best_d: i32,
@@ -1562,7 +1562,7 @@ fn plateau_offset(
     block_len: usize,
 ) -> usize {
     let h = splitmix64(
-        (seed as u64)
+        seed
             ^ ((step as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
             ^ ((p as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9))
             ^ (((best_d as i64) as u64).wrapping_mul(0x94d0_49bb_1331_11eb))
@@ -1696,14 +1696,14 @@ mod tests {
     use super::*;
     use crate::imp::imp_ibs::ImpIbs;
     use crate::core::{
-        BeagleRng, ChromIds, Config, GeneticMap, HaplotypeMatrix, ImpIbsMode, MarkerIndices,
+        ChromIds, Config, GeneticMap, HaplotypeMatrix, ImpIbsMode, MarkerIndices,
         MarkerTable, RefPanel, RefRecord, SampleTable, Window,
     };
     use std::sync::Arc;
 
     #[test]
     fn fm_index_cursor_matches_bruteforce_pbwt_order_biallelic_and_multiallelic() {
-        let mut rng = BeagleRng::new(12345);
+        let mut rng = fastrand::Rng::with_seed(12345);
         for &n_ref in &[63usize, 64, 65, 128, 150] {
             let n_markers = 135; // spans multiple 64-marker words + tail
             let mut ref_alleles = Vec::with_capacity(n_markers);
@@ -1717,7 +1717,7 @@ mod tests {
                     2
                 };
                 n_alleles.push(na as u16);
-                let col: Vec<u8> = (0..n_ref).map(|_| rng.next_usize(na) as u8).collect();
+                let col: Vec<u8> = (0..n_ref).map(|_| rng.usize(0..na) as u8).collect();
                 ref_alleles.push(col.into_boxed_slice());
             }
 
@@ -1734,7 +1734,7 @@ mod tests {
                         if trial % 3 == 0 && m % 23 == 0 {
                             n_alleles[m] as u8 // unseen out-of-range allele
                         } else {
-                            rng.next_usize(n_alleles[m] as usize) as u8
+                            rng.usize(0..n_alleles[m] as usize) as u8
                         }
                     })
                     .collect();
@@ -1808,11 +1808,11 @@ mod tests {
         let n_ref_samples = 20usize;
         let n_ref_haps = n_ref_samples * 2;
         let true_donor = 39usize;
-        let mut rng = BeagleRng::new(77);
-        let targ0_alleles: Vec<u8> = (0..n_markers).map(|_| rng.next_usize(2) as u8).collect();
+        let mut rng = fastrand::Rng::with_seed(77);
+        let targ0_alleles: Vec<u8> = (0..n_markers).map(|_| rng.usize(0..2) as u8).collect();
         let mut records = Vec::with_capacity(n_markers);
         for (m, &t0) in targ0_alleles.iter().enumerate() {
-            let mut col: Vec<u8> = (0..n_ref_haps).map(|_| rng.next_usize(2) as u8).collect();
+            let mut col: Vec<u8> = (0..n_ref_haps).map(|_| rng.usize(0..2) as u8).collect();
             col[true_donor] = if m == 100 { 1 - t0 } else { t0 };
             records.push(RefRecord::dense_from_alleles(2, &col));
         }
@@ -1833,8 +1833,8 @@ mod tests {
             flat_targ.push(t0);
             flat_targ.push(1 - t0);
             for _ in 1..n_targ_samples {
-                flat_targ.push(rng.next_usize(2) as u8);
-                flat_targ.push(rng.next_usize(2) as u8);
+                flat_targ.push(rng.usize(0..2) as u8);
+                flat_targ.push(rng.usize(0..2) as u8);
             }
         }
         let phased_targ =
@@ -1856,7 +1856,7 @@ mod tests {
             imp_states: 8, // 4 steps -> n_haps_per_step = 2 (tight quota: 1 fwd + 1 bwd)
             imp_segment: 6.0,
             imp_step: 0.1,
-            seed: -99999,
+            seed: 12345,
             ..Default::default()
         };
         (cfg, window, phased_targ, true_donor)
@@ -1946,8 +1946,8 @@ mod tests {
         // - donor 14 matches target everywhere EXCEPT at step 0's forward checkpoint tm_end!
         // - donor 15 matches target everywhere cleanly
         // - haps 0..13 have opposite alleles everywhere EXCEPT matching at tm_end (1-SNP distractor!)
-        let mut rng = BeagleRng::new(91);
-        let targ0: Vec<u8> = (0..n_markers).map(|_| rng.next_usize(2) as u8).collect();
+        let mut rng = fastrand::Rng::with_seed(91);
+        let targ0: Vec<u8> = (0..n_markers).map(|_| rng.usize(0..2) as u8).collect();
         let mut records = Vec::with_capacity(n_markers);
         let tmp_cfg = Config {
             imp_ibs_mode: ImpIbsMode::Pbwt,
@@ -2024,7 +2024,7 @@ mod tests {
             tm_end0 as i32,
             step0_len / 2,
             4,
-            -99999,
+            42,
             0,
             &[],
             |_| 0,
@@ -2056,7 +2056,7 @@ mod tests {
             pbwt.step_m_start[1] as i32,
             1,
             1,
-            -99999,
+            42,
             1,
             &[15],
             |_| 0,
@@ -2080,7 +2080,7 @@ mod tests {
             10,
             1,
             2,
-            -99999,
+            42,
             0,
             &[],
             |h| match h {
@@ -2112,11 +2112,11 @@ mod tests {
 
     #[test]
     fn transpose_64x64_matches_naive() {
-        let mut rng = BeagleRng::new(2026);
+        let mut rng = fastrand::Rng::with_seed(2026);
         let mut mat = [0u64; 64];
         for row in &mut mat {
-            let lo = rng.next_usize(1usize << 32) as u64;
-            let hi = rng.next_usize(1usize << 32) as u64;
+            let lo = rng.u32(..) as u64;
+            let hi = rng.u32(..) as u64;
             *row = lo | (hi << 32);
         }
         let orig = mat;
@@ -2154,10 +2154,10 @@ mod tests {
                 .unwrap();
         }
         let markers = Arc::new(markers);
-        let mut rng = BeagleRng::new(31415 + (n_markers as i64) + i64::from(multiallelic));
+        let mut rng = fastrand::Rng::with_seed(31415 + (n_markers as u64) + u64::from(multiallelic));
         let mut records = Vec::with_capacity(n_markers);
         for (m, &na) in n_als.iter().enumerate() {
-            let col: Vec<u8> = (0..n_ref_haps).map(|_| rng.next_usize(na) as u8).collect();
+            let col: Vec<u8> = (0..n_ref_haps).map(|_| rng.usize(0..na) as u8).collect();
             let _ = m;
             records.push(RefRecord::dense_from_alleles(na as u16, &col));
         }
@@ -2175,7 +2175,7 @@ mod tests {
         let mut flat_targ = Vec::with_capacity(n_markers * n_targ_haps);
         for (m, &na) in n_als.iter().enumerate() {
             for h in 0..n_targ_haps {
-                let mut val = rng.next_usize(na) as u8;
+                let mut val = rng.usize(0..na) as u8;
                 // Copy chunks from matching ref haps so PBWT has non-trivial long matches + ties.
                 if (m / 30 + h) % 3 != 0 {
                     let donor = h % n_ref_haps;
@@ -2203,7 +2203,7 @@ mod tests {
             imp_states: 24,
             imp_segment: 6.0,
             imp_step: 0.05,
-            seed: -99999,
+            seed: 12345,
             ..Default::default()
         };
         (cfg, window, phased_targ)
@@ -2272,7 +2272,7 @@ mod tests {
                     imp_segment: 6.0,
                     imp_step: 0.05,
                     cluster: 0.0,
-                    seed: -99999,
+                    seed: 12345,
                     ..Default::default()
                 };
                 if n_markers <= 20 {

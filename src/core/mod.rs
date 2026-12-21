@@ -20,7 +20,10 @@ pub use gt::{
     BiallelicRowBuilder, BitArray, CarrierList, HaplotypeMatrix, RefPanel, RefRecord, TargetGT,
     TargetRow,
 };
-pub use marker::{ChromIds, ChromInterval, MarkerTable, bits_per_allele, n_genotypes};
-pub use rng::BeagleRng;
-pub use sample::{Pedigree, SampleTable};
+pub use marker::{
+    ChromIds, ChromInterval, HaploidRegions, MarkerTable, NamedChromInterval, bits_per_allele,
+    n_genotypes,
+};
+pub use rng::{device_seed, shuffle_prefix};
+pub use sample::{Pedigree, SampleSex, SampleTable};
 pub use window::{MarkerIndices, Window};

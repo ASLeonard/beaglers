@@ -2,7 +2,7 @@
 //! `beagle4/main/{HapPairSampler,RecombHapPairSampler}.java`,
 //! `beagle4/haplotype/Weights.java`, and `beagle4/sample/SamplerData.java`.
 
-use crate::core::{BeagleRng, Config, GeneticMap, MarkerTable, Pedigree, RefPanel, profiler};
+use crate::core::{Config, GeneticMap, MarkerTable, Pedigree, RefPanel, profiler};
 use crate::gl::consensus::{ConsensusPhaser, GenotypeValues, HapPair};
 use crate::gl::dag::{Dag, ImmutableDag, LinkageEquilibriumDag, MergeableDag};
 use crate::gl::gl_view::GlView;
@@ -47,24 +47,24 @@ impl GlBaumWorkspace {
         }
     }
 
-    fn prepare_single(&mut self, seed: i64, n_copies: usize, n_markers: usize) {
+    fn prepare_single(&mut self, seed: u64, n_copies: usize, n_markers: usize) {
         if self.single_state.alleles1.is_empty() && !self.recomb_state.alleles1.is_empty() {
             std::mem::swap(&mut self.single_state.alleles1, &mut self.recomb_state.alleles1);
             std::mem::swap(&mut self.single_state.alleles2, &mut self.recomb_state.alleles2);
         }
-        self.single_state.rng = BeagleRng::new(seed);
+        self.single_state.rng = fastrand::Rng::with_seed(seed);
         self.single_state.node1.resize(n_copies, 0);
         self.single_state.node2.resize(n_copies, 0);
         self.single_state.node_value.resize(n_copies, 0.0);
         Self::resize_hap_bufs(&mut self.single_state.alleles1, &mut self.single_state.alleles2, n_copies, n_markers);
     }
 
-    fn prepare_recomb(&mut self, seed: i64, n_copies: usize, n_markers: usize) {
+    fn prepare_recomb(&mut self, seed: u64, n_copies: usize, n_markers: usize) {
         if self.recomb_state.alleles1.is_empty() && !self.single_state.alleles1.is_empty() {
             std::mem::swap(&mut self.recomb_state.alleles1, &mut self.single_state.alleles1);
             std::mem::swap(&mut self.recomb_state.alleles2, &mut self.single_state.alleles2);
         }
-        self.recomb_state.rng = BeagleRng::new(seed);
+        self.recomb_state.rng = fastrand::Rng::with_seed(seed);
         self.recomb_state.node1.resize(n_copies, 0);
         self.recomb_state.node2.resize(n_copies, 0);
         self.recomb_state.base_tr_prob.resize(n_copies, 0.0);
@@ -195,6 +195,25 @@ pub fn compute_weights(ped: &Pedigree, hap_pairs: &[HapPair], n_ref_haps: usize)
     weights
 }
 
+fn compute_weights_for_gl(
+    ped: &Pedigree,
+    gl: &GlView<'_>,
+    hap_pairs: &[HapPair],
+    n_ref_haps: usize,
+) -> Vec<f32> {
+    let mut weights = compute_weights(ped, hap_pairs, n_ref_haps);
+    if gl.is_all_haploid() && gl.base().samples().any_hemizygous() {
+        let samples = gl.base().samples();
+        for (i, hp) in hap_pairs.iter().enumerate() {
+            if samples.is_hemizygous(hp.sample_index) {
+                weights[2 * i] *= 0.5;
+                weights[2 * i + 1] *= 0.5;
+            }
+        }
+    }
+    weights
+}
+
 /// Computes recombination probabilities between adjacent markers matching
 /// `beagle4/sample/SamplerData.java` and `beagle4/main/CurrentData.java`.
 pub fn compute_recomb_rate(
@@ -253,9 +272,17 @@ pub fn compute_recomb_rate(
 }
 
 #[inline]
-fn per_sample_seeds(seed: i64, n_samples: usize) -> Vec<i64> {
-    let mut rng = BeagleRng::new(seed);
-    (0..n_samples).map(|_| rng.next_long()).collect()
+fn per_sample_seeds(seed: u64, n_samples: usize) -> Vec<u64> {
+    per_sample_seeds_offset(seed, 0, n_samples)
+}
+
+#[inline]
+fn per_sample_seeds_offset(seed: u64, sample_offset: usize, count: usize) -> Vec<u64> {
+    let mut rng = fastrand::Rng::with_seed(seed);
+    for _ in 0..sample_offset {
+        let _ = rng.u64(..);
+    }
+    (0..count).map(|_| rng.u64(..)).collect()
 }
 
 fn run_parallel_sampling(
@@ -333,14 +360,14 @@ pub struct HapPairSampler;
 
 impl HapPairSampler {
     /// Initial haplotype sampling under a `LinkageEquilibriumDag`.
-    pub fn initial_haps(config: &Config, gl: &GlView<'_>, iter_seed: i64) -> Result<Vec<HapPair>> {
+    pub fn initial_haps(config: &Config, gl: &GlView<'_>, iter_seed: u64) -> Result<Vec<HapPair>> {
         Self::initial_haps_with_pool(config, gl, iter_seed, &GlBaumPool::new())
     }
 
     pub fn initial_haps_with_pool(
         config: &Config,
         gl: &GlView<'_>,
-        iter_seed: i64,
+        iter_seed: u64,
         pool: &GlBaumPool,
     ) -> Result<Vec<HapPair>> {
         let dag = {
@@ -369,7 +396,7 @@ impl HapPairSampler {
         hap_pairs: &[HapPair],
         use_rev_dag: bool,
         gv: Option<&mut GenotypeValues>,
-        iter_seed: i64,
+        iter_seed: u64,
     ) -> Result<Vec<HapPair>> {
         Self::sample_with_pool(
             config,
@@ -393,13 +420,13 @@ impl HapPairSampler {
         hap_pairs: &[HapPair],
         use_rev_dag: bool,
         gv: Option<&mut GenotypeValues>,
-        iter_seed: i64,
+        iter_seed: u64,
         pool: &GlBaumPool,
     ) -> Result<Vec<HapPair>> {
         let dag = {
             let _prof = profiler::guard_gl_dag();
             let n_ref_haps = ref_panel.map_or(0, |r| r.n_haps());
-            let weights = compute_weights(ped, hap_pairs, n_ref_haps);
+            let weights = compute_weights_for_gl(ped, gl_fwd, hap_pairs, n_ref_haps);
             let (mut flat_buf, mut chunk_costs) = pool.take_dag_buffers();
             let dag_res = MergeableDag::from_hap_pairs_pooled(
                 gl_fwd.base().markers_arc().clone(),
@@ -432,7 +459,7 @@ impl HapPairSampler {
         dag: &D,
         gl: &GlView<'_>,
         n_copies: usize,
-        iter_seed: i64,
+        iter_seed: u64,
         sample_range: std::ops::Range<usize>,
         gv: Option<&mut GenotypeValues>,
     ) -> Vec<HapPair> {
@@ -451,8 +478,33 @@ impl HapPairSampler {
         dag: &D,
         gl: &GlView<'_>,
         n_copies: usize,
-        iter_seed: i64,
+        iter_seed: u64,
         sample_range: std::ops::Range<usize>,
+        gv: Option<&mut GenotypeValues>,
+        pool: &GlBaumPool,
+    ) -> Vec<HapPair> {
+        Self::sample_with_dag_and_pool_offset(
+            dag,
+            gl,
+            n_copies,
+            iter_seed,
+            sample_range,
+            0,
+            gv,
+            pool,
+        )
+    }
+
+    /// Like [`Self::sample_with_dag_and_pool`], offsetting RNG stream selection by
+    /// `global_sample_offset` so sliced chunks draw the exact same per-sample seeds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_with_dag_and_pool_offset<D: Dag>(
+        dag: &D,
+        gl: &GlView<'_>,
+        n_copies: usize,
+        iter_seed: u64,
+        sample_range: std::ops::Range<usize>,
+        global_sample_offset: usize,
         gv: Option<&mut GenotypeValues>,
         pool: &GlBaumPool,
     ) -> Vec<HapPair> {
@@ -460,9 +512,13 @@ impl HapPairSampler {
         let _prof_single = profiler::guard_gl_baum_single();
         let n_markers = dag.n_levels();
         let max_nodes = dag.max_nodes().max(1);
-        let seeds = per_sample_seeds(iter_seed, gl.n_samples());
-        run_parallel_sampling(gl, sample_range, max_nodes, pool, gv, |ws, sample, _offset, gv_slice| {
-            ws.prepare_single(seeds[sample], n_copies, n_markers);
+        let seeds = per_sample_seeds_offset(
+            iter_seed,
+            global_sample_offset + sample_range.start,
+            sample_range.len(),
+        );
+        run_parallel_sampling(gl, sample_range, max_nodes, pool, gv, |ws, sample, offset, gv_slice| {
+            ws.prepare_single(seeds[offset], n_copies, n_markers);
             let sink = match gv_slice {
                 Some(slice) => GtProbSink::AddGvF32(slice),
                 None => GtProbSink::None,
@@ -506,7 +562,7 @@ impl RecombHapPairSampler {
         hap_pairs: &[HapPair],
         use_rev_dag: bool,
         gv: Option<&mut GenotypeValues>,
-        iter_seed: i64,
+        iter_seed: u64,
     ) -> Result<Vec<HapPair>> {
         Self::sample_with_pool(
             config,
@@ -532,7 +588,7 @@ impl RecombHapPairSampler {
         hap_pairs: &[HapPair],
         use_rev_dag: bool,
         gv: Option<&mut GenotypeValues>,
-        iter_seed: i64,
+        iter_seed: u64,
         pool: &GlBaumPool,
     ) -> Result<Vec<HapPair>> {
         Self::sample_with_pool_weighted(
@@ -561,7 +617,7 @@ impl RecombHapPairSampler {
         use_rev_dag: bool,
         gv: Option<&mut GenotypeValues>,
         gv_weight: f32,
-        iter_seed: i64,
+        iter_seed: u64,
         pool: &GlBaumPool,
     ) -> Result<Vec<HapPair>> {
         let markers = gl_fwd.base().markers_arc();
@@ -569,7 +625,7 @@ impl RecombHapPairSampler {
             let _prof = profiler::guard_gl_dag();
             let consensus = ConsensusPhaser::run(markers, hap_pairs);
             let n_ref_haps = ref_panel.map_or(0, |r| r.n_haps());
-            let weights = compute_weights(ped, &consensus, n_ref_haps);
+            let weights = compute_weights_for_gl(ped, gl_fwd, &consensus, n_ref_haps);
             let (mut flat_buf, mut chunk_costs) = pool.take_dag_buffers();
             let dag_res = MergeableDag::from_hap_pairs_pooled(
                 markers.clone(),
@@ -658,7 +714,7 @@ impl RecombHapPairSampler {
         p_recomb: &[f32],
         chunk_consensus: Option<&[HapPair]>,
         n_copies: usize,
-        iter_seed: i64,
+        iter_seed: u64,
         sample_range: std::ops::Range<usize>,
         gv: Option<&mut GenotypeValues>,
     ) -> Vec<HapPair> {
@@ -682,7 +738,7 @@ impl RecombHapPairSampler {
         p_recomb: &[f32],
         chunk_consensus: Option<&[HapPair]>,
         n_copies: usize,
-        iter_seed: i64,
+        iter_seed: u64,
         sample_range: std::ops::Range<usize>,
         gv: Option<&mut GenotypeValues>,
         pool: &GlBaumPool,
@@ -708,8 +764,39 @@ impl RecombHapPairSampler {
         p_recomb: &[f32],
         chunk_consensus: Option<&[HapPair]>,
         n_copies: usize,
-        iter_seed: i64,
+        iter_seed: u64,
         sample_range: std::ops::Range<usize>,
+        gv: Option<&mut GenotypeValues>,
+        gv_weight: f32,
+        pool: &GlBaumPool,
+    ) -> Vec<HapPair> {
+        Self::sample_chunk_with_ref_rdag_and_pool_weighted_offset(
+            rdag,
+            gl,
+            p_recomb,
+            chunk_consensus,
+            n_copies,
+            iter_seed,
+            sample_range,
+            0,
+            gv,
+            gv_weight,
+            pool,
+        )
+    }
+
+    /// Like [`Self::sample_chunk_with_ref_rdag_and_pool_weighted`], offsetting RNG stream
+    /// selection by `global_sample_offset` so sliced chunks draw the exact same per-sample seeds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_chunk_with_ref_rdag_and_pool_weighted_offset(
+        rdag: &RestrictedDag,
+        gl: &GlView<'_>,
+        p_recomb: &[f32],
+        chunk_consensus: Option<&[HapPair]>,
+        n_copies: usize,
+        iter_seed: u64,
+        sample_range: std::ops::Range<usize>,
+        global_sample_offset: usize,
         gv: Option<&mut GenotypeValues>,
         gv_weight: f32,
         pool: &GlBaumPool,
@@ -719,7 +806,11 @@ impl RecombHapPairSampler {
         let reversed = gl.is_reversed();
         let n_markers = gl.n_markers();
         let max_nodes = rdag.dag().max_nodes().max(1);
-        let seeds = per_sample_seeds(iter_seed, gl.n_samples());
+        let seeds = per_sample_seeds_offset(
+            iter_seed,
+            global_sample_offset + sample_range.start,
+            sample_range.len(),
+        );
 
         run_parallel_sampling(
             gl,
@@ -728,7 +819,7 @@ impl RecombHapPairSampler {
             pool,
             gv,
             |ws, sample, offset, gv_slice| {
-                ws.prepare_recomb(seeds[sample], n_copies, n_markers);
+                ws.prepare_recomb(seeds[offset], n_copies, n_markers);
                 match chunk_consensus {
                     None => ws.permitted.reset_all_dag_edges(),
                     Some(consensus) => {

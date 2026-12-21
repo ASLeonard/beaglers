@@ -1171,7 +1171,7 @@ impl ImputedWriter for PlinkPgenWriter {
             samples,
             self.pedigree.as_ref(),
             Some("#FID\tIID\tPAT\tMAT\tSEX"),
-            "\t0",
+            "",
         )?;
 
         // 2. Open .pvar and write metadata header

@@ -455,7 +455,7 @@ impl PbwtIbsData {
         let fpd = phase_data.fpd();
         let cfg = &fpd.config;
         let n_threads = rayon::current_num_threads()
-            .min(cfg.nthreads.max(1))
+            .min(cfg.threads.max(1))
             .max(1);
         let n_its = cfg.burnin + cfg.iterations;
         let n_haps = fpd.n_haps;
@@ -548,7 +548,7 @@ impl BatchProf {
 /// (`beagle5/phase/PbwtPhaseIbs.java`).
 pub struct PbwtPhaseIbs {
     fpd: Arc<FixedPhaseData>,
-    seed: i64,
+    seed: u64,
     it: usize,
     all_haps: Arc<HaplotypeMatrix>,
     steps_per_batch: usize,
@@ -649,7 +649,7 @@ impl PbwtPhaseIbs {
 
     fn ibs_haps<const FWD: bool, const PROF: bool>(
         fpd: &FixedPhaseData,
-        seed: i64,
+        seed: u64,
         coded_steps: &CodedSteps,
         data: &PbwtIbsData,
         batch: usize,
@@ -793,6 +793,8 @@ impl PbwtPhaseIbs {
         a: &[u32],
         ibs2_step: crate::phase::ibs2::Ibs2StepView<'_>,
         n_targ_haps: usize,
+        step_is_haploid: bool,
+        hemi_samples: Option<&[bool]>,
         bp: &mut BatchProf,
     ) -> i32 {
         let i = p.i as usize;
@@ -811,7 +813,12 @@ impl PbwtPhaseIbs {
                 }
                 let cand = a[idx] as usize;
                 let cand_s = cand >> 1;
-                let is_ibs2 = if cand_s == s1 {
+                let is_ibs2 = if cand_s == s1
+                    || (step_is_haploid
+                        && cand < n_targ_haps
+                        && (cand & 1) == 1
+                        && hemi_samples.is_some_and(|hm| hm[cand_s]))
+                {
                     true
                 } else if cand >= n_targ_haps {
                     if PROF {
@@ -845,7 +852,7 @@ impl PbwtPhaseIbs {
     #[allow(clippy::too_many_arguments)]
     fn select<const FWD: bool, const PROF: bool>(
         fpd: &FixedPhaseData,
-        seed: i64,
+        seed: u64,
         data: &PbwtIbsData,
         step: usize,
         a: &[u32],
@@ -855,8 +862,7 @@ impl PbwtPhaseIbs {
         selected: &mut [i32],
         bp: &mut BatchProf,
     ) {
-        let step_seed =
-            (seed as u64).wrapping_add((step as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let step_seed = seed.wrapping_add((step as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let step_i32 = step as i32;
         let sentinel = if FWD { step_i32 + 2 } else { step_i32 - 2 };
         d[0] = sentinel;
@@ -868,6 +874,12 @@ impl PbwtPhaseIbs {
 
         let n_targ_haps = data.n_targ_haps;
         let ibs2_step = fpd.stage1_ibs2.step_view(step);
+        let step_is_haploid = fpd.is_stage1_step_haploid(step);
+        let hemi_samples = if step_is_haploid && fpd.stage1_targ_gt.samples().any_hemizygous() {
+            Some(fpd.stage1_targ_gt.samples().is_hemizygous_slice())
+        } else {
+            None
+        };
         let mut ring = [PendingSelect::default(); PREFETCH_DEPTH];
         let mut head = 0usize;
         let mut tail = 0usize;
@@ -907,6 +919,8 @@ impl PbwtPhaseIbs {
                             a,
                             ibs2_step,
                             n_targ_haps,
+                            step_is_haploid,
+                            hemi_samples,
                             bp,
                         );
                         if chosen >= 0 {
@@ -928,7 +942,15 @@ impl PbwtPhaseIbs {
         while tail < head {
             let p = ring[tail & PREFETCH_MASK];
             tail += 1;
-            let chosen = Self::find_non_ibs2_cand::<PROF>(p, a, ibs2_step, n_targ_haps, bp);
+            let chosen = Self::find_non_ibs2_cand::<PROF>(
+                p,
+                a,
+                ibs2_step,
+                n_targ_haps,
+                step_is_haploid,
+                hemi_samples,
+                bp,
+            );
             if chosen >= 0 {
                 selected[p.hap as usize] = chosen;
             }
@@ -941,7 +963,7 @@ impl PbwtPhaseIbs {
     }
 
     #[inline]
-    pub fn seed(&self) -> i64 {
+    pub fn seed(&self) -> u64 {
         self.seed
     }
 
@@ -1153,7 +1175,6 @@ fn expand_window<const FWD: bool>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::BeagleRng;
 
     fn ref_expand_fwd(i: usize, n_candidates: usize, step_i32: i32, d: &[i32]) -> (usize, usize) {
         let mut u = i;
@@ -1191,7 +1212,7 @@ mod tests {
 
     #[test]
     fn expand_window_matches_reference_exhaustively() {
-        let mut rng = BeagleRng::new(1234567);
+        let mut rng = fastrand::Rng::with_seed(1234567);
         let mut st_fwd = SparseExtrema::default();
         let mut st_bwd = SparseExtrema::default();
 
@@ -1204,8 +1225,8 @@ mod tests {
                     for x in 1..n_haps {
                         match mode {
                             0 => {
-                                d_fwd[x] = step - (rng.next_int(15) - 2);
-                                d_bwd[x] = step + (rng.next_int(15) - 2);
+                                d_fwd[x] = step - (rng.i32(0..15) - 2);
+                                d_bwd[x] = step + (rng.i32(0..15) - 2);
                             }
                             1 => {
                                 d_fwd[x] = step;
@@ -1265,16 +1286,16 @@ mod tests {
         let sample_ids: Vec<String> = (0..n_samples).map(|i| format!("S{i}")).collect();
         let samples = Arc::new(SampleTable::all_diploid(sample_ids).unwrap());
 
-        let mut rng = BeagleRng::new(4242);
+        let mut rng = fastrand::Rng::with_seed(4242);
         let mut alleles = vec![0i16; n_markers * n_samples * 2];
         let mut phased = BitArray::new(n_markers * n_samples);
         for m in 0..n_markers {
             for s in 0..n_samples {
                 let h = s * 2;
-                let a1 = if rng.next_int(5) == 0 { 1 } else { 0 };
+                let a1 = if rng.i32(0..5) == 0 { 1 } else { 0 };
                 let a2 = if s >= n_samples / 2 {
                     a1
-                } else if rng.next_int(5) == 0 {
+                } else if rng.i32(0..5) == 0 {
                     1
                 } else {
                     0
@@ -1300,14 +1321,15 @@ mod tests {
         .unwrap();
         let ped = Pedigree::unrelated(n_samples);
 
-        let build_for_threads = |nthreads: usize, em: bool, it: usize| {
+        let build_for_threads = |threads: usize, em: bool, it: usize| {
             let cfg = Config {
-                nthreads,
+                threads,
                 burnin: 2,
                 iterations: 4,
                 em,
                 buffer: 10.0,
                 step_scale: 1.0,
+                seed: 12345,
                 ..Config::default()
             };
             let fpd = Arc::new(FixedPhaseData::new(&cfg, &ped, &window, None).unwrap());

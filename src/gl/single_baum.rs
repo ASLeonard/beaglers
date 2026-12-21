@@ -1,13 +1,13 @@
 //! `SingleNodes`, `ForwardTraceArena`, and `SingleBaum`
 //! matching `beagle4/sample/{SingleNodes,SingleBaumLevel,SingleBaum}.java`.
 
-use crate::core::{BeagleRng, genotype_index};
+use crate::core::genotype_index;
 use crate::gl::consensus::HapPair;
 use crate::gl::dag::{Dag, ImmutableLevelSlices};
 use crate::gl::gl_view::GlView;
 
 const INITIAL_LEVEL_CAPACITY: usize = 400;
-const MIN_VALUE: f32 = 100.0 * f32::MIN_POSITIVE;
+const UNDERFLOW_FLOOR: f32 = 100.0 * f32::MIN_POSITIVE;
 const FLAT_NODE_LIMIT: usize = 256;
 const HASH_INIT_CAPACITY: usize = 1usize << 10;
 const BEAM_REL_CUTOFF: f32 = 1e-12;
@@ -716,6 +716,13 @@ pub(crate) struct BackwardScratch {
     pub(crate) bwd_scratch: Vec<f32>,
     pub(crate) gt_scratch: Vec<f32>,
     pub(crate) bwd_scaled_s2: Vec<f32>,
+    pub(crate) h_fwd_vals: Vec<f32>,
+    pub(crate) h_level_offsets: Vec<u32>,
+    pub(crate) h_fwd_nodes: Vec<f32>,
+    pub(crate) h_node_offsets: Vec<u32>,
+    pub(crate) h_used_fallback: Vec<bool>,
+    pub(crate) h_bwd_node: Vec<f32>,
+    pub(crate) h_prev_bwd_node: Vec<f32>,
 }
 
 /// Destination for posterior genotype probabilities during the backward pass.
@@ -741,6 +748,7 @@ impl GtProbSink<'_> {
         gt_probs_sum: f32,
         n_gt: usize,
         gt_scratch: &[f32],
+        is_hemi_haploid: bool,
     ) {
         match self {
             Self::None => {}
@@ -751,6 +759,13 @@ impl GtProbSink<'_> {
                     let inv_gt = 1.0 / gt_probs_sum;
                     for (g_dst, &g_src) in gp_dst.iter_mut().zip(gt_scratch[..n_gt].iter()) {
                         *g_dst = (g_src * inv_gt) as f64;
+                    }
+                } else if is_hemi_haploid {
+                    let n_al = gl.n_alleles(marker).max(1);
+                    let u = (1.0 / (n_al as f32)) as f64;
+                    gp_dst.fill(0.0);
+                    for a in 0..n_al {
+                        gp_dst[genotype_index(a, a)] = u;
                     }
                 } else {
                     let u = (1.0 / (n_gt.max(1) as f32)) as f64;
@@ -765,6 +780,12 @@ impl GtProbSink<'_> {
                     let inv_gt = 1.0 / gt_probs_sum;
                     for (g_dst, &g_src) in gv_dst.iter_mut().zip(gt_scratch[..n_gt].iter()) {
                         *g_dst += g_src * inv_gt;
+                    }
+                } else if is_hemi_haploid {
+                    let n_al = gl.n_alleles(marker).max(1);
+                    let u = 1.0f32 / (n_al as f32);
+                    for a in 0..n_al {
+                        gv_dst[genotype_index(a, a)] += u;
                     }
                 } else {
                     let u = 1.0f32 / (n_gt.max(1) as f32);
@@ -783,6 +804,12 @@ impl GtProbSink<'_> {
                     for (g_dst, &g_src) in gv_dst.iter_mut().zip(gt_scratch[..n_gt].iter()) {
                         *g_dst += g_src * inv_gt;
                     }
+                } else if is_hemi_haploid {
+                    let n_al = gl.n_alleles(marker).max(1);
+                    let u = w / (n_al as f32);
+                    for a in 0..n_al {
+                        gv_dst[genotype_index(a, a)] += u;
+                    }
                 } else {
                     let u = w / (n_gt.max(1) as f32);
                     for g_dst in gv_dst.iter_mut() {
@@ -798,7 +825,7 @@ impl GtProbSink<'_> {
 /// `GP` summation can run concurrently on `&ForwardTraceArena`.
 #[derive(Debug, Clone)]
 pub(crate) struct SingleSamplingState {
-    pub(crate) rng: BeagleRng,
+    pub(crate) rng: fastrand::Rng,
     pub(crate) node1: Vec<usize>,
     pub(crate) node2: Vec<usize>,
     pub(crate) node_value: Vec<f64>,
@@ -807,9 +834,9 @@ pub(crate) struct SingleSamplingState {
 }
 
 impl SingleSamplingState {
-    pub(crate) fn new(seed: i64, n_copies: usize, n_markers: usize) -> Self {
+    pub(crate) fn new(seed: u64, n_copies: usize, n_markers: usize) -> Self {
         Self {
-            rng: BeagleRng::new(seed),
+            rng: fastrand::Rng::with_seed(seed),
             node1: vec![0; n_copies],
             node2: vec![0; n_copies],
             node_value: vec![0.0; n_copies],
@@ -835,7 +862,7 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
     pub fn new(
         dag: &'a D,
         gl: &'a GlView<'a>,
-        seed: i64,
+        seed: u64,
         n_samples_per_individual: usize,
     ) -> Self {
         assert_eq!(dag.n_levels(), gl.n_markers());
@@ -856,8 +883,8 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
 
     /// Reseeds the RNG before reusing this scratch buffer on another sample.
     #[inline]
-    pub fn reseed(&mut self, seed: i64) {
-        self.sample_state.rng = BeagleRng::new(seed);
+    pub fn reseed(&mut self, seed: u64) {
+        self.sample_state.rng = fastrand::Rng::with_seed(seed);
     }
 
     /// Samples `n_samples_per_individual` phased `HapPair`s for `sample`, optionally
@@ -914,6 +941,17 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
         if n_markers == 0 {
             return 0;
         }
+        if gl.sample_all_haploid(sample) {
+            return Self::run_haploid_with_buffers(
+                dag,
+                gl,
+                sample,
+                n_copies,
+                sample_state,
+                bwd_scratch,
+                &mut gt_sink,
+            );
+        }
         Self::forward_algorithm(dag, gl, sample, trace, fwd_nodes);
         let visited = trace.total_states();
         match gt_sink {
@@ -947,6 +985,339 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
                     bwd_scratch,
                     &mut gt_sink,
                 );
+            }
+        }
+        visited
+    }
+
+    /// Exact 1D O(E) forward-backward HMM pass for hemizygous samples across all-haploid levels.
+    fn run_haploid_with_buffers(
+        dag: &D,
+        gl: &GlView<'_>,
+        sample: usize,
+        n_copies: usize,
+        st: &mut SingleSamplingState,
+        scratch: &mut BackwardScratch,
+        gt_sink: &mut GtProbSink<'_>,
+    ) -> usize {
+        let n_markers = dag.n_levels();
+        let last_m = n_markers - 1;
+        scratch.h_fwd_vals.clear();
+        scratch.h_level_offsets.clear();
+        scratch.h_level_offsets.reserve(n_markers + 1);
+        scratch.h_level_offsets.push(0);
+        scratch.h_used_fallback.clear();
+        scratch.h_used_fallback.reserve(n_markers);
+
+        let n_init_parent = dag.n_parent_nodes(0).max(1);
+        scratch.h_bwd_node.resize(n_init_parent, 0.0);
+        scratch.h_bwd_node[..n_init_parent].fill(0.0);
+        scratch.h_bwd_node[0] = 1.0;
+
+        let mut visited = 0usize;
+        for m in 0..n_markers {
+            let start = scratch.h_fwd_vals.len();
+            let mut sum = 0.0f32;
+            let mut used_fb = false;
+            if let Some(lvl) = dag.immutable_level_slices(m) {
+                let n_edges = lvl.edge_symbol.len();
+                visited += n_edges;
+                scratch.h_fwd_vals.resize(start + n_edges, 0.0);
+                let out = &mut scratch.h_fwd_vals[start..start + n_edges];
+                let fwd_node = &scratch.h_bwd_node[..lvl.n_parent_nodes];
+                for e in 0..n_edges {
+                    let pn = lvl.edge_parent_node[e] as usize;
+                    let nv = fwd_node[pn];
+                    let tp = lvl.cond_edge_prob[e];
+                    let sym = lvl.edge_symbol[e] as usize;
+                    let ep = gl.haploid_gl(m, sample, sym);
+                    let mut val = nv * tp * ep;
+                    if val < UNDERFLOW_FLOOR && nv > 0.0 && tp > 0.0 && ep > 0.0 {
+                        val = UNDERFLOW_FLOOR;
+                    }
+                    out[e] = val;
+                    sum += val;
+                }
+                if sum <= 0.0 {
+                    used_fb = true;
+                    sum = 0.0;
+                    for e in 0..n_edges {
+                        let pn = lvl.edge_parent_node[e] as usize;
+                        let nv = fwd_node[pn];
+                        let tp = lvl.cond_edge_prob[e];
+                        let mut val = nv * tp;
+                        if val < UNDERFLOW_FLOOR && nv > 0.0 && tp > 0.0 {
+                            val = UNDERFLOW_FLOOR;
+                        }
+                        out[e] = val;
+                        sum += val;
+                    }
+                }
+                scratch.h_prev_bwd_node.resize(lvl.n_child_nodes, 0.0);
+                scratch.h_prev_bwd_node[..lvl.n_child_nodes].fill(0.0);
+                if sum > 0.0 {
+                    let inv = 1.0 / sum;
+                    for e in 0..n_edges {
+                        let v = out[e] * inv;
+                        out[e] = v;
+                        scratch.h_prev_bwd_node[lvl.edge_child_node[e] as usize] += v;
+                    }
+                }
+            } else {
+                let n_edges = dag.n_edges_at(m);
+                let n_parent = dag.n_parent_nodes(m);
+                let n_child = dag.n_child_nodes(m);
+                visited += n_edges;
+                scratch.h_fwd_vals.resize(start + n_edges, 0.0);
+                let out = &mut scratch.h_fwd_vals[start..start + n_edges];
+                let fwd_node = &scratch.h_bwd_node[..n_parent];
+                for (e, dst) in out.iter_mut().enumerate().take(n_edges) {
+                    let pn = dag.parent_node(m, e);
+                    let nv = fwd_node[pn];
+                    let tp = dag.cond_edge_prob(m, e);
+                    let sym = dag.symbol(m, e);
+                    let ep = gl.haploid_gl(m, sample, sym);
+                    let mut val = nv * tp * ep;
+                    if val < UNDERFLOW_FLOOR && nv > 0.0 && tp > 0.0 && ep > 0.0 {
+                        val = UNDERFLOW_FLOOR;
+                    }
+                    *dst = val;
+                    sum += val;
+                }
+                if sum <= 0.0 {
+                    used_fb = true;
+                    sum = 0.0;
+                    for (e, dst) in out.iter_mut().enumerate().take(n_edges) {
+                        let pn = dag.parent_node(m, e);
+                        let nv = fwd_node[pn];
+                        let tp = dag.cond_edge_prob(m, e);
+                        let mut val = nv * tp;
+                        if val < UNDERFLOW_FLOOR && nv > 0.0 && tp > 0.0 {
+                            val = UNDERFLOW_FLOOR;
+                        }
+                        *dst = val;
+                        sum += val;
+                    }
+                }
+                scratch.h_prev_bwd_node.resize(n_child, 0.0);
+                scratch.h_prev_bwd_node[..n_child].fill(0.0);
+                if sum > 0.0 {
+                    let inv = 1.0 / sum;
+                    for e in 0..n_edges {
+                        let v = out[e] * inv;
+                        out[e] = v;
+                        scratch.h_prev_bwd_node[dag.child_node(m, e)] += v;
+                    }
+                }
+            }
+            scratch.h_used_fallback.push(used_fb);
+            scratch
+                .h_level_offsets
+                .push(u32::try_from(scratch.h_fwd_vals.len()).expect("haploid trace overflow"));
+            std::mem::swap(&mut scratch.h_bwd_node, &mut scratch.h_prev_bwd_node);
+        }
+
+        // Backward sampling: draw one edge/allele per copy and mirror onto alleles2.
+        for copy in 0..n_copies {
+            let mut next_pn = 0usize;
+            for m in (0..n_markers).rev() {
+                let start = scratch.h_level_offsets[m] as usize;
+                let end = scratch.h_level_offsets[m + 1] as usize;
+                let vals = &scratch.h_fwd_vals[start..end];
+                if vals.is_empty() {
+                    st.alleles1[copy][m] = 0;
+                    st.alleles2[copy][m] = 0;
+                    continue;
+                }
+                let (chosen, sym, pn) = if let Some(lvl) = dag.immutable_level_slices(m) {
+                    let edge = if m == last_m {
+                        let d = st.rng.f64();
+                        let mut acc = 0.0f64;
+                        let mut pick = vals.len() - 1;
+                        for (e, &v) in vals.iter().enumerate() {
+                            acc += v as f64;
+                            if d <= acc {
+                                pick = e;
+                                break;
+                            }
+                        }
+                        pick
+                    } else {
+                        let mut total = 0.0f64;
+                        let mut last_match = None;
+                        for (e, &v) in vals.iter().enumerate() {
+                            if lvl.edge_child_node[e] as usize == next_pn {
+                                total += v as f64;
+                                last_match = Some(e);
+                            }
+                        }
+                        if total > 0.0 {
+                            let d = st.rng.f64() * total;
+                            let mut acc = 0.0f64;
+                            let mut pick = last_match.unwrap_or(vals.len() - 1);
+                            for (e, &v) in vals.iter().enumerate() {
+                                if lvl.edge_child_node[e] as usize == next_pn {
+                                    acc += v as f64;
+                                    if d <= acc {
+                                        pick = e;
+                                        break;
+                                    }
+                                }
+                            }
+                            pick
+                        } else if let Some(e) = last_match {
+                            e
+                        } else {
+                            vals.len() - 1
+                        }
+                    };
+                    (
+                        edge,
+                        lvl.edge_symbol[edge] as usize,
+                        lvl.edge_parent_node[edge] as usize,
+                    )
+                } else {
+                    let edge = if m == last_m {
+                        let d = st.rng.f64();
+                        let mut acc = 0.0f64;
+                        let mut pick = vals.len() - 1;
+                        for (e, &v) in vals.iter().enumerate() {
+                            acc += v as f64;
+                            if d <= acc {
+                                pick = e;
+                                break;
+                            }
+                        }
+                        pick
+                    } else {
+                        let mut total = 0.0f64;
+                        let mut last_match = None;
+                        for (e, &v) in vals.iter().enumerate() {
+                            if dag.child_node(m, e) == next_pn {
+                                total += v as f64;
+                                last_match = Some(e);
+                            }
+                        }
+                        if total > 0.0 {
+                            let d = st.rng.f64() * total;
+                            let mut acc = 0.0f64;
+                            let mut pick = last_match.unwrap_or(vals.len() - 1);
+                            for (e, &v) in vals.iter().enumerate() {
+                                if dag.child_node(m, e) == next_pn {
+                                    acc += v as f64;
+                                    if d <= acc {
+                                        pick = e;
+                                        break;
+                                    }
+                                }
+                            }
+                            pick
+                        } else if let Some(e) = last_match {
+                            e
+                        } else {
+                            vals.len() - 1
+                        }
+                    };
+                    (edge, dag.symbol(m, edge), dag.parent_node(m, edge))
+                };
+                let _ = chosen;
+                st.alleles1[copy][m] = sym as u8;
+                st.alleles2[copy][m] = sym as u8;
+                next_pn = pn;
+            }
+        }
+
+        if matches!(gt_sink, GtProbSink::None) {
+            return visited;
+        }
+
+        // Exact 1D backward pass accumulating strictly homozygous posteriors.
+        let n_last_child = dag.n_child_nodes(last_m).max(1);
+        scratch.h_bwd_node.resize(n_last_child, 1.0);
+        scratch.h_bwd_node[..n_last_child].fill(1.0);
+
+        for m in (0..n_markers).rev() {
+            let start = scratch.h_level_offsets[m] as usize;
+            let end = scratch.h_level_offsets[m + 1] as usize;
+            let vals = &scratch.h_fwd_vals[start..end];
+            let n_gt = gl.n_genotypes(m);
+            if scratch.gt_scratch.len() < n_gt {
+                scratch.gt_scratch.resize(n_gt, 0.0);
+            }
+            scratch.gt_scratch[..n_gt].fill(0.0);
+            let use_fb = scratch.h_used_fallback[m];
+            let mut gt_probs_sum = 0.0f32;
+            let mut prev_bwd_sum = 0.0f32;
+
+            if let Some(lvl) = dag.immutable_level_slices(m) {
+                if m > 0 {
+                    scratch.h_prev_bwd_node.resize(lvl.n_parent_nodes, 0.0);
+                    scratch.h_prev_bwd_node[..lvl.n_parent_nodes].fill(0.0);
+                }
+                for (e, &fv) in vals.iter().enumerate() {
+                    let bv = scratch.h_bwd_node[lvl.edge_child_node[e] as usize];
+                    let sym = lvl.edge_symbol[e] as usize;
+                    let state_prob = fv * bv;
+                    scratch.gt_scratch[genotype_index(sym, sym)] += state_prob;
+                    gt_probs_sum += state_prob;
+                    if m > 0 {
+                        let ep = if use_fb {
+                            1.0
+                        } else {
+                            gl.haploid_gl(m, sample, sym)
+                        };
+                        let tp = lvl.cond_edge_prob[e];
+                        let mut contrib = bv * tp * ep;
+                        if contrib < UNDERFLOW_FLOOR && bv > 0.0 && tp > 0.0 && ep > 0.0 {
+                            contrib = UNDERFLOW_FLOOR;
+                        }
+                        scratch.h_prev_bwd_node[lvl.edge_parent_node[e] as usize] += contrib;
+                        prev_bwd_sum += contrib;
+                    }
+                }
+                if m > 0 && prev_bwd_sum > 0.0 {
+                    let inv = 1.0 / prev_bwd_sum;
+                    for v in &mut scratch.h_prev_bwd_node[..lvl.n_parent_nodes] {
+                        *v *= inv;
+                    }
+                }
+            } else {
+                let n_parent = dag.n_parent_nodes(m);
+                if m > 0 {
+                    scratch.h_prev_bwd_node.resize(n_parent, 0.0);
+                    scratch.h_prev_bwd_node[..n_parent].fill(0.0);
+                }
+                for (e, &fv) in vals.iter().enumerate() {
+                    let bv = scratch.h_bwd_node[dag.child_node(m, e)];
+                    let sym = dag.symbol(m, e);
+                    let state_prob = fv * bv;
+                    scratch.gt_scratch[genotype_index(sym, sym)] += state_prob;
+                    gt_probs_sum += state_prob;
+                    if m > 0 {
+                        let ep = if use_fb {
+                            1.0
+                        } else {
+                            gl.haploid_gl(m, sample, sym)
+                        };
+                        let tp = dag.cond_edge_prob(m, e);
+                        let mut contrib = bv * tp * ep;
+                        if contrib < UNDERFLOW_FLOOR && bv > 0.0 && tp > 0.0 && ep > 0.0 {
+                            contrib = UNDERFLOW_FLOOR;
+                        }
+                        scratch.h_prev_bwd_node[dag.parent_node(m, e)] += contrib;
+                        prev_bwd_sum += contrib;
+                    }
+                }
+                if m > 0 && prev_bwd_sum > 0.0 {
+                    let inv = 1.0 / prev_bwd_sum;
+                    for v in &mut scratch.h_prev_bwd_node[..n_parent] {
+                        *v *= inv;
+                    }
+                }
+            }
+            gt_sink.write_marker(gl, m, gt_probs_sum, n_gt, &scratch.gt_scratch, true);
+            if m > 0 {
+                std::mem::swap(&mut scratch.h_bwd_node, &mut scratch.h_prev_bwd_node);
             }
         }
         visited
@@ -1007,10 +1378,10 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
                 if m < last_m && n_copies == 4 {
                     let last_idx = range.end - 1;
                     let c_nodes = lvl.edge_child_node;
-                    let d0 = st.rng.next_double() * st.node_value[0];
-                    let d1 = st.rng.next_double() * st.node_value[1];
-                    let d2 = st.rng.next_double() * st.node_value[2];
-                    let d3 = st.rng.next_double() * st.node_value[3];
+                    let d0 = st.rng.f64() * st.node_value[0];
+                    let d1 = st.rng.f64() * st.node_value[1];
+                    let d2 = st.rng.f64() * st.node_value[2];
+                    let d3 = st.rng.f64() * st.node_value[3];
                     let mut n1_0 = st.node1[0] as u32;
                     let mut n1_1 = st.node1[1] as u32;
                     let mut n1_2 = st.node1[2] as u32;
@@ -1089,7 +1460,7 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
                     let mut n1s = [0u32; 8];
                     let mut n2s = [0u32; 8];
                     for copy in 0..n_copies {
-                        d[copy] = st.rng.next_double() * st.node_value[copy];
+                        d[copy] = st.rng.f64() * st.node_value[copy];
                         n1s[copy] = st.node1[copy] as u32;
                         n2s[copy] = st.node2[copy] as u32;
                     }
@@ -1208,7 +1579,7 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
                         fwd_val / (tp1 * tp2)
                     };
                     st.alleles1[copy][m] = s1 as u8;
-                    st.alleles2[copy][m] = s2 as u8;
+                    st.alleles2[copy][m] = if gl.is_hemi_haploid(m, sample) { s1 } else { s2 } as u8;
                 }
             }
         }
@@ -1295,9 +1666,9 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
         level_states: &[T],
         start: usize,
         end: usize,
-        rng: &mut BeagleRng,
+        rng: &mut fastrand::Rng,
     ) -> usize {
-        let d = rng.next_double();
+        let d = rng.f64();
         let mut sum = 0.0f64;
         for (off, &ts) in level_states.iter().enumerate() {
             sum += ts.val() as f64;
@@ -1338,7 +1709,7 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
             fwd_val / (tp1 * tp2)
         };
         st.alleles1[copy][m] = s1 as u8;
-        st.alleles2[copy][m] = s2 as u8;
+        st.alleles2[copy][m] = if gl.is_hemi_haploid(m, sample) { s1 } else { s2 } as u8;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1350,9 +1721,9 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
         node1: usize,
         node2: usize,
         node_val: f64,
-        rng: &mut BeagleRng,
+        rng: &mut fastrand::Rng,
     ) -> usize {
-        let d = rng.next_double() * node_val;
+        let d = rng.f64() * node_val;
         let mut sum = 0.0f64;
         let c_nodes = lvl.edge_child_node;
         let n1 = node1 as u32;
@@ -1378,9 +1749,9 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
         node1: usize,
         node2: usize,
         node_val: f64,
-        rng: &mut BeagleRng,
+        rng: &mut fastrand::Rng,
     ) -> usize {
-        let d = rng.next_double() * node_val;
+        let d = rng.f64() * node_val;
         let mut sum = 0.0f64;
         for (off, &ts) in level_states.iter().enumerate() {
             if dag.child_node(marker, ts.e1()) == node1 && dag.child_node(marker, ts.e2()) == node2 {
@@ -1429,8 +1800,8 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
                     }
                     let tp2 = lvl.cond_edge_prob[edge2];
                     let mut fwd_val = ep * (nv_tp1 * tp2);
-                    if fwd_val < MIN_VALUE && node_val > 0.0 {
-                        fwd_val = MIN_VALUE;
+                    if fwd_val < UNDERFLOW_FLOOR && node_val > 0.0 {
+                        fwd_val = UNDERFLOW_FLOOR;
                     }
                     out_states.push(T::make(e1_u32, e2_u32, fwd_val));
                     value_sum += fwd_val;
@@ -1494,8 +1865,8 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
                                 }
                                 let tp2 = lvl.cond_edge_prob[edge2];
                                 let mut fwd_val = ep * (nv_tp1 * tp2);
-                                if fwd_val < MIN_VALUE && node_val > 0.0 {
-                                    fwd_val = MIN_VALUE;
+                                if fwd_val < UNDERFLOW_FLOOR && node_val > 0.0 {
+                                    fwd_val = UNDERFLOW_FLOOR;
                                 }
                                 out_states.push(T::make(e1_u32, e2_u32, fwd_val));
                                 value_sum += fwd_val;
@@ -1536,8 +1907,8 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
                         }
                         let tp2 = lvl.cond_edge_prob[edge2];
                         let mut fwd_val = ep * (nv_tp1 * tp2);
-                        if fwd_val < MIN_VALUE && node_val > 0.0 {
-                            fwd_val = MIN_VALUE;
+                        if fwd_val < UNDERFLOW_FLOOR && node_val > 0.0 {
+                            fwd_val = UNDERFLOW_FLOOR;
                         }
                         out_states.push(T::make(e1_u32, e2_u32, fwd_val));
                         value_sum += fwd_val;
@@ -1564,8 +1935,8 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
                         let edge2 = e2_u32 as usize;
                         let tp2 = lvl.cond_edge_prob[edge2];
                         let mut fwd_val = nv_tp1 * tp2;
-                        if fwd_val < MIN_VALUE && node_val > 0.0 {
-                            fwd_val = MIN_VALUE;
+                        if fwd_val < UNDERFLOW_FLOOR && node_val > 0.0 {
+                            fwd_val = UNDERFLOW_FLOOR;
                         }
                         out_states.push(T::make(e1_u32, e2_u32, fwd_val));
                         value_sum += fwd_val;
@@ -1670,8 +2041,8 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
                                 };
                                 let tp2 = dag.cond_edge_prob(marker, edge2);
                                 let mut fwd_val = ep * node_val * (tp1 * tp2);
-                                if fwd_val < MIN_VALUE && node_val > 0.0 {
-                                    fwd_val = MIN_VALUE;
+                                if fwd_val < UNDERFLOW_FLOOR && node_val > 0.0 {
+                                    fwd_val = UNDERFLOW_FLOOR;
                                 }
                                 trace.push_state(edge1 as u32, edge2 as u32, fwd_val);
                                 value_sum += fwd_val;
@@ -1734,8 +2105,9 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
             if scratch.gt_scratch.len() < n_gt {
                 scratch.gt_scratch.resize(n_gt, 0.0);
             }
+            let is_hemi = gl.is_hemi_haploid(marker, sample);
             if bwd_sum <= 0.0 {
-                gt_sink.write_marker(gl, marker, 0.0, n_gt, &scratch.gt_scratch);
+                gt_sink.write_marker(gl, marker, 0.0, n_gt, &scratch.gt_scratch, is_hemi);
                 return;
             }
 
@@ -1757,20 +2129,25 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
                 let tp2 = cond_ep[e2];
 
                 let state_prob = ts.val() * bv_norm;
-                scratch.gt_scratch[genotype_index(s1, s2)] += state_prob;
+                let gt_idx = if is_hemi {
+                    genotype_index(s1, s1)
+                } else {
+                    genotype_index(s1, s2)
+                };
+                scratch.gt_scratch[gt_idx] += state_prob;
                 gt_probs_sum += state_prob;
 
                 let ep = em_cache.get(gl, marker, sample, s1, s2);
                 let mut bwd_val = bv_norm * (tp1 * tp2) * ep;
-                if bwd_val < MIN_VALUE && bv_norm > 0.0 {
-                    bwd_val = MIN_VALUE;
+                if bwd_val < UNDERFLOW_FLOOR && bv_norm > 0.0 {
+                    bwd_val = UNDERFLOW_FLOOR;
                 }
                 if bwd_val > 0.0 {
                     bwd_nodes.sum_update(p_nodes[e1] as usize, p_nodes[e2] as usize, bwd_val);
                 }
             }
 
-            gt_sink.write_marker(gl, marker, gt_probs_sum, n_gt, &scratch.gt_scratch);
+            gt_sink.write_marker(gl, marker, gt_probs_sum, n_gt, &scratch.gt_scratch, is_hemi);
             return;
         }
 
@@ -1787,8 +2164,9 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
         if scratch.gt_scratch.len() < n_gt {
             scratch.gt_scratch.resize(n_gt, 0.0);
         }
+        let is_hemi = gl.is_hemi_haploid(marker, sample);
         if bwd_sum <= 0.0 {
-            gt_sink.write_marker(gl, marker, 0.0, n_gt, &scratch.gt_scratch);
+            gt_sink.write_marker(gl, marker, 0.0, n_gt, &scratch.gt_scratch, is_hemi);
             return;
         }
 
@@ -1807,13 +2185,18 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
             let tp2 = dag.cond_edge_prob(marker, e2);
 
             let state_prob = ts.val() * bv_norm;
-            scratch.gt_scratch[genotype_index(s1, s2)] += state_prob;
+            let gt_idx = if is_hemi {
+                genotype_index(s1, s1)
+            } else {
+                genotype_index(s1, s2)
+            };
+            scratch.gt_scratch[gt_idx] += state_prob;
             gt_probs_sum += state_prob;
 
             let ep = em_cache.get(gl, marker, sample, s1, s2);
             let mut bwd_val = bv_norm * (tp1 * tp2) * ep;
-            if bwd_val < MIN_VALUE && bv_norm > 0.0 {
-                bwd_val = MIN_VALUE;
+            if bwd_val < UNDERFLOW_FLOOR && bv_norm > 0.0 {
+                bwd_val = UNDERFLOW_FLOOR;
             }
             if bwd_val > 0.0 {
                 let pn1 = dag.parent_node(marker, e1);
@@ -1822,7 +2205,7 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
             }
         }
 
-        gt_sink.write_marker(gl, marker, gt_probs_sum, n_gt, &scratch.gt_scratch);
+        gt_sink.write_marker(gl, marker, gt_probs_sum, n_gt, &scratch.gt_scratch, is_hemi);
     }
 }
 
@@ -1979,39 +2362,34 @@ mod tests {
         let samples = Arc::new(
             SampleTable::all_diploid((0..n_samples).map(|i| format!("S{i}")).collect()).unwrap(),
         );
-        let mut rng = BeagleRng::new(13579);
-        let mut gl_builder = GlMatrix::builder(markers.clone(), samples.clone(), true);
+        let mut rng = fastrand::Rng::with_seed(13579);
+        let mut gl_builder = GlMatrix::builder(markers.clone(), samples.clone());
+        let hom_alt_pls = [255u8, 255, 0].repeat(n_samples);
         for m in 0..n_markers {
             if m == 10 {
-                // GT-only marker where every sample has 1/1 while DAG haps carry 0/0 -> fallback path.
-                gl_builder.push_marker_pls(None).unwrap();
-                for s in 0..n_samples {
-                    gl_builder.set_gt(m, s, 1, 1, false);
-                }
+                // Hard hom-alt marker where every sample has PL=[255,255,0] while DAG haps carry 0/0 -> fallback path.
+                gl_builder.push_marker_pls(&hom_alt_pls).unwrap();
             } else if m == 7 {
-                // GT-only marker with 1/1 and both alleles in DAG -> active-allele valid_s1 mask.
-                gl_builder.push_marker_pls(None).unwrap();
-                for s in 0..n_samples {
-                    gl_builder.set_gt(m, s, 1, 1, false);
-                }
+                // Hard hom-alt marker with PL=[255,255,0] and both alleles in DAG -> active-allele valid_s1 mask.
+                gl_builder.push_marker_pls(&hom_alt_pls).unwrap();
             } else if m == 5 {
                 let mut pls = vec![0u8; n_samples * 6];
                 for s in 0..n_samples {
-                    let g = rng.next_int(6) as usize;
+                    let g = rng.usize(0..6);
                     for gt in 0..6 {
                         pls[s * 6 + gt] = if gt == g { 0 } else { 25 };
                     }
                 }
-                gl_builder.push_marker_pls(Some(&pls)).unwrap();
+                gl_builder.push_marker_pls(&pls).unwrap();
             } else {
                 let mut pls = vec![0u8; n_samples * 3];
                 for s in 0..n_samples {
-                    let g = rng.next_int(3) as usize;
+                    let g = rng.usize(0..3);
                     for gt in 0..3 {
                         pls[s * 3 + gt] = if gt == g { 0 } else { 20 };
                     }
                 }
-                gl_builder.push_marker_pls(Some(&pls)).unwrap();
+                gl_builder.push_marker_pls(&pls).unwrap();
             }
         }
         let gl = gl_builder.build().unwrap();
@@ -2027,11 +2405,11 @@ mod tests {
                     a1[m] = 0;
                     a2[m] = 0;
                 } else if m == 5 {
-                    a1[m] = rng.next_int(3) as u8;
-                    a2[m] = rng.next_int(3) as u8;
+                    a1[m] = rng.u8(0..3);
+                    a2[m] = rng.u8(0..3);
                 } else {
-                    a1[m] = rng.next_int(2) as u8;
-                    a2[m] = rng.next_int(2) as u8;
+                    a1[m] = rng.u8(0..2);
+                    a2[m] = rng.u8(0..2);
                 }
             }
             hap_pairs.push(HapPair::new(s, a1, a2));
@@ -2050,8 +2428,8 @@ mod tests {
         for s in 0..n_samples {
             let mut gp_slice = vec![0.0f64; total_gt];
             let mut gp_ref = vec![0.0f64; total_gt];
-            sb_slice.reseed(9988 + s as i64);
-            sb_ref.reseed(9988 + s as i64);
+            sb_slice.reseed(9988 + s as u64);
+            sb_ref.reseed(9988 + s as u64);
             let haps_slice = sb_slice.random_sample(s, Some(&mut gp_slice));
             let haps_ref = sb_ref.random_sample(s, Some(&mut gp_ref));
 

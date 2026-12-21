@@ -10,7 +10,7 @@ use crate::phase::phase_ibs::{CodedSteps, PbwtIbsData};
 use crate::phase::phase_states::{CompHapSegment, update_comp_heap_head};
 use anyhow::Result;
 use crate::core::{
-    BeagleRng, BitArray, CarrierList, HaplotypeMatrix, RefPanel, Steps, TargetGT,
+    BitArray, CarrierList, HaplotypeMatrix, RefPanel, Steps, TargetGT,
 };
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -66,7 +66,7 @@ impl LowFreqPhaseIbs {
 
     fn ibs_haps<const FWD: bool>(
         fpd: &FixedPhaseData,
-        seed: i64,
+        seed: u64,
         coded_steps: &CodedSteps,
         data: &PbwtIbsData,
         batch: usize,
@@ -156,7 +156,7 @@ impl LowFreqPhaseIbs {
     #[allow(clippy::too_many_arguments)]
     fn select<const FWD: bool>(
         fpd: &FixedPhaseData,
-        seed: i64,
+        seed: u64,
         step: usize,
         a: &[u32],
         d: &mut [i32],
@@ -164,7 +164,7 @@ impl LowFreqPhaseIbs {
         i_to_next_i: &[i32],
         data: &PbwtIbsData,
     ) -> Vec<i32> {
-        let mut rng = BeagleRng::new(seed.wrapping_add(step as i64));
+        let mut rng = fastrand::Rng::with_seed(seed.wrapping_add(step as u64));
         let mut selected = vec![-1i32; data.n_targ_haps];
         let step_i32 = step as i32;
         d[a.len()] = if FWD { step_i32 + 1 } else { step_i32 - 1 };
@@ -303,7 +303,7 @@ impl LowFreqPhaseIbs {
         i_start: usize,
         i_end: usize,
         a: &[u32],
-        rng: &mut BeagleRng,
+        rng: &mut fastrand::Rng,
     ) -> i32 {
         let i_len = i_end - i_start;
         if i_len <= 1 {
@@ -311,7 +311,7 @@ impl LowFreqPhaseIbs {
         }
         let s1 = (a[i] as usize) >> 1;
         let ibs2 = &fpd.stage1_ibs2;
-        let mut index = i_start + rng.next_usize(i_len);
+        let mut index = i_start + rng.usize(0..i_len);
         for _ in 0..i_len {
             let cand = a[index] as usize;
             if !ibs2.are_ibs2_step(s1, cand >> 1, step) {
@@ -406,7 +406,7 @@ fn set_i_to_prev_next_i(
 /// (`beagle5/phase/LowFreqPhaseStates.java`).
 pub struct LowFreqPhaseStates<'a> {
     ibs_haps: &'a LowFreqPhaseIbs,
-    seed: i64,
+    seed: u64,
     steps: &'a Steps,
     all_haps: &'a HaplotypeMatrix,
     n_markers: usize,
@@ -425,7 +425,7 @@ impl<'a> LowFreqPhaseStates<'a> {
     pub fn new(
         ibs_haps: &'a LowFreqPhaseIbs,
         fpd: &'a FixedPhaseData,
-        seed: i64,
+        seed: u64,
         max_states: usize,
     ) -> Self {
         assert!(max_states >= 1);
@@ -595,12 +595,12 @@ impl<'a> LowFreqPhaseStates<'a> {
             return;
         }
         let n_states = (n_haps - 2).min(self.max_states);
-        let mut rng = BeagleRng::new(self.seed.wrapping_add(hap as i64));
+        let mut rng = fastrand::Rng::with_seed(self.seed.wrapping_add(hap as u64));
         let sample = hap >> 1;
         for _ in 0..n_states {
-            let mut h = rng.next_usize(n_haps);
+            let mut h = rng.usize(0..n_haps);
             while (h >> 1) == sample {
-                h = rng.next_usize(n_haps);
+                h = rng.usize(0..n_haps);
             }
             if self.hap_to_last_ibs_step.insert(h, 0).is_none() {
                 let idx = self.q.len();
@@ -854,7 +854,7 @@ impl Stage2Haps {
 /// Stage 2 haploid-HMM rare-variant phaser & imputer (`beagle5/phase/Stage2Baum.java`).
 pub struct Stage2Baum<'a> {
     fpd: &'a FixedPhaseData,
-    seed: i64,
+    seed: u64,
     state_probs: HmmStateProbs<'a>,
     n_states: [usize; 2],
     states: [Vec<u32>; 2],
@@ -899,7 +899,7 @@ impl<'a> Stage2Baum<'a> {
     }
 
     pub fn phase(&mut self, targ_sample: usize, out_carriers: &mut Vec<(usize, u32)>) {
-        let mut rng = BeagleRng::new(self.seed.wrapping_add(targ_sample as i64));
+        let mut rng = fastrand::Rng::with_seed(self.seed.wrapping_add(targ_sample as u64));
         let h1 = targ_sample << 1;
         let h2 = h1 | 1;
         self.n_states[0] = self
@@ -929,7 +929,7 @@ impl<'a> Stage2Baum<'a> {
         sample: usize,
         start: usize,
         end: usize,
-        rng: &mut BeagleRng,
+        rng: &mut fastrand::Rng,
         out_carriers: &mut Vec<(usize, u32)>,
     ) {
         let hap1 = sample << 1;
@@ -978,11 +978,15 @@ impl<'a> Stage2Baum<'a> {
                     );
                     let p1 = self.al_probs_1[u1] * self.al_probs_2[u2];
                     let p2 = self.al_probs_1[u2] * self.al_probs_2[u1];
-                    let switch_alleles = p1 < p2 || (p1 == p2 && rng.next_bool());
+                    let switch_alleles = p1 < p2 || (p1 == p2 && rng.bool());
                     if switch_alleles {
                         std::mem::swap(&mut a1, &mut a2);
                     }
                 }
+            } else if self.fpd.is_targ_hemi_haploid(m, sample) {
+                let a = self.impute_hemizygous_allele(m) as i16;
+                a1 = a;
+                a2 = a;
             } else {
                 a1 = self.impute_allele(m, 0) as i16;
                 a2 = self.impute_allele(m, 1) as i16;
@@ -1044,10 +1048,7 @@ impl<'a> Stage2Baum<'a> {
         }
     }
 
-    fn impute_allele(&mut self, m: usize, hap_bit: usize) -> usize {
-        let n_al = self.unph_targ_gt.markers().n_alleles(m) as usize;
-        self.al_probs_1.clear();
-        self.al_probs_1.resize(n_al, 0.0f32);
+    fn accumulate_impute_probs(&mut self, m: usize, hap_bit: usize) {
         let (off_a, off_b, wt, one_m_wt) = self.stage1_interp_params(m);
         for j in 0..self.n_states[hap_bit] {
             let prob =
@@ -1084,6 +1085,28 @@ impl<'a> Stage2Baum<'a> {
                 }
             }
         }
+    }
+
+    fn impute_hemizygous_allele(&mut self, m: usize) -> usize {
+        let n_al = self.unph_targ_gt.markers().n_alleles(m) as usize;
+        self.al_probs_1.clear();
+        self.al_probs_1.resize(n_al, 0.0f32);
+        self.accumulate_impute_probs(m, 0);
+        self.accumulate_impute_probs(m, 1);
+        let mut max_idx = 0usize;
+        for j in 1..n_al {
+            if self.al_probs_1[j] > self.al_probs_1[max_idx] {
+                max_idx = j;
+            }
+        }
+        max_idx
+    }
+
+    fn impute_allele(&mut self, m: usize, hap_bit: usize) -> usize {
+        let n_al = self.unph_targ_gt.markers().n_alleles(m) as usize;
+        self.al_probs_1.clear();
+        self.al_probs_1.resize(n_al, 0.0f32);
+        self.accumulate_impute_probs(m, hap_bit);
         let mut max_idx = 0usize;
         for j in 1..n_al {
             if self.al_probs_1[j] > self.al_probs_1[max_idx] {

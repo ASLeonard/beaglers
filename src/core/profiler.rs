@@ -865,8 +865,8 @@ impl ProfileSession {
         Self::start_with_threads(enabled, 1)
     }
 
-    pub fn start_with_threads(enabled: bool, nthreads: usize) -> Self {
-        let threads = nthreads.max(1);
+    pub fn start_with_threads(enabled: bool, threads: usize) -> Self {
+        let threads = threads.max(1);
         THREADS_HINT.store(threads, Ordering::Relaxed);
         if enabled {
             reset();

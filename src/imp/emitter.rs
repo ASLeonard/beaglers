@@ -114,6 +114,7 @@ pub struct ShardTaskOutput {
     pub al_spans: Vec<(u32, u16)>,
     pub sum_al_probs: Vec<f64>,
     pub sum_al_probs2: Vec<f64>,
+    pub gl_dr2_sums: Vec<Option<[f64; 3]>>,
 }
 
 impl ShardTaskOutput {
@@ -128,6 +129,7 @@ impl ShardTaskOutput {
             al_spans: Vec::with_capacity(n_sites),
             sum_al_probs: Vec::with_capacity(n_sites * 2),
             sum_al_probs2: Vec::with_capacity(n_sites * 2),
+            gl_dr2_sums: Vec::with_capacity(n_sites),
         }
     }
 
@@ -138,6 +140,7 @@ impl ShardTaskOutput {
         has_dosage: bool,
         sum_al_probs: &[f64],
         sum_al_probs2: &[f64],
+        gl_dr2_sums: Option<[f64; 3]>,
     ) {
         self.ref_markers.push(ref_marker as u32);
         self.imputed_flags.push(u8::from(imputed));
@@ -146,6 +149,7 @@ impl ShardTaskOutput {
         self.al_spans.push((span_off, sum_al_probs.len() as u16));
         self.sum_al_probs.extend_from_slice(sum_al_probs);
         self.sum_al_probs2.extend_from_slice(sum_al_probs2);
+        self.gl_dr2_sums.push(gl_dr2_sums);
     }
 
     #[inline]
@@ -422,6 +426,8 @@ pub struct EmitterScratch {
     allele_dr2_buf: Vec<f32>,
     slab_ds_offsets: Vec<usize>,
     tile_ds_offsets: Vec<usize>,
+    gv_scratch: crate::gl::GvSiteScratch,
+    gl_dr2_sums: Vec<Option<[f64; 3]>>,
 }
 
 /// Computes cluster boundary `(ref_start, clust_end, ref_end)` matching `ImputedVcfWriter.java:71-95`.
@@ -651,10 +657,16 @@ fn run_subcluster_sample_pass(
             profiler::add_emit_sparse_counts(visited_cells, (n_samples * n_m) as u64);
         }
     } else {
+        let has_hemi_haploid = imp_data.has_hemizygous_haploid_sites();
+        let subcluster_all_haploid = has_hemi_haploid
+            && (range.sub_start..range.sub_end).all(|m| imp_data.is_ref_marker_haploid(m));
+        let skip_h2_for_all_hemi = subcluster_all_haploid && imp_data.is_all_targ_haploid();
         for s in 0..n_samples {
             let h = s << 1;
             let is_diploid = targ_samples.is_diploid(s);
-            eval_dense_sample(imp_data, cluster_sp, h, is_diploid, range, total_al, scratch);
+            let is_hemi = has_hemi_haploid && is_diploid && targ_samples.is_hemizygous(s);
+            let eval_two_haps = is_diploid && !(is_hemi && skip_h2_for_all_hemi);
+            eval_dense_sample(imp_data, cluster_sp, h, eval_two_haps, range, total_al, scratch);
 
             for idx in 0..kept_dense.map_or(n_m, <[usize]>::len) {
                 let mm = kept_dense.map_or(idx, |k| k[idx]);
@@ -662,12 +674,38 @@ fn run_subcluster_sample_pass(
                 let na = scratch.n_alleles[mm];
                 let a1 = &mut scratch.a1_probs[off..off + na];
                 let tm = scratch.targ_m[mm];
+                if tm.is_some() && imp_data.targ_gv().is_some() {
+                    continue;
+                }
                 if let Some(tmu) = tm {
                     a1.fill(0.0);
                     a1[targ_gt.allele(tmu as usize, h) as usize] = 1.0;
                 }
 
-                if is_diploid {
+                if is_hemi && imp_data.is_ref_marker_haploid(range.sub_start + mm) {
+                    if tm.is_none() && eval_two_haps {
+                        let a2 = &scratch.a2_probs[off..off + na];
+                        for (p1, &p2) in a1.iter_mut().zip(a2.iter()) {
+                            *p1 = 0.5 * (*p1 + p2);
+                        }
+                    }
+                    if accum_qc {
+                        accum_site_sums(
+                            a1,
+                            None,
+                            &mut scratch.sum_al_probs_f64[off..off + na],
+                            &mut scratch.sum_al_probs2_f64[off..off + na],
+                        );
+                    }
+                    if let Some(sites_slice) = sites.as_deref_mut() {
+                        let slot = if kept_dense.is_some() {
+                            scratch.out_slot_map[mm]
+                        } else {
+                            mm
+                        };
+                        record_hemizygous_diploid_sample(&mut sites_slice[slot], s, na, a1, options);
+                    }
+                } else if is_diploid {
                     let a2 = &mut scratch.a2_probs[off..off + na];
                     if let Some(tmu) = tm {
                         a2.fill(0.0);
@@ -728,7 +766,6 @@ fn prepare_subcluster_and_qc_pass1(
     let ref_markers = ref_gt.markers();
     let marker_to_targ = &imp_data.marker_indices().marker_to_targ;
     let targ_samples = imp_data.targ_samples();
-    let n_input_targ_haps = imp_data.n_input_targ_haps() as f64;
 
     scratch
         .rhh
@@ -774,6 +811,8 @@ fn prepare_subcluster_and_qc_pass1(
     scratch.sum_al_probs_f64.resize(total_al, 0.0);
     scratch.sum_al_probs2_f64.clear();
     scratch.sum_al_probs2_f64.resize(total_al, 0.0);
+    scratch.gl_dr2_sums.clear();
+    scratch.gl_dr2_sums.resize(n_m, None);
 
     let has_qc = options.min_dr2 > 0.0 || options.min_maf > 0.0;
     let mut stats = EmitStats {
@@ -798,7 +837,9 @@ fn prepare_subcluster_and_qc_pass1(
         None,
         false,
         true,
-        targ_samples.is_all_diploid(),
+        targ_samples.is_all_diploid()
+            && !imp_data.has_hemizygous_haploid_sites()
+            && imp_data.targ_gv().is_none(),
         profiler::is_enabled(),
     );
 
@@ -811,11 +852,24 @@ fn prepare_subcluster_and_qc_pass1(
     for mm in 0..n_m {
         let off = scratch.al_offsets[mm];
         let na = scratch.n_alleles[mm];
-        let (site_dr2, site_maf) = compute_site_dr2_and_maf(
-            &scratch.sum_al_probs_f64[off..off + na],
-            &scratch.sum_al_probs2_f64[off..off + na],
-            n_input_targ_haps,
-        );
+        let n_bio_haps = imp_data.n_bio_haps_for_ref_marker(range.sub_start + mm);
+        let (site_dr2, site_maf) = if let (Some(gv), Some(tmu)) = (imp_data.targ_gv(), scratch.targ_m[mm]) {
+            let gst = gv.compute_marker_qc_stats(
+                tmu as usize,
+                imp_data.is_ref_marker_haploid(range.sub_start + mm),
+                n_bio_haps,
+                &mut scratch.gv_scratch,
+            );
+            scratch.sum_al_probs_f64[off..off + na].copy_from_slice(&scratch.gv_scratch.af_sums);
+            scratch.gl_dr2_sums[mm] = Some(gst.dr2_sums);
+            (gst.dr2, gst.max_maf)
+        } else {
+            compute_site_dr2_and_maf(
+                &scratch.sum_al_probs_f64[off..off + na],
+                &scratch.sum_al_probs2_f64[off..off + na],
+                n_bio_haps as f64,
+            )
+        };
         let pass_dr2 = site_dr2 >= options.min_dr2;
         let pass_maf = site_maf >= options.min_maf;
         if !pass_dr2 {
@@ -847,10 +901,12 @@ fn emit_subcluster(
 
     let n_m = range.sub_end - range.sub_start;
     let targ_samples = imp_data.targ_samples();
-    let n_input_targ_haps = imp_data.n_input_targ_haps() as f64;
     let has_qc = options.min_dr2 > 0.0 || options.min_maf > 0.0;
-    let can_use_sparse_emit =
-        targ_samples.is_all_diploid() && !options.include_ap && !options.include_gp;
+    let can_use_sparse_emit = targ_samples.is_all_diploid()
+        && !imp_data.has_hemizygous_haploid_sites()
+        && imp_data.targ_gv().is_none()
+        && !options.include_ap
+        && !options.include_gp;
 
     if has_qc && kept_indices.is_empty() {
         return ImputedCluster {
@@ -871,19 +927,6 @@ fn emit_subcluster(
         options,
     );
 
-    if has_qc {
-        for (slot, &mm) in kept_indices.iter().enumerate() {
-            let off = scratch.al_offsets[mm];
-            let na = scratch.n_alleles[mm];
-            finalize_site_qc(
-                &mut sites[slot],
-                &scratch.sum_al_probs_f64[off..off + na],
-                &scratch.sum_al_probs2_f64[off..off + na],
-                n_input_targ_haps,
-            );
-        }
-    }
-
     run_subcluster_sample_pass(
         imp_data,
         cluster_sp,
@@ -899,15 +942,27 @@ fn emit_subcluster(
         !has_qc && profiler::is_enabled(),
     );
 
-    if !has_qc {
-        for mm in 0..n_m {
-            let off = scratch.al_offsets[mm];
-            let na = scratch.n_alleles[mm];
+    for (slot, &mm) in site_mm.iter().enumerate() {
+        let off = scratch.al_offsets[mm];
+        let na = scratch.n_alleles[mm];
+        let n_bio_haps = imp_data.n_bio_haps_for_ref_marker(range.sub_start + mm);
+        if let (Some(gv), Some(tmu)) = (imp_data.targ_gv(), scratch.targ_m[mm]) {
+            let gst = gv.populate_site_summary(
+                tmu as usize,
+                imp_data.phased_targ(),
+                imp_data.is_ref_marker_haploid(range.sub_start + mm),
+                n_bio_haps,
+                &mut sites[slot],
+                &mut scratch.gv_scratch,
+            );
+            scratch.sum_al_probs_f64[off..off + na].copy_from_slice(&scratch.gv_scratch.af_sums);
+            scratch.gl_dr2_sums[mm] = Some(gst.dr2_sums);
+        } else {
             finalize_site_qc(
-                &mut sites[mm],
+                &mut sites[slot],
                 &scratch.sum_al_probs_f64[off..off + na],
                 &scratch.sum_al_probs2_f64[off..off + na],
-                n_input_targ_haps,
+                n_bio_haps as f64,
             );
         }
     }
@@ -1321,7 +1376,11 @@ fn emit_and_encode_task<S: StateProbsAccess + ?Sized>(
     let targ_samples = imp_data.targ_samples();
     let n_samples = imp_data.n_targ_samples();
     let has_qc = options.min_dr2 > 0.0 || options.min_maf > 0.0;
-    let fast_tiled = targ_samples.is_all_diploid() && !options.include_ap && !options.include_gp;
+    let fast_tiled = targ_samples.is_all_diploid()
+        && !imp_data.has_hemizygous_haploid_sites()
+        && imp_data.targ_gv().is_none()
+        && !options.include_ap
+        && !options.include_gp;
 
     if !fast_tiled {
         let cluster = emit_subcluster(imp_data, cluster_sp, chrom_ids, task, options, scratch);
@@ -1731,7 +1790,7 @@ fn stream_imputed_window_fused<S: StateProbsAccess + ?Sized>(
     }
 
     let n_threads = rayon::current_num_threads()
-        .min(imp_data.config().nthreads.max(1))
+        .min(imp_data.config().threads.max(1))
         .max(1);
     let worker_count = n_threads.min(n_tasks);
     let max_reorder_bytes = shard_reorder_budget_bytes(n_threads);
@@ -1808,7 +1867,7 @@ pub fn stream_imputed_window<S: StateProbsAccess + ?Sized>(
     let task_counts = vec![1usize; n_clusters];
     state_probs.prepare_task_refcounts(&task_counts);
     let n_threads = rayon::current_num_threads()
-        .min(imp_data.config().nthreads.max(1))
+        .min(imp_data.config().threads.max(1))
         .max(1);
     let batch_size = compute_emit_batch_size(
         n_threads,
@@ -1904,13 +1963,15 @@ where
     }
 
     let n_threads = rayon::current_num_threads()
-        .min(imp_data.config().nthreads.max(1))
+        .min(imp_data.config().threads.max(1))
         .max(1);
     let worker_count = n_threads.min(n_tasks);
     let max_reorder_bytes =
         (n_threads.saturating_mul(32 * 1024 * 1024)).clamp(256 * 1024 * 1024, 1024 * 1024 * 1024);
 
     let fast_tiled = imp_data.targ_samples().is_all_diploid()
+        && !imp_data.has_hemizygous_haploid_sites()
+        && imp_data.targ_gv().is_none()
         && !raw_opts.include_ap
         && !raw_opts.include_gp
         && hardcall_thresh <= 0.0;
@@ -1963,6 +2024,7 @@ where
                         ds_slice.is_some(),
                         &scratch.sum_al_probs_f64[off..off + na],
                         &scratch.sum_al_probs2_f64[off..off + na],
+                        None,
                     );
                 }
                 Ok(out)
@@ -1988,6 +2050,7 @@ where
                         has_ds,
                         &scratch.sum_al_probs_f64[off..off + na],
                         &scratch.sum_al_probs2_f64[off..off + na],
+                        scratch.gl_dr2_sums[mm],
                     );
                 }
                 Ok(out)
@@ -2475,7 +2538,9 @@ fn allocate_site_summaries(
             } else {
                 None
             },
-            genotype_probs: if options.include_gp {
+            genotype_probs: if options.include_gp
+                || (options.include_ap && imp_data.has_hemizygous_haploid_sites())
+            {
                 Some(vec![0.0; n_samples * ngt])
             } else {
                 None
@@ -2536,6 +2601,44 @@ fn record_diploid_sample(
                 }
                 gp[base + genotype_index(i1, i2)] = prob;
             }
+        }
+    }
+}
+
+#[inline]
+fn record_hemizygous_diploid_sample(
+    site: &mut ImputedSiteSummary,
+    s: usize,
+    n_alleles: usize,
+    a1: &[f32],
+    options: EmitOptions,
+) {
+    let h = s << 1;
+    let call = max_index(a1);
+    site.hap_alleles[h] = call;
+    site.hap_alleles[h + 1] = call;
+    let n_alt = n_alleles.saturating_sub(1);
+    if options.include_ds
+        && n_alt >= 1
+        && let Some(ref mut ds) = site.dosages
+    {
+        let base = s * n_alt;
+        for a in 1..n_alleles {
+            ds[base + (a - 1)] = 2.0 * a1[a];
+        }
+    }
+    if let Some(ref mut ap) = site.hap_allele_probs {
+        let base1 = h * n_alleles;
+        let base2 = (h + 1) * n_alleles;
+        ap[base1..base1 + n_alleles].copy_from_slice(a1);
+        ap[base2..base2 + n_alleles].copy_from_slice(a1);
+    }
+    if let Some(ref mut gp) = site.genotype_probs {
+        let ngt = n_genotypes(n_alleles as u16) as usize;
+        let base = s * ngt;
+        gp[base..base + ngt].fill(0.0);
+        for a in 0..n_alleles {
+            gp[base + genotype_index(a, a)] = a1[a];
         }
     }
 }
@@ -2815,7 +2918,7 @@ mod tests {
         let cfg = Config {
             imp_states: 12,
             imp_segment: 0.05,
-            nthreads: 1, // forces batch_size = 4 across multi-batch pipeline tests
+            threads: 1, // forces batch_size = 4 across multi-batch pipeline tests
             ..Config::default()
         };
 
@@ -2953,7 +3056,7 @@ mod tests {
             imp_states: 16,
             imp_segment: 0.05,
             cluster: 0.05,
-            nthreads: 4,
+            threads: 4,
             ..Config::default()
         };
         let imp_data = ImpData::new(&cfg, &window, &phased_targ).unwrap();
@@ -3132,7 +3235,7 @@ mod tests {
             imp_states: 16,
             imp_segment: 0.05,
             cluster: 0.05,
-            nthreads: 4,
+            threads: 4,
             ..Config::default()
         };
         let imp_data = ImpData::new(&cfg, &window, &phased_targ).unwrap();

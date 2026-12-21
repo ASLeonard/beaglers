@@ -1,4 +1,4 @@
-//! Binary BCF input readers (`TargetGT`, `RefPanel`, `GlMatrix` / `gtgl=`)
+//! Binary BCF input readers (`TargetGT`, `RefPanel`, `GlMatrix`)
 //! powered by `noodles-bcf`.
 
 use crate::io::bgzip::{
@@ -274,27 +274,37 @@ fn detect_diploid_flags_bcf(
         return Ok(vec![true; included_orig_indices.len()]);
     };
     let gt_series = gt_series_res?;
-    let mut raw_diploid = Vec::with_capacity(unfiltered_n_samples);
+    let mut raw_diploid: Vec<Option<bool>> = Vec::with_capacity(unfiltered_n_samples);
     for val_res in gt_series.iter(header) {
         let is_dip = match val_res? {
             Some(SampleValue::Genotype(gt)) => {
                 let mut count = 0usize;
+                let mut first_allele = None;
                 for item in gt.iter() {
-                    let _ = item?;
+                    let (a_opt, _) = item?;
+                    if count == 0 {
+                        first_allele = a_opt;
+                    }
                     count += 1;
                 }
-                count != 1
+                if count == 0 || (count == 1 && first_allele.is_none()) {
+                    None
+                } else {
+                    Some(count != 1)
+                }
             }
-            _ => true,
+            _ => None,
         };
         raw_diploid.push(is_dip);
     }
     if raw_diploid.len() != unfiltered_n_samples {
         return Ok(vec![true; included_orig_indices.len()]);
     }
+    let default_dip = raw_diploid.contains(&Some(true))
+        || !raw_diploid.contains(&Some(false));
     Ok(included_orig_indices
         .iter()
-        .map(|&idx| raw_diploid[idx])
+        .map(|&idx| raw_diploid[idx].unwrap_or(default_dip))
         .collect())
 }
 
@@ -333,7 +343,8 @@ fn decode_bcf_sample_gt(
             return Ok((-1, -1, false));
         }
         if count == 1 {
-            bail!("diploid sample has haploid BCF genotype");
+            let a1 = alleles[0].map_or(-1i16, |a| a as i16);
+            return Ok((a1, a1, a1 >= 0));
         }
         let mut a1 = alleles[0].map_or(-1i16, |a| a as i16);
         let mut a2 = alleles[1].map_or(-1i16, |a| a as i16);
@@ -386,8 +397,8 @@ impl BcfTargetReader {
         ped_path: Option<&Path>,
         io_opts: IoOptions,
     ) -> Result<Self> {
-        let stream = BcfStream::open(path, chrom_ids, filters, true, io_opts)?;
-        let pedigree = load_optional_pedigree(ped_path, &stream.samples)?;
+        let mut stream = BcfStream::open(path, chrom_ids, filters, true, io_opts)?;
+        let pedigree = load_optional_pedigree(ped_path, &mut stream.samples)?;
         Ok(Self {
             stream,
             pedigree,
@@ -410,6 +421,10 @@ impl BcfTargetReader {
 impl TargetRecordIter for BcfTargetReader {
     fn samples(&self) -> &Arc<SampleTable> {
         &self.stream.samples
+    }
+
+    fn samples_mut(&mut self) -> &mut Arc<SampleTable> {
+        &mut self.stream.samples
     }
 
     fn pedigree(&self) -> Option<&Pedigree> {
@@ -626,12 +641,10 @@ impl RefRecordIter for BcfRefReader {
     }
 }
 
-/// Binary `.bcf` reader for genotype likelihoods (`GL`/`PL` and `gtgl=` mode).
+/// Binary `.bcf` reader for genotype likelihoods (`GL`/`PL`).
 pub struct BcfGlReader {
     stream: BcfStream,
     pedigree: Option<Pedigree>,
-    use_gt: bool,
-    use_gl: bool,
     quantizer: PlQuantizer,
     decoded_queue: VecDeque<GlMarkerRecord>,
     raw_batch: Vec<(MarkerMeta, bcf::Record)>,
@@ -640,8 +653,8 @@ pub struct BcfGlReader {
 
 #[derive(Default)]
 struct BcfGlDecodeScratch {
-    gl_vals: Vec<f64>,
-    pl_vals: Vec<i32>,
+    gl_vals: Vec<Option<f64>>,
+    pl_vals: Vec<Option<i32>>,
 }
 
 impl BcfGlReader {
@@ -652,33 +665,16 @@ impl BcfGlReader {
             new_shared_chrom_ids(),
             ExcludeFilters::default(),
             None,
-            false,
-            true,
             maxlr,
         )
     }
 
-    /// Opens a `gtgl=` `.bcf` file (`use_gt = true`, `use_gl = true`).
-    pub fn open_gtgl(path: &Path, maxlr: f32) -> Result<Self> {
-        Self::open_with(
-            path,
-            new_shared_chrom_ids(),
-            ExcludeFilters::default(),
-            None,
-            true,
-            true,
-            maxlr,
-        )
-    }
-
-    /// Opens a GL/PL/`gtgl=` `.bcf` file with full options.
+    /// Opens a `GL`/`PL` `.bcf` file with full options.
     pub fn open_with(
         path: &Path,
         chrom_ids: SharedChromIds,
         filters: ExcludeFilters,
         ped_path: Option<&Path>,
-        use_gt: bool,
-        use_gl: bool,
         maxlr: f32,
     ) -> Result<Self> {
         Self::open_with_io(
@@ -686,35 +682,25 @@ impl BcfGlReader {
             chrom_ids,
             filters,
             ped_path,
-            use_gt,
-            use_gl,
             maxlr,
             IoOptions::default(),
         )
     }
 
-    /// Opens a GL/PL/`gtgl=` `.bcf` file with explicit `IoOptions` (supporting `O_DIRECT`).
-    #[allow(clippy::too_many_arguments)]
+    /// Opens a `GL`/`PL` `.bcf` file with explicit `IoOptions` (supporting `O_DIRECT`).
     pub fn open_with_io(
         path: &Path,
         chrom_ids: SharedChromIds,
         filters: ExcludeFilters,
         ped_path: Option<&Path>,
-        use_gt: bool,
-        use_gl: bool,
         maxlr: f32,
         io_opts: IoOptions,
     ) -> Result<Self> {
-        if !use_gt && !use_gl {
-            bail!("BcfGlReader requires at least one of use_gt or use_gl");
-        }
-        let stream = BcfStream::open(path, chrom_ids, filters, use_gt, io_opts)?;
-        let pedigree = load_optional_pedigree(ped_path, &stream.samples)?;
+        let mut stream = BcfStream::open(path, chrom_ids, filters, false, io_opts)?;
+        let pedigree = load_optional_pedigree(ped_path, &mut stream.samples)?;
         Ok(Self {
             stream,
             pedigree,
-            use_gt,
-            use_gl,
             quantizer: PlQuantizer::new(maxlr),
             decoded_queue: VecDeque::with_capacity(256),
             raw_batch: Vec::with_capacity(256),
@@ -731,7 +717,7 @@ impl BcfGlReader {
         if recs.is_empty() {
             bail!("no GL/PL BCF records found");
         }
-        build_gl_matrix(&recs, Arc::clone(&self.stream.samples), self.use_gt)
+        build_gl_matrix(&recs, Arc::clone(&self.stream.samples))
     }
 
     fn fill_decoded_queue(&mut self) -> Result<()> {
@@ -757,8 +743,6 @@ impl BcfGlReader {
         let samples_tbl = &self.stream.samples;
         let all_samples_included = self.stream.all_samples_included;
         let included_sample_mask = &self.stream.included_sample_mask;
-        let use_gt = self.use_gt;
-        let use_gl = self.use_gl;
         let quantizer = &self.quantizer;
 
         let decoded: Vec<Result<GlMarkerRecord>> =
@@ -773,8 +757,6 @@ impl BcfGlReader {
                             samples_tbl,
                             all_samples_included,
                             included_sample_mask,
-                            use_gt,
-                            use_gl,
                             quantizer,
                             scratch,
                         )
@@ -792,8 +774,6 @@ impl BcfGlReader {
                             samples_tbl,
                             all_samples_included,
                             included_sample_mask,
-                            use_gt,
-                            use_gl,
                             quantizer,
                             &mut scratch,
                         )
@@ -817,16 +797,16 @@ impl GlRecordIter for BcfGlReader {
         &self.stream.samples
     }
 
+    fn samples_mut(&mut self) -> &mut Arc<SampleTable> {
+        &mut self.stream.samples
+    }
+
     fn pedigree(&self) -> Option<&Pedigree> {
         self.pedigree.as_ref()
     }
 
     fn chrom_ids(&self) -> &SharedChromIds {
         &self.stream.chrom_ids
-    }
-
-    fn has_gt(&self) -> bool {
-        self.use_gt
     }
 
     fn next_record(&mut self) -> Result<Option<GlMarkerRecord>> {
@@ -845,149 +825,133 @@ fn decode_bcf_gl_record(
     samples_tbl: &SampleTable,
     all_samples_included: bool,
     included_sample_mask: &[bool],
-    use_gt: bool,
-    use_gl: bool,
     quantizer: &PlQuantizer,
     scratch: &mut BcfGlDecodeScratch,
 ) -> Result<GlMarkerRecord> {
     let samples = bcf_rec.samples()?;
-    let gt_series = if use_gt {
-        samples.select(header, "GT").transpose()?
-    } else {
-        None
-    };
-    let gl_series = if use_gl {
-        samples.select(header, "GL").transpose()?
-    } else {
-        None
-    };
-    let pl_series = if use_gl && gl_series.is_none() {
+    let gl_series = samples.select(header, "GL").transpose()?;
+    let pl_series = if gl_series.is_none() {
         samples.select(header, "PL").transpose()?
     } else {
         None
     };
 
-    let store_gt = gt_series.is_some();
-    let store_gl = gl_series.is_some() || pl_series.is_some();
-    if !store_gt && !store_gl {
+    if gl_series.is_none() && pl_series.is_none() {
         bail!(
-            "BCF record at pos {} lacks required GT/GL/PL FORMAT field",
+            "BCF record at pos {} lacks required GL/PL FORMAT field",
             marker.pos
         );
     }
 
     let n_out = samples_tbl.len();
+    let n_alleles = marker.n_alleles as usize;
     let n_gt = n_genotypes(marker.n_alleles) as usize;
-
-    let mut pls = if store_gl {
-        Some(vec![0u8; n_out * n_gt])
-    } else {
-        None
-    };
-    let mut gt_alleles = if use_gt {
-        Some(vec![(-1i16, -1i16); n_out])
-    } else {
-        None
-    };
-    let mut gt_phased = if use_gt {
-        Some(vec![false; n_out])
-    } else {
-        None
-    };
+    let mut pls = vec![0u8; n_out * n_gt];
 
     if scratch.gl_vals.len() < n_gt {
-        scratch.gl_vals.resize(n_gt, 0.0);
+        scratch.gl_vals.resize(n_gt, None);
     }
     if scratch.pl_vals.len() < n_gt {
-        scratch.pl_vals.resize(n_gt, 0);
-    }
-
-    if let Some(gt_ser) = gt_series {
-        let mut out_s = 0usize;
-        for (orig_s, val_res) in gt_ser.iter(header).enumerate() {
-            let val_opt = val_res?;
-            if !all_samples_included && !included_sample_mask[orig_s] {
-                continue;
-            }
-            let is_dip = samples_tbl.is_diploid(out_s);
-            let (a1, a2, is_p) = decode_bcf_sample_gt(val_opt, marker.n_alleles, is_dip)?;
-            gt_alleles.as_mut().unwrap()[out_s] = (a1, a2);
-            gt_phased.as_mut().unwrap()[out_s] = is_p;
-            out_s += 1;
-        }
+        scratch.pl_vals.resize(n_gt, None);
     }
 
     if let Some(gl_ser) = gl_series {
-        let pls_vec = pls.as_mut().unwrap();
         let mut out_s = 0usize;
         for (orig_s, val_res) in gl_ser.iter(header).enumerate() {
             let val_opt = val_res?;
+            if orig_s >= included_sample_mask.len() {
+                bail!("too many samples in BCF GL record at pos {}", marker.pos);
+            }
             if !all_samples_included && !included_sample_mask[orig_s] {
                 continue;
             }
-            let dst = &mut pls_vec[out_s * n_gt..(out_s + 1) * n_gt];
+            if out_s >= n_out {
+                bail!("BCF GL/PL sample count mismatch at pos {}: exceeded {n_out}", marker.pos);
+            }
+            let dst = &mut pls[out_s * n_gt..(out_s + 1) * n_gt];
             match val_opt {
                 None => dst.fill(0),
                 Some(SampleValue::Array(SampleArray::Float(vals))) => {
                     let mut k = 0usize;
                     for f_res in vals.iter() {
-                        let Some(g) = f_res? else {
-                            bail!("missing subfield inside BCF GL tuple at pos {}", marker.pos);
-                        };
                         if k >= n_gt {
-                            bail!("too many BCF GL subfields (expected {n_gt})");
+                            bail!("too many BCF GL subfields at pos {} (expected {n_gt})", marker.pos);
                         }
-                        scratch.gl_vals[k] = g as f64;
+                        scratch.gl_vals[k] = f_res?.map(|g| g as f64);
                         k += 1;
                     }
-                    if k != n_gt {
-                        bail!("unexpected number of BCF GL subfields: got {k}, expected {n_gt}");
+                    if k == 0 {
+                        dst.fill(0);
+                    } else if k != n_gt && !(n_alleles >= 2 && k == n_alleles) {
+                        bail!(
+                            "unexpected number of BCF GL subfields at pos {}: got {k}, expected {n_gt}",
+                            marker.pos
+                        );
+                    } else {
+                        quantizer.quantize_opt_gls(&scratch.gl_vals[..k], n_alleles, dst);
                     }
-                    quantizer.quantize_gls(&scratch.gl_vals[..n_gt], dst);
                 }
                 Some(_) => bail!("BCF GL field has unexpected non-float-array type"),
             }
             out_s += 1;
         }
+        if out_s != n_out {
+            bail!(
+                "BCF GL/PL sample count mismatch at pos {}: expected {n_out}, got {out_s}",
+                marker.pos
+            );
+        }
     } else if let Some(pl_ser) = pl_series {
-        let pls_vec = pls.as_mut().unwrap();
         let mut out_s = 0usize;
         for (orig_s, val_res) in pl_ser.iter(header).enumerate() {
             let val_opt = val_res?;
+            if orig_s >= included_sample_mask.len() {
+                bail!("too many samples in BCF PL record at pos {}", marker.pos);
+            }
             if !all_samples_included && !included_sample_mask[orig_s] {
                 continue;
             }
-            let dst = &mut pls_vec[out_s * n_gt..(out_s + 1) * n_gt];
+            if out_s >= n_out {
+                bail!("BCF GL/PL sample count mismatch at pos {}: exceeded {n_out}", marker.pos);
+            }
+            let dst = &mut pls[out_s * n_gt..(out_s + 1) * n_gt];
             match val_opt {
                 None => dst.fill(0),
                 Some(SampleValue::Array(SampleArray::Integer(vals))) => {
                     let mut k = 0usize;
                     for p_res in vals.iter() {
-                        let Some(p) = p_res? else {
-                            bail!("missing subfield inside BCF PL tuple at pos {}", marker.pos);
-                        };
                         if k >= n_gt {
-                            bail!("too many BCF PL subfields (expected {n_gt})");
+                            bail!("too many BCF PL subfields at pos {} (expected {n_gt})", marker.pos);
                         }
-                        scratch.pl_vals[k] = p;
+                        scratch.pl_vals[k] = p_res?;
                         k += 1;
                     }
-                    if k != n_gt {
-                        bail!("unexpected number of BCF PL subfields: got {k}, expected {n_gt}");
+                    if k == 0 {
+                        dst.fill(0);
+                    } else if k != n_gt && !(n_alleles >= 2 && k == n_alleles) {
+                        bail!(
+                            "unexpected number of BCF PL subfields at pos {}: got {k}, expected {n_gt}",
+                            marker.pos
+                        );
+                    } else {
+                        quantizer.quantize_opt_pls(&scratch.pl_vals[..k], n_alleles, dst);
                     }
-                    quantizer.quantize_pls(&scratch.pl_vals[..n_gt], dst);
                 }
                 Some(_) => bail!("BCF PL field has unexpected non-int-array type"),
             }
             out_s += 1;
+        }
+        if out_s != n_out {
+            bail!(
+                "BCF GL/PL sample count mismatch at pos {}: expected {n_out}, got {out_s}",
+                marker.pos
+            );
         }
     }
 
     Ok(GlMarkerRecord {
         marker: marker.clone(),
         pls,
-        gt_alleles,
-        gt_phased,
     })
 }
 
@@ -2272,7 +2236,7 @@ mod tests {
         assert_eq!(ref_panel.allele(0, 3), 2);
         assert_eq!(ref_panel.allele(0, 5), 1);
 
-        // 3. GL/PL + gtgl= BCF
+        // 3. GL/PL BCF
         let gl_header = vcf::Header::builder()
             .add_contig("22", Map::<Contig>::new())
             .add_format(key::GENOTYPE, Map::<Format>::from(key::GENOTYPE))
@@ -2348,11 +2312,6 @@ mod tests {
         assert!(gl_mat.gl(0, 0, 0, 0) < 0.01);
         // S1 hom-ref PL=(0,20,50) -> gl(0,0) == 1.0
         assert!((gl_mat.gl(0, 1, 0, 0) - 1.0).abs() < 1e-4);
-
-        let mut gtgl_reader = BcfGlReader::open_gtgl(&gl_bcf, 5000.0).unwrap();
-        let gtgl_mat = gtgl_reader.read_all().unwrap();
-        assert_eq!(gtgl_mat.allele1(0, 0), 0);
-        assert_eq!(gtgl_mat.allele2(0, 0), 1);
     }
 
     #[test]

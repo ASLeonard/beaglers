@@ -1,7 +1,7 @@
 //! Pure configuration domain types (`Config`, `OutFormat`, `BedMultiallelic`, `ImpIbsMode`)
 //! for `beaglers`. CLI flag parsing lives in `crate::cli`.
 
-use crate::core::marker::ChromInterval;
+use crate::core::marker::{ChromInterval, HaploidRegions};
 use anyhow::{Result, bail};
 use std::path::PathBuf;
 
@@ -17,14 +17,14 @@ fn detect_mem_limit_bytes_from(
     slurm_cpus: Option<u64>,
     cgroup_bytes: Option<u64>,
     host_bytes: Option<u64>,
-    nthreads: usize,
+    threads: usize,
 ) -> (Option<u64>, bool) {
     let slurm_bytes = slurm_mem_per_node_mb
         .filter(|&mb| mb > 0)
         .map(|mb| mb.saturating_mul(1024 * 1024))
         .or_else(|| {
             slurm_mem_per_cpu_mb.filter(|&mb| mb > 0).map(|mb| {
-                let cpus = slurm_cpus.filter(|&c| c > 0).unwrap_or(nthreads.max(1) as u64);
+                let cpus = slurm_cpus.filter(|&c| c > 0).unwrap_or(threads.max(1) as u64);
                 mb.saturating_mul(cpus).saturating_mul(1024 * 1024)
             })
         });
@@ -93,7 +93,7 @@ fn parse_slurm_u64(raw: &str) -> Option<u64> {
 
 /// Auto-sizes the Stage 2 `WindowStateProbs` memory budget (~65% of SLURM/cgroup job RAM or
 /// ~50% of host RAM, minimum `4.0` GiB; falls back to `4.0` GiB if memory cannot be detected).
-pub fn auto_imp_state_mem_gb(nthreads: usize) -> f32 {
+pub fn auto_imp_state_mem_gb(threads: usize) -> f32 {
     let env_u64 = |name: &str| {
         std::env::var(name)
             .ok()
@@ -106,7 +106,7 @@ pub fn auto_imp_state_mem_gb(nthreads: usize) -> f32 {
         slurm_cpus,
         read_cgroup_mem_limit_bytes(),
         read_host_phys_mem_bytes(),
-        nthreads,
+        threads,
     );
     budget_gb_from_limit(limit, is_job_alloc)
 }
@@ -184,18 +184,17 @@ pub struct Config {
     pub gt: Option<PathBuf>,
     pub bed: Option<PathBuf>,
     pub gl: Option<PathBuf>,
-    pub gtgl: Option<PathBuf>,
     pub ref_panel: Option<PathBuf>,
-    pub dag: Option<PathBuf>,
     pub out: String,
     pub out_format: OutFormat,
     pub ped: Option<PathBuf>,
     pub map: Option<PathBuf>,
-    pub chrom: Option<String>,
     pub chrom_int: Option<ChromInterval>,
+    pub haploid_regions: HaploidRegions,
+    pub sex_map: Option<PathBuf>,
+    pub haploid_samples: Option<PathBuf>,
     pub exclude_samples: Option<PathBuf>,
     pub exclude_markers: Option<PathBuf>,
-    pub truth: Option<PathBuf>,
 
     // Beagle 5.5 phasing parameters
     pub burnin: usize,
@@ -225,19 +224,17 @@ pub struct Config {
     pub window_markers: usize,
     pub overlap: f32,
     pub buffer: f32,
-    pub seed: i64,
-    pub nthreads: usize,
+    pub seed: u64,
+    pub threads: usize,
 
-    // Beagle 4.1 GL parameters
+    // GL calling parameters
     pub maxlr: f32,
     pub gl_burnin_its: usize,
     pub gl_phase_its: usize,
     pub gl_niterations: usize,
     pub nsamples: usize,
     pub modelscale: f32,
-    pub gl_ne: f32,
     pub gl_err: f32,
-    pub gprobs: bool,
     pub mapscale: f32,
     pub gl_window: usize,
     pub gl_overlap: usize,
@@ -253,7 +250,6 @@ pub struct Config {
     pub tmp_dir: Option<PathBuf>,
     pub max_state_probs: Option<usize>,
     pub imp_state_mem_gb: f32,
-    pub pgen_dosages: bool,
     pub direct_io: bool,
     pub io_buffer_mb: usize,
     pub bgzf_level: u8,
@@ -271,18 +267,17 @@ impl Default for Config {
             gt: None,
             bed: None,
             gl: None,
-            gtgl: None,
             ref_panel: None,
-            dag: None,
             out: String::new(),
             out_format: OutFormat::Vcf,
             ped: None,
             map: None,
-            chrom: None,
             chrom_int: None,
+            haploid_regions: HaploidRegions::default(),
+            sex_map: None,
+            haploid_samples: None,
             exclude_samples: None,
             exclude_markers: None,
-            truth: None,
 
             // Tuned defaults (PBWT-IBS composite selection + auto-error)
             burnin: 3,
@@ -307,19 +302,17 @@ impl Default for Config {
             window_markers: 4_000_000,
             overlap: 2.0,
             buffer: 1.0,
-            seed: -99999,
-            nthreads: default_threads,
+            seed: crate::core::rng::device_seed(),
+            threads: default_threads,
 
-            // Exact Beagle 4.1 GL defaults
+            // GL calling defaults
             maxlr: 5000.0,
             gl_burnin_its: 5,
             gl_phase_its: 5,
             gl_niterations: 5,
             nsamples: 4,
             modelscale: 0.8,
-            gl_ne: 1_000_000.0,
             gl_err: 0.0001,
-            gprobs: false,
             mapscale: 1.0,
             gl_window: 100_000,
             gl_overlap: 3_000,
@@ -335,7 +328,6 @@ impl Default for Config {
             tmp_dir: None,
             max_state_probs: None,
             imp_state_mem_gb: auto_imp_state_mem_gb(default_threads),
-            pgen_dosages: false,
             direct_io: false,
             io_buffer_mb: 4,
             bgzf_level: 4,
@@ -393,7 +385,9 @@ mod tests {
         assert_eq!(cfg.window_markers, 4_000_000);
         assert_eq!(cfg.overlap, 2.0);
         assert_eq!(cfg.buffer, 1.0);
-        assert_eq!(cfg.seed, -99999);
+        let default_seeds: std::collections::HashSet<u64> =
+            (0..8).map(|_| Config::default().seed).collect();
+        assert!(default_seeds.len() > 1);
 
         assert_eq!(cfg.maxlr, 5000.0);
         assert_eq!(cfg.gl_window, 100_000);
@@ -402,7 +396,6 @@ mod tests {
         assert_eq!(cfg.gl_niterations, 5);
         assert_eq!(cfg.nsamples, 4);
         assert_eq!(cfg.modelscale, 0.8);
-        assert_eq!(cfg.gl_ne, 1_000_000.0);
         assert_eq!(cfg.gl_err, 0.0001);
         assert_eq!(cfg.bed_multiallelic, BedMultiallelic::Skip);
         assert_eq!(cfg.bgzf_level, 4);

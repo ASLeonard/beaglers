@@ -2848,7 +2848,7 @@ mod tests {
     #[test]
     fn batched_window_state_probs_matches_unbatched_state_probs_bit_for_bit() {
         use crate::core::{
-            BeagleRng, ChromIds, Config, GeneticMap, HaplotypeMatrix, ImpIbsMode, MarkerIndices,
+            ChromIds, Config, GeneticMap, HaplotypeMatrix, ImpIbsMode, MarkerIndices,
             MarkerTable, RefPanel, RefRecord, SampleTable, Window,
         };
         use crate::imp::state_probs::StateProbsAccess;
@@ -2875,10 +2875,10 @@ mod tests {
 
         let n_ref_samples = 40usize;
         let n_ref_haps = n_ref_samples * 2;
-        let mut rng = BeagleRng::new(7777);
+        let mut rng = fastrand::Rng::with_seed(7777);
         let mut records = Vec::with_capacity(n_markers);
         for &na in &n_als {
-            let col: Vec<u8> = (0..n_ref_haps).map(|_| rng.next_usize(na) as u8).collect();
+            let col: Vec<u8> = (0..n_ref_haps).map(|_| rng.usize(0..na) as u8).collect();
             records.push(RefRecord::dense_from_alleles(na as u16, &col));
         }
         let ref_samples = Arc::new(
@@ -2900,7 +2900,7 @@ mod tests {
                 let val = if (m / 25 + h) % 2 == 0 {
                     ref_gt.allele(m, h % n_ref_haps)
                 } else {
-                    rng.next_usize(na) as u8
+                    rng.usize(0..na) as u8
                 };
                 flat_targ.push(val);
             }
@@ -2924,7 +2924,7 @@ mod tests {
             imp_segment: 6.0,
             imp_step: 0.05,
             cluster: 0.0,
-            seed: -99999,
+            seed: 12345,
             ..Default::default()
         };
         let imp_data = ImpData::new(&cfg, &window, &phased_targ).unwrap();

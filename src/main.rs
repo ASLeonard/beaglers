@@ -33,7 +33,7 @@ fn main() -> Result<()> {
     };
 
     rayon::ThreadPoolBuilder::new()
-        .num_threads(cfg.nthreads)
+        .num_threads(cfg.threads)
         .build_global()
         .context("failed to initialize global rayon thread pool")?;
 
@@ -42,18 +42,25 @@ fn main() -> Result<()> {
     } else {
         format!("{:.1} GiB", cfg.imp_state_mem_gb)
     };
+    let window_desc = if cfg.gl.is_some() && cfg.ref_panel.is_none() {
+        format!(
+            "gl_window={} markers, gl_overlap={} markers",
+            cfg.gl_window, cfg.gl_overlap
+        )
+    } else {
+        format!("window={} cM, overlap={} cM", cfg.window, cfg.overlap)
+    };
     log::info!(
-        "Starting beaglers: out='{}', format={:?}, threads={}, sample_chunk={}, imp_mem={}, ne={}, cluster={}, window={} cM, overlap={} cM, bgzf_level={}, direct_io={}",
+        "Starting beaglers: out='{}', format={:?}, threads={}, seed={}, sample_chunk={}, imp_mem={}, ne={}, cluster={}, {window_desc}, bgzf_level={}, direct_io={}",
         cfg.out,
         cfg.out_format,
-        cfg.nthreads,
+        cfg.threads,
+        cfg.seed,
         cfg.sample_chunk
             .map_or_else(|| "off".to_owned(), |n| n.to_string()),
         imp_mem_desc,
         cfg.ne,
         cfg.cluster,
-        cfg.window,
-        cfg.overlap,
         cfg.bgzf_level,
         cfg.direct_io
     );

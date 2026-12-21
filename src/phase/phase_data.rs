@@ -271,7 +271,7 @@ fn read_allele(markers: &MarkerTable, hap: &BitArray, marker: usize) -> u8 {
         return 0;
     }
     if bpa == 1 {
-        return hap.get_as_int(start);
+        return u8::from(hap.get(start));
     }
     let mut al = 0u8;
     for bit in 0..bpa {
@@ -497,7 +497,7 @@ pub struct EstPhase {
 }
 
 impl EstPhase {
-    pub fn new(fpd: Arc<FixedPhaseData>, seed: i64) -> Self {
+    pub fn new(fpd: Arc<FixedPhaseData>, seed: u64) -> Self {
         let samples = PbwtPhaser::init_phase(&fpd, seed);
         Self { fpd, samples }
     }
@@ -603,7 +603,7 @@ impl EstPhase {
 #[derive(Debug)]
 pub struct PhaseData {
     est_phase: EstPhase,
-    seed: i64,
+    seed: u64,
     it: usize,
     lr_threshold: f32,
     recomb_intensity: f32,
@@ -613,12 +613,12 @@ pub struct PhaseData {
 }
 
 impl PhaseData {
-    pub fn new(fpd: Arc<FixedPhaseData>, seed: i64) -> Result<Self> {
-        let recomb_intensity = 0.04f32 * fpd.config.ne / (fpd.n_haps as f32);
+    pub fn new(fpd: Arc<FixedPhaseData>, seed: u64) -> Result<Self> {
+        let recomb_intensity = 0.04f32 * fpd.config.ne / (fpd.n_bio_haps as f32);
         let p_recomb = fpd.stage1_map.p_recomb(recomb_intensity)?;
         let p_mismatch = match fpd.config.err {
             Some(e) if e > 0.0 => e,
-            _ => Config::li_stephens_p_mismatch(fpd.n_haps),
+            _ => Config::li_stephens_p_mismatch(fpd.n_bio_haps),
         };
         let lr_threshold = Self::compute_lr_threshold(&fpd.config, 0);
         let est_phase = EstPhase::new(fpd, seed);
@@ -724,8 +724,8 @@ impl PhaseData {
     }
 
     #[inline]
-    pub fn seed(&self) -> i64 {
-        self.seed.wrapping_add(self.it as i64)
+    pub fn seed(&self) -> u64 {
+        self.seed.wrapping_add(self.it as u64)
     }
 
     #[inline]

@@ -24,7 +24,7 @@ pub use stage2::{
 };
 
 use anyhow::{Result, bail};
-use crate::core::{BeagleRng, Config, HaplotypeMatrix, Pedigree, Window, profiler};
+use crate::core::{Config, HaplotypeMatrix, Pedigree, Window, profiler};
 use std::sync::Arc;
 
 /// High-level Beagle 5.5 phasing entrypoint for a single sliding window.
@@ -64,15 +64,15 @@ fn phase_window_inner(
         bail!("Window {} has 0 target markers", window.window_index);
     }
 
-    let mut window_rng = BeagleRng::new(config.seed);
-    let mut window_seed = 0i64;
+    let mut window_rng = fastrand::Rng::with_seed(config.seed);
+    let mut window_seed = 0u64;
     for _ in 0..window.window_index.max(1) {
-        window_seed = window_rng.next_long();
+        window_seed = window_rng.u64(..);
     }
 
     let phased_targ = if n_markers == 1 {
         let _prof = profiler::guard_phase_init();
-        phase_single_marker(base_targ_gt, phased_overlap)?
+        phase_single_marker(config, base_targ_gt, phased_overlap)?
     } else {
         let fpd = {
             let _prof = profiler::guard_phase_init();
@@ -110,6 +110,7 @@ fn phase_window_inner(
 }
 
 fn phase_single_marker(
+    config: &Config,
     targ_gt: &crate::core::TargetGT,
     phased_overlap: Option<Arc<HaplotypeMatrix>>,
 ) -> Result<HaplotypeMatrix> {
@@ -118,10 +119,17 @@ fn phase_single_marker(
     {
         return Ok((*ov).clone());
     }
+    let samples = targ_gt.samples();
+    let is_hap = config
+        .haploid_regions
+        .contains(targ_gt.markers().chrom_idx(0), targ_gt.markers().pos(0));
     let n_haps = targ_gt.n_haps();
     let n_al = targ_gt.markers().n_alleles(0) as usize;
     let mut counts = vec![0usize; n_al];
     for h in 0..n_haps {
+        if is_hap && (h & 1) == 1 && samples.is_hemizygous(h >> 1) {
+            continue;
+        }
         let a = targ_gt.allele(0, h);
         if a >= 0 {
             counts[a as usize] += 1;
@@ -133,9 +141,19 @@ fn phase_single_marker(
         .max_by_key(|&(_, c)| c)
         .map_or(0u8, |(i, _)| i as u8);
     let mut alleles = Vec::with_capacity(n_haps);
-    for h in 0..n_haps {
-        let a = targ_gt.allele(0, h);
-        alleles.push(if a >= 0 { a as u8 } else { maj });
+    for s in 0..targ_gt.n_samples() {
+        let h1 = s << 1;
+        let h2 = h1 | 1;
+        let a1 = targ_gt.allele(0, h1);
+        let a2 = targ_gt.allele(0, h2);
+        if is_hap && samples.is_hemizygous(s) {
+            let v = if a1 >= 0 && a1 == a2 { a1 as u8 } else { maj };
+            alleles.push(v);
+            alleles.push(v);
+        } else {
+            alleles.push(if a1 >= 0 { a1 as u8 } else { maj });
+            alleles.push(if a2 >= 0 { a2 as u8 } else { maj });
+        }
     }
     HaplotypeMatrix::from_phased_alleles(
         targ_gt.markers_arc().clone(),

@@ -8,7 +8,7 @@ use crate::phase::phase_ibs::{CodedSteps, PbwtPhaseIbs};
 use crate::phase::phase_states::BasicPhaseStates;
 use crate::phase::stage2::{LowFreqPhaseIbs, Stage2Baum, Stage2Haps};
 use anyhow::Result;
-use crate::core::{BeagleRng, profiler};
+use crate::core::{profiler, shuffle_prefix};
 use rayon::prelude::*;
 
 /// Accumulator for EM estimates of `p_mismatch` and `recomb_intensity`
@@ -81,6 +81,7 @@ impl ParamEstimates {
 /// Per-thread EM statistics generator for a haploid Li & Stephens HMM
 /// (`beagle5/phase/HmmParamData.java`).
 pub struct HmmParamData<'a> {
+    fpd: &'a crate::phase::fixed_phase_data::FixedPhaseData,
     use_avx512: bool,
     n_markers: usize,
     max_states: usize,
@@ -111,6 +112,7 @@ impl<'a> HmmParamData<'a> {
         let states = BasicPhaseStates::new(phase_ibs, max_states);
 
         Self {
+            fpd,
             use_avx512: hmm::has_avx512(),
             n_markers,
             max_states,
@@ -167,7 +169,11 @@ impl<'a> HmmParamData<'a> {
             let mut al_match_1_bits = std::mem::take(&mut self.al_match_1_bits);
             let mut al_match_2_bits = std::mem::take(&mut self.al_match_2_bits);
             self.get_param_data(&al_match_1_bits, n_states);
-            self.get_param_data(&al_match_2_bits, n_states);
+            let skip_second = self.fpd.stage1_all_haploid
+                && self.fpd.stage1_targ_gt.samples().is_hemizygous(sample);
+            if !skip_second {
+                self.get_param_data(&al_match_2_bits, n_states);
+            }
             std::mem::swap(&mut self.al_match_1_bits, &mut al_match_1_bits);
             std::mem::swap(&mut self.al_match_2_bits, &mut al_match_2_bits);
         }
@@ -279,7 +285,7 @@ impl PhaseLS {
 
         if em {
             let _prof = profiler::guard_phase_em();
-            let mut rng = BeagleRng::new(pd.seed());
+            let mut rng = fastrand::Rng::with_seed(pd.seed());
             if it == 0 {
                 Self::initialize_parameters(pd, &phase_ibs, &mut rng)?;
             } else if it < n_burnin {
@@ -324,7 +330,7 @@ impl PhaseLS {
     fn initialize_parameters(
         pd: &mut PhaseData,
         phase_ibs: &PbwtPhaseIbs,
-        rng: &mut BeagleRng,
+        rng: &mut fastrand::Rng,
     ) -> Result<()> {
         let mut prev_rec_int = pd.recomb_intensity();
         let max_initial_its = 15usize;
@@ -342,7 +348,7 @@ impl PhaseLS {
     fn update_parameters(
         pd: &mut PhaseData,
         phase_ibs: &PbwtPhaseIbs,
-        rng: &mut BeagleRng,
+        rng: &mut fastrand::Rng,
     ) -> Result<()> {
         let param_est = Self::get_param_est(pd, phase_ibs, rng);
         let prev_p_mismatch = pd.p_mismatch();
@@ -364,7 +370,7 @@ impl PhaseLS {
     fn get_param_est(
         pd: &PhaseData,
         phase_ibs: &PbwtPhaseIbs,
-        rng: &mut BeagleRng,
+        rng: &mut fastrand::Rng,
     ) -> ParamEstimates {
         const EM_SAMPLE_CHUNK: usize = 64;
         const MAX_SWITCH_SUM: f64 = 20_000.0;
@@ -410,12 +416,12 @@ impl PhaseLS {
         merged
     }
 
-    fn samples_to_analyze(pd: &PhaseData, rng: &mut BeagleRng) -> Vec<usize> {
+    fn samples_to_analyze(pd: &PhaseData, rng: &mut fastrand::Rng) -> Vec<usize> {
         let max_samples = 500usize;
         let n_targ_samples = pd.fpd().targ_gt.n_samples();
         let mut ia: Vec<usize> = (0..n_targ_samples).collect();
         if n_targ_samples > max_samples {
-            rng.shuffle_prefix(&mut ia, max_samples);
+            shuffle_prefix(rng, &mut ia, max_samples);
             ia.truncate(max_samples);
         }
         ia
@@ -468,17 +474,17 @@ mod tests {
         let sample_ids: Vec<String> = (0..n_samples).map(|i| format!("S{i}")).collect();
         let samples = Arc::new(SampleTable::all_diploid(sample_ids).unwrap());
 
-        let mut rng = BeagleRng::new(2026);
+        let mut rng = fastrand::Rng::with_seed(2026);
         let mut alleles = vec![0i16; n_markers * n_samples * 2];
         let mut phased = BitArray::new(n_markers * n_samples);
         for m in 0..n_markers {
             for s in 0..n_samples {
                 let h = s * 2;
-                let a1 = if rng.next_int(4) == 0 { 1 } else { 0 };
-                let a2 = if rng.next_int(4) == 0 { 1 } else { 0 };
+                let a1 = if rng.i32(0..4) == 0 { 1 } else { 0 };
+                let a2 = if rng.i32(0..4) == 0 { 1 } else { 0 };
                 alleles[m * n_samples * 2 + h] = a1;
                 alleles[m * n_samples * 2 + h + 1] = a2;
-                if a1 == a2 || rng.next_int(3) == 0 {
+                if a1 == a2 || rng.i32(0..3) == 0 {
                     phased.set(m * n_samples + s);
                 }
             }
@@ -497,19 +503,20 @@ mod tests {
         .unwrap();
         let ped = Pedigree::unrelated(n_samples);
 
-        let run_for_threads = |nthreads: usize| {
+        let run_for_threads = |threads: usize| {
             let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(nthreads)
+                .num_threads(threads)
                 .build()
                 .unwrap();
             pool.install(|| {
                 let cfg = Config {
-                    nthreads,
+                    threads,
                     burnin: 2,
                     iterations: 4,
                     em: true,
                     buffer: 10.0,
                     step_scale: 1.0,
+                    seed: 12345,
                     ..Config::default()
                 };
                 let fpd = Arc::new(FixedPhaseData::new(&cfg, &ped, &window, None).unwrap());
@@ -521,7 +528,7 @@ mod tests {
                 let pd = PhaseData::new(fpd, 777).unwrap();
                 let coded = CodedSteps::new(&pd).unwrap();
                 let phase_ibs = PbwtPhaseIbs::new(&pd, &coded, false);
-                let est = PhaseLS::get_param_est(&pd, &phase_ibs, &mut BeagleRng::new(999));
+                let est = PhaseLS::get_param_est(&pd, &phase_ibs, &mut fastrand::Rng::with_seed(999));
                 (
                     init_bits,
                     est.p_mismatch().map(f32::to_bits),

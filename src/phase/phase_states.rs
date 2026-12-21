@@ -3,7 +3,7 @@
 
 use crate::phase::phase_data::{ClustType, MarkerCluster, SamplePhase};
 use crate::phase::phase_ibs::PbwtPhaseIbs;
-use crate::core::{BeagleRng, BitArray, HaplotypeMatrix, MarkerTable, Steps};
+use crate::core::{BitArray, HaplotypeMatrix, MarkerTable, Steps};
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 
@@ -461,12 +461,12 @@ impl<'a> BasicPhaseStates<'a> {
             return;
         }
         let n_states = (n_haps - 2).min(self.max_states);
-        let mut rng = BeagleRng::new(self.ibs_haps.seed().wrapping_add(sample as i64));
+        let mut rng = fastrand::Rng::with_seed(self.ibs_haps.seed().wrapping_add(sample as u64));
         let mut comp_hap_index = 0usize;
         for _ in 0..n_states {
-            let mut h = rng.next_usize(n_haps);
+            let mut h = rng.usize(0..n_haps);
             while (h >> 1) == sample {
-                h = rng.next_usize(n_haps);
+                h = rng.usize(0..n_haps);
             }
             if self.hap_state[h].0 != self.cur_gen {
                 self.q.push(Reverse(CompHapSegment {

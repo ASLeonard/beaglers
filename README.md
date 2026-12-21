@@ -21,15 +21,17 @@
 - **Hard-Call (`GT`) Phasing & Imputation (Beagle 5.5 Engine)**
   - Two-stage PBWT + Li & Stephens phasing (`PhaseBaum2` / `Stage2Baum`) and `ImpLS` imputation.
   - Accepts `VCF` / `VCF.GZ` / `BCF` (`--gt`) as well as native PLINK1 `.bed`/`.bim`/`.fam` (`--bed`), with configurable `--ne` (effective population size) for non-human / livestock cohorts.
-- **Genotype-Likelihood (`GL` / `PL` / `gtgl`) Calling & Phasing (Beagle 4.1 Front-End)**
-  - Localized haplotype-cluster DAG phasing and genotype calling (`MergeableDag` + `SingleBaum` / `RecombSingleBaum`) from `VCF` / `VCF.GZ` / `BCF` (`--gl`, `--gtgl`).
+- **Genotype-Likelihood (`GL` / `PL`) Calling & Phasing (Beagle 4.1 Front-End)**
+  - Localized haplotype-cluster DAG phasing and genotype calling (`MergeableDag` + `SingleBaum` / `RecombSingleBaum`) from `VCF` / `VCF.GZ` / `BCF` (`--gl`).
   - Supports `--gl-ref-dag` for reference-guided DAG construction and feeds directly into the Beagle 5.5 `ImpLS` imputation engine.
+- **Sex-Aware Haploid / Hemizygous Regions (`X` / `Y` + PAR)**
+  - Enforces 1-chromosome haploid biology in hemizygous regions (`--haploid-contigs`, optional `--par` carve-outs) using explicit sample sex/ploidy metadata (`--sex-map`, `--haploid-samples`, or `.fam`/`.ped` column 5), keeping VCF/BCF/PLINK files diploid-compliant (`0|0`/`1|1`, `GP(a1 != a2) == 0.0`, `DS` in `[0, 2]`, `AP1 = AP2`, 1-allele biological `AF`/`MAF`/`DR2`).
 - **Reference Panels & Output Formats**
   - **Reference inputs (`--ref` / `-r`):** Native `.bref3`, `.vcf`, `.vcf.gz`, and `.bcf`.
   - **Outputs (`--out-format` / `-F`):** BGZF-compressed `.vcf.gz` and `.bcf` (pure-Rust `sirocco`, with on-the-fly `.tbi`/`.csi` indexing), native PLINK1 `.bed`/`.bim`/`.fam` (with `REF`/`ALT` allele reconciliation, optional `--allow-strand-flip`, `--bed-multiallelic <skip|split>`, `--hardcall-thresh`, and `<out>.dr2.tsv` QC sidecar), and PLINK2 `.pgen` (`pgen` hardcall-only mode `0x02`, or `pgen-dosages` mode `0x10`).
   - **Inline QC filtering:** Filter variants on `--min-dr2` and `--min-maf` prior to serialization.
 - **Memory & Throughput Engineering**
-  - Deterministic memory lifecycle (`mimalloc` global allocator), Structure-of-Arrays `MarkerTable`, flat CSR `StateProbs`, quantized `u8` `GlMatrix`, persistent `rayon` thread pool, SIMD-accelerated HMM kernels, bounded-RSS `--sample-chunk` streaming, Lustre-friendly `--direct-io`, and `--exact` scalar Beagle 5.5 parity mode.
+  - Deterministic memory lifecycle (`mimalloc` global allocator), Structure-of-Arrays `MarkerTable`, flat CSR `StateProbs`, quantized `u8` `GlMatrix`, persistent `rayon` thread pool, SIMD-accelerated HMM kernels, bounded-RSS `--sample-chunk` streaming, and Lustre-friendly `--direct-io`.
 
 ### Non-Goals (v1)
 
@@ -69,6 +71,9 @@ target/release/beaglers --bed cohort --ref panel.bref3 --map genetic_map.txt --o
 
 # 3. Low-coverage sequencing (GL/PL) calling, phasing, and reference imputation
 target/release/beaglers --gl lowcov.vcf.gz --ref panel.bref3 --map genetic_map.txt --out called_imputed --gl-ref-dag --threads 8
+
+# 4. Sex-aware X/Y phasing & imputation with PAR boundaries (diploid-encoded VCF compliance)
+target/release/beaglers --gt chrX.vcf.gz --ref refX.bref3 --map chrX.map --haploid-contigs X --par X:10001-2781479,X:155701383-156030895 --sex-map samples.sex --out chrX_imp --gp --threads 8
 ```
 
 ## Credits & Citations
