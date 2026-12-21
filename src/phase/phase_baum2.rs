@@ -11,6 +11,7 @@ use std::time::Instant;
 
 /// Reusable per-thread Li & Stephens diploid phase-updating HMM (`PhaseBaum2.java`).
 pub struct PhaseBaum2<'a> {
+    fpd: &'a crate::phase::fixed_phase_data::FixedPhaseData,
     use_avx512: bool,
     burnin: bool,
     lr_threshold: f32,
@@ -78,6 +79,7 @@ impl<'a> PhaseBaum2<'a> {
         let init_states_ns = t0.map_or(0, |t| t.elapsed().as_nanos() as u64);
 
         Self {
+            fpd,
             use_avx512: hmm::has_avx512(),
             burnin,
             lr_threshold,
@@ -655,16 +657,30 @@ impl<'a> PhaseBaum2<'a> {
 
         match sample_phase.clust_type(cluster) {
             ClustType::MissingGt => {
-                let mut a1 = 0usize;
-                let mut a2 = 0usize;
-                for j in 1..n_alleles {
-                    if self.al_freq1[j] > self.al_freq1[a1] {
-                        a1 = j;
+                let (a1, a2) = if self.fpd.is_stage1_hemi_haploid(marker, sample_phase.sample()) {
+                    let mut best = 0usize;
+                    let mut best_val = self.al_freq1[0] + self.al_freq2[0];
+                    for j in 1..n_alleles {
+                        let v = self.al_freq1[j] + self.al_freq2[j];
+                        if v > best_val {
+                            best_val = v;
+                            best = j;
+                        }
                     }
-                    if self.al_freq2[j] > self.al_freq2[a2] {
-                        a2 = j;
+                    (best, best)
+                } else {
+                    let mut a1 = 0usize;
+                    let mut a2 = 0usize;
+                    for j in 1..n_alleles {
+                        if self.al_freq1[j] > self.al_freq1[a1] {
+                            a1 = j;
+                        }
+                        if self.al_freq2[j] > self.al_freq2[a2] {
+                            a2 = j;
+                        }
                     }
-                }
+                    (a1, a2)
+                };
                 sample_phase.set_allele1(marker, a1 as u8);
                 sample_phase.set_allele2(marker, a2 as u8);
             }

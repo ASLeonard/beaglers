@@ -35,6 +35,11 @@ pub struct FixedPhaseData {
     pub stage1_ibs2: Ibs2,
 
     pub n_haps: usize,
+    pub n_bio_haps: usize,
+    pub targ_haploid_mask: Option<BitArray>,
+    pub stage1_haploid_mask: Option<BitArray>,
+    pub stage1_all_haploid: bool,
+    pub stage1_step_haploid: Option<BitArray>,
     pub carriers: Vec<Vec<CarrierList>>,
 
     pub stage1_to_2: Vec<usize>,
@@ -61,13 +66,16 @@ impl FixedPhaseData {
 
         let map = MarkerMap::create(&window.gen_map, base_targ_gt.markers())?;
         let overlap = phased_overlap.as_ref().map_or(0, |ov| ov.n_markers());
-        let targ_gt = match phased_overlap {
+        let mut targ_gt = match phased_overlap {
             Some(ov) if ov.n_markers() > 0 => {
                 check_overlap(base_targ_gt, &ov)?;
                 base_targ_gt.clone().with_spliced_overlap(ov)?
             }
             _ => base_targ_gt.clone(),
         };
+        if !config.haploid_regions.is_empty() && targ_gt.samples().any_hemizygous() {
+            targ_gt.sanitize_haploid_regions(&config.haploid_regions);
+        }
 
         let restricted_ref_gt = window.restrict_ref_gt.clone();
         let n_ref_haps = window.ref_gt.as_ref().map_or(0, |r| r.n_haps());
@@ -139,10 +147,40 @@ impl FixedPhaseData {
             .map(ref_panel_to_haplotype_matrix)
             .transpose()?;
 
+        let targ_haploid_mask = config
+            .haploid_regions
+            .marker_mask(targ_gt.markers())
+            .map(|(mask, _)| mask);
+        let (stage1_haploid_mask, stage1_all_haploid) = match config
+            .haploid_regions
+            .marker_mask(stage1_targ_gt.markers())
+        {
+            Some((mask, all_hap)) => (Some(mask), all_hap),
+            None => (None, false),
+        };
+        let stage1_step_haploid = stage1_haploid_mask.as_ref().map(|m_mask| {
+            let n_steps = stage1_steps.len();
+            let mut s_mask = BitArray::new(n_steps);
+            for step in 0..n_steps {
+                let s0 = stage1_steps.start(step);
+                let s1 = stage1_steps.end(step);
+                if s0 < s1 && (s0..s1).all(|m| m_mask.get(m)) {
+                    s_mask.set(step);
+                }
+            }
+            s_mask
+        });
+        let n_bio_haps = if stage1_all_haploid {
+            stage1_targ_gt.samples().n_bio_haps(true) + n_ref_haps
+        } else {
+            n_haps
+        };
+
         let max_maf_haps = 10_000;
         let stage1_maf = compute_maf(
             stage1_ref_gt.as_ref(),
             &stage1_targ_gt,
+            stage1_haploid_mask.as_ref(),
             max_maf_haps,
             config.seed,
         );
@@ -172,6 +210,11 @@ impl FixedPhaseData {
             stage1_overlap,
             stage1_ibs2,
             n_haps,
+            n_bio_haps,
+            targ_haploid_mask,
+            stage1_haploid_mask,
+            stage1_all_haploid,
+            stage1_step_haploid,
             carriers: rare_carriers,
             stage1_to_2,
             prev_stage1_marker,
@@ -182,6 +225,37 @@ impl FixedPhaseData {
     #[inline]
     pub fn is_low_freq(&self, marker: usize, allele: usize) -> bool {
         self.carriers[marker][allele] != CarrierList::HighFreq
+    }
+
+    #[inline]
+    pub fn is_stage1_marker_haploid(&self, marker: usize) -> bool {
+        self.stage1_haploid_mask
+            .as_ref()
+            .is_some_and(|mask| mask.get(marker))
+    }
+
+    #[inline]
+    pub fn is_stage1_hemi_haploid(&self, marker: usize, sample: usize) -> bool {
+        self.is_stage1_marker_haploid(marker) && self.stage1_targ_gt.samples().is_hemizygous(sample)
+    }
+
+    #[inline]
+    pub fn is_targ_marker_haploid(&self, marker: usize) -> bool {
+        self.targ_haploid_mask
+            .as_ref()
+            .is_some_and(|mask| mask.get(marker))
+    }
+
+    #[inline]
+    pub fn is_targ_hemi_haploid(&self, marker: usize, sample: usize) -> bool {
+        self.is_targ_marker_haploid(marker) && self.targ_gt.samples().is_hemizygous(sample)
+    }
+
+    #[inline]
+    pub fn is_stage1_step_haploid(&self, step: usize) -> bool {
+        self.stage1_step_haploid
+            .as_ref()
+            .is_some_and(|mask| mask.get(step))
     }
 
     /// Returns `true` if every target genotype (respecting spliced overlap) is
@@ -338,6 +412,7 @@ fn median_diff(da: &[f64]) -> f32 {
 fn compute_maf(
     opt_ref_gt: Option<&RefPanel>,
     targ_gt: &TargetGT,
+    haploid_mask: Option<&BitArray>,
     max_haps: usize,
     seed: i64,
 ) -> Vec<f32> {
@@ -356,7 +431,10 @@ fn compute_maf(
 
     (0..targ_gt.n_markers())
         .into_par_iter()
-        .map(|m| marker_maf(targ_gt, opt_ref_gt, &targ_haps, &ref_haps, m))
+        .map(|m| {
+            let is_hap = haploid_mask.is_some_and(|mask| mask.get(m));
+            marker_maf(targ_gt, opt_ref_gt, &targ_haps, &ref_haps, m, is_hap)
+        })
         .collect()
 }
 
@@ -376,10 +454,16 @@ fn marker_maf(
     targ_haps: &[usize],
     ref_haps: &[usize],
     m: usize,
+    is_haploid_marker: bool,
 ) -> f32 {
     let n_alleles = gt.markers().n_alleles(m) as usize;
     let mut mod_cnts = vec![0usize; n_alleles + 1];
+    let samples = gt.samples();
+    let skip_odd_hemi = is_haploid_marker && samples.any_hemizygous();
     for &h in targ_haps {
+        if skip_odd_hemi && (h & 1) == 1 && samples.is_hemizygous(h >> 1) {
+            continue;
+        }
         let idx = (gt.allele(m, h) + 1) as usize;
         mod_cnts[idx] += 1;
     }

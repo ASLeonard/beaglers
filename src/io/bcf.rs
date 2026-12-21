@@ -386,8 +386,8 @@ impl BcfTargetReader {
         ped_path: Option<&Path>,
         io_opts: IoOptions,
     ) -> Result<Self> {
-        let stream = BcfStream::open(path, chrom_ids, filters, true, io_opts)?;
-        let pedigree = load_optional_pedigree(ped_path, &stream.samples)?;
+        let mut stream = BcfStream::open(path, chrom_ids, filters, true, io_opts)?;
+        let pedigree = load_optional_pedigree(ped_path, &mut stream.samples)?;
         Ok(Self {
             stream,
             pedigree,
@@ -410,6 +410,10 @@ impl BcfTargetReader {
 impl TargetRecordIter for BcfTargetReader {
     fn samples(&self) -> &Arc<SampleTable> {
         &self.stream.samples
+    }
+
+    fn samples_mut(&mut self) -> &mut Arc<SampleTable> {
+        &mut self.stream.samples
     }
 
     fn pedigree(&self) -> Option<&Pedigree> {
@@ -708,8 +712,8 @@ impl BcfGlReader {
         if !use_gt && !use_gl {
             bail!("BcfGlReader requires at least one of use_gt or use_gl");
         }
-        let stream = BcfStream::open(path, chrom_ids, filters, use_gt, io_opts)?;
-        let pedigree = load_optional_pedigree(ped_path, &stream.samples)?;
+        let mut stream = BcfStream::open(path, chrom_ids, filters, use_gt, io_opts)?;
+        let pedigree = load_optional_pedigree(ped_path, &mut stream.samples)?;
         Ok(Self {
             stream,
             pedigree,
@@ -815,6 +819,10 @@ impl BcfGlReader {
 impl GlRecordIter for BcfGlReader {
     fn samples(&self) -> &Arc<SampleTable> {
         &self.stream.samples
+    }
+
+    fn samples_mut(&mut self) -> &mut Arc<SampleTable> {
+        &mut self.stream.samples
     }
 
     fn pedigree(&self) -> Option<&Pedigree> {

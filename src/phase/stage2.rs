@@ -983,6 +983,10 @@ impl<'a> Stage2Baum<'a> {
                         std::mem::swap(&mut a1, &mut a2);
                     }
                 }
+            } else if self.fpd.is_targ_hemi_haploid(m, sample) {
+                let a = self.impute_hemizygous_allele(m) as i16;
+                a1 = a;
+                a2 = a;
             } else {
                 a1 = self.impute_allele(m, 0) as i16;
                 a2 = self.impute_allele(m, 1) as i16;
@@ -1044,10 +1048,7 @@ impl<'a> Stage2Baum<'a> {
         }
     }
 
-    fn impute_allele(&mut self, m: usize, hap_bit: usize) -> usize {
-        let n_al = self.unph_targ_gt.markers().n_alleles(m) as usize;
-        self.al_probs_1.clear();
-        self.al_probs_1.resize(n_al, 0.0f32);
+    fn accumulate_impute_probs(&mut self, m: usize, hap_bit: usize) {
         let (off_a, off_b, wt, one_m_wt) = self.stage1_interp_params(m);
         for j in 0..self.n_states[hap_bit] {
             let prob =
@@ -1084,6 +1085,28 @@ impl<'a> Stage2Baum<'a> {
                 }
             }
         }
+    }
+
+    fn impute_hemizygous_allele(&mut self, m: usize) -> usize {
+        let n_al = self.unph_targ_gt.markers().n_alleles(m) as usize;
+        self.al_probs_1.clear();
+        self.al_probs_1.resize(n_al, 0.0f32);
+        self.accumulate_impute_probs(m, 0);
+        self.accumulate_impute_probs(m, 1);
+        let mut max_idx = 0usize;
+        for j in 1..n_al {
+            if self.al_probs_1[j] > self.al_probs_1[max_idx] {
+                max_idx = j;
+            }
+        }
+        max_idx
+    }
+
+    fn impute_allele(&mut self, m: usize, hap_bit: usize) -> usize {
+        let n_al = self.unph_targ_gt.markers().n_alleles(m) as usize;
+        self.al_probs_1.clear();
+        self.al_probs_1.resize(n_al, 0.0f32);
+        self.accumulate_impute_probs(m, hap_bit);
         let mut max_idx = 0usize;
         for j in 1..n_al {
             if self.al_probs_1[j] > self.al_probs_1[max_idx] {

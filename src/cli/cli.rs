@@ -1,7 +1,9 @@
 //! Structured `clap` v4 derive CLI definition and validation for `beaglers`.
 
 use anyhow::Result;
-use crate::core::{BedMultiallelic, ChromIds, ChromInterval, Config, ImpIbsMode, OutFormat};
+use crate::core::{
+    BedMultiallelic, ChromIds, ChromInterval, Config, HaploidRegions, ImpIbsMode, OutFormat,
+};
 use clap::{Parser, ValueEnum};
 use std::path::PathBuf;
 
@@ -212,6 +214,34 @@ pub struct CliArgs {
     /// Pedigree file for duos/trios and output .fam/.psam parent IDs
     #[arg(long, value_name = "PATH", help_heading = "Input / Output")]
     pub ped: Option<PathBuf>,
+
+    /// Haploid contig(s) or interval(s) (e.g. X,Y or X:200000-30000000) for hemizygous samples
+    #[arg(
+        long = "haploid-contigs",
+        visible_alias = "haploid-regions",
+        value_delimiter = ',',
+        value_name = "CHROM[:START-END]",
+        help_heading = "Input / Output"
+    )]
+    pub haploid_contigs: Vec<String>,
+
+    /// Diploid pseudoautosomal region (PAR) carve-out(s) inside --haploid-contigs
+    #[arg(
+        long = "par",
+        visible_alias = "par-regions",
+        value_delimiter = ',',
+        value_name = "CHROM:START-END",
+        help_heading = "Input / Output"
+    )]
+    pub par: Vec<String>,
+
+    /// Sample sex map file (IID SEX, FID IID SEX, or .fam/.ped with col 5 SEX)
+    #[arg(long = "sex-map", value_name = "PATH", help_heading = "Input / Output")]
+    pub sex_map: Option<PathBuf>,
+
+    /// File listing hemizygous sample IDs (IID or FID IID, one per line)
+    #[arg(long = "haploid-samples", value_name = "PATH", help_heading = "Input / Output")]
+    pub haploid_samples: Option<PathBuf>,
 
     /// Restrict analysis to a chromosome or 1-based closed interval (chrom[:start-end])
     #[arg(long, value_name = "CHROM[:START-END]", help_heading = "Input / Output")]
@@ -739,6 +769,9 @@ impl CliArgs {
         }
 
         cfg.ped = self.ped;
+        cfg.haploid_regions = HaploidRegions::from_specs(&self.haploid_contigs, &self.par)?;
+        cfg.sex_map = self.sex_map;
+        cfg.haploid_samples = self.haploid_samples;
         if let Some(chrom_str) = self.chrom {
             cfg.chrom_int = Some(ChromInterval::parse(&chrom_str, chrom_ids)?);
             cfg.chrom = Some(chrom_str);
@@ -1009,5 +1042,49 @@ mod tests {
         assert_eq!(low.bgzf_level, 1);
         let high = parse(&["--gt", "in.vcf.gz", "--out", "imputed", "--bgzf-level", "9"]).unwrap();
         assert_eq!(high.bgzf_level, 9);
+    }
+
+    #[test]
+    fn haploid_flags_parse_without_polluting_chrom_ids() {
+        let mut chrom_ids = ChromIds::new();
+        let parsed = CliArgs::try_parse_from([
+            "beaglers",
+            "--gt",
+            "in.vcf.gz",
+            "--out",
+            "out",
+            "--haploid-contigs",
+            "Y,X",
+            "--par",
+            "X:1-200000",
+            "--sex-map",
+            "sex.tsv",
+            "--haploid-samples",
+            "males.txt",
+        ])
+        .unwrap();
+        let cfg = parsed.into_config(&mut chrom_ids).unwrap();
+        assert!(chrom_ids.is_empty());
+        assert!(cfg.haploid_regions.has_any_configured());
+        assert!(cfg.haploid_regions.is_empty());
+        assert_eq!(cfg.sex_map.as_deref(), Some(std::path::Path::new("sex.tsv")));
+        assert_eq!(
+            cfg.haploid_samples.as_deref(),
+            Some(std::path::Path::new("males.txt"))
+        );
+
+        let alias_cfg = parse(&[
+            "--gt",
+            "in.vcf.gz",
+            "--out",
+            "out",
+            "--haploid-regions",
+            "X",
+            "--par-regions",
+            "X:1-1000",
+        ])
+        .unwrap();
+        assert!(alias_cfg.haploid_regions.has_any_configured());
+        assert!(parse(&["--gt", "in.vcf.gz", "--out", "out", "--par", "X:1-1000"]).is_err());
     }
 }

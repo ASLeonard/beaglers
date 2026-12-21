@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use crate::cli::chunked::ChunkAssemblyWriter;
 use crate::core::{
     ChromIds, Config, GeneticMap, HaplotypeMatrix, OutFormat, Pedigree, SampleTable, TargetGT,
-    Window, profiler,
+    Window, genotype_index, profiler,
 };
 use crate::gl::{GenotypeValues, GlPipelineContext, gl_phase_window_with_ctx};
 use crate::imp::{EmitStats, impute_window};
@@ -84,13 +84,14 @@ pub fn run_with_config(cfg: Config, chrom_ids: SharedChromIds) -> Result<RunSumm
         if is_bcf_path(gt_path) {
             let (targ_it, ped) = {
                 let _prof = profiler::guard_window_read();
-                let targ_it = BcfTargetReader::open_with_io(
+                let mut targ_it = BcfTargetReader::open_with_io(
                     gt_path,
                     Arc::clone(&chrom_ids),
                     filters.clone(),
                     cfg.ped.as_deref(),
                     io_opts,
                 )?;
+                apply_config_sex_metadata(&cfg, targ_it.samples_mut())?;
                 let ped = targ_it.pedigree().cloned();
                 (targ_it, ped)
             };
@@ -98,13 +99,14 @@ pub fn run_with_config(cfg: Config, chrom_ids: SharedChromIds) -> Result<RunSumm
         } else {
             let (targ_it, ped) = {
                 let _prof = profiler::guard_window_read();
-                let targ_it = VcfTargetReader::open_with_io(
+                let mut targ_it = VcfTargetReader::open_with_io(
                     gt_path,
                     Arc::clone(&chrom_ids),
                     filters.clone(),
                     cfg.ped.as_deref(),
                     io_opts,
                 )?;
+                apply_config_sex_metadata(&cfg, targ_it.samples_mut())?;
                 let ped = targ_it.pedigree().cloned();
                 (targ_it, ped)
             };
@@ -113,7 +115,7 @@ pub fn run_with_config(cfg: Config, chrom_ids: SharedChromIds) -> Result<RunSumm
     } else if let Some(ref bed_path) = cfg.bed {
         let (targ_it, gen_map, ped) = {
             let _prof = profiler::guard_window_read();
-            let targ_it = PlinkBedReader::open_with_io(
+            let mut targ_it = PlinkBedReader::open_with_io(
                 bed_path,
                 Arc::clone(&chrom_ids),
                 filters.clone(),
@@ -123,8 +125,9 @@ pub fn run_with_config(cfg: Config, chrom_ids: SharedChromIds) -> Result<RunSumm
                 Some(gm) => gm,
                 None => targ_it.genetic_map_fallback().unwrap_or_default(),
             });
-            let ped = load_optional_pedigree(cfg.ped.as_deref(), targ_it.samples())?
-                .or_else(|| Some(targ_it.pedigree().clone()));
+            let loaded_ped = load_optional_pedigree(cfg.ped.as_deref(), targ_it.samples_mut())?;
+            apply_config_sex_metadata(&cfg, targ_it.samples_mut())?;
+            let ped = loaded_ped.or_else(|| Some(targ_it.pedigree().clone()));
             (targ_it, gen_map, ped)
         };
         dispatch_ref_and_run_gt(&cfg, chrom_ids, filters, gen_map, ped, targ_it)?
@@ -280,6 +283,71 @@ fn open_ref_reader(
     }
 }
 
+pub(crate) fn apply_config_sex_metadata(
+    cfg: &Config,
+    samples: &mut Arc<SampleTable>,
+) -> Result<()> {
+    if let Some(ref path) = cfg.sex_map {
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("failed to open --sex-map file: {}", path.display()))?;
+        let label = path.display().to_string();
+        Arc::make_mut(samples)
+            .apply_sex_map_reader(std::io::BufReader::new(file), &label)
+            .with_context(|| format!("failed to parse --sex-map file: {label}"))?;
+    }
+    if let Some(ref path) = cfg.haploid_samples {
+        let file = std::fs::File::open(path).with_context(|| {
+            format!("failed to open --haploid-samples file: {}", path.display())
+        })?;
+        let label = path.display().to_string();
+        Arc::make_mut(samples)
+            .apply_haploid_samples_reader(std::io::BufReader::new(file), &label)
+            .with_context(|| format!("failed to parse --haploid-samples file: {label}"))?;
+    }
+    if samples.any_hemizygous() {
+        let n_hemi = (0..samples.len())
+            .filter(|&s| samples.is_hemizygous(s))
+            .count();
+        log::info!(
+            "Resolved {n_hemi} hemizygous sample(s) out of {} total",
+            samples.len()
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_window_config(
+    base_cfg: &Config,
+    window: &Window,
+    full_samples: &SampleTable,
+    chrom_ids: &ChromIds,
+) -> Result<Config> {
+    if !base_cfg.haploid_regions.has_any_configured() {
+        return Ok(base_cfg.clone());
+    }
+    let mut win_cfg = base_cfg.clone();
+    win_cfg.haploid_regions = base_cfg.haploid_regions.resolve_with_chrom_ids(chrom_ids);
+    let has_haploid_marker = if let Some(ref r) = window.ref_gt {
+        win_cfg.haploid_regions.marker_mask(r.markers()).is_some()
+    } else if let Some(ref t) = window.targ_gt {
+        win_cfg.haploid_regions.marker_mask(t.markers()).is_some()
+    } else if let Some(ref g) = window.targ_gl {
+        win_cfg
+            .haploid_regions
+            .marker_mask(g.markers_arc().as_ref())
+            .is_some()
+    } else {
+        false
+    };
+    if has_haploid_marker && !full_samples.has_explicit_sex_or_ploidy() {
+        let span = format_window_span(window, chrom_ids);
+        bail!(
+            "--haploid-contigs matched markers in window {span}, but no sample sex/ploidy metadata was provided (--sex-map, --haploid-samples, or SEX column in --ped / .fam)"
+        );
+    }
+    Ok(win_cfg)
+}
+
 fn open_gl_reader_and_dispatch(
     cfg: &Config,
     chrom_ids: SharedChromIds,
@@ -293,7 +361,7 @@ fn open_gl_reader_and_dispatch(
     if is_bcf_path(path) {
         let (gl_it, ped) = {
             let _prof = profiler::guard_window_read();
-            let gl_it = BcfGlReader::open_with_io(
+            let mut gl_it = BcfGlReader::open_with_io(
                 path,
                 Arc::clone(&chrom_ids),
                 filters.clone(),
@@ -303,6 +371,7 @@ fn open_gl_reader_and_dispatch(
                 cfg.maxlr,
                 io_opts,
             )?;
+            apply_config_sex_metadata(cfg, gl_it.samples_mut())?;
             let ped = gl_it.pedigree().cloned();
             (gl_it, ped)
         };
@@ -310,7 +379,7 @@ fn open_gl_reader_and_dispatch(
     } else {
         let (gl_it, ped) = {
             let _prof = profiler::guard_window_read();
-            let gl_it = VcfGlReader::open_with_io(
+            let mut gl_it = VcfGlReader::open_with_io(
                 path,
                 Arc::clone(&chrom_ids),
                 filters.clone(),
@@ -320,6 +389,7 @@ fn open_gl_reader_and_dispatch(
                 cfg.maxlr,
                 io_opts,
             )?;
+            apply_config_sex_metadata(cfg, gl_it.samples_mut())?;
             let ped = gl_it.pedigree().cloned();
             (gl_it, ped)
         };
@@ -369,7 +439,7 @@ fn run_window_loop<F>(
     mut process_window: F,
 ) -> Result<RunSummary>
 where
-    F: FnMut(&Window, &ChromIds, &mut dyn ImputedWriter) -> Result<EmitStats>,
+    F: FnMut(&mut Window, &ChromIds, &mut dyn ImputedWriter) -> Result<EmitStats>,
 {
     let mut first_win = next_window()?;
     {
@@ -380,13 +450,13 @@ where
     }
 
     let mut summary = RunSummary::default();
-    while let Some(window) = first_win {
+    while let Some(mut window) = first_win {
         summary.windows += 1;
         let w_stats = {
             let ids = chrom_ids
                 .read()
                 .map_err(|_| anyhow::anyhow!("ChromIds lock poisoned"))?;
-            process_window(&window, &ids, writer.as_mut())?
+            process_window(&mut window, &ids, writer.as_mut())?
         };
         summary.stats.merge(&w_stats);
         first_win = next_window()?;
@@ -436,16 +506,22 @@ fn run_ref_targ_pipeline<R: RefRecordIter + 'static, T: TargetRecordIter + 'stat
         writer,
         || sw.next_window(),
         |window, ids, w| {
+            let win_cfg = resolve_window_config(cfg, window, &targ_samples, ids)?;
+            if !win_cfg.haploid_regions.is_empty()
+                && let Some(ref mut targ_gt) = window.targ_gt
+            {
+                targ_gt.sanitize_haploid_regions(&win_cfg.haploid_regions);
+            }
             let (phased_targ, next_overlap) =
-                phase_or_extract_haps(cfg, &ped_owned, window, phased_overlap.take())?;
+                phase_or_extract_haps(&win_cfg, &ped_owned, window, phased_overlap.take())?;
             phased_overlap = next_overlap;
             let span = format_window_span(window, ids);
             let do_impute =
-                cfg.impute && window.indices.n_markers() > window.indices.n_targ_markers();
+                win_cfg.impute && window.indices.n_markers() > window.indices.n_targ_markers();
             let w_stats = if do_impute {
-                impute_window(cfg, window, &phased_targ, ids, w)?
+                impute_window(&win_cfg, window, &phased_targ, ids, w)?
             } else {
-                emit_phased_target_window(cfg, window, &phased_targ, ids, w)?
+                emit_phased_target_window(&win_cfg, window, &phased_targ, ids, w)?
             };
             log::info!(
                 "Window {} ({span}): {} target markers, {} reference markers, {} emitted sites",
@@ -507,11 +583,17 @@ fn run_targ_only_pipeline<T: TargetRecordIter + 'static>(
         writer,
         || sw.next_window(),
         |window, ids, w| {
+            let win_cfg = resolve_window_config(cfg, window, &targ_samples, ids)?;
+            if !win_cfg.haploid_regions.is_empty()
+                && let Some(ref mut targ_gt) = window.targ_gt
+            {
+                targ_gt.sanitize_haploid_regions(&win_cfg.haploid_regions);
+            }
             let (phased_targ, next_overlap) =
-                phase_or_extract_haps(cfg, &ped_owned, window, phased_overlap.take())?;
+                phase_or_extract_haps(&win_cfg, &ped_owned, window, phased_overlap.take())?;
             phased_overlap = next_overlap;
             let span = format_window_span(window, ids);
-            let w_stats = emit_phased_target_window(cfg, window, &phased_targ, ids, w)?;
+            let w_stats = emit_phased_target_window(&win_cfg, window, &phased_targ, ids, w)?;
             log::info!(
                 "Target-only window {} ({span}): {} target markers, {} emitted sites",
                 window.window_index,
@@ -574,8 +656,9 @@ fn run_ref_gl_pipeline<R: RefRecordIter + 'static, G: GlRecordIter + 'static>(
         writer,
         || sw.next_window(),
         |window, ids, w| {
+            let win_cfg = resolve_window_config(cfg, window, &targ_samples, ids)?;
             let (phased_targ, gv, next_overlap) = gl_phase_window_with_ctx(
-                cfg,
+                &win_cfg,
                 &ped_owned,
                 window,
                 overlap_haps.as_ref(),
@@ -584,11 +667,11 @@ fn run_ref_gl_pipeline<R: RefRecordIter + 'static, G: GlRecordIter + 'static>(
             overlap_haps = next_overlap;
             let span = format_window_span(window, ids);
             let do_impute =
-                cfg.impute && window.indices.n_markers() > window.indices.n_targ_markers();
+                win_cfg.impute && window.indices.n_markers() > window.indices.n_targ_markers();
             let w_stats = if do_impute {
-                impute_window(cfg, window, &phased_targ, ids, w)?
+                impute_window(&win_cfg, window, &phased_targ, ids, w)?
             } else {
-                emit_gv_window(cfg, window, &phased_targ, gv, ids, w)?
+                emit_gv_window(&win_cfg, window, &phased_targ, gv, ids, w)?
             };
             log::info!(
                 "GL window {} ({span}): {} target markers, {} reference markers, {} emitted sites",
@@ -644,8 +727,9 @@ fn run_gl_only_pipeline<G: GlRecordIter + 'static>(
         writer,
         || sw.next_window(),
         |window, ids, w| {
+            let win_cfg = resolve_window_config(cfg, window, &targ_samples, ids)?;
             let (phased_targ, gv, next_overlap) = gl_phase_window_with_ctx(
-                cfg,
+                &win_cfg,
                 &ped_owned,
                 window,
                 overlap_haps.as_ref(),
@@ -653,7 +737,7 @@ fn run_gl_only_pipeline<G: GlRecordIter + 'static>(
             )?;
             overlap_haps = next_overlap;
             let span = format_window_span(window, ids);
-            let w_stats = emit_gv_window(cfg, window, &phased_targ, gv, ids, w)?;
+            let w_stats = emit_gv_window(&win_cfg, window, &phased_targ, gv, ids, w)?;
             log::info!(
                 "Ref-free GL window {} ({span}): {} markers, {} emitted sites",
                 window.window_index,
@@ -822,6 +906,9 @@ pub(crate) fn emit_gv_window(
             } else {
                 Vec::new()
             };
+            let gv_samples = gv.samples();
+            let is_haploid_site = cfg.haploid_regions.contains(chrom_idx, pos);
+            let n_bio_haps = gv_samples.n_bio_haps(is_haploid_site);
 
             if n_al == 2 && n_gt == 3 {
                 let mut af1_sum = 0.0f64;
@@ -830,6 +917,34 @@ pub(crate) fn emit_gv_window(
                     let r0 = raw[0];
                     let r1 = raw[1];
                     let r2 = raw[2];
+                    let is_hemi = is_haploid_site && gv_samples.is_hemizygous(s);
+
+                    if is_hemi {
+                        let (ba, p0, p2) = {
+                            let ba = if r2 > r0 { 1u8 } else { 0u8 };
+                            let sum = (r0 as f64) + (r2 as f64);
+                            if sum > 0.0 && sum.is_finite() {
+                                let inv = 1.0 / sum;
+                                (ba, (r0 as f64) * inv, (r2 as f64) * inv)
+                            } else {
+                                (0u8, 0.5, 0.5)
+                            }
+                        };
+                        af1_sum += p2;
+                        dosages.push((2.0 * p2) as f32);
+                        if include_gp {
+                            all_gp.push(p0 as f32);
+                            all_gp.push(0.0);
+                            all_gp.push(p2 as f32);
+                        }
+                        sum_expected += p2;
+                        sum_expected_sq += p2;
+                        sum_sq_expected += p2 * p2;
+                        hap_alleles.push(ba);
+                        hap_alleles.push(ba);
+                        continue;
+                    }
+
                     let mut best_idx = 0usize;
                     let mut best_val = f32::NEG_INFINITY;
                     if r0 > best_val {
@@ -870,8 +985,8 @@ pub(crate) fn emit_gv_window(
                     let exp = p1 + 2.0 * p2;
                     let exp2 = p1 + 4.0 * p2;
                     sum_expected += exp;
-                    sum_expected_sq += exp2;
-                    sum_sq_expected += exp * exp;
+                    sum_expected_sq += 0.5 * exp2;
+                    sum_sq_expected += 0.5 * exp * exp;
 
                     let pa1 = phased_targ.allele(m, 2 * s);
                     let pa2 = phased_targ.allele(m, 2 * s + 1);
@@ -889,6 +1004,63 @@ pub(crate) fn emit_gv_window(
                 scratch.dose_buf.resize(n_al, 0.0);
                 for s in 0..n_samples {
                     let raw = gv.raw_probs(m, s);
+                    let is_hemi = is_haploid_site && gv_samples.is_hemizygous(s);
+                    if is_hemi {
+                        scratch.gp_buf[..n_gt].fill(0.0);
+                        scratch.dose_buf[..n_al].fill(0.0);
+                        let mut best_a = 0usize;
+                        let mut best_val = f32::NEG_INFINITY;
+                        let mut sum = 0.0f64;
+                        for a in 0..n_al {
+                            let gi = genotype_index(a, a);
+                            let v = raw[gi];
+                            if v > best_val {
+                                best_val = v;
+                                best_a = a;
+                            }
+                            let vf = v as f64;
+                            scratch.gp_buf[gi] = vf;
+                            sum += vf;
+                        }
+                        let valid_sum = sum > 0.0 && sum.is_finite();
+                        if valid_sum {
+                            let inv = 1.0 / sum;
+                            for a in 0..n_al {
+                                let gi = genotype_index(a, a);
+                                scratch.gp_buf[gi] *= inv;
+                            }
+                        } else {
+                            let u = 1.0 / (n_al.max(1) as f64);
+                            for a in 0..n_al {
+                                scratch.gp_buf[genotype_index(a, a)] = u;
+                            }
+                        }
+                        let mut alt_p = 0.0f64;
+                        for a in 0..n_al {
+                            let p = scratch.gp_buf[genotype_index(a, a)];
+                            scratch.dose_buf[a] = 2.0 * p;
+                            scratch.af_sums[a] += p;
+                            if a > 0 {
+                                alt_p += p;
+                            }
+                        }
+                        for &d in &scratch.dose_buf[1..n_al] {
+                            dosages.push(d as f32);
+                        }
+                        if include_gp {
+                            for &p in &scratch.gp_buf[..n_gt] {
+                                all_gp.push(p as f32);
+                            }
+                        }
+                        sum_expected += alt_p;
+                        sum_expected_sq += alt_p;
+                        sum_sq_expected += alt_p * alt_p;
+                        let ba = best_a as u8;
+                        hap_alleles.push(ba);
+                        hap_alleles.push(ba);
+                        continue;
+                    }
+
                     let mut best_idx = 0usize;
                     let mut best_val = f32::NEG_INFINITY;
                     let mut sum = 0.0f64;
@@ -951,8 +1123,8 @@ pub(crate) fn emit_gv_window(
                     let exp = gt3_1 + 2.0 * gt3_2;
                     let exp2 = gt3_1 + 4.0 * gt3_2;
                     sum_expected += exp;
-                    sum_expected_sq += exp2;
-                    sum_sq_expected += exp * exp;
+                    sum_expected_sq += 0.5 * exp2;
+                    sum_sq_expected += 0.5 * exp * exp;
 
                     let pa1 = phased_targ.allele(m, 2 * s);
                     let pa2 = phased_targ.allele(m, 2 * s + 1);
@@ -966,18 +1138,18 @@ pub(crate) fn emit_gv_window(
                 }
             }
 
-            let af: Vec<f32> = if n_haps == 0 {
+            let af: Vec<f32> = if n_bio_haps == 0 {
                 vec![0.0; alt_alleles.len()]
             } else {
                 (1..n_al)
-                    .map(|a| (scratch.af_sums[a] / (n_haps as f64)) as f32)
+                    .map(|a| (scratch.af_sums[a] / (n_bio_haps as f64)) as f32)
                     .collect()
             };
 
-            let dr2 = if n_samples == 0 || alt_alleles.is_empty() {
+            let dr2 = if n_bio_haps == 0 || alt_alleles.is_empty() {
                 0.0
             } else {
-                let f = 1.0 / (n_samples as f64);
+                let f = 1.0 / (n_bio_haps as f64);
                 let num = (sum_sq_expected - sum_expected * sum_expected * f).max(0.0);
                 let den = sum_expected_sq - sum_expected * sum_expected * f;
                 if den < 1e-8 {
@@ -1057,19 +1229,24 @@ fn emit_phased_target_window(
             let n_al = 1 + alt_alleles.len();
             counts.clear();
             counts.resize(n_al, 0);
+            let targ_samples = phased_targ.samples();
+            let is_haploid_site = cfg.haploid_regions.contains(chrom_idx, pos);
+            let n_bio_haps = targ_samples.n_bio_haps(is_haploid_site);
             let mut hap_alleles = Vec::with_capacity(n_haps);
             for h in 0..n_haps {
                 let a = phased_targ.allele(m, h);
-                if (a as usize) < n_al {
+                if (a as usize) < n_al
+                    && !(is_haploid_site && (h & 1) == 1 && targ_samples.is_hemizygous(h >> 1))
+                {
                     counts[a as usize] += 1;
                 }
                 hap_alleles.push(a);
             }
-            let af: Vec<f32> = if n_haps == 0 {
+            let af: Vec<f32> = if n_bio_haps == 0 {
                 vec![0.0; alt_alleles.len()]
             } else {
                 (1..n_al)
-                    .map(|a| counts[a] as f32 / n_haps as f32)
+                    .map(|a| counts[a] as f32 / n_bio_haps as f32)
                     .collect()
             };
             if cfg.min_maf > 0.0 {

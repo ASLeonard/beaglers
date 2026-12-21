@@ -299,6 +299,7 @@ struct WindowSiteMeta {
     has_ap: bool,
     has_gp: bool,
     has_dr2_stats: bool,
+    n_bio_haps: f64,
     sum_al_probs: Vec<f64>,
     sum_al_probs2: Vec<f64>,
 }
@@ -481,6 +482,12 @@ fn run_gt_chunked_windows(
         let compute_res: Result<()> = (|| {
             while let Some(mut window) = next_window {
                 summary.windows += 1;
+                let win_cfg = crate::cli::resolve_window_config(
+                    cfg,
+                    &window,
+                    full_samples,
+                    &*read_chrom_ids(chrom_ids)?,
+                )?;
                 let span = crate::cli::format_window_span(&window, &*read_chrom_ids(chrom_ids)?);
                 let label = if has_ref {
                     "window"
@@ -489,7 +496,7 @@ fn run_gt_chunked_windows(
                 };
                 log::info!("Processing {label} {} ({span})", window.window_index);
                 let do_impute = has_ref
-                    && cfg.impute
+                    && win_cfg.impute
                     && window.indices.n_markers() > window.indices.n_targ_markers();
 
                 let mut full_targ_gt = Some(
@@ -498,6 +505,12 @@ fn run_gt_chunked_windows(
                         .take()
                         .context("sliding window missing targ_gt")?,
                 );
+                if !win_cfg.haploid_regions.is_empty() {
+                    full_targ_gt
+                        .as_mut()
+                        .unwrap()
+                        .sanitize_haploid_regions(&win_cfg.haploid_regions);
+                }
                 let all_phased = {
                     let gt = full_targ_gt.as_ref().unwrap();
                     gt.is_all_phased() && !has_missing_alleles(gt)
@@ -521,7 +534,7 @@ fn run_gt_chunked_windows(
                     chunk_counts.push(n_c);
 
                     let (mut chunk_window, phased_targ) = prepare_gt_chunk_haps(
-                        cfg,
+                        &win_cfg,
                         ped_owned,
                         &mut full_targ_gt,
                         c_idx + 1 == n_chunks,
@@ -544,10 +557,10 @@ fn run_gt_chunked_windows(
                         let ids = read_chrom_ids(chrom_ids)?;
                         if do_impute {
                             impute_chunk_to_shard(
-                                cfg,
+                                &win_cfg,
                                 &chunk_window,
                                 &phased_targ,
-                                total_targ_haps,
+                                full_samples,
                                 &ids,
                                 shard_fmt,
                                 phased_targ.samples(),
@@ -557,8 +570,10 @@ fn run_gt_chunked_windows(
                             )?;
                         } else {
                             emit_phased_chunk_to_shard(
+                                &win_cfg,
                                 &chunk_window,
                                 &phased_targ,
+                                full_samples,
                                 &ids,
                                 shard_fmt,
                                 &mut site_metas,
@@ -654,18 +669,29 @@ pub fn run_ref_gl_chunked(
 
     while let Some(mut window) = next_window {
         summary.windows += 1;
+        let win_cfg = crate::cli::resolve_window_config(
+            cfg,
+            &window,
+            &full_samples,
+            &*read_chrom_ids(chrom_ids)?,
+        )?;
         let span = crate::cli::format_window_span(&window, &*read_chrom_ids(chrom_ids)?);
         log::info!("Processing GL window {} ({span})", window.window_index);
-        let (phased_targ, gv, next_overlap) =
-            gl_phase_window_with_ctx(cfg, &ped_owned, &window, overlap_haps.as_ref(), &mut gl_ctx)?;
+        let (phased_targ, gv, next_overlap) = gl_phase_window_with_ctx(
+            &win_cfg,
+            &ped_owned,
+            &window,
+            overlap_haps.as_ref(),
+            &mut gl_ctx,
+        )?;
         overlap_haps = next_overlap;
 
         let do_impute =
-            cfg.impute && window.indices.n_markers() > window.indices.n_targ_markers();
+            win_cfg.impute && window.indices.n_markers() > window.indices.n_targ_markers();
         if !do_impute {
             let ids = read_chrom_ids(chrom_ids)?;
             let w_stats = crate::cli::emit_gv_window(
-                cfg,
+                &win_cfg,
                 &window,
                 &phased_targ,
                 gv,
@@ -728,10 +754,10 @@ pub fn run_ref_gl_chunked(
                     BufWriter::with_capacity(SHARD_WRITE_BUF_BYTES, File::create(&shard_path)?);
                 let ids = read_chrom_ids(chrom_ids)?;
                 impute_chunk_to_shard(
-                    cfg,
+                    &win_cfg,
                     &chunk_window,
                     &chunk_phased,
-                    total_targ_haps,
+                    &full_samples,
                     &ids,
                     out_writer.shard_format(),
                     &chunk_samples,
@@ -806,7 +832,7 @@ fn impute_chunk_to_shard(
     cfg: &Config,
     chunk_window: &Window,
     phased_targ: &HaplotypeMatrix,
-    total_targ_haps: usize,
+    full_samples: &SampleTable,
     chrom_ids: &ChromIds,
     fmt: ChunkShardFormat,
     chunk_samples: &SampleTable,
@@ -815,7 +841,7 @@ fn impute_chunk_to_shard(
     shard_w: &mut BufWriter<File>,
 ) -> Result<()> {
     let imp_data =
-        ImpData::new_with_total_targ_haps(cfg, chunk_window, phased_targ, total_targ_haps)?;
+        ImpData::new_with_cohort_samples(cfg, chunk_window, phased_targ, full_samples)?;
     let win_start = chunk_window.indices.prev_splice;
     let win_end = chunk_window.indices.next_splice;
     let active = crate::imp::active_cluster_range(&imp_data, win_start, win_end);
@@ -888,6 +914,7 @@ fn impute_chunk_to_shard(
                         task_out.has_ap,
                         task_out.has_gp,
                         true,
+                        imp_data.n_bio_haps_for_ref_marker(m) as f64,
                         s_probs,
                         s_probs2,
                     );
@@ -900,9 +927,12 @@ fn impute_chunk_to_shard(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_phased_chunk_to_shard(
+    cfg: &Config,
     window: &Window,
     phased_targ: &HaplotypeMatrix,
+    full_samples: &SampleTable,
     chrom_ids: &ChromIds,
     fmt: ChunkShardFormat,
     site_metas: &mut Vec<WindowSiteMeta>,
@@ -942,11 +972,17 @@ fn emit_phased_chunk_to_shard(
                     alt_raw.split(',').count()
                 };
                 let n_al = 1 + n_alt;
+                let chrom_idx = mt.chrom_idx(m);
+                let pos = mt.pos(m);
+                let is_haploid_site = cfg.haploid_regions.contains(chrom_idx, pos);
+                let chunk_bio_haps = targ_samples.n_bio_haps(is_haploid_site);
                 let mut counts = vec![0.0f64; n_al];
                 let mut hap_alleles = Vec::with_capacity(n_haps);
                 for h in 0..n_haps {
                     let a = phased_targ.allele(m, h);
-                    if (a as usize) < n_al {
+                    if (a as usize) < n_al
+                        && !(is_haploid_site && (h & 1) == 1 && targ_samples.is_hemizygous(h >> 1))
+                    {
                         counts[a as usize] += 1.0;
                     }
                     hap_alleles.push(a);
@@ -971,17 +1007,16 @@ fn emit_phased_chunk_to_shard(
                         &mut encoded,
                     )?;
                 } else {
-                    let chrom_idx = mt.chrom_idx(m);
                     let alt_alleles: Vec<String> = if alt_raw == "." {
                         Vec::new()
                     } else {
                         alt_raw.split(',').map(str::to_owned).collect()
                     };
-                    let af: Vec<f32> = if n_haps == 0 {
+                    let af: Vec<f32> = if chunk_bio_haps == 0 {
                         vec![0.0; alt_alleles.len()]
                     } else {
                         (1..n_al)
-                            .map(|a| (counts[a] / n_haps as f64) as f32)
+                            .map(|a| (counts[a] / chunk_bio_haps as f64) as f32)
                             .collect()
                     };
                     let site = ImputedSiteSummary {
@@ -1016,6 +1051,7 @@ fn emit_phased_chunk_to_shard(
 
         for (m, counts, encoded) in batch {
             // Counts also act as exact sum_al_probs / sum_al_probs2 for hard-called alleles (p=1 -> p^2=1).
+            let is_haploid_site = cfg.haploid_regions.contains(mt.chrom_idx(m), mt.pos(m));
             record_or_accum_marker_meta(
                 site_metas,
                 site_cursor,
@@ -1027,6 +1063,7 @@ fn emit_phased_chunk_to_shard(
                 has_ap_flag,
                 has_gp_flag,
                 false,
+                full_samples.n_bio_haps(is_haploid_site) as f64,
                 &counts,
                 &counts,
             );
@@ -1049,6 +1086,7 @@ fn record_or_accum_marker_meta(
     has_ap: bool,
     has_gp: bool,
     has_dr2_stats: bool,
+    n_bio_haps: f64,
     sum_al_probs: &[f64],
     sum_al_probs2: &[f64],
 ) {
@@ -1073,6 +1111,7 @@ fn record_or_accum_marker_meta(
             has_ap,
             has_gp,
             has_dr2_stats,
+            n_bio_haps,
             sum_al_probs: sum_al_probs.to_vec(),
             sum_al_probs2: sum_al_probs2.to_vec(),
         });
@@ -1525,13 +1564,13 @@ impl PathJoinSuper for Path {
 
 fn evaluate_site_qc(
     meta: &WindowSiteMeta,
-    n_input_targ_haps_total: f64,
+    _n_input_targ_haps_total: f64,
     min_dr2: f32,
     min_maf: f32,
     stats: &mut EmitStats,
 ) -> Option<(f32, Vec<f32>, Vec<f32>)> {
     stats.total_sites += 1;
-    let (dr2, max_maf, af, allele_dr2) = finalize_site_stats(meta, n_input_targ_haps_total);
+    let (dr2, max_maf, af, allele_dr2) = finalize_site_stats(meta, meta.n_bio_haps);
     let pass_dr2 = dr2 >= min_dr2;
     let pass_maf = max_maf >= min_maf;
     if !pass_dr2 || !pass_maf {

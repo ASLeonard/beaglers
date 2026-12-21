@@ -362,23 +362,36 @@ impl LinkageEquilibriumDag {
         }
         let n_markers = gl.n_markers();
         let n_samples = gl.n_samples();
+        let samples = gl.base().samples();
         let compute_marker_freq = |m: usize, scaled: &mut Vec<f32>| -> Vec<f32> {
             let n_al = gl.n_alleles(m);
             let mut freq = vec![0.0f32; n_al];
             scaled.resize(n_al, 0.0f32);
+            let m_haploid = samples.any_hemizygous() && gl.is_marker_haploid(m);
 
             for s in 0..n_samples {
                 scaled.fill(0.0);
-                for a1 in 0..n_al {
-                    for a2 in 0..n_al {
-                        let like = gl.gl(m, s, a1, a2);
-                        scaled[a1] += like;
-                        scaled[a2] += like;
+                if m_haploid && samples.is_hemizygous(s) {
+                    for (a, slot) in scaled.iter_mut().enumerate().take(n_al) {
+                        *slot = gl.haploid_gl(m, s, a);
                     }
-                }
-                divide_by_sum_or_uniform(scaled);
-                for (dst, &src) in freq.iter_mut().zip(scaled.iter()) {
-                    *dst += src;
+                    divide_by_sum_or_uniform(scaled);
+                    for (dst, &src) in freq.iter_mut().zip(scaled.iter()) {
+                        *dst += src;
+                    }
+                } else {
+                    for a1 in 0..n_al {
+                        for a2 in 0..n_al {
+                            let like = gl.gl(m, s, a1, a2);
+                            scaled[a1] += like;
+                            scaled[a2] += like;
+                        }
+                    }
+                    divide_by_sum_or_uniform(scaled);
+                    let wt = if m_haploid { 2.0f32 } else { 1.0f32 };
+                    for (dst, &src) in freq.iter_mut().zip(scaled.iter()) {
+                        *dst += wt * src;
+                    }
                 }
             }
             divide_by_sum_or_uniform(&mut freq);

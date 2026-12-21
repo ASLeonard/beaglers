@@ -81,6 +81,7 @@ impl ParamEstimates {
 /// Per-thread EM statistics generator for a haploid Li & Stephens HMM
 /// (`beagle5/phase/HmmParamData.java`).
 pub struct HmmParamData<'a> {
+    fpd: &'a crate::phase::fixed_phase_data::FixedPhaseData,
     use_avx512: bool,
     n_markers: usize,
     max_states: usize,
@@ -111,6 +112,7 @@ impl<'a> HmmParamData<'a> {
         let states = BasicPhaseStates::new(phase_ibs, max_states);
 
         Self {
+            fpd,
             use_avx512: hmm::has_avx512(),
             n_markers,
             max_states,
@@ -167,7 +169,11 @@ impl<'a> HmmParamData<'a> {
             let mut al_match_1_bits = std::mem::take(&mut self.al_match_1_bits);
             let mut al_match_2_bits = std::mem::take(&mut self.al_match_2_bits);
             self.get_param_data(&al_match_1_bits, n_states);
-            self.get_param_data(&al_match_2_bits, n_states);
+            let skip_second = self.fpd.stage1_all_haploid
+                && self.fpd.stage1_targ_gt.samples().is_hemizygous(sample);
+            if !skip_second {
+                self.get_param_data(&al_match_2_bits, n_states);
+            }
             std::mem::swap(&mut self.al_match_1_bits, &mut al_match_1_bits);
             std::mem::swap(&mut self.al_match_2_bits, &mut al_match_2_bits);
         }

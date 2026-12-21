@@ -434,14 +434,16 @@ impl<'a> PbwtRecPhaser<'a> {
         }
         self.set_alleles(next_mkr, alleles, unph_het, missing, al_cdf);
         if next_mkr >= self.phased_overlap && !self.active.is_empty() {
-            self.phase_current(alleles, unph_het);
+            self.phase_current(next_mkr, alleles, unph_het);
         }
     }
 
-    fn phase_current(&mut self, alleles: &mut [i32], unph_het: &mut [bool]) {
+    fn phase_current(&mut self, marker: usize, alleles: &mut [i32], unph_het: &mut [bool]) {
         for (j, &h) in self.a.iter().enumerate() {
             self.inv_a[h as usize] = j;
         }
+        let is_m_haploid = self.fpd.is_stage1_marker_haploid(marker);
+        let samples = self.fpd.stage1_targ_gt.samples();
         let mut threshold: i32 = 2;
         let mut change_made = true;
         while (threshold > 0 || change_made) && !self.active.is_empty() {
@@ -457,17 +459,38 @@ impl<'a> PbwtRecPhaser<'a> {
                 } else {
                     let h1 = s << 1;
                     let h2 = h1 | 1;
-                    if alleles[h1] == -1 {
-                        alleles[h1] =
-                            impute_from_neighbors(&self.a, alleles, unph_het, self.inv_a[h1]);
-                        change_made |= alleles[h1] >= 0;
+                    if is_m_haploid && samples.is_hemizygous(s) {
+                        if alleles[h1] == -1 || alleles[h2] == -1 {
+                            let mut imp =
+                                impute_from_neighbors(&self.a, alleles, unph_het, self.inv_a[h1]);
+                            if imp < 0 {
+                                imp = impute_from_neighbors(
+                                    &self.a,
+                                    alleles,
+                                    unph_het,
+                                    self.inv_a[h2],
+                                );
+                            }
+                            if imp >= 0 {
+                                alleles[h1] = imp;
+                                alleles[h2] = imp;
+                                change_made = true;
+                            }
+                        }
+                        alleles[h1] == -1 || alleles[h2] == -1
+                    } else {
+                        if alleles[h1] == -1 {
+                            alleles[h1] =
+                                impute_from_neighbors(&self.a, alleles, unph_het, self.inv_a[h1]);
+                            change_made |= alleles[h1] >= 0;
+                        }
+                        if alleles[h2] == -1 {
+                            alleles[h2] =
+                                impute_from_neighbors(&self.a, alleles, unph_het, self.inv_a[h2]);
+                            change_made |= alleles[h2] >= 0;
+                        }
+                        alleles[h1] == -1 || alleles[h2] == -1
                     }
-                    if alleles[h2] == -1 {
-                        alleles[h2] =
-                            impute_from_neighbors(&self.a, alleles, unph_het, self.inv_a[h2]);
-                        change_made |= alleles[h2] >= 0;
-                    }
-                    alleles[h1] == -1 || alleles[h2] == -1
                 };
                 if still_active {
                     self.next_active.push(s_u32);
@@ -520,6 +543,8 @@ impl<'a> PbwtRecPhaser<'a> {
     ) {
         let targ_gt = &self.fpd.stage1_targ_gt;
         let n_alleles = targ_gt.markers().n_alleles(m) as usize;
+        let samples = targ_gt.samples();
+        let is_m_haploid = self.fpd.is_stage1_marker_haploid(m) && samples.any_hemizygous();
         al_cnts.clear();
         al_cnts.resize(n_alleles, 0);
         self.active.clear();
@@ -551,13 +576,18 @@ impl<'a> PbwtRecPhaser<'a> {
                     if is_het || is_miss {
                         self.active.push(s as u32);
                     }
+                    let wt = if is_m_haploid && samples.is_hemizygous(s) {
+                        1
+                    } else {
+                        2
+                    };
                     if code == 0b00 {
-                        c1 += 2;
+                        c1 += wt;
                     } else if code == 0b10 {
                         c0 += 1;
                         c1 += 1;
                     } else if code == 0b11 {
-                        c0 += 2;
+                        c0 += wt;
                     }
                     raw >>= 2;
                 }
@@ -583,10 +613,11 @@ impl<'a> PbwtRecPhaser<'a> {
                 if is_het || is_miss {
                     self.active.push(s as u32);
                 }
+                let hemi_m = is_m_haploid && samples.is_hemizygous(s);
                 if a1 >= 0 {
                     al_cnts[a1 as usize] += 1;
                 }
-                if a2 >= 0 {
+                if a2 >= 0 && !hemi_m {
                     al_cnts[a2 as usize] += 1;
                 }
             }
@@ -773,7 +804,7 @@ impl RevPbwtPhaser {
         for m in (start..end).rev() {
             rec_phaser.phase(last_m, &mut alleles, m, &mut missing_gt, &mut unph_het, &mut al_cdf);
             if m >= overlap {
-                Self::finish_phasing(&mut alleles, &mut unph_het, &al_cdf, &mut rng);
+                Self::finish_phasing(fpd, m, &mut alleles, &mut unph_het, &al_cdf, &mut rng);
             }
             marker_to_bits[m - start] = Some(store_phasing(targ_gt, m, &alleles));
             last_m = Some(m);
@@ -782,11 +813,15 @@ impl RevPbwtPhaser {
     }
 
     fn finish_phasing(
+        fpd: &FixedPhaseData,
+        m: usize,
         alleles: &mut [i32],
         unph_het: &mut [bool],
         allele_cdf: &[i32],
         rng: &mut BeagleRng,
     ) {
+        let is_m_haploid = fpd.is_stage1_marker_haploid(m);
+        let samples = fpd.stage1_targ_gt.samples();
         for (s, unph) in unph_het.iter_mut().enumerate() {
             let h1 = s << 1;
             let h2 = h1 | 1;
@@ -795,6 +830,12 @@ impl RevPbwtPhaser {
                     alleles.swap(h1, h2);
                 }
                 *unph = false;
+            } else if is_m_haploid && samples.is_hemizygous(s) {
+                if alleles[h1] == -1 || alleles[h2] == -1 {
+                    let imp = Self::impute_allele(allele_cdf, rng);
+                    alleles[h1] = imp;
+                    alleles[h2] = imp;
+                }
             } else {
                 impute_missing_pair(alleles, h1, h2, |_| Self::impute_allele(allele_cdf, rng));
             }
@@ -879,6 +920,7 @@ impl FwdPbwtPhaser {
             rec_phaser.phase(last_m, &mut alleles, m, &mut missing_gt, &mut unph_het, &mut al_cdf);
             if m >= overlap {
                 Self::finish_phasing(
+                    fpd,
                     &mkr_to_bits,
                     &rev_pbwt,
                     start,
@@ -895,7 +937,9 @@ impl FwdPbwtPhaser {
         mkr_to_bits
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_phasing(
+        fpd: &FixedPhaseData,
         marker_to_bits: &[BitArray],
         rev_pbwt: &RevPbwtPhaser,
         start: usize,
@@ -904,6 +948,8 @@ impl FwdPbwtPhaser {
         last_het: &[Option<usize>],
         unph_het: &mut [bool],
     ) {
+        let is_m_haploid = fpd.is_stage1_marker_haploid(m);
+        let samples = fpd.stage1_targ_gt.samples();
         for (s, unph) in unph_het.iter_mut().enumerate() {
             let h1 = s << 1;
             let h2 = h1 | 1;
@@ -923,6 +969,12 @@ impl FwdPbwtPhaser {
                     }
                 }
                 *unph = false;
+            } else if is_m_haploid && samples.is_hemizygous(s) {
+                if alleles[h1] == -1 || alleles[h2] == -1 {
+                    let imp = Self::impute_allele(marker_to_bits, rev_pbwt, start, last_het[s], m, h1);
+                    alleles[h1] = imp;
+                    alleles[h2] = imp;
+                }
             } else {
                 impute_missing_pair(alleles, h1, h2, |hap| {
                     Self::impute_allele(marker_to_bits, rev_pbwt, start, last_het[s], m, hap)

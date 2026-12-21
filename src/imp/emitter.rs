@@ -651,10 +651,16 @@ fn run_subcluster_sample_pass(
             profiler::add_emit_sparse_counts(visited_cells, (n_samples * n_m) as u64);
         }
     } else {
+        let has_hemi_haploid = imp_data.has_hemizygous_haploid_sites();
+        let subcluster_all_haploid = has_hemi_haploid
+            && (range.sub_start..range.sub_end).all(|m| imp_data.is_ref_marker_haploid(m));
+        let skip_h2_for_all_hemi = subcluster_all_haploid && imp_data.is_all_targ_haploid();
         for s in 0..n_samples {
             let h = s << 1;
             let is_diploid = targ_samples.is_diploid(s);
-            eval_dense_sample(imp_data, cluster_sp, h, is_diploid, range, total_al, scratch);
+            let is_hemi = has_hemi_haploid && is_diploid && targ_samples.is_hemizygous(s);
+            let eval_two_haps = is_diploid && !(is_hemi && skip_h2_for_all_hemi);
+            eval_dense_sample(imp_data, cluster_sp, h, eval_two_haps, range, total_al, scratch);
 
             for idx in 0..kept_dense.map_or(n_m, <[usize]>::len) {
                 let mm = kept_dense.map_or(idx, |k| k[idx]);
@@ -667,7 +673,30 @@ fn run_subcluster_sample_pass(
                     a1[targ_gt.allele(tmu as usize, h) as usize] = 1.0;
                 }
 
-                if is_diploid {
+                if is_hemi && imp_data.is_ref_marker_haploid(range.sub_start + mm) {
+                    if tm.is_none() && eval_two_haps {
+                        let a2 = &scratch.a2_probs[off..off + na];
+                        for (p1, &p2) in a1.iter_mut().zip(a2.iter()) {
+                            *p1 = 0.5 * (*p1 + p2);
+                        }
+                    }
+                    if accum_qc {
+                        accum_site_sums(
+                            a1,
+                            None,
+                            &mut scratch.sum_al_probs_f64[off..off + na],
+                            &mut scratch.sum_al_probs2_f64[off..off + na],
+                        );
+                    }
+                    if let Some(sites_slice) = sites.as_deref_mut() {
+                        let slot = if kept_dense.is_some() {
+                            scratch.out_slot_map[mm]
+                        } else {
+                            mm
+                        };
+                        record_hemizygous_diploid_sample(&mut sites_slice[slot], s, na, a1, options);
+                    }
+                } else if is_diploid {
                     let a2 = &mut scratch.a2_probs[off..off + na];
                     if let Some(tmu) = tm {
                         a2.fill(0.0);
@@ -728,7 +757,6 @@ fn prepare_subcluster_and_qc_pass1(
     let ref_markers = ref_gt.markers();
     let marker_to_targ = &imp_data.marker_indices().marker_to_targ;
     let targ_samples = imp_data.targ_samples();
-    let n_input_targ_haps = imp_data.n_input_targ_haps() as f64;
 
     scratch
         .rhh
@@ -798,7 +826,7 @@ fn prepare_subcluster_and_qc_pass1(
         None,
         false,
         true,
-        targ_samples.is_all_diploid(),
+        targ_samples.is_all_diploid() && !imp_data.has_hemizygous_haploid_sites(),
         profiler::is_enabled(),
     );
 
@@ -811,10 +839,11 @@ fn prepare_subcluster_and_qc_pass1(
     for mm in 0..n_m {
         let off = scratch.al_offsets[mm];
         let na = scratch.n_alleles[mm];
+        let n_bio_haps = imp_data.n_bio_haps_for_ref_marker(range.sub_start + mm) as f64;
         let (site_dr2, site_maf) = compute_site_dr2_and_maf(
             &scratch.sum_al_probs_f64[off..off + na],
             &scratch.sum_al_probs2_f64[off..off + na],
-            n_input_targ_haps,
+            n_bio_haps,
         );
         let pass_dr2 = site_dr2 >= options.min_dr2;
         let pass_maf = site_maf >= options.min_maf;
@@ -847,10 +876,11 @@ fn emit_subcluster(
 
     let n_m = range.sub_end - range.sub_start;
     let targ_samples = imp_data.targ_samples();
-    let n_input_targ_haps = imp_data.n_input_targ_haps() as f64;
     let has_qc = options.min_dr2 > 0.0 || options.min_maf > 0.0;
-    let can_use_sparse_emit =
-        targ_samples.is_all_diploid() && !options.include_ap && !options.include_gp;
+    let can_use_sparse_emit = targ_samples.is_all_diploid()
+        && !imp_data.has_hemizygous_haploid_sites()
+        && !options.include_ap
+        && !options.include_gp;
 
     if has_qc && kept_indices.is_empty() {
         return ImputedCluster {
@@ -875,11 +905,12 @@ fn emit_subcluster(
         for (slot, &mm) in kept_indices.iter().enumerate() {
             let off = scratch.al_offsets[mm];
             let na = scratch.n_alleles[mm];
+            let n_bio_haps = imp_data.n_bio_haps_for_ref_marker(range.sub_start + mm) as f64;
             finalize_site_qc(
                 &mut sites[slot],
                 &scratch.sum_al_probs_f64[off..off + na],
                 &scratch.sum_al_probs2_f64[off..off + na],
-                n_input_targ_haps,
+                n_bio_haps,
             );
         }
     }
@@ -903,11 +934,12 @@ fn emit_subcluster(
         for mm in 0..n_m {
             let off = scratch.al_offsets[mm];
             let na = scratch.n_alleles[mm];
+            let n_bio_haps = imp_data.n_bio_haps_for_ref_marker(range.sub_start + mm) as f64;
             finalize_site_qc(
                 &mut sites[mm],
                 &scratch.sum_al_probs_f64[off..off + na],
                 &scratch.sum_al_probs2_f64[off..off + na],
-                n_input_targ_haps,
+                n_bio_haps,
             );
         }
     }
@@ -1321,7 +1353,10 @@ fn emit_and_encode_task<S: StateProbsAccess + ?Sized>(
     let targ_samples = imp_data.targ_samples();
     let n_samples = imp_data.n_targ_samples();
     let has_qc = options.min_dr2 > 0.0 || options.min_maf > 0.0;
-    let fast_tiled = targ_samples.is_all_diploid() && !options.include_ap && !options.include_gp;
+    let fast_tiled = targ_samples.is_all_diploid()
+        && !imp_data.has_hemizygous_haploid_sites()
+        && !options.include_ap
+        && !options.include_gp;
 
     if !fast_tiled {
         let cluster = emit_subcluster(imp_data, cluster_sp, chrom_ids, task, options, scratch);
@@ -1911,6 +1946,7 @@ where
         (n_threads.saturating_mul(32 * 1024 * 1024)).clamp(256 * 1024 * 1024, 1024 * 1024 * 1024);
 
     let fast_tiled = imp_data.targ_samples().is_all_diploid()
+        && !imp_data.has_hemizygous_haploid_sites()
         && !raw_opts.include_ap
         && !raw_opts.include_gp
         && hardcall_thresh <= 0.0;
@@ -2475,7 +2511,9 @@ fn allocate_site_summaries(
             } else {
                 None
             },
-            genotype_probs: if options.include_gp {
+            genotype_probs: if options.include_gp
+                || (options.include_ap && imp_data.has_hemizygous_haploid_sites())
+            {
                 Some(vec![0.0; n_samples * ngt])
             } else {
                 None
@@ -2536,6 +2574,44 @@ fn record_diploid_sample(
                 }
                 gp[base + genotype_index(i1, i2)] = prob;
             }
+        }
+    }
+}
+
+#[inline]
+fn record_hemizygous_diploid_sample(
+    site: &mut ImputedSiteSummary,
+    s: usize,
+    n_alleles: usize,
+    a1: &[f32],
+    options: EmitOptions,
+) {
+    let h = s << 1;
+    let call = max_index(a1);
+    site.hap_alleles[h] = call;
+    site.hap_alleles[h + 1] = call;
+    let n_alt = n_alleles.saturating_sub(1);
+    if options.include_ds
+        && n_alt >= 1
+        && let Some(ref mut ds) = site.dosages
+    {
+        let base = s * n_alt;
+        for a in 1..n_alleles {
+            ds[base + (a - 1)] = 2.0 * a1[a];
+        }
+    }
+    if let Some(ref mut ap) = site.hap_allele_probs {
+        let base1 = h * n_alleles;
+        let base2 = (h + 1) * n_alleles;
+        ap[base1..base1 + n_alleles].copy_from_slice(a1);
+        ap[base2..base2 + n_alleles].copy_from_slice(a1);
+    }
+    if let Some(ref mut gp) = site.genotype_probs {
+        let ngt = n_genotypes(n_alleles as u16) as usize;
+        let base = s * ngt;
+        gp[base..base + ngt].fill(0.0);
+        for a in 0..n_alleles {
+            gp[base + genotype_index(a, a)] = a1[a];
         }
     }
 }

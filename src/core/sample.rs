@@ -5,24 +5,69 @@ use anyhow::{Result, bail};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::io::BufRead;
 
-/// Ordered list of sample identifiers and ploidy flags.
+/// Biological sample sex matching PLINK `.fam`/`.ped`/`.psam` conventions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum SampleSex {
+    #[default]
+    Unknown = 0,
+    Male = 1,
+    Female = 2,
+}
+
+impl SampleSex {
+    /// Parses case-insensitive PLINK/text sex tokens (`1`/`M`/`male`, `2`/`F`/`female`, `0`/`-9`/`.`/`NA`/`U`/`unknown`).
+    pub fn parse(tok: &str) -> Result<Self> {
+        match tok.trim().to_ascii_lowercase().as_str() {
+            "1" | "m" | "male" => Ok(Self::Male),
+            "2" | "f" | "female" => Ok(Self::Female),
+            "0" | "-9" | "." | "na" | "u" | "unknown" => Ok(Self::Unknown),
+            other => bail!("invalid sample sex token {other:?} (expected 1/M/male, 2/F/female, or 0/-9/./NA/U/unknown)"),
+        }
+    }
+
+    /// Returns PLINK numeric sex code (`0` = unknown, `1` = male, `2` = female).
+    #[inline]
+    pub fn plink_code(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Ordered list of sample identifiers, ploidy flags, and sex/hemizygosity metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SampleTable {
     ids: Vec<String>,
     is_diploid: Vec<bool>,
     all_diploid: bool,
+    sex: Vec<SampleSex>,
+    is_hemizygous: Vec<bool>,
+    any_hemizygous: bool,
+    has_explicit_sex_or_ploidy: bool,
     id_to_idx: FxHashMap<String, usize>,
 }
 
 impl SampleTable {
     /// Constructs a `SampleTable`, checking matching lengths and non-empty IDs.
     pub fn new(ids: Vec<String>, is_diploid: Vec<bool>) -> Result<Self> {
+        let sex = vec![SampleSex::Unknown; ids.len()];
+        Self::with_sex(ids, is_diploid, sex)
+    }
+
+    /// Constructs a `SampleTable` with explicit per-sample biological sex.
+    pub fn with_sex(
+        ids: Vec<String>,
+        is_diploid: Vec<bool>,
+        sex: Vec<SampleSex>,
+    ) -> Result<Self> {
         if ids.len() != is_diploid.len() {
             bail!(
                 "ids.len() ({}) != is_diploid.len() ({})",
                 ids.len(),
                 is_diploid.len()
             );
+        }
+        if ids.len() != sex.len() {
+            bail!("ids.len() ({}) != sex.len() ({})", ids.len(), sex.len());
         }
         let mut id_to_idx = FxHashMap::with_capacity_and_hasher(ids.len(), Default::default());
         for (i, id) in ids.iter().enumerate() {
@@ -36,10 +81,17 @@ impl SampleTable {
             }
         }
         let all_diploid = is_diploid.iter().all(|&d| d);
+        let is_hemizygous: Vec<bool> = sex.iter().map(|&x| x == SampleSex::Male).collect();
+        let any_hemizygous = is_hemizygous.iter().any(|&h| h);
+        let has_explicit_sex_or_ploidy = sex.iter().any(|&x| x != SampleSex::Unknown);
         Ok(Self {
             ids,
             is_diploid,
             all_diploid,
+            sex,
+            is_hemizygous,
+            any_hemizygous,
+            has_explicit_sex_or_ploidy,
             id_to_idx,
         })
     }
@@ -86,6 +138,184 @@ impl SampleTable {
     }
 
     #[inline]
+    pub fn sex(&self, sample: usize) -> SampleSex {
+        self.sex[sample]
+    }
+
+    #[inline]
+    pub fn is_hemizygous(&self, sample: usize) -> bool {
+        self.is_hemizygous[sample]
+    }
+
+    #[inline]
+    pub fn is_hemizygous_slice(&self) -> &[bool] {
+        &self.is_hemizygous
+    }
+
+    #[inline]
+    pub fn any_hemizygous(&self) -> bool {
+        self.any_hemizygous
+    }
+
+    #[inline]
+    pub fn has_explicit_sex_or_ploidy(&self) -> bool {
+        self.has_explicit_sex_or_ploidy
+    }
+
+    #[inline]
+    pub fn n_input_haps(&self) -> usize {
+        self.is_diploid
+            .iter()
+            .map(|&d| if d { 2usize } else { 1usize })
+            .sum()
+    }
+
+    #[inline]
+    pub fn n_bio_haps(&self, is_haploid_site: bool) -> usize {
+        if !is_haploid_site || !self.any_hemizygous {
+            self.n_input_haps()
+        } else {
+            self.is_diploid
+                .iter()
+                .zip(self.is_hemizygous.iter())
+                .map(|(&dip, &hemi)| if !dip || hemi { 1usize } else { 2usize })
+                .sum()
+        }
+    }
+
+    /// Updates biological sex (and corresponding hemizygous flag) for `sample`.
+    pub fn set_sample_sex(&mut self, sample: usize, sex: SampleSex) {
+        self.sex[sample] = sex;
+        let hemi = sex == SampleSex::Male;
+        self.is_hemizygous[sample] = hemi;
+        if hemi {
+            self.any_hemizygous = true;
+        } else {
+            self.any_hemizygous = self.is_hemizygous.iter().any(|&h| h);
+        }
+        if sex != SampleSex::Unknown {
+            self.has_explicit_sex_or_ploidy = true;
+        }
+    }
+
+    /// Applies per-sample sex assignments from a whitespace- or comma-delimited reader.
+    ///
+    /// Supported row layouts:
+    /// - 2 columns: `IID SEX`
+    /// - 3 columns: `IID SEX ...` (when col 0 matches a sample ID and col 1 parses as sex), else `FID IID SEX`
+    /// - >=5 columns: `FID IID PAT MAT SEX ...`
+    ///
+    /// Unknown sample IDs (e.g. excluded samples) are ignored. Returns the count of matched samples.
+    pub fn apply_sex_map_reader<R: BufRead>(
+        &mut self,
+        reader: R,
+        source_label: &str,
+    ) -> Result<usize> {
+        let mut matched = 0usize;
+        let mut saw_data_line = false;
+        for (line_no, line_res) in reader.lines().enumerate() {
+            let line = line_res?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let fields: Vec<&str> = if trimmed.contains(',') {
+                trimmed
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            } else {
+                trimmed.split_whitespace().collect()
+            };
+            let is_first = !saw_data_line;
+            saw_data_line = true;
+
+            let (id_tok, sex_tok) = match fields.len() {
+                2 => (fields[0], fields[1]),
+                3 => {
+                    if is_first
+                        && (fields[1].eq_ignore_ascii_case("sex")
+                            || fields[2].eq_ignore_ascii_case("sex"))
+                    {
+                        continue;
+                    }
+                    if self.index_of(fields[0]).is_some() && SampleSex::parse(fields[1]).is_ok() {
+                        (fields[0], fields[1])
+                    } else {
+                        (fields[1], fields[2])
+                    }
+                }
+                n if n >= 5 => {
+                    if is_first && fields[4].eq_ignore_ascii_case("sex") {
+                        continue;
+                    }
+                    (fields[1], fields[4])
+                }
+                n => {
+                    bail!(
+                        "invalid sex map line {} in {source_label}: expected 2, 3, or >=5 columns, got {n}",
+                        line_no + 1
+                    );
+                }
+            };
+            if is_first && sex_tok.eq_ignore_ascii_case("sex") {
+                continue;
+            }
+            let sex = SampleSex::parse(sex_tok).map_err(|e| {
+                anyhow::anyhow!("invalid sex value in {source_label} line {}: {e}", line_no + 1)
+            })?;
+            if let Some(s) = self.index_of(id_tok) {
+                self.set_sample_sex(s, sex);
+                matched += 1;
+            }
+        }
+        if matched == 0 {
+            bail!("no sample IDs matched in sex map {source_label}");
+        }
+        Ok(matched)
+    }
+
+    /// Marks samples listed in `reader` (`IID` or `FID IID`, one per line) as hemizygous.
+    ///
+    /// Sets `has_explicit_sex_or_ploidy = true` even if 0 samples match (e.g., an all-female cohort).
+    pub fn apply_haploid_samples_reader<R: BufRead>(
+        &mut self,
+        reader: R,
+        source_label: &str,
+    ) -> Result<usize> {
+        let mut matched = 0usize;
+        for (line_no, line_res) in reader.lines().enumerate() {
+            let line = line_res?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let fields: Vec<&str> = trimmed.split_whitespace().collect();
+            let id_tok = match fields.len() {
+                1 => fields[0],
+                2 => fields[1],
+                n => {
+                    bail!(
+                        "invalid haploid-samples line {} in {source_label}: expected 1 or 2 columns, got {n}",
+                        line_no + 1
+                    );
+                }
+            };
+            if let Some(s) = self.index_of(id_tok) {
+                self.is_hemizygous[s] = true;
+                self.any_hemizygous = true;
+                matched += 1;
+            }
+        }
+        self.has_explicit_sex_or_ploidy = true;
+        if matched == 0 {
+            log::warn!("no sample IDs matched in haploid-samples file {source_label}");
+        }
+        Ok(matched)
+    }
+
+    #[inline]
     pub fn index_of(&self, id: &str) -> Option<usize> {
         self.id_to_idx.get(id).copied()
     }
@@ -104,21 +334,43 @@ impl SampleTable {
         let mut is_diploid = Vec::with_capacity(self.len() + other.len());
         is_diploid.extend_from_slice(&self.is_diploid);
         is_diploid.extend_from_slice(&other.is_diploid);
-        Self::new(ids, is_diploid)
+
+        let mut sex = Vec::with_capacity(self.len() + other.len());
+        sex.extend_from_slice(&self.sex);
+        sex.extend_from_slice(&other.sex);
+
+        let mut is_hemizygous = Vec::with_capacity(self.len() + other.len());
+        is_hemizygous.extend_from_slice(&self.is_hemizygous);
+        is_hemizygous.extend_from_slice(&other.is_hemizygous);
+
+        let mut out = Self::with_sex(ids, is_diploid, sex)?;
+        out.is_hemizygous = is_hemizygous;
+        out.any_hemizygous = out.is_hemizygous.iter().any(|&h| h);
+        out.has_explicit_sex_or_ploidy =
+            self.has_explicit_sex_or_ploidy || other.has_explicit_sex_or_ploidy;
+        Ok(out)
     }
 
     /// Subsets samples to the given indices.
     pub fn restrict(&self, indices: &[usize]) -> Result<Self> {
         let mut ids = Vec::with_capacity(indices.len());
         let mut is_diploid = Vec::with_capacity(indices.len());
+        let mut sex = Vec::with_capacity(indices.len());
+        let mut is_hemizygous = Vec::with_capacity(indices.len());
         for &idx in indices {
             if idx >= self.len() {
                 bail!("sample index {idx} out of bounds (len={})", self.len());
             }
             ids.push(self.ids[idx].clone());
             is_diploid.push(self.is_diploid[idx]);
+            sex.push(self.sex[idx]);
+            is_hemizygous.push(self.is_hemizygous[idx]);
         }
-        Self::new(ids, is_diploid)
+        let mut out = Self::with_sex(ids, is_diploid, sex)?;
+        out.is_hemizygous = is_hemizygous;
+        out.any_hemizygous = out.is_hemizygous.iter().any(|&h| h);
+        out.has_explicit_sex_or_ploidy = self.has_explicit_sex_or_ploidy;
+        Ok(out)
     }
 
     /// Subsets samples to the contiguous range `range`.
@@ -131,10 +383,15 @@ impl SampleTable {
                 self.len()
             );
         }
-        Self::new(
+        let mut out = Self::with_sex(
             self.ids[range.clone()].to_vec(),
-            self.is_diploid[range].to_vec(),
-        )
+            self.is_diploid[range.clone()].to_vec(),
+            self.sex[range.clone()].to_vec(),
+        )?;
+        out.is_hemizygous = self.is_hemizygous[range].to_vec();
+        out.any_hemizygous = out.is_hemizygous.iter().any(|&h| h);
+        out.has_explicit_sex_or_ploidy = self.has_explicit_sex_or_ploidy;
+        Ok(out)
     }
 }
 
@@ -172,6 +429,24 @@ impl Pedigree {
     /// Expects at least 4 whitespace-delimited columns: `FID IID PAT MAT ...`
     /// where `"0"` denotes a missing parent.
     pub fn from_reader<R: BufRead>(samples: &SampleTable, reader: R) -> Result<Self> {
+        Self::from_reader_inner(samples, None, reader)
+    }
+
+    /// Parses pedigree relationships from a `.ped` or `.fam` reader and updates
+    /// non-unknown biological sex (column 5) on matching samples in `samples`.
+    pub fn from_reader_updating_sex<R: BufRead>(
+        samples: &mut SampleTable,
+        reader: R,
+    ) -> Result<Self> {
+        let snapshot = samples.clone();
+        Self::from_reader_inner(&snapshot, Some(samples), reader)
+    }
+
+    fn from_reader_inner<R: BufRead>(
+        samples: &SampleTable,
+        mut sex_target: Option<&mut SampleTable>,
+        reader: R,
+    ) -> Result<Self> {
         let n_samples = samples.len();
         let mut fathers = vec![-1i32; n_samples];
         let mut mothers = vec![-1i32; n_samples];
@@ -194,6 +469,7 @@ impl Pedigree {
                     trimmed
                 );
             };
+            let sex_tok = fields.next();
             let Some(child) = samples.index_of(child_id) else {
                 continue;
             };
@@ -211,6 +487,12 @@ impl Pedigree {
             {
                 mothers[child] = m as i32;
                 children[m].push(child);
+            }
+            if let (Some(target), Some(tok)) = (sex_target.as_deref_mut(), sex_tok) {
+                let sex = SampleSex::parse(tok)?;
+                if sex != SampleSex::Unknown {
+                    target.set_sample_sex(child, sex);
+                }
             }
         }
 
@@ -466,5 +748,98 @@ FAM3 S1 0 0 1 1
         assert_eq!(sub_split.n_trios(), 0);
         assert_eq!(sub_split.mother(1), Some(0));
         assert_eq!(sub_split.father(3), Some(2));
+    }
+
+    #[test]
+    fn sample_sex_parsing_and_plink_codes() {
+        assert_eq!(SampleSex::parse("1").unwrap(), SampleSex::Male);
+        assert_eq!(SampleSex::parse("M").unwrap(), SampleSex::Male);
+        assert_eq!(SampleSex::parse("male").unwrap(), SampleSex::Male);
+        assert_eq!(SampleSex::parse("2").unwrap(), SampleSex::Female);
+        assert_eq!(SampleSex::parse("F").unwrap(), SampleSex::Female);
+        assert_eq!(SampleSex::parse("female").unwrap(), SampleSex::Female);
+        assert_eq!(SampleSex::parse("0").unwrap(), SampleSex::Unknown);
+        assert_eq!(SampleSex::parse("-9").unwrap(), SampleSex::Unknown);
+        assert_eq!(SampleSex::parse(".").unwrap(), SampleSex::Unknown);
+        assert_eq!(SampleSex::parse("NA").unwrap(), SampleSex::Unknown);
+        assert_eq!(SampleSex::parse("U").unwrap(), SampleSex::Unknown);
+        assert_eq!(SampleSex::parse("unknown").unwrap(), SampleSex::Unknown);
+        assert!(SampleSex::parse("bogus").is_err());
+
+        assert_eq!(SampleSex::Male.plink_code(), 1);
+        assert_eq!(SampleSex::Female.plink_code(), 2);
+        assert_eq!(SampleSex::Unknown.plink_code(), 0);
+    }
+
+    #[test]
+    fn sex_map_haploid_samples_and_pedigree_sex() {
+        // 2-col with header and superset IDs.
+        let mut s = SampleTable::all_diploid(vec!["M1".into(), "F1".into(), "U1".into()]).unwrap();
+        assert!(!s.has_explicit_sex_or_ploidy());
+        let map2 = "IID\tSEX\nEXTRA 1\nM1 male\nF1 2\nU1 NA\n";
+        let matched = s.apply_sex_map_reader(Cursor::new(map2), "map2").unwrap();
+        assert_eq!(matched, 3);
+        assert!(s.has_explicit_sex_or_ploidy());
+        assert!(s.is_hemizygous(0));
+        assert!(!s.is_hemizygous(1));
+        assert!(!s.is_hemizygous(2));
+        assert_eq!(s.sex(0), SampleSex::Male);
+        assert_eq!(s.sex(1), SampleSex::Female);
+        assert_eq!(s.sex(2), SampleSex::Unknown);
+        assert_eq!(s.n_bio_haps(false), 6);
+        assert_eq!(s.n_bio_haps(true), 5);
+
+        // 3-col FID IID SEX with header.
+        let mut s3 = SampleTable::all_diploid(vec!["A".into(), "B".into()]).unwrap();
+        let map3 = "FID IID SEX\nFAM1 A M\nFAM2 B F\n";
+        assert_eq!(
+            s3.apply_sex_map_reader(Cursor::new(map3), "map3").unwrap(),
+            2
+        );
+        assert!(s3.is_hemizygous(0));
+        assert!(!s3.is_hemizygous(1));
+
+        // Zero-match sex map errors.
+        let mut s_none = SampleTable::all_diploid(vec!["X1".into()]).unwrap();
+        assert!(
+            s_none
+                .apply_sex_map_reader(Cursor::new("OTHER 1\n"), "nomatch")
+                .is_err()
+        );
+
+        // haploid-samples: 1-col and 2-col, plus empty/all-female still marks explicit.
+        let mut sh = SampleTable::all_diploid(vec!["A".into(), "B".into()]).unwrap();
+        assert_eq!(
+            sh.apply_haploid_samples_reader(Cursor::new("A\nFAM2 EXTRA\n"), "hap")
+                .unwrap(),
+            1
+        );
+        assert!(sh.has_explicit_sex_or_ploidy());
+        assert!(sh.is_hemizygous(0));
+        assert!(!sh.is_hemizygous(1));
+
+        let mut s_all_f = SampleTable::all_diploid(vec!["F1".into()]).unwrap();
+        assert_eq!(
+            s_all_f
+                .apply_haploid_samples_reader(Cursor::new("# none\n"), "empty")
+                .unwrap(),
+            0
+        );
+        assert!(s_all_f.has_explicit_sex_or_ploidy());
+        assert!(!s_all_f.any_hemizygous());
+
+        // Pedigree::from_reader_updating_sex populates column 5 sex.
+        let mut sp = SampleTable::all_diploid(vec!["DAD".into(), "MOM".into(), "KID".into()]).unwrap();
+        let fam = "F1 DAD 0 0 1 -9\nF1 MOM 0 0 2 -9\nF1 KID DAD MOM 1 -9\n";
+        let ped = Pedigree::from_reader_updating_sex(&mut sp, Cursor::new(fam)).unwrap();
+        assert_eq!(ped.n_trios(), 1);
+        assert!(sp.has_explicit_sex_or_ploidy());
+        assert_eq!(sp.sex(0), SampleSex::Male);
+        assert_eq!(sp.sex(1), SampleSex::Female);
+        assert_eq!(sp.sex(2), SampleSex::Male);
+        assert!(sp.is_hemizygous(0));
+        assert!(!sp.is_hemizygous(1));
+        assert!(sp.is_hemizygous(2));
+        assert_eq!(sp.n_bio_haps(true), 4);
     }
 }

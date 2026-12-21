@@ -1,7 +1,7 @@
 //! Pure configuration domain types (`Config`, `OutFormat`, `BedMultiallelic`, `ImpIbsMode`)
 //! for `beaglers`. CLI flag parsing lives in `crate::cli`.
 
-use crate::core::marker::ChromInterval;
+use crate::core::marker::{ChromInterval, HaploidRegions};
 use anyhow::{Result, bail};
 use std::path::PathBuf;
 
@@ -193,6 +193,9 @@ pub struct Config {
     pub map: Option<PathBuf>,
     pub chrom: Option<String>,
     pub chrom_int: Option<ChromInterval>,
+    pub haploid_regions: HaploidRegions,
+    pub sex_map: Option<PathBuf>,
+    pub haploid_samples: Option<PathBuf>,
     pub exclude_samples: Option<PathBuf>,
     pub exclude_markers: Option<PathBuf>,
     pub truth: Option<PathBuf>,
@@ -280,6 +283,9 @@ impl Default for Config {
             map: None,
             chrom: None,
             chrom_int: None,
+            haploid_regions: HaploidRegions::default(),
+            sex_map: None,
+            haploid_samples: None,
             exclude_samples: None,
             exclude_markers: None,
             truth: None,

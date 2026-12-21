@@ -104,6 +104,39 @@ pub(crate) fn sample_2bit_gt_and_dosage<const IS_BED: bool>(
         None
     };
 
+    if let Some(ref gp) = site.genotype_probs {
+        let (p00, p01, p11) = if n_al == 2 && alt_idx == 1 {
+            let base = sample * 3;
+            (gp[base], gp[base + 1], gp[base + 2])
+        } else {
+            let n_gt = (n_al * (n_al + 1)) >> 1;
+            let base = sample * n_gt;
+            let mut p00 = 0.0f32;
+            let mut p01 = 0.0f32;
+            let mut p11 = 0.0f32;
+            let mut gt = 0usize;
+            for i2 in 0..n_al {
+                for i1 in 0..=i2 {
+                    let p = gp[base + gt];
+                    match usize::from(i1 == alt_idx) + usize::from(i2 == alt_idx) {
+                        0 => p00 += p,
+                        1 => p01 += p,
+                        _ => p11 += p,
+                    }
+                    gt += 1;
+                }
+            }
+            (p00, p01, p11)
+        };
+        let gt = probs_to_2bit_code::<IS_BED>(p00, p01, p11, hardcall_thresh);
+        let ds = if !IS_BED {
+            ds_val.or(Some(p01 + 2.0 * p11))
+        } else {
+            None
+        };
+        return (gt, ds);
+    }
+
     if let Some(ref ap) = site.hap_allele_probs {
         let base1 = h1 * n_al;
         let base2 = h2 * n_al;
@@ -120,23 +153,6 @@ pub(crate) fn sample_2bit_gt_and_dosage<const IS_BED: bool>(
         };
         let gt = probs_to_2bit_code::<IS_BED>(p00, p01, p11, hardcall_thresh);
         let ds = if !IS_BED { ds_val.or(Some(p1 + p2)) } else { None };
-        return (gt, ds);
-    }
-
-    if let Some(ref gp) = site.genotype_probs
-        && n_al == 2
-        && alt_idx == 1
-    {
-        let base = sample * 3;
-        let p00 = gp[base];
-        let p01 = gp[base + 1];
-        let p11 = gp[base + 2];
-        let gt = probs_to_2bit_code::<IS_BED>(p00, p01, p11, hardcall_thresh);
-        let ds = if !IS_BED {
-            ds_val.or(Some(p01 + 2.0 * p11))
-        } else {
-            None
-        };
         return (gt, ds);
     }
 
@@ -241,7 +257,8 @@ pub(crate) fn for_each_plink_alt<'a>(
     })
 }
 
-/// Writes `.fam` (`header = None, suffix = "\t0\t-9"`) or `.psam` (`header = Some(...), suffix = "\t0"`).
+/// Writes `.fam` (`header = None, suffix = "\t-9"`) or `.psam` (`header = Some(...), suffix = ""`),
+/// emitting `samples.sex(s).plink_code()` as column 5 (`SEX`).
 pub(crate) fn write_plink_sample_table(
     path: &Path,
     samples: &SampleTable,
@@ -260,7 +277,8 @@ pub(crate) fn write_plink_sample_table(
         let mat = pedigree
             .and_then(|p| p.mother(s))
             .map_or("0", |m| samples.id(m));
-        writeln!(w, "{id}\t{id}\t{pat}\t{mat}{suffix}")?;
+        let sex_code = samples.sex(s).plink_code();
+        writeln!(w, "{id}\t{id}\t{pat}\t{mat}\t{sex_code}{suffix}")?;
     }
     w.flush()?;
     Ok(())

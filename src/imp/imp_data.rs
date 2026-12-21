@@ -4,7 +4,7 @@
 use crate::imp::haplotype_coder::{ClusterSeqs, HaplotypeCoder, HaplotypeCoderScratch};
 use anyhow::{Result, bail};
 use crate::core::{
-    Config, GeneticMap, HaplotypeMatrix, MarkerIndices, MarkerTable, RefPanel, RefRecord,
+    BitArray, Config, GeneticMap, HaplotypeMatrix, MarkerIndices, MarkerTable, RefPanel, RefRecord,
     SampleTable, Window, profiler,
 };
 use rayon::prelude::*;
@@ -29,6 +29,11 @@ pub struct ImpData<'a> {
     n_ref_haps: usize,
     n_targ_haps: usize,
     n_input_targ_haps: usize,
+    n_diploid_cohort_haps: usize,
+    n_haploid_cohort_haps: usize,
+    ref_haploid_mask: Option<BitArray>,
+    all_targ_haploid: bool,
+    has_hemizygous_haploid_sites: bool,
     n_haps: usize,
 }
 
@@ -39,7 +44,7 @@ impl<'a> ImpData<'a> {
         window: &'a Window,
         phased_targ: &'a HaplotypeMatrix,
     ) -> Result<Self> {
-        Self::new_with_total_targ_haps(config, window, phased_targ, phased_targ.n_haps())
+        Self::new_with_cohort_samples(config, window, phased_targ, phased_targ.samples())
     }
 
     /// Constructs `ImpData` for a target sample chunk. Stage 2 emission error and
@@ -50,6 +55,16 @@ impl<'a> ImpData<'a> {
         window: &'a Window,
         phased_targ: &'a HaplotypeMatrix,
         _total_targ_haps: usize,
+    ) -> Result<Self> {
+        Self::new_with_cohort_samples(config, window, phased_targ, phased_targ.samples())
+    }
+
+    /// Constructs `ImpData` with cohort-wide sample ploidy/sex metadata for biological QC scaling.
+    pub fn new_with_cohort_samples(
+        config: &'a Config,
+        window: &'a Window,
+        phased_targ: &'a HaplotypeMatrix,
+        cohort_samples: &SampleTable,
     ) -> Result<Self> {
         let _prof = profiler::guard_imp_setup();
         let ref_gt = window
@@ -121,6 +136,18 @@ impl<'a> ImpData<'a> {
             .iter()
             .map(|&d| if d { 2usize } else { 1usize })
             .sum();
+        let n_diploid_cohort_haps = cohort_samples.n_bio_haps(false);
+        let n_haploid_cohort_haps = cohort_samples.n_bio_haps(true);
+        let ref_haploid_mask = config
+            .haploid_regions
+            .marker_mask(ref_gt.markers())
+            .map(|(mask, _)| mask);
+        let all_targ_haploid = config
+            .haploid_regions
+            .marker_mask(phased_targ.markers())
+            .is_some_and(|(_, all)| all);
+        let has_hemizygous_haploid_sites =
+            ref_haploid_mask.is_some() && cohort_samples.any_hemizygous();
         let n_haps = n_ref_haps + n_targ_haps;
 
         let coder = HaplotypeCoder::new(restrict_ref, phased_targ)?;
@@ -163,8 +190,39 @@ impl<'a> ImpData<'a> {
             n_ref_haps,
             n_targ_haps,
             n_input_targ_haps,
+            n_diploid_cohort_haps,
+            n_haploid_cohort_haps,
+            ref_haploid_mask,
+            all_targ_haploid,
+            has_hemizygous_haploid_sites,
             n_haps,
         })
+    }
+
+    #[inline]
+    pub fn is_ref_marker_haploid(&self, ref_marker: usize) -> bool {
+        self.ref_haploid_mask
+            .as_ref()
+            .is_some_and(|m| m.get(ref_marker))
+    }
+
+    #[inline]
+    pub fn n_bio_haps_for_ref_marker(&self, ref_marker: usize) -> usize {
+        if self.is_ref_marker_haploid(ref_marker) {
+            self.n_haploid_cohort_haps
+        } else {
+            self.n_diploid_cohort_haps
+        }
+    }
+
+    #[inline]
+    pub fn has_hemizygous_haploid_sites(&self) -> bool {
+        self.has_hemizygous_haploid_sites
+    }
+
+    #[inline]
+    pub fn is_all_targ_haploid(&self) -> bool {
+        self.all_targ_haploid
     }
 
     #[inline]

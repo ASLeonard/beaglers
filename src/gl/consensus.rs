@@ -532,6 +532,19 @@ impl GenotypeCorrection {
         let correct_sample = |hp: &mut HapPair, rng: &mut BeagleRng| {
             let sample = hp.sample_index;
             for m in 0..n_markers {
+                if gl.is_hemi_haploid(m, sample) {
+                    let a1 = hp.alleles1[m] as usize;
+                    hp.alleles2[m] = a1 as u8;
+                    if gl.haploid_gl(m, sample, a1) <= 0.0 {
+                        let gl_a1 = gl.allele1(m, sample);
+                        let gl_a2 = gl.allele2(m, sample);
+                        if gl_a1 >= 0 && gl_a1 == gl_a2 {
+                            hp.alleles1[m] = gl_a1 as u8;
+                            hp.alleles2[m] = gl_a1 as u8;
+                        }
+                    }
+                    continue;
+                }
                 let a1 = hp.alleles1[m] as usize;
                 let a2 = hp.alleles2[m] as usize;
                 if gl.gl(m, sample, a1, a2) <= 0.0 {
@@ -646,6 +659,16 @@ impl GenotypeValues {
     /// Initializes `GenotypeValues` with `1.0` at known genotypes in `gl`
     /// (`gtgl=` mode, matching `Main.java:initializeGV`).
     pub fn initialize_from_gt(&mut self, gl: &GlMatrix) {
+        self.initialize_from_gt_with_haploid(gl, None);
+    }
+
+    /// Initializes `GenotypeValues` with `1.0` at known genotypes in `gl`, skipping
+    /// contradictory heterozygous `GT` calls for hemizygous samples inside haploid regions.
+    pub fn initialize_from_gt_with_haploid(
+        &mut self,
+        gl: &GlMatrix,
+        haploid_mask: Option<&(BitArray, bool)>,
+    ) {
         let n_markers = gl.n_markers();
         let n_samples = gl.n_samples();
         let total_gt = self.total_genotypes;
@@ -653,11 +676,19 @@ impl GenotypeValues {
             return;
         }
         let markers = &self.markers;
+        let samples = gl.samples();
         let init_sample = |s: usize, slice: &mut [f32]| {
+            let hemi = samples.is_hemizygous(s);
             for m in 0..n_markers {
                 let a1 = gl.allele1(m, s);
                 let a2 = gl.allele2(m, s);
                 if a1 >= 0 && a2 >= 0 {
+                    if hemi
+                        && a1 != a2
+                        && haploid_mask.is_some_and(|(bits, all_h)| *all_h || bits.get(m))
+                    {
+                        continue;
+                    }
                     let gt = genotype_index(a1 as usize, a2 as usize);
                     let base = markers.cum_genotypes(m) as usize;
                     slice[base + gt] += 1.0;

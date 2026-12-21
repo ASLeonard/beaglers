@@ -331,6 +331,8 @@ pub struct GlMarkerRecord {
 pub trait TargetRecordIter: Send {
     fn samples(&self) -> &Arc<SampleTable>;
 
+    fn samples_mut(&mut self) -> &mut Arc<SampleTable>;
+
     fn pedigree(&self) -> Option<&Pedigree> {
         None
     }
@@ -360,6 +362,8 @@ pub trait RefRecordIter: Send {
 /// Streaming record-level iterator for genotype likelihood datasets.
 pub trait GlRecordIter: Send {
     fn samples(&self) -> &Arc<SampleTable>;
+
+    fn samples_mut(&mut self) -> &mut Arc<SampleTable>;
 
     fn pedigree(&self) -> Option<&Pedigree> {
         None
@@ -602,15 +606,15 @@ pub(crate) fn push_f32_le_slice(dst: &mut Vec<u8>, vals: &[f32]) {
 
 pub(crate) fn load_optional_pedigree(
     ped_path: Option<&Path>,
-    samples: &SampleTable,
+    samples: &mut Arc<SampleTable>,
 ) -> Result<Option<Pedigree>> {
     let Some(p) = ped_path else {
         return Ok(None);
     };
     let ped_file =
         File::open(p).with_context(|| format!("failed to open pedigree file: {}", p.display()))?;
-    Ok(Some(Pedigree::from_reader(
-        samples,
+    Ok(Some(Pedigree::from_reader_updating_sex(
+        Arc::make_mut(samples),
         BufReader::new(ped_file),
     )?))
 }

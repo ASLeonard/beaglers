@@ -520,8 +520,8 @@ impl VcfTargetReader {
         ped_path: Option<&Path>,
         io_opts: IoOptions,
     ) -> Result<Self> {
-        let stream = VcfLineStream::open(path, chrom_ids, filters, true, io_opts)?;
-        let pedigree = load_optional_pedigree(ped_path, &stream.samples)?;
+        let mut stream = VcfLineStream::open(path, chrom_ids, filters, true, io_opts)?;
+        let pedigree = load_optional_pedigree(ped_path, &mut stream.samples)?;
         Ok(Self {
             stream,
             pedigree,
@@ -544,6 +544,10 @@ impl VcfTargetReader {
 impl TargetRecordIter for VcfTargetReader {
     fn samples(&self) -> &Arc<SampleTable> {
         &self.stream.samples
+    }
+
+    fn samples_mut(&mut self) -> &mut Arc<SampleTable> {
+        &mut self.stream.samples
     }
 
     fn pedigree(&self) -> Option<&Pedigree> {
@@ -886,8 +890,8 @@ impl VcfGlReader {
         if !use_gt && !use_gl {
             bail!("VcfGlReader requires at least one of use_gt or use_gl");
         }
-        let stream = VcfLineStream::open(path, chrom_ids, filters, use_gt, io_opts)?;
-        let pedigree = load_optional_pedigree(ped_path, &stream.samples)?;
+        let mut stream = VcfLineStream::open(path, chrom_ids, filters, use_gt, io_opts)?;
+        let pedigree = load_optional_pedigree(ped_path, &mut stream.samples)?;
         Ok(Self {
             stream,
             pedigree,
@@ -1001,6 +1005,10 @@ impl VcfGlReader {
 impl GlRecordIter for VcfGlReader {
     fn samples(&self) -> &Arc<SampleTable> {
         &self.stream.samples
+    }
+
+    fn samples_mut(&mut self) -> &mut Arc<SampleTable> {
+        &mut self.stream.samples
     }
 
     fn pedigree(&self) -> Option<&Pedigree> {

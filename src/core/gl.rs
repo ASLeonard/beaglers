@@ -368,6 +368,13 @@ impl GlMatrix {
             }
         }
 
+        self.pl_gl(marker, sample, a1, a2)
+    }
+
+    /// Returns likelihood strictly from `PL`/`GL` storage (bypassing `gt_alleles`);
+    /// returns `1.0` for `GtOnly` markers.
+    #[inline]
+    pub fn pl_gl(&self, marker: usize, sample: usize, a1: usize, a2: usize) -> f32 {
         let gt_idx = genotype_index(a1, a2);
         let pl = match self.marker_slots[marker] {
             MarkerSlot::Biallelic(slot) => {
@@ -379,9 +386,7 @@ impl GlMatrix {
                 let base = off + sample * n_gt;
                 self.sidecar_pls[base + gt_idx]
             }
-            MarkerSlot::GtOnly => {
-                unreachable!("GtOnly marker missing gt_alleles or uncalled unphased/missing path")
-            }
+            MarkerSlot::GtOnly => return 1.0,
         };
         PL_TO_LIKE_LUT[pl as usize]
     }

@@ -195,6 +195,25 @@ pub fn compute_weights(ped: &Pedigree, hap_pairs: &[HapPair], n_ref_haps: usize)
     weights
 }
 
+fn compute_weights_for_gl(
+    ped: &Pedigree,
+    gl: &GlView<'_>,
+    hap_pairs: &[HapPair],
+    n_ref_haps: usize,
+) -> Vec<f32> {
+    let mut weights = compute_weights(ped, hap_pairs, n_ref_haps);
+    if gl.is_all_haploid() && gl.base().samples().any_hemizygous() {
+        let samples = gl.base().samples();
+        for (i, hp) in hap_pairs.iter().enumerate() {
+            if samples.is_hemizygous(hp.sample_index) {
+                weights[2 * i] *= 0.5;
+                weights[2 * i + 1] *= 0.5;
+            }
+        }
+    }
+    weights
+}
+
 /// Computes recombination probabilities between adjacent markers matching
 /// `beagle4/sample/SamplerData.java` and `beagle4/main/CurrentData.java`.
 pub fn compute_recomb_rate(
@@ -399,7 +418,7 @@ impl HapPairSampler {
         let dag = {
             let _prof = profiler::guard_gl_dag();
             let n_ref_haps = ref_panel.map_or(0, |r| r.n_haps());
-            let weights = compute_weights(ped, hap_pairs, n_ref_haps);
+            let weights = compute_weights_for_gl(ped, gl_fwd, hap_pairs, n_ref_haps);
             let (mut flat_buf, mut chunk_costs) = pool.take_dag_buffers();
             let dag_res = MergeableDag::from_hap_pairs_pooled(
                 gl_fwd.base().markers_arc().clone(),
@@ -569,7 +588,7 @@ impl RecombHapPairSampler {
             let _prof = profiler::guard_gl_dag();
             let consensus = ConsensusPhaser::run(markers, hap_pairs);
             let n_ref_haps = ref_panel.map_or(0, |r| r.n_haps());
-            let weights = compute_weights(ped, &consensus, n_ref_haps);
+            let weights = compute_weights_for_gl(ped, gl_fwd, &consensus, n_ref_haps);
             let (mut flat_buf, mut chunk_costs) = pool.take_dag_buffers();
             let dag_res = MergeableDag::from_hap_pairs_pooled(
                 markers.clone(),

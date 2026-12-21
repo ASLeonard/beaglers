@@ -614,11 +614,11 @@ pub struct PhaseData {
 
 impl PhaseData {
     pub fn new(fpd: Arc<FixedPhaseData>, seed: i64) -> Result<Self> {
-        let recomb_intensity = 0.04f32 * fpd.config.ne / (fpd.n_haps as f32);
+        let recomb_intensity = 0.04f32 * fpd.config.ne / (fpd.n_bio_haps as f32);
         let p_recomb = fpd.stage1_map.p_recomb(recomb_intensity)?;
         let p_mismatch = match fpd.config.err {
             Some(e) if e > 0.0 => e,
-            _ => Config::li_stephens_p_mismatch(fpd.n_haps),
+            _ => Config::li_stephens_p_mismatch(fpd.n_bio_haps),
         };
         let lr_threshold = Self::compute_lr_threshold(&fpd.config, 0);
         let est_phase = EstPhase::new(fpd, seed);

@@ -87,14 +87,30 @@ pub fn gl_phase_window_with_ctx<'a>(
         .gv_buf
         .get_or_insert_with(|| GenotypeValues::new(Arc::new(MarkerTable::new()), samples.clone()));
     gv.reset_for_window(markers.clone(), samples.clone());
+    let haploid_mask = config.haploid_regions.marker_mask(&markers);
     if config.gtgl.is_some() {
-        gv.initialize_from_gt(targ_gl);
+        gv.initialize_from_gt_with_haploid(targ_gl, haploid_mask.as_ref());
     }
 
-    let gl_fwd = GlView::new(targ_gl).with_overlap(overlap_haps);
+    let gl_fwd = GlView::new(targ_gl)
+        .with_overlap(overlap_haps)
+        .with_haploid_mask(haploid_mask.as_ref());
+
+    let has_hemi_gt_het = haploid_mask.as_ref().is_some_and(|(bits, all_h)| {
+        samples.any_hemizygous()
+            && (0..n_markers).any(|m| {
+                (*all_h || bits.get(m))
+                    && (0..n_samples).any(|s| {
+                        samples.is_hemizygous(s)
+                            && targ_gl.allele1(m, s) >= 0
+                            && targ_gl.allele2(m, s) >= 0
+                            && targ_gl.allele1(m, s) != targ_gl.allele2(m, s)
+                    })
+            })
+    });
 
     // Fast path when all genotypes in target GL are already phased hard calls
-    if gl_fwd.is_ref_data() && overlap_haps.is_none() {
+    if gl_fwd.is_ref_data() && overlap_haps.is_none() && !has_hemi_gt_het {
         let mut alleles = vec![0u8; n_markers * 2 * n_samples];
         for m in 0..n_markers {
             for s in 0..n_samples {
@@ -105,7 +121,7 @@ pub fn gl_phase_window_with_ctx<'a>(
             }
         }
         if config.gtgl.is_none() {
-            gv.initialize_from_gt(targ_gl);
+            gv.initialize_from_gt_with_haploid(targ_gl, haploid_mask.as_ref());
         }
         let phased = HaplotypeMatrix::from_phased_alleles(markers, samples, &alleles)?;
         let next_ov = extract_next_overlap(&phased, window)?;

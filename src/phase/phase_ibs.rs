@@ -793,6 +793,8 @@ impl PbwtPhaseIbs {
         a: &[u32],
         ibs2_step: crate::phase::ibs2::Ibs2StepView<'_>,
         n_targ_haps: usize,
+        step_is_haploid: bool,
+        hemi_samples: Option<&[bool]>,
         bp: &mut BatchProf,
     ) -> i32 {
         let i = p.i as usize;
@@ -811,7 +813,12 @@ impl PbwtPhaseIbs {
                 }
                 let cand = a[idx] as usize;
                 let cand_s = cand >> 1;
-                let is_ibs2 = if cand_s == s1 {
+                let is_ibs2 = if cand_s == s1
+                    || (step_is_haploid
+                        && cand < n_targ_haps
+                        && (cand & 1) == 1
+                        && hemi_samples.is_some_and(|hm| hm[cand_s]))
+                {
                     true
                 } else if cand >= n_targ_haps {
                     if PROF {
@@ -868,6 +875,12 @@ impl PbwtPhaseIbs {
 
         let n_targ_haps = data.n_targ_haps;
         let ibs2_step = fpd.stage1_ibs2.step_view(step);
+        let step_is_haploid = fpd.is_stage1_step_haploid(step);
+        let hemi_samples = if step_is_haploid && fpd.stage1_targ_gt.samples().any_hemizygous() {
+            Some(fpd.stage1_targ_gt.samples().is_hemizygous_slice())
+        } else {
+            None
+        };
         let mut ring = [PendingSelect::default(); PREFETCH_DEPTH];
         let mut head = 0usize;
         let mut tail = 0usize;
@@ -907,6 +920,8 @@ impl PbwtPhaseIbs {
                             a,
                             ibs2_step,
                             n_targ_haps,
+                            step_is_haploid,
+                            hemi_samples,
                             bp,
                         );
                         if chosen >= 0 {
@@ -928,7 +943,15 @@ impl PbwtPhaseIbs {
         while tail < head {
             let p = ring[tail & PREFETCH_MASK];
             tail += 1;
-            let chosen = Self::find_non_ibs2_cand::<PROF>(p, a, ibs2_step, n_targ_haps, bp);
+            let chosen = Self::find_non_ibs2_cand::<PROF>(
+                p,
+                a,
+                ibs2_step,
+                n_targ_haps,
+                step_is_haploid,
+                hemi_samples,
+                bp,
+            );
             if chosen >= 0 {
                 selected[p.hap as usize] = chosen;
             }

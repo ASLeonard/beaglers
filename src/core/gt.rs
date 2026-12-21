@@ -795,6 +795,117 @@ impl TargetRow {
         }
     }
 
+    /// Masks any contradictory heterozygous calls (`a1 >= 0 && a2 >= 0 && a1 != a2`) for
+    /// hemizygous samples to missing (`-1, -1`). Returns `None` if nothing changed.
+    pub fn sanitize_hemizygous_hets(&self, samples: &SampleTable) -> Option<(Self, usize)> {
+        if !samples.any_hemizygous() {
+            return None;
+        }
+        let n_samples = samples.len();
+        match self {
+            Self::PhasedBiallelic(bytes) => {
+                let mut has_het = false;
+                for s in 0..n_samples {
+                    if samples.is_hemizygous(s) {
+                        let code = (bytes[s >> 2] >> ((s & 3) << 1)) & 0b11;
+                        if code == 1 || code == 2 {
+                            has_het = true;
+                            break;
+                        }
+                    }
+                }
+                if !has_het {
+                    return None;
+                }
+                let mut data = vec![0u8; n_samples.div_ceil(2)];
+                let mut count = 0usize;
+                for s in 0..n_samples {
+                    let mut code = (bytes[s >> 2] >> ((s & 3) << 1)) & 0b11;
+                    if samples.is_hemizygous(s) && (code == 1 || code == 2) {
+                        code = 8;
+                        count += 1;
+                    }
+                    data[s >> 1] |= code << ((s & 1) << 2);
+                }
+                Some((
+                    Self::Biallelic4Bit {
+                        data: data.into_boxed_slice(),
+                        all_phased: false,
+                        has_missing: true,
+                    },
+                    count,
+                ))
+            }
+            Self::Biallelic4Bit { data, .. } => {
+                let mut count = 0usize;
+                let mut new_data: Option<Box<[u8]>> = None;
+                for s in 0..n_samples {
+                    if samples.is_hemizygous(s) {
+                        let shift = (s & 1) << 2;
+                        let code = (data[s >> 1] >> shift) & 0x0F;
+                        if matches!(code, 1 | 2 | 5 | 6) {
+                            let buf = new_data.get_or_insert_with(|| data.clone());
+                            buf[s >> 1] = (buf[s >> 1] & !(0x0F << shift)) | (8 << shift);
+                            count += 1;
+                        }
+                    }
+                }
+                new_data.map(|d| {
+                    (
+                        Self::Biallelic4Bit {
+                            data: d,
+                            all_phased: false,
+                            has_missing: true,
+                        },
+                        count,
+                    )
+                })
+            }
+            Self::PackedBed(bytes) => {
+                let mut count = 0usize;
+                let mut new_bytes: Option<Box<[u8]>> = None;
+                for s in 0..n_samples {
+                    if samples.is_hemizygous(s) {
+                        let shift = (s & 3) << 1;
+                        let code = (bytes[s >> 2] >> shift) & 0b11;
+                        if code == 0b10 {
+                            let buf = new_bytes.get_or_insert_with(|| bytes.clone());
+                            buf[s >> 2] = (buf[s >> 2] & !(0b11 << shift)) | (0b01 << shift);
+                            count += 1;
+                        }
+                    }
+                }
+                new_bytes.map(|b| (Self::PackedBed(b), count))
+            }
+            Self::Dense {
+                alleles, phased, ..
+            } => {
+                let mut count = 0usize;
+                let mut new_alleles: Option<Vec<i16>> = None;
+                let mut new_phased: Option<BitArray> = None;
+                for s in 0..n_samples {
+                    if samples.is_hemizygous(s) {
+                        let h = s << 1;
+                        let a1 = alleles[h];
+                        let a2 = alleles[h | 1];
+                        if a1 >= 0 && a2 >= 0 && a1 != a2 {
+                            let al_buf = new_alleles.get_or_insert_with(|| alleles.to_vec());
+                            let ph_buf = new_phased.get_or_insert_with(|| phased.clone());
+                            al_buf[h] = -1;
+                            al_buf[h | 1] = -1;
+                            ph_buf.clear(s);
+                            count += 1;
+                        }
+                    }
+                }
+                match (new_alleles, new_phased) {
+                    (Some(al), Some(ph)) => Some((Self::dense(al, ph), count)),
+                    _ => None,
+                }
+            }
+        }
+    }
+
     #[inline]
     pub fn has_missing(&self, n_samples: usize) -> bool {
         match self {
@@ -1251,6 +1362,33 @@ impl TargetGT {
         } else {
             tail.iter().any(|r| r.has_missing(n_samples))
         }
+    }
+
+    /// Masks any contradictory heterozygous input genotypes for hemizygous samples
+    /// at markers inside `regions` to missing (`-1, -1`). Returns the count masked.
+    pub fn sanitize_haploid_regions(&mut self, regions: &crate::core::HaploidRegions) -> usize {
+        if regions.is_empty() || !self.samples.any_hemizygous() {
+            return 0;
+        }
+        let ov = self.spliced_overlap_markers();
+        let mut replaced = 0usize;
+        let mut any_row_changed = false;
+        for m in ov..self.n_markers() {
+            if regions.contains(self.markers.chrom_idx(m), self.markers.pos(m))
+                && let Some((new_row, cnt)) = self.rows[m].sanitize_hemizygous_hets(&self.samples)
+            {
+                self.rows[m] = Arc::new(new_row);
+                replaced += cnt;
+                any_row_changed = true;
+            }
+        }
+        if any_row_changed {
+            self.all_phased = self.rows.iter().all(|r| r.is_all_phased());
+            log::warn!(
+                "Masked {replaced} contradictory heterozygous input genotype(s) for hemizygous samples in haploid region(s) to missing"
+            );
+        }
+        replaced
     }
 
     #[inline]

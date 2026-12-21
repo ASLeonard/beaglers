@@ -72,7 +72,7 @@ fn phase_window_inner(
 
     let phased_targ = if n_markers == 1 {
         let _prof = profiler::guard_phase_init();
-        phase_single_marker(base_targ_gt, phased_overlap)?
+        phase_single_marker(config, base_targ_gt, phased_overlap)?
     } else {
         let fpd = {
             let _prof = profiler::guard_phase_init();
@@ -110,6 +110,7 @@ fn phase_window_inner(
 }
 
 fn phase_single_marker(
+    config: &Config,
     targ_gt: &crate::core::TargetGT,
     phased_overlap: Option<Arc<HaplotypeMatrix>>,
 ) -> Result<HaplotypeMatrix> {
@@ -118,10 +119,17 @@ fn phase_single_marker(
     {
         return Ok((*ov).clone());
     }
+    let samples = targ_gt.samples();
+    let is_hap = config
+        .haploid_regions
+        .contains(targ_gt.markers().chrom_idx(0), targ_gt.markers().pos(0));
     let n_haps = targ_gt.n_haps();
     let n_al = targ_gt.markers().n_alleles(0) as usize;
     let mut counts = vec![0usize; n_al];
     for h in 0..n_haps {
+        if is_hap && (h & 1) == 1 && samples.is_hemizygous(h >> 1) {
+            continue;
+        }
         let a = targ_gt.allele(0, h);
         if a >= 0 {
             counts[a as usize] += 1;
@@ -133,9 +141,19 @@ fn phase_single_marker(
         .max_by_key(|&(_, c)| c)
         .map_or(0u8, |(i, _)| i as u8);
     let mut alleles = Vec::with_capacity(n_haps);
-    for h in 0..n_haps {
-        let a = targ_gt.allele(0, h);
-        alleles.push(if a >= 0 { a as u8 } else { maj });
+    for s in 0..targ_gt.n_samples() {
+        let h1 = s << 1;
+        let h2 = h1 | 1;
+        let a1 = targ_gt.allele(0, h1);
+        let a2 = targ_gt.allele(0, h2);
+        if is_hap && samples.is_hemizygous(s) {
+            let v = if a1 >= 0 && a1 == a2 { a1 as u8 } else { maj };
+            alleles.push(v);
+            alleles.push(v);
+        } else {
+            alleles.push(if a1 >= 0 { a1 as u8 } else { maj });
+            alleles.push(if a2 >= 0 { a2 as u8 } else { maj });
+        }
     }
     HaplotypeMatrix::from_phased_alleles(
         targ_gt.markers_arc().clone(),
