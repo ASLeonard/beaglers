@@ -1170,17 +1170,29 @@ impl Ibs2 {
                 // per `lo`, and every `(lo, hi)` pair is unique.
                 let atomic_buckets = unsafe {
                     std::slice::from_raw_parts(
-                        buckets.as_mut_ptr().cast::<AtomicCompactBucket>(),
+                        buckets
+                            .as_mut_ptr()
+                            .try_cast_aligned::<AtomicCompactBucket>()
+                            .expect("aligned AtomicCompactBucket slice"),
                         n_buckets,
                     )
                 };
                 let atomic_ov = unsafe {
-                    std::slice::from_raw_parts(overflow.as_mut_ptr().cast::<AtomicU64>(), total_ov)
+                    std::slice::from_raw_parts(
+                        overflow
+                            .as_mut_ptr()
+                            .try_cast_aligned::<AtomicU64>()
+                            .expect("aligned AtomicU64 overflow slice"),
+                        total_ov,
+                    )
                 };
                 let atomic_has = if track_has_segs {
                     Some(unsafe {
                         std::slice::from_raw_parts(
-                            has_segs.as_mut_ptr().cast::<AtomicU64>(),
+                            has_segs
+                                .as_mut_ptr()
+                                .try_cast_aligned::<AtomicU64>()
+                                .expect("aligned AtomicU64 has_segs slice"),
                             has_segs.len(),
                         )
                     })
@@ -1256,17 +1268,29 @@ impl Ibs2 {
                 // only for the `keys[k]` slot it claimed.
                 let atomic_buckets = unsafe {
                     std::slice::from_raw_parts(
-                        buckets.as_mut_ptr().cast::<AtomicWideBucket>(),
+                        buckets
+                            .as_mut_ptr()
+                            .try_cast_aligned::<AtomicWideBucket>()
+                            .expect("aligned AtomicWideBucket slice"),
                         n_buckets,
                     )
                 };
                 let atomic_ov = unsafe {
-                    std::slice::from_raw_parts(overflow.as_mut_ptr().cast::<AtomicU64>(), total_ov)
+                    std::slice::from_raw_parts(
+                        overflow
+                            .as_mut_ptr()
+                            .try_cast_aligned::<AtomicU64>()
+                            .expect("aligned AtomicU64 overflow slice"),
+                        total_ov,
+                    )
                 };
                 let atomic_has = if track_has_segs {
                     Some(unsafe {
                         std::slice::from_raw_parts(
-                            has_segs.as_mut_ptr().cast::<AtomicU64>(),
+                            has_segs
+                                .as_mut_ptr()
+                                .try_cast_aligned::<AtomicU64>()
+                                .expect("aligned AtomicU64 has_segs slice"),
                             has_segs.len(),
                         )
                     })
@@ -1412,7 +1436,10 @@ impl Ibs2 {
             // size and alignment to `u32`.
             let atomic_counts = unsafe {
                 std::slice::from_raw_parts(
-                    seg_counts.as_mut_ptr().cast::<AtomicU32>(),
+                    seg_counts
+                        .as_mut_ptr()
+                        .try_cast_aligned::<AtomicU32>()
+                        .expect("aligned AtomicU32 seg_counts slice"),
                     n_samples,
                 )
             };

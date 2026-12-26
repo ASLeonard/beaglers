@@ -623,6 +623,7 @@ impl ProfileSnapshot {
     }
 
     /// Formats the `[PROFILE] {...}` JSON line.
+    #[optimize(size)]
     pub fn to_json_line(&self) -> String {
         let other_s = (self.total_s - self.tracked_sum_s()).max(0.0);
         let mut out = String::with_capacity(1024);
@@ -700,6 +701,7 @@ impl ProfileSnapshot {
     }
 
     /// Formats a human-readable summary line for `stderr`.
+    #[optimize(size)]
     pub fn to_summary_line(&self) -> String {
         let tot = self.total_s.max(1e-9);
         let pct = |x: f64| 100.0 * x / tot;
@@ -736,6 +738,7 @@ impl ProfileSnapshot {
     }
 
     /// Formats detailed CPU utilization, pipeline overlap, VCF/BGZF throughput, and sparse emit stats.
+    #[optimize(size)]
     pub fn to_detail_line(&self) -> String {
         let threads = self.threads_hint.max(1);
         let cpu_util_pct = 100.0 * self.avg_cores / (threads as f64);
@@ -779,6 +782,7 @@ impl ProfileSnapshot {
     }
 
     /// Formats nested `phase_init` and `phase_pbwt_ibs` sub-stage telemetry when active.
+    #[optimize(size)]
     pub fn to_phase_detail_line(&self) -> Option<String> {
         if self.phase_pbwt_ibs_s == 0.0 && self.ibs2_build_s == 0.0 && self.pbwt_init_s == 0.0 {
             return None;
@@ -822,6 +826,7 @@ impl ProfileSnapshot {
     }
 
     /// Formats nested GL DAG/HMM sub-phase wall, CPU utilization, and straggler telemetry when active.
+    #[optimize(size)]
     pub fn to_gl_detail_line(&self) -> Option<String> {
         if self.gl_dag_s == 0.0 && self.gl_baum_s == 0.0 {
             return None;
@@ -890,6 +895,7 @@ impl ProfileSession {
         }
     }
 
+    #[optimize(size)]
     pub fn finish(&mut self) {
         if self.active && !self.reported {
             let total_ns = self
