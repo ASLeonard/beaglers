@@ -82,7 +82,7 @@ pub fn run_with_config(cfg: Config, chrom_ids: SharedChromIds) -> Result<RunSumm
     let summary = if let Some(ref gt_path) = cfg.gt {
         let gen_map = Arc::new(explicit_map.unwrap_or_default());
         if is_bcf_path(gt_path) {
-            let (targ_it, ped) = {
+            let (targ_it, ped, targ_sex_matches) = {
                 let _prof = profiler::guard_window_read();
                 let mut targ_it = BcfTargetReader::open_with_io(
                     gt_path,
@@ -91,13 +91,13 @@ pub fn run_with_config(cfg: Config, chrom_ids: SharedChromIds) -> Result<RunSumm
                     cfg.ped.as_deref(),
                     io_opts,
                 )?;
-                apply_config_sex_metadata(&cfg, targ_it.samples_mut())?;
+                let targ_sex_matches = apply_config_sex_metadata(&cfg, targ_it.samples_mut())?;
                 let ped = targ_it.pedigree().cloned();
-                (targ_it, ped)
+                (targ_it, ped, targ_sex_matches)
             };
-            dispatch_ref_and_run_gt(&cfg, chrom_ids, filters, gen_map, ped, targ_it)?
+            dispatch_ref_and_run_gt(&cfg, chrom_ids, filters, gen_map, ped, &targ_sex_matches, targ_it)?
         } else {
-            let (targ_it, ped) = {
+            let (targ_it, ped, targ_sex_matches) = {
                 let _prof = profiler::guard_window_read();
                 let mut targ_it = VcfTargetReader::open_with_io(
                     gt_path,
@@ -106,14 +106,14 @@ pub fn run_with_config(cfg: Config, chrom_ids: SharedChromIds) -> Result<RunSumm
                     cfg.ped.as_deref(),
                     io_opts,
                 )?;
-                apply_config_sex_metadata(&cfg, targ_it.samples_mut())?;
+                let targ_sex_matches = apply_config_sex_metadata(&cfg, targ_it.samples_mut())?;
                 let ped = targ_it.pedigree().cloned();
-                (targ_it, ped)
+                (targ_it, ped, targ_sex_matches)
             };
-            dispatch_ref_and_run_gt(&cfg, chrom_ids, filters, gen_map, ped, targ_it)?
+            dispatch_ref_and_run_gt(&cfg, chrom_ids, filters, gen_map, ped, &targ_sex_matches, targ_it)?
         }
     } else if let Some(ref bed_path) = cfg.bed {
-        let (targ_it, gen_map, ped) = {
+        let (targ_it, gen_map, ped, targ_sex_matches) = {
             let _prof = profiler::guard_window_read();
             let mut targ_it = PlinkBedReader::open_with_io(
                 bed_path,
@@ -126,11 +126,11 @@ pub fn run_with_config(cfg: Config, chrom_ids: SharedChromIds) -> Result<RunSumm
                 None => targ_it.genetic_map_fallback().unwrap_or_default(),
             });
             let loaded_ped = load_optional_pedigree(cfg.ped.as_deref(), targ_it.samples_mut())?;
-            apply_config_sex_metadata(&cfg, targ_it.samples_mut())?;
+            let targ_sex_matches = apply_config_sex_metadata(&cfg, targ_it.samples_mut())?;
             let ped = loaded_ped.or_else(|| Some(targ_it.pedigree().clone()));
-            (targ_it, gen_map, ped)
+            (targ_it, gen_map, ped, targ_sex_matches)
         };
-        dispatch_ref_and_run_gt(&cfg, chrom_ids, filters, gen_map, ped, targ_it)?
+        dispatch_ref_and_run_gt(&cfg, chrom_ids, filters, gen_map, ped, &targ_sex_matches, targ_it)?
     } else if let Some(ref gl_path) = cfg.gl {
         open_gl_reader_and_dispatch(
             &cfg,
@@ -187,13 +187,13 @@ fn validate_config(cfg: &Config) -> Result<()> {
         &cfg.ref_panel,
         &cfg.ped,
         &cfg.map,
-        &cfg.sex_map,
-        &cfg.haploid_samples,
     ]
     .into_iter()
     .flatten()
     .cloned()
     .collect();
+    input_paths.extend(cfg.sex_map.iter().cloned());
+    input_paths.extend(cfg.haploid_region_files.iter().cloned());
     if let Some(ref bed_in) = cfg.bed {
         let (bed_p, bim_p, fam_p) = crate::io::plink_bed::resolve_plink_input_paths(bed_in);
         input_paths.push(bed_p);
@@ -262,6 +262,22 @@ impl RefRecordIter for AnyRefReader {
         }
     }
 
+    fn samples_mut(&mut self) -> &mut Arc<SampleTable> {
+        match self {
+            Self::Bref3(r) => r.samples_mut(),
+            Self::Bcf(r) => r.samples_mut(),
+            Self::Vcf(r) => r.samples_mut(),
+        }
+    }
+
+    fn set_haploid_regions(&mut self, regions: crate::core::HaploidRegions) {
+        match self {
+            Self::Bref3(r) => r.set_haploid_regions(regions),
+            Self::Bcf(r) => r.set_haploid_regions(regions),
+            Self::Vcf(r) => r.set_haploid_regions(regions),
+        }
+    }
+
     fn chrom_ids(&self) -> &SharedChromIds {
         match self {
             Self::Bref3(r) => r.chrom_ids(),
@@ -312,23 +328,17 @@ fn open_ref_reader(
 pub(crate) fn apply_config_sex_metadata(
     cfg: &Config,
     samples: &mut Arc<SampleTable>,
-) -> Result<()> {
-    if let Some(ref path) = cfg.sex_map {
+) -> Result<Vec<usize>> {
+    let allow_zero_on_target = cfg.ref_panel.is_some();
+    let mut targ_matches = Vec::with_capacity(cfg.sex_map.len());
+    for path in &cfg.sex_map {
         let file = std::fs::File::open(path)
             .with_context(|| format!("failed to open --sex-map file: {}", path.display()))?;
         let label = path.display().to_string();
-        Arc::make_mut(samples)
-            .apply_sex_map_reader(std::io::BufReader::new(file), &label)
+        let matched = Arc::make_mut(samples)
+            .apply_sex_map_reader_opts(std::io::BufReader::new(file), &label, allow_zero_on_target)
             .with_context(|| format!("failed to parse --sex-map file: {label}"))?;
-    }
-    if let Some(ref path) = cfg.haploid_samples {
-        let file = std::fs::File::open(path).with_context(|| {
-            format!("failed to open --haploid-samples file: {}", path.display())
-        })?;
-        let label = path.display().to_string();
-        Arc::make_mut(samples)
-            .apply_haploid_samples_reader(std::io::BufReader::new(file), &label)
-            .with_context(|| format!("failed to parse --haploid-samples file: {label}"))?;
+        targ_matches.push(matched);
     }
     if samples.any_hemizygous() {
         let n_hemi = (0..samples.len())
@@ -339,12 +349,39 @@ pub(crate) fn apply_config_sex_metadata(
             samples.len()
         );
     }
+    Ok(targ_matches)
+}
+
+pub(crate) fn apply_ref_config_sex_metadata(
+    cfg: &Config,
+    ref_it: &mut dyn RefRecordIter,
+    targ_sex_matches: &[usize],
+) -> Result<()> {
+    if cfg.haploid_regions.has_any_configured() {
+        ref_it.set_haploid_regions(cfg.haploid_regions.clone());
+    }
+    let samples = ref_it.samples_mut();
+    for (i, path) in cfg.sex_map.iter().enumerate() {
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("failed to open --sex-map file: {}", path.display()))?;
+        let label = path.display().to_string();
+        let ref_matched = Arc::make_mut(samples)
+            .apply_sex_map_reader_opts(std::io::BufReader::new(file), &label, true)
+            .with_context(|| format!("failed to parse --sex-map file: {label}"))?;
+        let targ_matched = targ_sex_matches.get(i).copied().unwrap_or(0);
+        if targ_matched + ref_matched == 0 {
+            bail!("no target or reference sample IDs matched in --sex-map file {label}");
+        }
+        if ref_matched > 0 {
+            log::info!("Matched {ref_matched} reference sample(s) from --sex-map {label}");
+        }
+    }
     Ok(())
 }
 
 pub(crate) fn resolve_window_config(
     base_cfg: &Config,
-    window: &Window,
+    window: &mut Window,
     full_samples: &SampleTable,
     chrom_ids: &ChromIds,
 ) -> Result<Config> {
@@ -353,23 +390,104 @@ pub(crate) fn resolve_window_config(
     }
     let mut win_cfg = base_cfg.clone();
     win_cfg.haploid_regions = base_cfg.haploid_regions.resolve_with_chrom_ids(chrom_ids);
-    let has_haploid_marker = if let Some(ref r) = window.ref_gt {
-        win_cfg.haploid_regions.marker_mask(r.markers()).is_some()
-    } else if let Some(ref t) = window.targ_gt {
-        win_cfg.haploid_regions.marker_mask(t.markers()).is_some()
-    } else if let Some(ref g) = window.targ_gl {
-        win_cfg
-            .haploid_regions
-            .marker_mask(g.markers_arc().as_ref())
-            .is_some()
-    } else {
-        false
-    };
-    if has_haploid_marker && !full_samples.has_explicit_sex_or_ploidy() {
+    window.align_pab_splices(&win_cfg.haploid_regions);
+    window.prepare_haploid_ref(&win_cfg.haploid_regions)?;
+    let (has_haploid_marker, all_fa, all_1n, all_nr, has_x_ref_without_sex) =
+        if let Some(ref r) = window.ref_gt {
+            let masks = win_cfg.haploid_regions.marker_masks(r.markers());
+            let has_hap = masks.haploid.is_some();
+            let all_fa = masks.female_absent.as_ref().is_some_and(|&(_, all)| all);
+            let all_1n = masks.all_1n.as_ref().is_some_and(|&(_, all)| all);
+            let all_nr = masks.non_recombinant.as_ref().is_some_and(|&(_, all)| all);
+            let x_unsexed = has_hap
+                && !all_fa
+                && !all_1n
+                && !r.samples().has_explicit_sex_or_ploidy()
+                && !r.has_haploid_gt_samples()
+                && !r.is_compacted();
+            (has_hap, all_fa, all_1n, all_nr, x_unsexed)
+        } else if let Some(ref t) = window.targ_gt {
+            let masks = win_cfg.haploid_regions.marker_masks(t.markers());
+            (
+                masks.haploid.is_some(),
+                masks.female_absent.as_ref().is_some_and(|&(_, all)| all),
+                masks.all_1n.as_ref().is_some_and(|&(_, all)| all),
+                masks.non_recombinant.as_ref().is_some_and(|&(_, all)| all),
+                false,
+            )
+        } else if let Some(ref g) = window.targ_gl {
+            let masks = win_cfg
+                .haploid_regions
+                .marker_masks(g.markers_arc().as_ref());
+            (
+                masks.haploid.is_some(),
+                masks.female_absent.as_ref().is_some_and(|&(_, all)| all),
+                masks.all_1n.as_ref().is_some_and(|&(_, all)| all),
+                masks.non_recombinant.as_ref().is_some_and(|&(_, all)| all),
+                false,
+            )
+        } else {
+            (false, false, false, false, false)
+        };
+    if all_nr {
+        window.gen_map = Arc::new(GeneticMap::default());
+    }
+    if has_x_ref_without_sex {
+        static WARNED_UNSEXED_X_REF: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !WARNED_UNSEXED_X_REF.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log::warn!(
+                "Reference panel has no matched sex metadata on non-PAR haploid contig(s) (include reference sample IDs in --sex-map); treating reference samples as 2n diploid"
+            );
+        }
+    }
+    let requires_sex = has_haploid_marker && !all_1n;
+    if requires_sex {
         let span = format_window_span(window, chrom_ids);
-        bail!(
-            "--haploid-contigs matched markers in window {span}, but no sample sex/ploidy metadata was provided (--sex-map, --haploid-samples, or SEX column in --ped / .fam)"
-        );
+        if !full_samples.has_explicit_sex_or_ploidy() && full_samples.is_all_diploid() {
+            bail!(
+                "--haploid-contigs matched markers in window {span}, but no sample sex metadata was provided (--sex-map or SEX column in --ped / .fam)"
+            );
+        }
+        let unk_targ = full_samples.unknown_diploid_samples();
+        if !unk_targ.is_empty() {
+            let preview: Vec<&str> = unk_targ.iter().take(5).map(|&s| full_samples.id(s)).collect();
+            let suffix = if unk_targ.len() > 5 { ", ..." } else { "" };
+            bail!(
+                "--haploid-contigs matched sex-differential markers in window {span}, but {} target sample(s) have unknown sex (SEX=0 or unmatched in --sex-map): {}{suffix}; provide their sex in --sex-map or exclude them with --exclude-samples",
+                unk_targ.len(),
+                preview.join(", ")
+            );
+        }
+        if let Some(ref r) = window.ref_gt
+            && r.samples().has_explicit_sex_or_ploidy()
+        {
+            let unk_ref: Vec<usize> = r
+                .samples()
+                .unknown_diploid_samples()
+                .into_iter()
+                .filter(|&s| {
+                    if all_fa {
+                        !r.is_msy_missing_sample(s)
+                    } else {
+                        !r.is_haploid_gt_sample(s)
+                    }
+                })
+                .collect();
+            if !unk_ref.is_empty() {
+                let preview: Vec<&str> = unk_ref
+                    .iter()
+                    .take(5)
+                    .map(|&s| r.samples().id(s))
+                    .collect();
+                let suffix = if unk_ref.len() > 5 { ", ..." } else { "" };
+                bail!(
+                    "--haploid-contigs matched sex-differential markers in window {span}, but {} reference sample(s) have unknown sex in a partially matched --sex-map: {}{suffix}; provide all reference sexes in --sex-map or exclude them",
+                    unk_ref.len(),
+                    preview.join(", ")
+                );
+            }
+        }
     }
     Ok(win_cfg)
 }
@@ -384,7 +502,7 @@ fn open_gl_reader_and_dispatch(
 ) -> Result<RunSummary> {
     let gen_map = Arc::new(explicit_map.unwrap_or_default());
     if is_bcf_path(path) {
-        let (gl_it, ped) = {
+        let (gl_it, ped, targ_sex_matches) = {
             let _prof = profiler::guard_window_read();
             let mut gl_it = BcfGlReader::open_with_io(
                 path,
@@ -394,13 +512,13 @@ fn open_gl_reader_and_dispatch(
                 cfg.maxlr,
                 io_opts,
             )?;
-            apply_config_sex_metadata(cfg, gl_it.samples_mut())?;
+            let targ_sex_matches = apply_config_sex_metadata(cfg, gl_it.samples_mut())?;
             let ped = gl_it.pedigree().cloned();
-            (gl_it, ped)
+            (gl_it, ped, targ_sex_matches)
         };
-        dispatch_ref_and_run_gl(cfg, chrom_ids, filters, gen_map, ped, gl_it)
+        dispatch_ref_and_run_gl(cfg, chrom_ids, filters, gen_map, ped, &targ_sex_matches, gl_it)
     } else {
-        let (gl_it, ped) = {
+        let (gl_it, ped, targ_sex_matches) = {
             let _prof = profiler::guard_window_read();
             let mut gl_it = VcfGlReader::open_with_io(
                 path,
@@ -410,11 +528,11 @@ fn open_gl_reader_and_dispatch(
                 cfg.maxlr,
                 io_opts,
             )?;
-            apply_config_sex_metadata(cfg, gl_it.samples_mut())?;
+            let targ_sex_matches = apply_config_sex_metadata(cfg, gl_it.samples_mut())?;
             let ped = gl_it.pedigree().cloned();
-            (gl_it, ped)
+            (gl_it, ped, targ_sex_matches)
         };
-        dispatch_ref_and_run_gl(cfg, chrom_ids, filters, gen_map, ped, gl_it)
+        dispatch_ref_and_run_gl(cfg, chrom_ids, filters, gen_map, ped, &targ_sex_matches, gl_it)
     }
 }
 
@@ -448,11 +566,13 @@ fn dispatch_ref_and_run_gt<T: TargetRecordIter + 'static>(
     filters: ExcludeFilters,
     gen_map: Arc<GeneticMap>,
     ped: Option<Pedigree>,
+    targ_sex_matches: &[usize],
     targ_it: T,
 ) -> Result<RunSummary> {
     let io_opts = io_options_from_config(cfg);
     if let Some(ref ref_path) = cfg.ref_panel {
-        let ref_it = open_ref_reader(ref_path, Arc::clone(&chrom_ids), filters, io_opts)?;
+        let mut ref_it = open_ref_reader(ref_path, Arc::clone(&chrom_ids), filters, io_opts)?;
+        apply_ref_config_sex_metadata(cfg, &mut ref_it, targ_sex_matches)?;
         let header_meta = build_output_header_meta(
             cfg,
             Some(ref_path),
@@ -472,11 +592,13 @@ fn dispatch_ref_and_run_gl<G: GlRecordIter + 'static>(
     filters: ExcludeFilters,
     gen_map: Arc<GeneticMap>,
     ped: Option<Pedigree>,
+    targ_sex_matches: &[usize],
     gl_it: G,
 ) -> Result<RunSummary> {
     let io_opts = io_options_from_config(cfg);
     if let Some(ref ref_path) = cfg.ref_panel {
-        let ref_it = open_ref_reader(ref_path, Arc::clone(&chrom_ids), filters, io_opts)?;
+        let mut ref_it = open_ref_reader(ref_path, Arc::clone(&chrom_ids), filters, io_opts)?;
+        apply_ref_config_sex_metadata(cfg, &mut ref_it, targ_sex_matches)?;
         let header_meta = build_output_header_meta(
             cfg,
             Some(ref_path),
@@ -534,9 +656,13 @@ fn run_ref_targ_pipeline<R: RefRecordIter + 'static, T: TargetRecordIter + 'stat
     ref_it: R,
     targ_it: T,
 ) -> Result<RunSummary> {
+    let haploid_ctx = cfg
+        .haploid_regions
+        .has_any_configured()
+        .then(|| (cfg.haploid_regions.clone(), Arc::clone(&chrom_ids)));
     let mut sw = {
         let _prof = profiler::guard_window_read();
-        RefTargSlidingWindow::new(
+        RefTargSlidingWindow::new_with_haploid(
             ref_it,
             targ_it,
             Arc::clone(&gen_map),
@@ -546,6 +672,7 @@ fn run_ref_targ_pipeline<R: RefRecordIter + 'static, T: TargetRecordIter + 'stat
             cfg.overlap,
             cfg.impute,
             cfg.allow_strand_flip,
+            haploid_ctx,
         )?
     };
 
@@ -622,15 +749,20 @@ fn run_targ_only_pipeline<T: TargetRecordIter + 'static>(
     header_meta: Option<Arc<VcfHeaderMeta>>,
     targ_it: T,
 ) -> Result<RunSummary> {
+    let haploid_ctx = cfg
+        .haploid_regions
+        .has_any_configured()
+        .then(|| (cfg.haploid_regions.clone(), Arc::clone(&chrom_ids)));
     let mut sw = {
         let _prof = profiler::guard_window_read();
-        TargSlidingWindow::new(
+        TargSlidingWindow::new_with_haploid(
             targ_it,
             Arc::clone(&gen_map),
             ped,
             cfg.window,
             cfg.window_markers,
             cfg.overlap,
+            haploid_ctx,
         )?
     };
 
@@ -700,9 +832,13 @@ fn run_ref_gl_pipeline<R: RefRecordIter + 'static, G: GlRecordIter + 'static>(
     ref_it: R,
     gl_it: G,
 ) -> Result<RunSummary> {
+    let haploid_ctx = cfg
+        .haploid_regions
+        .has_any_configured()
+        .then(|| (cfg.haploid_regions.clone(), Arc::clone(&chrom_ids)));
     let mut sw = {
         let _prof = profiler::guard_window_read();
-        RefGlSlidingWindow::new(
+        RefGlSlidingWindow::new_with_haploid(
             ref_it,
             gl_it,
             Arc::clone(&gen_map),
@@ -711,6 +847,7 @@ fn run_ref_gl_pipeline<R: RefRecordIter + 'static, G: GlRecordIter + 'static>(
             cfg.window_markers,
             cfg.overlap,
             cfg.impute,
+            haploid_ctx,
         )?
     };
 
@@ -788,14 +925,19 @@ fn run_gl_only_pipeline<G: GlRecordIter + 'static>(
     header_meta: Option<Arc<VcfHeaderMeta>>,
     gl_it: G,
 ) -> Result<RunSummary> {
+    let haploid_ctx = cfg
+        .haploid_regions
+        .has_any_configured()
+        .then(|| (cfg.haploid_regions.clone(), Arc::clone(&chrom_ids)));
     let mut sw = {
         let _prof = profiler::guard_window_read();
-        GlSlidingWindow::new(
+        GlSlidingWindow::new_with_haploid(
             gl_it,
             Arc::clone(&gen_map),
             ped,
             cfg.gl_window,
             cfg.gl_overlap,
+            haploid_ctx,
         )?
     };
 
@@ -984,8 +1126,12 @@ pub(crate) fn emit_gv_window(
             let n_alt = alt_alleles.len();
             let n_gt = mt.n_genotypes(m) as usize;
             let gv_samples = gv.samples();
-            let is_haploid_site = cfg.haploid_regions.contains(chrom_idx, pos);
-            let n_bio_haps = gv_samples.n_bio_haps(is_haploid_site);
+            let hap_props = cfg.haploid_regions.props_at(chrom_idx, pos);
+            let is_haploid_site = hap_props.is_some();
+            let is_female_absent = hap_props.is_some_and(|p| p.is_female_absent());
+            let is_all_1n = hap_props.is_some_and(|p| p.is_all_1n());
+            let n_bio_haps =
+                gv_samples.n_bio_haps_for_site_all1n(is_haploid_site, is_female_absent, is_all_1n);
             let has_alt = n_alt > 0;
             let mut site = ImputedSiteSummary {
                 chrom_idx,
@@ -1007,10 +1153,12 @@ pub(crate) fn emit_gv_window(
                 genotype_probs: (include_gp && has_alt)
                     .then(|| Vec::with_capacity(n_samples * n_gt)),
             };
-            let gst = gv.populate_site_summary(
+            let gst = gv.populate_site_summary_all1n(
                 m,
                 phased_targ,
                 is_haploid_site,
+                is_female_absent,
+                is_all_1n,
                 n_bio_haps,
                 &mut site,
                 scratch,
@@ -1030,14 +1178,20 @@ pub(crate) fn hardcall_dosages(hap_alleles: &[u8], n_samples: usize, n_al: usize
     let n_alt = n_al.saturating_sub(1);
     let mut ds = vec![0.0f32; n_samples * n_alt];
     for s in 0..n_samples {
-        let a1 = hap_alleles[s << 1] as usize;
-        let a2 = hap_alleles[(s << 1) | 1] as usize;
+        let a1 = hap_alleles[s << 1];
+        let a2 = hap_alleles[(s << 1) | 1];
         let base = s * n_alt;
-        if a1 > 0 && a1 < n_al {
-            ds[base + (a1 - 1)] += 1.0;
+        if a1 == u8::MAX || a2 == u8::MAX {
+            ds[base..base + n_alt].fill(crate::core::MISSING_F32);
+            continue;
         }
-        if a2 > 0 && a2 < n_al {
-            ds[base + (a2 - 1)] += 1.0;
+        let u1 = a1 as usize;
+        let u2 = a2 as usize;
+        if u1 > 0 && u1 < n_al {
+            ds[base + (u1 - 1)] += 1.0;
+        }
+        if u2 > 0 && u2 < n_al {
+            ds[base + (u2 - 1)] += 1.0;
         }
     }
     ds
@@ -1054,10 +1208,19 @@ pub(crate) fn hardcall_posteriors(
     let ds = hardcall_dosages(hap_alleles, n_samples, n_al);
     let ap = emit_ap.then(|| {
         let mut buf = vec![0.0f32; 2 * n_samples * n_al];
-        for h in 0..(2 * n_samples) {
-            let a = hap_alleles[h] as usize;
-            if a < n_al {
-                buf[h * n_al + a] = 1.0;
+        for s in 0..n_samples {
+            let h1 = s << 1;
+            let a1 = hap_alleles[h1];
+            let a2 = hap_alleles[h1 | 1];
+            if a1 == u8::MAX || a2 == u8::MAX {
+                buf[h1 * n_al..(h1 + 2) * n_al].fill(crate::core::MISSING_F32);
+            } else {
+                if (a1 as usize) < n_al {
+                    buf[h1 * n_al + a1 as usize] = 1.0;
+                }
+                if (a2 as usize) < n_al {
+                    buf[(h1 | 1) * n_al + a2 as usize] = 1.0;
+                }
             }
         }
         buf
@@ -1065,10 +1228,12 @@ pub(crate) fn hardcall_posteriors(
     let gp = emit_gp.then(|| {
         let mut buf = vec![0.0f32; n_samples * n_gt];
         for s in 0..n_samples {
-            let a1 = hap_alleles[s << 1] as usize;
-            let a2 = hap_alleles[(s << 1) | 1] as usize;
-            if a1 < n_al && a2 < n_al {
-                buf[s * n_gt + genotype_index(a1, a2)] = 1.0;
+            let a1 = hap_alleles[s << 1];
+            let a2 = hap_alleles[(s << 1) | 1];
+            if a1 == u8::MAX || a2 == u8::MAX {
+                buf[s * n_gt..(s + 1) * n_gt].fill(crate::core::MISSING_F32);
+            } else if (a1 as usize) < n_al && (a2 as usize) < n_al {
+                buf[s * n_gt + genotype_index(a1 as usize, a2 as usize)] = 1.0;
             }
         }
         buf
@@ -1117,13 +1282,31 @@ fn emit_phased_target_window(
             counts.clear();
             counts.resize(n_al, 0);
             let targ_samples = phased_targ.samples();
-            let is_haploid_site = cfg.haploid_regions.contains(chrom_idx, pos);
-            let n_bio_haps = targ_samples.n_bio_haps(is_haploid_site);
+            let hap_props = cfg.haploid_regions.props_at(chrom_idx, pos);
+            let is_haploid_site = hap_props.is_some();
+            let is_female_absent = hap_props.is_some_and(|p| p.is_female_absent());
+            let is_all_1n = hap_props.is_some_and(|p| p.is_all_1n());
+            let n_bio_haps = targ_samples.n_bio_haps_for_site_all1n(
+                is_haploid_site,
+                is_female_absent,
+                is_all_1n,
+            );
             let mut hap_alleles = Vec::with_capacity(n_haps);
             for h in 0..n_haps {
+                let s = h >> 1;
+                if is_female_absent && targ_samples.is_female(s) {
+                    hap_alleles.push(u8::MAX);
+                    continue;
+                }
                 let a = phased_targ.allele(m, h);
                 if (a as usize) < n_al
-                    && !(is_haploid_site && (h & 1) == 1 && targ_samples.is_hemizygous(h >> 1))
+                    && !((h & 1) == 1
+                        && targ_samples.is_site_hemizygous_all1n(
+                            s,
+                            is_haploid_site,
+                            is_female_absent,
+                            is_all_1n,
+                        ))
                 {
                     counts[a as usize] += 1;
                 }

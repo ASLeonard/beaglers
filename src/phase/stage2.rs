@@ -7,7 +7,7 @@ use crate::phase::fixed_phase_data::FixedPhaseData;
 use crate::phase::pbwt::PbwtDivUpdater;
 use crate::phase::phase_data::{EstPhase, PhaseData};
 use crate::phase::phase_ibs::{CodedSteps, PbwtIbsData};
-use crate::phase::phase_states::{CompHapSegment, update_comp_heap_head};
+use crate::phase::phase_states::{CompHapSegment, is_valid_template_hap, update_comp_heap_head};
 use anyhow::Result;
 use crate::core::{
     BitArray, CarrierList, HaplotypeMatrix, RefPanel, Steps, TargetGT,
@@ -242,10 +242,15 @@ impl LowFreqPhaseIbs {
         let extend = |cur: i32, dv: i32| if FWD { cur.max(dv) } else { cur.min(dv) };
 
         let s1 = (a[i] as usize) >> 1;
+        let n_targ_haps = fpd.targ_gt.n_haps();
         let mut prev_i = i_to_prev_i[i];
-        while prev_i > i32::MIN
-            && ibs2.are_ibs2_step(s1, (a[prev_i as usize] as usize) >> 1, step)
-        {
+        while prev_i > i32::MIN {
+            let ph = a[prev_i as usize] as usize;
+            if !is_cand_skipped_at_step(fpd, step, ph)
+                && (ph >= n_targ_haps || !ibs2.are_ibs2_step(s1, ph >> 1, step))
+            {
+                break;
+            }
             prev_i = i_to_prev_i[prev_i as usize];
         }
         if prev_i > i32::MIN {
@@ -263,9 +268,13 @@ impl LowFreqPhaseIbs {
         }
 
         let mut next_i = i_to_next_i[i];
-        while next_i < i32::MAX
-            && ibs2.are_ibs2_step(s1, (a[next_i as usize] as usize) >> 1, step)
-        {
+        while next_i < i32::MAX {
+            let nh = a[next_i as usize] as usize;
+            if !is_cand_skipped_at_step(fpd, step, nh)
+                && (nh >= n_targ_haps || !ibs2.are_ibs2_step(s1, nh >> 1, step))
+            {
+                break;
+            }
             next_i = i_to_next_i[next_i as usize];
         }
         if next_i < i32::MAX {
@@ -310,11 +319,14 @@ impl LowFreqPhaseIbs {
             return -1;
         }
         let s1 = (a[i] as usize) >> 1;
+        let n_targ_haps = fpd.targ_gt.n_haps();
         let ibs2 = &fpd.stage1_ibs2;
         let mut index = i_start + rng.usize(0..i_len);
         for _ in 0..i_len {
             let cand = a[index] as usize;
-            if !ibs2.are_ibs2_step(s1, cand >> 1, step) {
+            if !is_cand_skipped_at_step(fpd, step, cand)
+                && (cand >= n_targ_haps || !ibs2.are_ibs2_step(s1, cand >> 1, step))
+            {
                 return cand as i32;
             }
             index += 1;
@@ -373,8 +385,15 @@ fn set_i_to_prev_next_i(
     };
 
     let markers = fpd.targ_gt.markers();
+    let n_targ_haps = fpd.targ_gt.n_haps();
+    let n_targ_samples = fpd.targ_gt.n_samples();
+    let ref_gt = fpd.restricted_ref_gt.as_ref();
     for (m, marker_carriers) in fpd.carriers[start..end].iter().enumerate() {
-        let n_alleles = markers.n_alleles(start + m) as usize;
+        let m_abs = start + m;
+        let m_is_haploid = fpd.is_targ_marker_haploid(m_abs);
+        let m_is_fa = fpd.is_targ_marker_female_absent(m_abs);
+        let m_is_all_1n = fpd.is_targ_marker_all_1n(m_abs);
+        let n_alleles = markers.n_alleles(m_abs) as usize;
         for carrier_list in &marker_carriers[..n_alleles] {
             if let CarrierList::Carriers(carriers) = carrier_list
                 && carriers.len() > 1
@@ -382,9 +401,34 @@ fn set_i_to_prev_next_i(
                 idx_scratch.clear();
                 idx_scratch.reserve(carriers.len() * 2);
                 for &sample in carriers {
-                    let h1 = (sample as usize) << 1;
-                    idx_scratch.push(inv_a[h1]);
-                    idx_scratch.push(inv_a[h1 | 1]);
+                    let s_usize = sample as usize;
+                    if m_is_fa
+                        && s_usize < n_targ_samples
+                        && fpd.targ_gt.samples().is_female(s_usize)
+                    {
+                        continue;
+                    }
+                    for h in fpd.sample_hap_range_in_all_haps(s_usize) {
+                        if m_is_haploid {
+                            if h < n_targ_haps {
+                                if (h & 1) == 1
+                                    && fpd.targ_gt.samples().is_site_hemizygous_all1n(
+                                        s_usize,
+                                        true,
+                                        m_is_fa,
+                                        m_is_all_1n,
+                                    )
+                                {
+                                    continue;
+                                }
+                            } else if ref_gt.is_some_and(|r| {
+                                r.is_hap_skipped_at_haploid(h - n_targ_haps, m_is_fa)
+                            }) {
+                                continue;
+                            }
+                        }
+                        idx_scratch.push(inv_a[h]);
+                    }
                 }
                 idx_scratch.sort_unstable();
                 for k in 1..idx_scratch.len() {
@@ -406,6 +450,7 @@ fn set_i_to_prev_next_i(
 /// (`beagle5/phase/LowFreqPhaseStates.java`).
 pub struct LowFreqPhaseStates<'a> {
     ibs_haps: &'a LowFreqPhaseIbs,
+    fpd: &'a FixedPhaseData,
     seed: u64,
     steps: &'a Steps,
     all_haps: &'a HaplotypeMatrix,
@@ -435,6 +480,7 @@ impl<'a> LowFreqPhaseStates<'a> {
         let min_steps = 200usize.max((1.0f32 / fpd.ibs_step).ceil() as usize);
         Self {
             ibs_haps,
+            fpd,
             seed,
             steps,
             all_haps,
@@ -482,6 +528,51 @@ impl<'a> LowFreqPhaseStates<'a> {
         for j in 0..self.max_states {
             self.comp_hap_hap[j].clear();
             self.comp_hap_end[j].clear();
+        }
+        let sample = targ_hap >> 1;
+        if self.fpd.is_stage1_all_non_recomb() {
+            let mut counts: FxHashMap<usize, u32> = FxHashMap::default();
+            for step in 0..self.steps.len() {
+                for raw in [
+                    self.ibs_haps.fwd_ibs_hap(targ_hap, step),
+                    self.ibs_haps.bwd_ibs_hap(targ_hap, step),
+                ] {
+                    if raw >= 0 {
+                        let h = raw as usize;
+                        if is_valid_template_hap(self.fpd, sample, h) {
+                            *counts.entry(h).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+            let mut ranked: Vec<(usize, u32)> = counts.into_iter().collect();
+            ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            ranked.truncate(self.max_states);
+            let mut selected: Vec<usize> = ranked.into_iter().map(|(h, _)| h).collect();
+            let n_haps = self.all_haps.n_haps();
+            if selected.len() < self.max_states && n_haps > 0 {
+                let mut seen: FxHashMap<usize, ()> =
+                    selected.iter().map(|&h| (h, ())).collect();
+                let mut rng = fastrand::Rng::with_seed(self.seed.wrapping_add(targ_hap as u64));
+                let start = rng.usize(0..n_haps);
+                for off in 0..n_haps {
+                    if selected.len() >= self.max_states {
+                        break;
+                    }
+                    let h = (start + off) % n_haps;
+                    if is_valid_template_hap(self.fpd, sample, h) && seen.insert(h, ()).is_none() {
+                        selected.push(h);
+                    }
+                }
+            }
+            for (j, &h) in selected.iter().enumerate() {
+                self.comp_hap_hap[j].push(h);
+                self.comp_hap_end[j].push(self.n_markers);
+                self.segment_index[j] = 0;
+                self.comp_hap_to_hap[j] = h;
+                self.comp_hap_to_end[j] = self.n_markers;
+            }
+            return selected.len();
         }
         for step in 0..self.steps.len() {
             let fh = self.ibs_haps.fwd_ibs_hap(targ_hap, step);
@@ -591,16 +682,19 @@ impl<'a> LowFreqPhaseStates<'a> {
 
     fn fill_q_with_random_haps(&mut self, hap: usize) {
         let n_haps = self.all_haps.n_haps();
-        if n_haps <= 2 {
+        if n_haps == 0 {
             return;
         }
-        let n_states = (n_haps - 2).min(self.max_states);
         let mut rng = fastrand::Rng::with_seed(self.seed.wrapping_add(hap as u64));
+        let start = rng.usize(0..n_haps);
         let sample = hap >> 1;
-        for _ in 0..n_states {
-            let mut h = rng.usize(0..n_haps);
-            while (h >> 1) == sample {
-                h = rng.usize(0..n_haps);
+        for off in 0..n_haps {
+            if self.q.len() >= self.max_states {
+                break;
+            }
+            let h = (start + off) % n_haps;
+            if !is_valid_template_hap(self.fpd, sample, h) {
+                continue;
             }
             if self.hap_to_last_ibs_step.insert(h, 0).is_none() {
                 let idx = self.q.len();
@@ -616,13 +710,51 @@ impl<'a> LowFreqPhaseStates<'a> {
     }
 }
 
+#[inline]
+fn is_cand_skipped_at_step(fpd: &FixedPhaseData, step: usize, cand: usize) -> bool {
+    let step_is_fa = fpd.is_stage1_step_female_absent(step);
+    let step_is_haploid = fpd.is_stage1_step_haploid(step);
+    let step_is_all_1n = fpd.is_stage1_step_all_1n(step);
+    if !step_is_fa && !step_is_haploid {
+        return false;
+    }
+    let n_targ_haps = fpd.targ_gt.n_haps();
+    if cand < n_targ_haps {
+        let cand_s = cand >> 1;
+        if step_is_fa && fpd.targ_gt.samples().is_female(cand_s) {
+            return true;
+        }
+        if step_is_haploid
+            && (cand & 1) == 1
+            && fpd.targ_gt.samples().is_site_hemizygous_all1n(
+                cand_s,
+                true,
+                step_is_fa,
+                step_is_all_1n,
+            )
+        {
+            return true;
+        }
+        false
+    } else {
+        step_is_haploid
+            && fpd
+                .restricted_ref_gt
+                .as_ref()
+                .is_some_and(|r| r.is_hap_skipped_at_haploid(cand - n_targ_haps, step_is_fa))
+    }
+}
+
 /// Computes forward-backward HMM state probabilities at Stage 1 markers
 /// (`beagle5/phase/HmmStateProbs.java`).
 pub struct HmmStateProbs<'a> {
+    fpd: &'a FixedPhaseData,
     n_markers: usize,
     bit_stride: usize,
     states: LowFreqPhaseStates<'a>,
     p_recomb: &'a [f32],
+    x_p_recomb: Option<Vec<f32>>,
+    hemi_p_recomb: Option<Vec<f32>>,
     mismatch_bits: Vec<u64>,
     bwd: Vec<f32>,
     p_mismatch: [f32; 2],
@@ -636,11 +768,42 @@ impl<'a> HmmStateProbs<'a> {
         let bit_stride = max_states.div_ceil(64);
         let states = LowFreqPhaseStates::new(phase_ibs, fpd, phase_data.seed(), max_states);
         let p_miss = phase_data.p_mismatch();
+        let p_recomb = phase_data.p_recomb();
+        let x_p_recomb = if !fpd.stage1_all_haploid && fpd.stage1_female_absent_mask.is_some() {
+            let mut v = p_recomb.to_vec();
+            for (m, pr) in v.iter_mut().enumerate().skip(1) {
+                if fpd.is_stage1_marker_female_absent(m)
+                    != fpd.is_stage1_marker_female_absent(m - 1)
+                {
+                    *pr = 1.0f32;
+                }
+            }
+            Some(v)
+        } else {
+            None
+        };
+        let hemi_p_recomb = if !fpd.stage1_all_haploid && fpd.stage1_haploid_mask.is_some() {
+            let mut v = p_recomb.to_vec();
+            for (m, pr) in v.iter_mut().enumerate().skip(1) {
+                if fpd.is_stage1_marker_haploid(m) != fpd.is_stage1_marker_haploid(m - 1)
+                    || fpd.is_stage1_marker_female_absent(m)
+                        != fpd.is_stage1_marker_female_absent(m - 1)
+                {
+                    *pr = 1.0f32;
+                }
+            }
+            Some(v)
+        } else {
+            None
+        };
         Self {
+            fpd,
             n_markers,
             bit_stride,
             states,
-            p_recomb: phase_data.p_recomb(),
+            p_recomb,
+            x_p_recomb,
+            hemi_p_recomb,
             mismatch_bits: vec![0u64; n_markers * bit_stride],
             bwd: vec![0.0f32; max_states],
             p_mismatch: [1.0f32 - p_miss, p_miss],
@@ -667,10 +830,27 @@ impl<'a> HmmStateProbs<'a> {
             self.bit_stride,
         );
         if n_states > 0 {
+            let is_hemi = self.fpd.targ_gt.samples().is_hemizygous(targ_hap >> 1);
+            let is_y_track = is_hemi && (targ_hap & 1) == 1;
+            if is_y_track && !self.fpd.stage1_all_haploid && self.fpd.stage1_haploid_mask.is_some()
+            {
+                for m in 0..self.n_markers {
+                    if self.fpd.is_stage1_marker_haploid(m) {
+                        self.mismatch_bits[m * self.bit_stride..(m + 1) * self.bit_stride].fill(0);
+                    }
+                }
+            }
+            let p_recomb = if is_y_track {
+                self.hemi_p_recomb.as_deref().unwrap_or(self.p_recomb)
+            } else if is_hemi {
+                self.x_p_recomb.as_deref().unwrap_or(self.p_recomb)
+            } else {
+                self.p_recomb
+            };
             crate::phase::hmm::stage2_run_fwd_bits(
                 state_probs,
                 &self.mismatch_bits,
-                self.p_recomb,
+                p_recomb,
                 &self.p_mismatch,
                 self.n_markers,
                 n_states,
@@ -681,7 +861,7 @@ impl<'a> HmmStateProbs<'a> {
                 state_probs,
                 &mut self.bwd,
                 &self.mismatch_bits,
-                self.p_recomb,
+                p_recomb,
                 &self.p_mismatch,
                 self.n_markers,
                 n_states,
@@ -899,15 +1079,30 @@ impl<'a> Stage2Baum<'a> {
     }
 
     pub fn phase(&mut self, targ_sample: usize, out_carriers: &mut Vec<(usize, u32)>) {
+        if self.fpd.stage1_all_female_absent
+            && self.fpd.targ_gt.samples().is_female(targ_sample)
+        {
+            return;
+        }
         let mut rng = fastrand::Rng::with_seed(self.seed.wrapping_add(targ_sample as u64));
         let h1 = targ_sample << 1;
         let h2 = h1 | 1;
         self.n_states[0] = self
             .state_probs
             .run(h1, &mut self.states[0], &mut self.probs[0]);
-        self.n_states[1] = self
-            .state_probs
-            .run(h2, &mut self.states[1], &mut self.probs[1]);
+        let skip_h2 = self.fpd.targ_all_haploid
+            && self.fpd.targ_gt.samples().is_site_hemizygous_all1n(
+                targ_sample,
+                true,
+                self.fpd.stage1_all_female_absent,
+                self.fpd.stage1_all_1n,
+            );
+        self.n_states[1] = if skip_h2 {
+            0
+        } else {
+            self.state_probs
+                .run(h2, &mut self.states[1], &mut self.probs[1])
+        };
 
         let mut start = 0usize;
         for j in 0..self.n_stage1_markers {
@@ -934,7 +1129,11 @@ impl<'a> Stage2Baum<'a> {
     ) {
         let hap1 = sample << 1;
         let hap2 = hap1 | 1;
+        let is_hemi = self.fpd.targ_gt.samples().is_hemizygous(sample);
         for m in start..end {
+            if self.fpd.is_targ_sample_absent(m, sample) {
+                continue;
+            }
             let mut a1 = self.unph_targ_gt.allele(m, hap1);
             let mut a2 = self.unph_targ_gt.allele(m, hap2);
             if a1 >= 0 && a2 >= 0 {
@@ -957,6 +1156,8 @@ impl<'a> Stage2Baum<'a> {
                         &self.states[0],
                         &self.probs[0],
                         m,
+                        is_hemi,
+                        false,
                         u1,
                         u2,
                         &mut self.al_probs_1,
@@ -972,6 +1173,8 @@ impl<'a> Stage2Baum<'a> {
                         &self.states[1],
                         &self.probs[1],
                         m,
+                        is_hemi,
+                        is_hemi,
                         u1,
                         u2,
                         &mut self.al_probs_2,
@@ -988,8 +1191,8 @@ impl<'a> Stage2Baum<'a> {
                 a1 = a;
                 a2 = a;
             } else {
-                a1 = self.impute_allele(m, 0) as i16;
-                a2 = self.impute_allele(m, 1) as i16;
+                a1 = self.impute_allele(m, 0, is_hemi) as i16;
+                a2 = self.impute_allele(m, 1, is_hemi) as i16;
             }
             let offset = self.fpd.targ_gt.markers().cum_alleles(m) as usize;
             let slot1 = offset + a1 as usize;
@@ -1015,18 +1218,25 @@ impl<'a> Stage2Baum<'a> {
         states_arr: &[u32],
         probs_arr: &[f32],
         m: usize,
+        is_hemi: bool,
+        clamp_pab: bool,
         a1: usize,
         a2: usize,
         al_probs: &mut [f32],
     ) {
         let rare1 = fpd.is_low_freq(m, a1);
         let rare2 = fpd.is_low_freq(m, a2);
-        let (off_a, off_b, wt, one_m_wt) = stage1_interp_params(fpd, n_stage1_markers, stride, m);
+        let (off_a, off_b, wt, one_m_wt) =
+            stage1_interp_params(fpd, n_stage1_markers, stride, m, is_hemi, clamp_pab);
 
         for j in 0..n_st {
             let hap = states_arr[off_a + j] as usize;
             let b1 = allele_from(unph_targ_gt, ref_gt, n_targ_haps, m, hap);
-            let b2 = allele_from(unph_targ_gt, ref_gt, n_targ_haps, m, hap ^ 1);
+            let b2 = if hap >= n_targ_haps {
+                b1
+            } else {
+                allele_from(unph_targ_gt, ref_gt, n_targ_haps, m, hap ^ 1)
+            };
             if b1 >= 0 && b2 >= 0 {
                 let prob = wt * probs_arr[off_a + j] + one_m_wt * probs_arr[off_b + j];
                 if b1 == b2 {
@@ -1048,20 +1258,25 @@ impl<'a> Stage2Baum<'a> {
         }
     }
 
-    fn accumulate_impute_probs(&mut self, m: usize, hap_bit: usize) {
-        let (off_a, off_b, wt, one_m_wt) = self.stage1_interp_params(m);
+    fn accumulate_impute_probs(&mut self, m: usize, hap_bit: usize, is_hemi: bool) {
+        let clamp_pab = is_hemi && hap_bit == 1;
+        let (off_a, off_b, wt, one_m_wt) = self.stage1_interp_params(m, is_hemi, clamp_pab);
         for j in 0..self.n_states[hap_bit] {
             let prob =
                 wt * self.probs[hap_bit][off_a + j] + one_m_wt * self.probs[hap_bit][off_b + j];
             let hap = self.states[hap_bit][off_a + j] as usize;
             let b1 = allele_from(self.unph_targ_gt, self.ref_gt, self.n_targ_haps, m, hap);
-            let b2 = allele_from(
-                self.unph_targ_gt,
-                self.ref_gt,
-                self.n_targ_haps,
-                m,
-                hap ^ 1,
-            );
+            let b2 = if hap >= self.n_targ_haps {
+                b1
+            } else {
+                allele_from(
+                    self.unph_targ_gt,
+                    self.ref_gt,
+                    self.n_targ_haps,
+                    m,
+                    hap ^ 1,
+                )
+            };
             if b1 >= 0 && b2 >= 0 {
                 let ub1 = b1 as usize;
                 let ub2 = b2 as usize;
@@ -1091,8 +1306,7 @@ impl<'a> Stage2Baum<'a> {
         let n_al = self.unph_targ_gt.markers().n_alleles(m) as usize;
         self.al_probs_1.clear();
         self.al_probs_1.resize(n_al, 0.0f32);
-        self.accumulate_impute_probs(m, 0);
-        self.accumulate_impute_probs(m, 1);
+        self.accumulate_impute_probs(m, 0, true);
         let mut max_idx = 0usize;
         for j in 1..n_al {
             if self.al_probs_1[j] > self.al_probs_1[max_idx] {
@@ -1102,11 +1316,11 @@ impl<'a> Stage2Baum<'a> {
         max_idx
     }
 
-    fn impute_allele(&mut self, m: usize, hap_bit: usize) -> usize {
+    fn impute_allele(&mut self, m: usize, hap_bit: usize, is_hemi: bool) -> usize {
         let n_al = self.unph_targ_gt.markers().n_alleles(m) as usize;
         self.al_probs_1.clear();
         self.al_probs_1.resize(n_al, 0.0f32);
-        self.accumulate_impute_probs(m, hap_bit);
+        self.accumulate_impute_probs(m, hap_bit, is_hemi);
         let mut max_idx = 0usize;
         for j in 1..n_al {
             if self.al_probs_1[j] > self.al_probs_1[max_idx] {
@@ -1117,12 +1331,19 @@ impl<'a> Stage2Baum<'a> {
     }
 
     #[inline]
-    fn stage1_interp_params(&self, m: usize) -> (usize, usize, f32, f32) {
+    fn stage1_interp_params(
+        &self,
+        m: usize,
+        is_hemi: bool,
+        clamp_pab: bool,
+    ) -> (usize, usize, f32, f32) {
         stage1_interp_params(
             self.fpd,
             self.n_stage1_markers,
             self.state_probs.max_states(),
             m,
+            is_hemi,
+            clamp_pab,
         )
     }
 }
@@ -1133,10 +1354,34 @@ fn stage1_interp_params(
     n_stage1_markers: usize,
     stride: usize,
     m: usize,
+    is_hemi: bool,
+    clamp_pab: bool,
 ) -> (usize, usize, f32, f32) {
     let mkr_a = fpd.prev_stage1_marker[m];
     let mkr_b = (mkr_a + 1).min(n_stage1_markers - 1);
-    let wt = fpd.prev_stage1_wt[m];
+    let mut wt = fpd.prev_stage1_wt[m];
+    if is_hemi && mkr_a != mkr_b {
+        let fa_diff = fpd.is_stage1_marker_female_absent(mkr_a)
+            != fpd.is_stage1_marker_female_absent(mkr_b);
+        let hap_diff =
+            clamp_pab && (fpd.is_stage1_marker_haploid(mkr_a) != fpd.is_stage1_marker_haploid(mkr_b));
+        if fa_diff || hap_diff {
+            let match_a = if fa_diff && hap_diff {
+                (
+                    fpd.is_targ_marker_haploid(m),
+                    fpd.is_targ_marker_female_absent(m),
+                ) == (
+                    fpd.is_stage1_marker_haploid(mkr_a),
+                    fpd.is_stage1_marker_female_absent(mkr_a),
+                )
+            } else if fa_diff {
+                fpd.is_targ_marker_female_absent(m) == fpd.is_stage1_marker_female_absent(mkr_a)
+            } else {
+                fpd.is_targ_marker_haploid(m) == fpd.is_stage1_marker_haploid(mkr_a)
+            };
+            wt = if match_a { 1.0f32 } else { 0.0f32 };
+        }
+    }
     (mkr_a * stride, mkr_b * stride, wt, 1.0f32 - wt)
 }
 

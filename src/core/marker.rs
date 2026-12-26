@@ -143,58 +143,546 @@ impl NamedChromInterval {
     }
 }
 
-/// Haploid genomic regions (e.g., `Y`, non-PAR `X`) with optional diploid PAR carve-outs.
+/// Biological female ploidy inside a haploid (non-PAR) genomic region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FemalePloidy {
+    /// Females carry `2` homologous copies (e.g. non-PAR `X`).
+    Diploid2n,
+    /// Both sexes carry `1` haploid copy (e.g. `MT`, `:mt`, `:1n`).
+    Haploid1n,
+    /// Females carry `0` biological copies (e.g. `MSY`/`Y`).
+    Absent0n,
+}
+
+/// Biological properties for a haploid genomic region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HaploidRegionProps {
+    /// Biological ploidy of female samples inside the region.
+    pub female_ploidy: FemalePloidy,
+    /// `true` when the region recombines across generations (e.g. non-PAR X via female meiosis);
+    /// `false` on clonal/non-recombining regions (e.g. MSY/Y, MT) where HMM `p_recomb = 0.0`.
+    pub recombinant: bool,
+}
+
+impl Default for HaploidRegionProps {
+    fn default() -> Self {
+        Self {
+            female_ploidy: FemalePloidy::Diploid2n,
+            recombinant: true,
+        }
+    }
+}
+
+impl HaploidRegionProps {
+    /// Returns `true` on male-specific regions (`MSY`/`Y`) where females carry `0` biological copies.
+    #[inline]
+    pub fn is_female_absent(self) -> bool {
+        self.female_ploidy == FemalePloidy::Absent0n
+    }
+
+    /// Returns `true` when both sexes carry `1` haploid copy (e.g. `MT`, `:mt`, `:1n`).
+    #[inline]
+    pub fn is_all_1n(self) -> bool {
+        self.female_ploidy == FemalePloidy::Haploid1n
+    }
+
+    /// Returns `true` when sample sex metadata is required (`non-PAR X` and `MSY`/`Y`).
+    #[inline]
+    pub fn requires_sample_sex(self) -> bool {
+        self.female_ploidy != FemalePloidy::Haploid1n
+    }
+
+    /// Returns mammalian/human XY biological defaults for `chrom` without assuming species-specific
+    /// bp PAR coordinates:
+    /// - `Y` / `chrY` -> `Absent0n, recombinant = false`
+    /// - `M` / `MT` / `chrM` / `chrMT` -> `Haploid1n, recombinant = false`
+    /// - `X` / `chrX` / other contigs -> `Diploid2n, recombinant = true`
+    pub fn default_for_chrom(chrom: &str) -> Self {
+        let bare = if chrom.len() >= 3 && chrom.as_bytes()[..3].eq_ignore_ascii_case(b"chr") {
+            &chrom[3..]
+        } else {
+            chrom
+        };
+        if bare.eq_ignore_ascii_case("y") {
+            Self {
+                female_ploidy: FemalePloidy::Absent0n,
+                recombinant: false,
+            }
+        } else if bare.eq_ignore_ascii_case("m") || bare.eq_ignore_ascii_case("mt") {
+            Self {
+                female_ploidy: FemalePloidy::Haploid1n,
+                recombinant: false,
+            }
+        } else {
+            Self {
+                female_ploidy: FemalePloidy::Diploid2n,
+                recombinant: true,
+            }
+        }
+    }
+
+    /// Applies a `+`-separated list of region mode override tokens.
+    pub fn apply_mode_spec(mut self, spec: &str) -> Result<Self> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            bail!("empty haploid region mode override");
+        }
+        for raw_tok in trimmed.split('+') {
+            let tok = raw_tok.trim();
+            if tok.is_empty() {
+                bail!("empty mode token in haploid region override {spec:?}");
+            }
+            match tok.to_ascii_lowercase().as_str() {
+                "x" | "haploid" | "hemizygous" => {
+                    self.female_ploidy = FemalePloidy::Diploid2n;
+                    self.recombinant = true;
+                }
+                "y" | "msy" => {
+                    self.female_ploidy = FemalePloidy::Absent0n;
+                    self.recombinant = false;
+                }
+                "mt" | "mito" => {
+                    self.female_ploidy = FemalePloidy::Haploid1n;
+                    self.recombinant = false;
+                }
+                "1n" | "all-haploid" | "uniparental" | "female-1n" => {
+                    self.female_ploidy = FemalePloidy::Haploid1n;
+                }
+                "recomb" | "recombinant" => {
+                    self.recombinant = true;
+                }
+                "nonrecomb" | "non-recomb" | "nr" | "clonal" => {
+                    self.recombinant = false;
+                }
+                "male-only" | "female-absent" => {
+                    self.female_ploidy = FemalePloidy::Absent0n;
+                }
+                "both-sexes" | "female-present" | "female-2n" => {
+                    self.female_ploidy = FemalePloidy::Diploid2n;
+                }
+                other => {
+                    bail!(
+                        "unknown haploid region mode token {other:?} in {spec:?} (expected par/x/haploid/1n/y/msy/mt/recomb/nonrecomb/male-only/both-sexes)"
+                    );
+                }
+            }
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct NamedHaploidInterval {
+    interval: NamedChromInterval,
+    props: HaploidRegionProps,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ResolvedHaploidInterval {
+    interval: ChromInterval,
+    props: HaploidRegionProps,
+}
+
+/// Per-marker sex-chromosome classification bitmasks returned by [`HaploidRegions::marker_masks`].
+#[derive(Debug, Clone, Default)]
+pub struct HaploidMarkerMasks {
+    pub haploid: Option<(crate::core::gt::BitArray, bool)>,
+    pub female_absent: Option<(crate::core::gt::BitArray, bool)>,
+    pub all_1n: Option<(crate::core::gt::BitArray, bool)>,
+    pub non_recombinant: Option<(crate::core::gt::BitArray, bool)>,
+}
+
+enum ParsedRegionSpec {
+    Haploid(NamedHaploidInterval),
+    Par(NamedChromInterval),
+}
+
+fn is_par_token(tok: &str) -> bool {
+    matches!(
+        tok.trim().to_ascii_lowercase().as_str(),
+        "par" | "diploid" | "autosomal" | "2n"
+    )
+}
+
+fn apply_mode_or_par(chrom: &str, spec: &str) -> Result<Option<HaploidRegionProps>> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        bail!("empty haploid region mode override");
+    }
+    let tokens: Vec<&str> = trimmed.split('+').map(str::trim).collect();
+    if tokens.iter().any(|t| is_par_token(t)) {
+        if tokens.len() > 1 {
+            bail!("PAR/diploid mode cannot be combined with other mode tokens in {spec:?}");
+        }
+        return Ok(None);
+    }
+    HaploidRegionProps::default_for_chrom(chrom)
+        .apply_mode_spec(trimmed)
+        .map(Some)
+}
+
+fn parse_region_spec(s: &str) -> Result<ParsedRegionSpec> {
+    let trimmed = s.trim();
+    if let Some((iv_str, mode_str)) = trimmed.rsplit_once("::") {
+        let interval = NamedChromInterval::parse(iv_str)?;
+        return match apply_mode_or_par(&interval.chrom, mode_str)? {
+            Some(props) => Ok(ParsedRegionSpec::Haploid(NamedHaploidInterval {
+                interval,
+                props,
+            })),
+            None => Ok(ParsedRegionSpec::Par(interval)),
+        };
+    }
+    if let Some((iv_str, suffix)) = trimmed.rsplit_once(':')
+        && !iv_str.is_empty()
+        && !suffix.is_empty()
+    {
+        let has_par_plus = suffix.contains('+') && suffix.split('+').any(is_par_token);
+        if has_par_plus {
+            bail!("PAR/diploid mode cannot be combined with other mode tokens in {s:?}");
+        }
+        if apply_mode_or_par("X", suffix).is_ok() {
+            let interval = NamedChromInterval::parse(iv_str)?;
+            return match apply_mode_or_par(&interval.chrom, suffix)? {
+                Some(props) => Ok(ParsedRegionSpec::Haploid(NamedHaploidInterval {
+                    interval,
+                    props,
+                })),
+                None => Ok(ParsedRegionSpec::Par(interval)),
+            };
+        }
+    }
+    let interval = NamedChromInterval::parse(trimmed)?;
+    let props = HaploidRegionProps::default_for_chrom(&interval.chrom);
+    Ok(ParsedRegionSpec::Haploid(NamedHaploidInterval {
+        interval,
+        props,
+    }))
+}
+
+fn is_explicit_region_file_token(t: &str) -> bool {
+    if t.starts_with('@') || t.contains('/') || t.contains('\\') {
+        return true;
+    }
+    if t.contains(':') {
+        return false;
+    }
+    std::path::Path::new(t)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "bed" | "tsv" | "tab" | "txt" | "csv" | "regions"
+            )
+        })
+}
+
+fn is_standard_sex_contig_name(t: &str) -> bool {
+    matches!(
+        t.to_ascii_lowercase().as_str(),
+        "x" | "y" | "m" | "mt" | "chrx" | "chry" | "chrm" | "chrmt"
+    )
+}
+
+fn parse_recomb_flag(tok: &str, source_label: &str, line_no: usize) -> Result<Option<bool>> {
+    match tok.trim().to_ascii_lowercase().as_str() {
+        "." | "default" | "auto" => Ok(None),
+        "true" | "1" | "yes" | "y" | "recomb" | "recombinant" => Ok(Some(true)),
+        "false" | "0" | "no" | "n" | "nonrecomb" | "non-recomb" | "nr" | "clonal" => {
+            Ok(Some(false))
+        }
+        other => bail!(
+            "invalid recombination flag {other:?} in {source_label} line {} (expected true/false/1/0/recomb/nonrecomb)",
+            line_no + 1
+        ),
+    }
+}
+
+/// Haploid genomic regions (e.g., `Y`, non-PAR `X`, `MT`) with optional diploid PAR carve-outs and
+/// per-region biological properties (`female_ploidy`, `recombinant`).
 ///
 /// Named intervals are kept unresolved until read-only lookup against `ChromIds`, ensuring
 /// VCF/BCF `##contig` headers are never polluted with unused contig names.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HaploidRegions {
-    named_include: Vec<NamedChromInterval>,
+    named_include: Vec<NamedHaploidInterval>,
     named_par: Vec<NamedChromInterval>,
-    include: Vec<ChromInterval>,
+    include: Vec<ResolvedHaploidInterval>,
     exclude_par: Vec<ChromInterval>,
 }
 
 impl HaploidRegions {
-    /// Parses comma-separated or repeated haploid and optional PAR interval specs.
-    pub fn from_specs(haploid_specs: &[String], par_specs: &[String]) -> Result<Self> {
-        let mut named_include = Vec::new();
-        for spec in haploid_specs {
+    /// Parses comma-separated or repeated haploid/PAR interval specs and optional region file paths.
+    pub fn from_specs(specs: &[String]) -> Result<Self> {
+        Self::from_specs_with_files(specs).map(|(r, _)| r)
+    }
+
+    /// Parses haploid/PAR interval specs and region file paths passed via `--haploid-contigs`,
+    /// returning the loaded file paths alongside the unresolved [`HaploidRegions`].
+    pub fn from_specs_with_files(specs: &[String]) -> Result<(Self, Vec<std::path::PathBuf>)> {
+        let mut regions = Self::default();
+        let mut loaded_files = Vec::new();
+        for spec in specs {
             for tok in spec.split(',') {
                 let t = tok.trim();
                 if t.is_empty() {
                     bail!("empty interval token in --haploid-contigs specification: {spec:?}");
                 }
-                named_include.push(NamedChromInterval::parse(t)?);
-            }
-        }
-        let mut named_par = Vec::new();
-        for spec in par_specs {
-            for tok in spec.split(',') {
-                let t = tok.trim();
-                if t.is_empty() {
-                    bail!("empty interval token in --par specification: {spec:?}");
+                let (is_file, path_str) = if let Some(rest) = t.strip_prefix('@') {
+                    let rest = rest.trim();
+                    if rest.is_empty() {
+                        bail!("empty file path after '@' in --haploid-contigs: {spec:?}");
+                    }
+                    (true, rest)
+                } else if is_explicit_region_file_token(t)
+                    || (!t.contains(':')
+                        && !is_standard_sex_contig_name(t)
+                        && std::path::Path::new(t).is_file())
+                {
+                    (true, t)
+                } else {
+                    (false, t)
+                };
+                if is_file {
+                    let file = std::fs::File::open(path_str).map_err(|e| {
+                        anyhow::anyhow!(
+                            "failed to open --haploid-contigs region file '{path_str}': {e}"
+                        )
+                    })?;
+                    regions.load_file(std::io::BufReader::new(file), path_str)?;
+                    loaded_files.push(std::path::PathBuf::from(path_str));
+                } else {
+                    match parse_region_spec(t)? {
+                        ParsedRegionSpec::Haploid(nhi) => regions.named_include.push(nhi),
+                        ParsedRegionSpec::Par(iv) => regions.named_par.push(iv),
+                    }
                 }
-                named_par.push(NamedChromInterval::parse(t)?);
             }
         }
-        if !named_par.is_empty() && named_include.is_empty() {
-            bail!("--par requires --haploid-contigs / --haploid-regions");
+        if !regions.named_par.is_empty() && regions.named_include.is_empty() {
+            bail!(
+                "PAR/diploid carve-out interval(s) in --haploid-contigs require at least one haploid contig or interval (e.g. X,X:10001-2781479:par)"
+            );
         }
-        Ok(Self {
-            named_include,
-            named_par,
-            include: Vec::new(),
-            exclude_par: Vec::new(),
-        })
+        Ok((regions, loaded_files))
     }
 
-    /// Constructs directly from already-resolved `ChromInterval` lists (primarily for tests).
+    /// Loads haploid and PAR intervals from a whitespace- or comma-delimited reader.
+    ///
+    /// Supported row formats:
+    /// - `CHROM START END [REGION] [RECOMB]` (BED-like; `0` start is clamped to `1`, `.`/`*` are unbounded)
+    /// - `CHROM[:START-END][::MODE] [REGION] [RECOMB]`
+    pub fn load_file<R: std::io::BufRead>(&mut self, reader: R, source_label: &str) -> Result<()> {
+        let mut saw_data_line = false;
+        for (line_no, line_res) in reader.lines().enumerate() {
+            let line = line_res?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let fields: Vec<&str> = if trimmed.contains(',')
+                && !trimmed.contains('\t')
+                && !trimmed.contains(' ')
+            {
+                trimmed
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            } else {
+                trimmed.split_whitespace().collect()
+            };
+            if fields.is_empty() {
+                continue;
+            }
+            let is_first = !saw_data_line;
+            saw_data_line = true;
+            if is_first
+                && fields.len() >= 2
+                && (fields[0].eq_ignore_ascii_case("chrom")
+                    || fields[0].eq_ignore_ascii_case("chr"))
+                && matches!(
+                    fields[1].to_ascii_lowercase().as_str(),
+                    "start" | "region" | "type" | "mode"
+                )
+            {
+                continue;
+            }
+
+            let is_bed_layout = fields.len() >= 3
+                && (fields[1] == "." || fields[1] == "*" || fields[1].parse::<i64>().is_ok())
+                && (fields[2] == "." || fields[2] == "*" || fields[2].parse::<i64>().is_ok());
+
+            let (interval, mut props, region_col, recomb_col) = if is_bed_layout {
+                if fields.len() > 5 {
+                    bail!(
+                        "invalid line {} in {source_label}: expected 3..=5 columns, got {}",
+                        line_no + 1,
+                        fields.len()
+                    );
+                }
+                let chrom = fields[0];
+                if chrom.is_empty() || chrom == "." || chrom.chars().any(char::is_whitespace) {
+                    bail!(
+                        "invalid chromosome identifier {chrom:?} in {source_label} line {}",
+                        line_no + 1
+                    );
+                }
+                let start = if fields[1] == "." || fields[1] == "*" {
+                    i32::MIN
+                } else {
+                    fields[1]
+                        .parse::<i32>()
+                        .map_err(|_| {
+                            anyhow::anyhow!(
+                                "invalid interval start {:?} in {source_label} line {}",
+                                fields[1],
+                                line_no + 1
+                            )
+                        })?
+                        .max(1)
+                };
+                let end = if fields[2] == "." || fields[2] == "*" {
+                    i32::MAX
+                } else {
+                    fields[2].parse::<i32>().map_err(|_| {
+                        anyhow::anyhow!(
+                            "invalid interval end {:?} in {source_label} line {}",
+                            fields[2],
+                            line_no + 1
+                        )
+                    })?
+                };
+                if start > end {
+                    bail!(
+                        "invalid interval (start {start} > end {end}) in {source_label} line {}",
+                        line_no + 1
+                    );
+                }
+                (
+                    NamedChromInterval {
+                        chrom: chrom.to_owned(),
+                        start,
+                        end,
+                    },
+                    HaploidRegionProps::default_for_chrom(chrom),
+                    fields.get(3).copied(),
+                    fields.get(4).copied(),
+                )
+            } else {
+                if fields.len() > 3 {
+                    bail!(
+                        "invalid line {} in {source_label}: expected 1..=3 columns (or CHROM START END [REGION] [RECOMB]), got {}",
+                        line_no + 1,
+                        fields.len()
+                    );
+                }
+                let parsed = parse_region_spec(fields[0]).map_err(|e| {
+                    anyhow::anyhow!("invalid interval in {source_label} line {}: {e}", line_no + 1)
+                })?;
+                let region_col = fields.get(1).copied();
+                let recomb_col = fields.get(2).copied();
+                match parsed {
+                    ParsedRegionSpec::Par(interval) => {
+                        let recomb_override = match recomb_col {
+                            Some(tok) => parse_recomb_flag(tok, source_label, line_no)?,
+                            None => None,
+                        };
+                        if recomb_override == Some(false) {
+                            bail!(
+                                "PAR/diploid region cannot be marked non-recombinant in {source_label} line {}",
+                                line_no + 1
+                            );
+                        }
+                        if let Some(r) = region_col {
+                            match r.trim().to_ascii_lowercase().as_str() {
+                                "." | "default" | "auto" | "par" | "diploid" | "autosomal"
+                                | "2n" => {}
+                                other => {
+                                    bail!(
+                                        "invalid region column {other:?} for PAR/diploid interval in {source_label} line {}",
+                                        line_no + 1
+                                    );
+                                }
+                            }
+                        }
+                        self.named_par.push(interval);
+                        continue;
+                    }
+                    ParsedRegionSpec::Haploid(nhi) => {
+                        (nhi.interval, nhi.props, region_col, recomb_col)
+                    }
+                }
+            };
+
+            let recomb_override = match recomb_col {
+                Some(tok) => parse_recomb_flag(tok, source_label, line_no)?,
+                None => None,
+            };
+
+            if let Some(r) = region_col {
+                match r.trim().to_ascii_lowercase().as_str() {
+                    "par" | "diploid" | "autosomal" | "2n" => {
+                        if recomb_override == Some(false) {
+                            bail!(
+                                "PAR/diploid region cannot be marked non-recombinant in {source_label} line {}",
+                                line_no + 1
+                            );
+                        }
+                        self.named_par.push(interval);
+                        continue;
+                    }
+                    "." | "default" | "auto" => {}
+                    other => {
+                        props = props.apply_mode_spec(other).map_err(|e| {
+                            anyhow::anyhow!(
+                                "invalid region column in {source_label} line {}: {e}",
+                                line_no + 1
+                            )
+                        })?;
+                    }
+                }
+            }
+            if let Some(recomb) = recomb_override {
+                props.recombinant = recomb;
+            }
+            self.named_include.push(NamedHaploidInterval {
+                interval,
+                props,
+            });
+        }
+        Ok(())
+    }
+
+    /// Constructs directly from already-resolved `ChromInterval` lists (default X-like props).
     pub fn from_intervals(include: Vec<ChromInterval>, exclude_par: Vec<ChromInterval>) -> Self {
         Self {
             named_include: Vec::new(),
             named_par: Vec::new(),
-            include,
+            include: include
+                .into_iter()
+                .map(|interval| ResolvedHaploidInterval {
+                    interval,
+                    props: HaploidRegionProps::default(),
+                })
+                .collect(),
+            exclude_par,
+        }
+    }
+
+    /// Constructs directly from already-resolved `(ChromInterval, HaploidRegionProps)` pairs.
+    pub fn from_intervals_with_props(
+        include: Vec<(ChromInterval, HaploidRegionProps)>,
+        exclude_par: Vec<ChromInterval>,
+    ) -> Self {
+        Self {
+            named_include: Vec::new(),
+            named_par: Vec::new(),
+            include: include
+                .into_iter()
+                .map(|(interval, props)| ResolvedHaploidInterval { interval, props })
+                .collect(),
             exclude_par,
         }
     }
@@ -214,15 +702,20 @@ impl HaploidRegions {
     /// Resolves named intervals read-only against `chrom_ids` without mutating `chrom_ids`.
     pub fn resolve_with_chrom_ids(&self, chrom_ids: &ChromIds) -> Self {
         let mut include = self.include.clone();
-        for iv in &self.named_include {
-            if let Some(chrom_idx) = chrom_ids.get(&iv.chrom) {
-                let ci = ChromInterval {
-                    chrom_idx,
-                    start: iv.start,
-                    end: iv.end,
+        for entry in &self.named_include {
+            if let Some(chrom_idx) = chrom_ids.get(&entry.interval.chrom) {
+                let item = ResolvedHaploidInterval {
+                    interval: ChromInterval {
+                        chrom_idx,
+                        start: entry.interval.start,
+                        end: entry.interval.end,
+                    },
+                    props: entry.props,
                 };
-                if !include.contains(&ci) {
-                    include.push(ci);
+                if let Some(pos) = include.iter().position(|e| e.interval == item.interval) {
+                    include[pos] = item;
+                } else {
+                    include.push(item);
                 }
             }
         }
@@ -247,34 +740,81 @@ impl HaploidRegions {
         }
     }
 
+    /// Returns region properties at `(chrom_idx, pos)` if inside a haploid (non-PAR) region.
+    /// When multiple haploid intervals overlap, the last specified interval wins so specific
+    /// sub-intervals override whole-contig defaults.
+    #[inline]
+    pub fn props_at(&self, chrom_idx: u16, pos: u32) -> Option<HaploidRegionProps> {
+        if self.include.is_empty() || self.exclude_par.iter().any(|iv| iv.contains(chrom_idx, pos))
+        {
+            return None;
+        }
+        self.include
+            .iter()
+            .rev()
+            .find(|e| e.interval.contains(chrom_idx, pos))
+            .map(|e| e.props)
+    }
+
     /// Returns `true` if `(chrom_idx, pos)` falls in an included haploid interval and not in PAR.
     #[inline]
     pub fn contains(&self, chrom_idx: u16, pos: u32) -> bool {
-        !self.include.is_empty()
-            && self.include.iter().any(|iv| iv.contains(chrom_idx, pos))
-            && !self.exclude_par.iter().any(|iv| iv.contains(chrom_idx, pos))
+        self.props_at(chrom_idx, pos).is_some()
+    }
+
+    /// Computes haploid, female-absent (MSY), all-1n (MT), and non-recombinant bitmasks in a single pass.
+    pub fn marker_masks(&self, markers: &MarkerTable) -> HaploidMarkerMasks {
+        let n = markers.len();
+        if self.include.is_empty() || n == 0 {
+            return HaploidMarkerMasks::default();
+        }
+        let mut hap_mask: Option<crate::core::gt::BitArray> = None;
+        let mut hap_cnt = 0usize;
+        let mut fa_mask: Option<crate::core::gt::BitArray> = None;
+        let mut fa_cnt = 0usize;
+        let mut all_1n_mask: Option<crate::core::gt::BitArray> = None;
+        let mut all_1n_cnt = 0usize;
+        let mut nr_mask: Option<crate::core::gt::BitArray> = None;
+        let mut nr_cnt = 0usize;
+
+        for m in 0..n {
+            if let Some(props) = self.props_at(markers.chrom_idx(m), markers.pos(m)) {
+                hap_mask
+                    .get_or_insert_with(|| crate::core::gt::BitArray::new(n))
+                    .set(m);
+                hap_cnt += 1;
+                if props.is_female_absent() {
+                    fa_mask
+                        .get_or_insert_with(|| crate::core::gt::BitArray::new(n))
+                        .set(m);
+                    fa_cnt += 1;
+                }
+                if props.is_all_1n() {
+                    all_1n_mask
+                        .get_or_insert_with(|| crate::core::gt::BitArray::new(n))
+                        .set(m);
+                    all_1n_cnt += 1;
+                }
+                if !props.recombinant {
+                    nr_mask
+                        .get_or_insert_with(|| crate::core::gt::BitArray::new(n))
+                        .set(m);
+                    nr_cnt += 1;
+                }
+            }
+        }
+        HaploidMarkerMasks {
+            haploid: hap_mask.map(|m| (m, hap_cnt == n)),
+            female_absent: fa_mask.map(|m| (m, fa_cnt == n)),
+            all_1n: all_1n_mask.map(|m| (m, all_1n_cnt == n)),
+            non_recombinant: nr_mask.map(|m| (m, nr_cnt == n)),
+        }
     }
 
     /// Builds a per-marker bitmask over `markers`.
     /// Returns `None` if zero markers fall in haploid regions; otherwise `Some((mask, all_haploid))`.
     pub fn marker_mask(&self, markers: &MarkerTable) -> Option<(crate::core::gt::BitArray, bool)> {
-        let n = markers.len();
-        if self.include.is_empty() || n == 0 {
-            return None;
-        }
-        let mut mask = crate::core::gt::BitArray::new(n);
-        let mut set_count = 0usize;
-        for m in 0..n {
-            if self.contains(markers.chrom_idx(m), markers.pos(m)) {
-                mask.set(m);
-                set_count += 1;
-            }
-        }
-        if set_count == 0 {
-            None
-        } else {
-            Some((mask, set_count == n))
-        }
+        self.marker_masks(markers).haploid
     }
 }
 
@@ -822,12 +1362,14 @@ mod tests {
     #[test]
     fn haploid_regions_parse_par_and_no_chrom_pollution() {
         // PAR without haploid contigs must fail.
-        assert!(HaploidRegions::from_specs(&[], &["X:1-200000".into()]).is_err());
+        assert!(HaploidRegions::from_specs(&["X:1-200000:par".into()]).is_err());
 
-        let hr = HaploidRegions::from_specs(
-            &["Y,X".into(), "chrX:2781480-155701382".into(), "chr1:100-".into(), "chr2:-50".into()],
-            &["X:10001-2781479,X:155701383-156030895".into()],
-        )
+        let hr = HaploidRegions::from_specs(&[
+            "Y,X,X:10001-2781479:par,X:155701383-156030895:par".into(),
+            "chrX:2781480-155701382".into(),
+            "chr1:100-".into(),
+            "chr2:-50".into(),
+        ])
         .unwrap();
         assert!(hr.has_any_configured());
         assert!(hr.is_empty());

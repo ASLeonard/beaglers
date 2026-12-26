@@ -211,33 +211,23 @@ pub struct CliArgs {
     #[arg(long, value_name = "PATH", help_heading = "Input / Output")]
     pub ped: Option<PathBuf>,
 
-    /// Haploid contig(s) or interval(s) (e.g. X,Y or X:200000-30000000) for hemizygous samples
+    /// Haploid contig(s), 1-based interval(s) with optional :MODE (par/x/msy/mt/recomb/nonrecomb), or 3-5 col region file (defaults: X recombining 2n/1n, Y MSY 0n/1n, MT clonal)
     #[arg(
         long = "haploid-contigs",
-        visible_alias = "haploid-regions",
         value_delimiter = ',',
-        value_name = "CHROM[:START-END]",
+        value_name = "SPEC|FILE",
         help_heading = "Input / Output"
     )]
     pub haploid_contigs: Vec<String>,
 
-    /// Diploid pseudoautosomal region (PAR) carve-out(s) inside --haploid-contigs
+    /// Sample sex file(s) matched against target and --ref (IID SEX, FID IID SEX, or .fam/.ped; comma-separated or repeatable)
     #[arg(
-        long = "par",
-        visible_alias = "par-regions",
+        long = "sex-map",
         value_delimiter = ',',
-        value_name = "CHROM:START-END",
+        value_name = "PATH",
         help_heading = "Input / Output"
     )]
-    pub par: Vec<String>,
-
-    /// Sample sex map file (IID SEX, FID IID SEX, or .fam/.ped with col 5 SEX)
-    #[arg(long = "sex-map", value_name = "PATH", help_heading = "Input / Output")]
-    pub sex_map: Option<PathBuf>,
-
-    /// File listing hemizygous sample IDs (IID or FID IID, one per line)
-    #[arg(long = "haploid-samples", value_name = "PATH", help_heading = "Input / Output")]
-    pub haploid_samples: Option<PathBuf>,
+    pub sex_map: Vec<PathBuf>,
 
     /// Restrict analysis to a chromosome or 1-based closed interval (chrom[:start-end])
     #[arg(long, value_name = "CHROM[:START-END]", help_heading = "Input / Output")]
@@ -769,9 +759,11 @@ impl CliArgs {
         }
 
         cfg.ped = self.ped;
-        cfg.haploid_regions = HaploidRegions::from_specs(&self.haploid_contigs, &self.par)?;
+        let (haploid_regions, haploid_region_files) =
+            HaploidRegions::from_specs_with_files(&self.haploid_contigs)?;
+        cfg.haploid_regions = haploid_regions;
+        cfg.haploid_region_files = haploid_region_files;
         cfg.sex_map = self.sex_map;
-        cfg.haploid_samples = self.haploid_samples;
         if let Some(chrom_str) = self.chrom {
             cfg.chrom_int = Some(ChromInterval::parse(&chrom_str, chrom_ids)?);
         }
@@ -1066,38 +1058,57 @@ mod tests {
             "--out",
             "out",
             "--haploid-contigs",
-            "Y,X",
-            "--par",
-            "X:1-200000",
+            "Y,X,X:1-200000:par",
             "--sex-map",
-            "sex.tsv",
-            "--haploid-samples",
-            "males.txt",
+            "targ.sex,ref.sex",
         ])
         .unwrap();
         let cfg = parsed.into_config(&mut chrom_ids).unwrap();
         assert!(chrom_ids.is_empty());
         assert!(cfg.haploid_regions.has_any_configured());
         assert!(cfg.haploid_regions.is_empty());
-        assert_eq!(cfg.sex_map.as_deref(), Some(std::path::Path::new("sex.tsv")));
         assert_eq!(
-            cfg.haploid_samples.as_deref(),
-            Some(std::path::Path::new("males.txt"))
+            cfg.sex_map,
+            vec![PathBuf::from("targ.sex"), PathBuf::from("ref.sex")]
         );
 
-        let alias_cfg = parse(&[
-            "--gt",
-            "in.vcf.gz",
-            "--out",
-            "out",
-            "--haploid-regions",
-            "X",
-            "--par-regions",
-            "X:1-1000",
-        ])
-        .unwrap();
-        assert!(alias_cfg.haploid_regions.has_any_configured());
-        assert!(parse(&["--gt", "in.vcf.gz", "--out", "out", "--par", "X:1-1000"]).is_err());
+        assert!(
+            parse(&[
+                "--gt",
+                "in.vcf.gz",
+                "--out",
+                "out",
+                "--haploid-contigs",
+                "X:1-1000:par",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--gt",
+                "in.vcf.gz",
+                "--out",
+                "out",
+                "--haploid-contigs",
+                "missing_regions.tsv",
+            ])
+            .is_err()
+        );
+        for removed in [
+            ["--par", "X:1-1000"],
+            ["--par-regions", "X:1-1000"],
+            ["--haploid-file", "regions.tsv"],
+            ["--haploid-bed", "regions.tsv"],
+            ["--haploid-regions", "X"],
+            ["--ref-sex-map", "ref.sex"],
+            ["--haploid-samples", "males.txt"],
+        ] {
+            assert!(
+                parse(&["--gt", "in.vcf.gz", "--out", "out", removed[0], removed[1]]).is_err(),
+                "removed flag {} should be rejected",
+                removed[0]
+            );
+        }
     }
 
     #[test]

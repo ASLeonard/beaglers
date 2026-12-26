@@ -143,6 +143,15 @@ impl<'a> PhaseBaum2<'a> {
     }
 
     pub fn phase(&mut self, sample_phase: &mut SamplePhase) {
+        if self.fpd.stage1_all_female_absent
+            && self
+                .fpd
+                .stage1_targ_gt
+                .samples()
+                .is_female(sample_phase.sample())
+        {
+            return;
+        }
         let t_states = self.profile.then(Instant::now);
         if self.mask_trailing_hets {
             sample_phase.mask_trailing_unphased_hets();
@@ -154,7 +163,15 @@ impl<'a> PhaseBaum2<'a> {
             self.n_swaps = 0;
             self.swap_haps = false;
             let mut mc = std::mem::replace(&mut self.mc, MarkerCluster::empty());
-            mc.reset_from(sample_phase, self.p_recomb);
+            let pab_masks = if !self.fpd.stage1_all_haploid {
+                self.fpd
+                    .stage1_haploid_mask
+                    .as_ref()
+                    .map(|hm| (hm, self.fpd.stage1_female_absent_mask.as_ref()))
+            } else {
+                None
+            };
+            mc.reset_from_with_pab(sample_phase, self.p_recomb, pab_masks);
             if self.chains_equal.len() < mc.n_clusters() {
                 self.chains_equal.resize(mc.n_clusters(), false);
             }
@@ -176,8 +193,8 @@ impl<'a> PhaseBaum2<'a> {
                 self.total_unph_hets += n_unph_hets;
                 return;
             }
-            self.ensure_capacity(n_unph_hets, n_missing_or_masked);
             let t_baum = self.profile.then(Instant::now);
+            self.ensure_capacity(n_unph_hets, n_missing_or_masked);
             let (first_need_bwd, last_need_fwd) = active_cluster_bounds(&mc, sample_phase);
             self.bwd_alg(&mc, sample_phase, first_need_bwd);
             self.fwd_alg(&mc, sample_phase, last_need_fwd);
@@ -729,6 +746,7 @@ impl<'a> PhaseBaum2<'a> {
             sample_phase.mark_unphased_het_cluster_as_phased(cluster);
         }
     }
+
 }
 
 #[allow(clippy::too_many_arguments)]

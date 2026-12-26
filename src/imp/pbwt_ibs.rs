@@ -1,12 +1,13 @@
 //! Reference-only bidirectional PBWT FM-index and exact longest-match neighbor
 //! selector for Stage 2 imputation (`--imp-ibs pbwt`).
 
-use crate::core::HaplotypeMatrix;
+use crate::core::{BitArray, HaplotypeMatrix};
 use crate::imp::imp_data::ImpData;
 use crate::imp::imp_states::ImpStates;
 use crate::phase::pbwt::PbwtDivUpdater;
 use std::cmp::Ordering;
 use std::ops::Range;
+use std::sync::Arc;
 
 #[inline(always)]
 fn splitmix64(mut x: u64) -> u64 {
@@ -360,6 +361,7 @@ pub struct RefPbwtIbs {
     step_cluster_starts: Vec<usize>,
     step_m_start: Vec<usize>,
     step_m_end: Vec<usize>,
+    step_skip_masks: Vec<Option<Arc<BitArray>>>,
     ref_hap_bits: Vec<u64>,
     multi_mask: Vec<u64>,
     multi_slot: Vec<u32>,
@@ -423,6 +425,35 @@ impl RefPbwtIbs {
         let ref_gt = imp_data.ref_gt();
         let ref_markers = ref_gt.markers();
         let targ_to_ref = &imp_data.marker_indices().targ_to_marker;
+        let step_skip_masks = if ref_gt.has_haploid_skip_mask(false)
+            || ref_gt.has_haploid_skip_mask(true)
+        {
+            (0..n_steps)
+                .map(|s| {
+                    let cs = step_cluster_starts[s];
+                    let ce = step_cluster_starts.get(s + 1).copied().unwrap_or(n_clusters);
+                    let mut step_is_haploid = cs < ce;
+                    let mut step_is_fa = cs < ce;
+                    for c in cs..ce {
+                        if !imp_data.is_cluster_haploid(c) {
+                            step_is_haploid = false;
+                            step_is_fa = false;
+                            break;
+                        }
+                        if !imp_data.is_ref_marker_female_absent(imp_data.ref_cluster_start(c)) {
+                            step_is_fa = false;
+                        }
+                    }
+                    if step_is_haploid {
+                        ref_gt.haploid_skip_mask_arc(step_is_fa).cloned()
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let mut raw_marker_alleles: Vec<Box<[u8]>> = Vec::with_capacity(n_targ_markers);
         let mut n_alleles_per_m: Vec<u16> = Vec::with_capacity(n_targ_markers);
@@ -498,6 +529,7 @@ impl RefPbwtIbs {
             step_cluster_starts,
             step_m_start,
             step_m_end,
+            step_skip_masks,
             ref_hap_bits,
             multi_mask,
             multi_slot,
@@ -776,6 +808,7 @@ impl RefPbwtIbs {
             let min_match_len = if step_len >= 4 { step_len / 2 } else { 1 };
             let fwd_ckpt = &self.fwd_ckpts[s];
             let bwd_ckpt = &self.bwd_ckpts[s];
+            let skip_mask = self.step_skip_masks.get(s).and_then(|o| o.as_deref());
 
             for lh in 0..block_haps {
                 let tb = &scratch.targ_bits[lh * nw..(lh + 1) * nw];
@@ -811,6 +844,7 @@ impl RefPbwtIbs {
                         self.seed,
                         s,
                         &[],
+                        skip_mask,
                         |hap| {
                             let opp_start = tm_end + 1;
                             if opp_start >= m_tot {
@@ -853,6 +887,7 @@ impl RefPbwtIbs {
                         self.seed,
                         s,
                         &scratch.fwd_picked,
+                        skip_mask,
                         |hap| {
                             if tm_start == 0 {
                                 0
@@ -1199,6 +1234,7 @@ impl RefPbwtIbs {
             let min_match_len = if step_len >= 4 { step_len / 2 } else { 1 };
 
             scratch.fwd_picked.clear();
+            let skip_mask = self.step_skip_masks.get(s).and_then(|o| o.as_deref());
             if fwd_quota > 0 {
                 let p = scratch.fwd_pos[s];
                 let ckpt = &self.fwd_ckpts[s];
@@ -1235,6 +1271,7 @@ impl RefPbwtIbs {
                     self.seed,
                     s,
                     &[],
+                    skip_mask,
                     |hap| {
                         let opp_start = tm_end + 1;
                         if opp_start >= self.n_targ_markers {
@@ -1295,6 +1332,7 @@ impl RefPbwtIbs {
                     self.seed,
                     s,
                     &scratch.fwd_picked,
+                    skip_mask,
                     |hap| {
                         if tm_start == 0 {
                             0
@@ -1445,6 +1483,7 @@ fn select_neighbors<const FWD: bool>(
     seed: u64,
     step: usize,
     skip: &[u32],
+    skip_mask: Option<&BitArray>,
     score_opp: impl Fn(u32) -> i32,
     eligible: &mut Vec<u32>,
     tie_scored: &mut Vec<(i32, u64, u32)>,
@@ -1507,17 +1546,17 @@ fn select_neighbors<const FWD: bool>(
 
         let remaining = quota - out.len();
         eligible.clear();
-        if skip.is_empty() {
+        if skip.is_empty() && skip_mask.is_none() {
             eligible.extend_from_slice(&a[u_start..u_end]);
             eligible.extend_from_slice(&a[v_start..v_end]);
         } else {
             for &h in &a[u_start..u_end] {
-                if !skip.contains(&h) {
+                if !skip.contains(&h) && !skip_mask.is_some_and(|m| m.get(h as usize)) {
                     eligible.push(h);
                 }
             }
             for &h in &a[v_start..v_end] {
-                if !skip.contains(&h) {
+                if !skip.contains(&h) && !skip_mask.is_some_and(|m| m.get(h as usize)) {
                     eligible.push(h);
                 }
             }
@@ -2027,6 +2066,7 @@ mod tests {
             42,
             0,
             &[],
+            None,
             |_| 0,
             &mut elig,
             &mut tie_scored,
@@ -2059,6 +2099,7 @@ mod tests {
             42,
             1,
             &[15],
+            None,
             |_| 0,
             &mut elig,
             &mut tie_scored,
@@ -2083,6 +2124,7 @@ mod tests {
             42,
             0,
             &[],
+            None,
             |h| match h {
                 10 => 25,
                 14 => 40,

@@ -85,10 +85,10 @@ pub fn gl_phase_window_with_ctx<'a>(
         .gv_buf
         .get_or_insert_with(|| GenotypeValues::new(Arc::new(MarkerTable::new()), samples.clone()));
     gv.reset_for_window(markers.clone(), samples.clone());
-    let haploid_mask = config.haploid_regions.marker_mask(&markers);
+    let region_masks = config.haploid_regions.marker_masks(&markers);
     let gl_fwd = GlView::new(targ_gl)
         .with_overlap(overlap_haps)
-        .with_haploid_mask(haploid_mask.as_ref());
+        .with_region_masks(&region_masks);
 
     let consensus = match (config.gl_ref_dag, window.restrict_ref_gt.as_ref()) {
         (true, Some(ref_panel)) => {
@@ -160,10 +160,10 @@ pub fn gl_phase_chunk_with_ref_dag<'a>(
         .gv_buf
         .get_or_insert_with(|| GenotypeValues::new(Arc::new(MarkerTable::new()), samples.clone()));
     gv.reset_for_window(markers.clone(), samples.clone());
-    let haploid_mask = config.haploid_regions.marker_mask(&markers);
+    let region_masks = config.haploid_regions.marker_masks(&markers);
     let gl_fwd = GlView::new(chunk_gl)
         .with_overlap(overlap_haps)
-        .with_haploid_mask(haploid_mask.as_ref());
+        .with_region_masks(&region_masks);
     let consensus = run_ref_dag_chunk_range(
         config,
         &gl_fwd,
@@ -245,11 +245,24 @@ fn run_standard_gl_phasing(
     }
 
     let markers = gl_fwd.base().markers();
+    let samples = gl_fwd.base().samples();
+    let hap_mask = if config.haploid_regions.is_empty() {
+        None
+    } else {
+        config.haploid_regions.marker_mask(markers).map(|(m, _)| m)
+    };
     if config.gl_niterations > 0 {
         hap_pairs = {
             let _prof = profiler::guard_gl_baum();
             let _prof_post = profiler::guard_gl_baum_post();
-            ConsensusPhaser::run(markers, &hap_pairs)
+            ConsensusPhaser::run_with_haploid_mask(
+                markers,
+                &hap_pairs,
+                hap_pairs.len() as u64,
+                0,
+                hap_mask.as_ref(),
+                samples,
+            )
         };
         let mut cum_recomb = Vec::with_capacity(
             config
@@ -285,11 +298,27 @@ fn run_standard_gl_phasing(
         }
         let _prof = profiler::guard_gl_baum();
         let _prof_post = profiler::guard_gl_baum_post();
-        Ok(ConsensusPhaser::run_with_gv(markers, &cum_recomb, gv))
+        Ok(ConsensusPhaser::run_with_gv_and_haploid_mask(
+            markers,
+            &cum_recomb,
+            gv,
+            cum_recomb.len() as u64,
+            0,
+            hap_mask.as_ref(),
+            samples,
+        ))
     } else {
         let _prof = profiler::guard_gl_baum();
         let _prof_post = profiler::guard_gl_baum_post();
-        Ok(ConsensusPhaser::run_with_gv(markers, &hap_pairs, gv))
+        Ok(ConsensusPhaser::run_with_gv_and_haploid_mask(
+            markers,
+            &hap_pairs,
+            gv,
+            hap_pairs.len() as u64,
+            0,
+            hap_mask.as_ref(),
+            samples,
+        ))
     }
 }
 
@@ -317,13 +346,22 @@ impl RefDagModel {
             reversed,
         )?;
         if with_recomb {
-            let p_recomb = compute_recomb_rate(
+            let mut p_recomb = compute_recomb_rate(
                 ref_panel.markers(),
                 &window.gen_map,
                 config.mapscale,
                 &dag,
                 reversed,
             )?;
+            let nr_mask = config
+                .haploid_regions
+                .marker_masks(ref_panel.markers())
+                .non_recombinant;
+            crate::gl::sampler::zero_non_recomb_rates(
+                &mut p_recomb,
+                nr_mask.as_ref().map(|(b, _)| b),
+                reversed,
+            );
             let rdag =
                 RestrictedDag::from_ref_panel(dag, ref_panel, reversed, IBD_LENGTH, IBD_EXTEND);
             Ok(Self::Restricted { rdag, p_recomb })
@@ -433,11 +471,19 @@ fn run_ref_dag_chunk_range(
                 if cur_consensus.is_some() {
                     let _prof = profiler::guard_gl_baum();
                     let _prof_post = profiler::guard_gl_baum_post();
-                    cur_consensus = Some(ConsensusPhaser::run_with_sample_offset(
+                    let samples = gl_fwd.base().samples();
+                    let hap_mask = if config.haploid_regions.is_empty() {
+                        None
+                    } else {
+                        config.haploid_regions.marker_mask(markers).map(|(m, _)| m)
+                    };
+                    cur_consensus = Some(ConsensusPhaser::run_with_haploid_mask(
                         markers,
                         &sampled,
                         prebuilt.consensus_base_seed,
                         global_sample_offset,
+                        hap_mask.as_ref(),
+                        samples,
                     ));
                 }
                 cum_recomb.par_extend(sampled.into_par_iter());
@@ -445,12 +491,20 @@ fn run_ref_dag_chunk_range(
         }
         let _prof = profiler::guard_gl_baum();
         let _prof_post = profiler::guard_gl_baum_post();
-        ConsensusPhaser::run_with_gv_and_sample_offset(
+        let samples = gl_fwd.base().samples();
+        let hap_mask = if config.haploid_regions.is_empty() {
+            None
+        } else {
+            config.haploid_regions.marker_mask(markers).map(|(m, _)| m)
+        };
+        ConsensusPhaser::run_with_gv_and_haploid_mask(
             markers,
             &cum_recomb,
             gv,
             prebuilt.consensus_base_seed,
             global_sample_offset,
+            hap_mask.as_ref(),
+            samples,
         )
     };
 
@@ -483,27 +537,37 @@ fn run_ref_dag_chunk_range(
             );
             chunk_haps.par_extend(sampled.into_par_iter());
         }
+        let samples = gl_fwd.base().samples();
+        let hap_mask = if config.haploid_regions.is_empty() {
+            None
+        } else {
+            config.haploid_regions.marker_mask(markers).map(|(m, _)| m)
+        };
         if with_recomb {
             let cur_consensus = {
                 let _prof = profiler::guard_gl_baum();
                 let _prof_post = profiler::guard_gl_baum_post();
-                ConsensusPhaser::run_with_sample_offset(
+                ConsensusPhaser::run_with_haploid_mask(
                     markers,
                     &chunk_haps,
                     prebuilt.consensus_base_seed,
                     global_sample_offset,
+                    hap_mask.as_ref(),
+                    samples,
                 )
             };
             run_recomb_iters(Some(cur_consensus), gv)
         } else {
             let _prof = profiler::guard_gl_baum();
             let _prof_post = profiler::guard_gl_baum_post();
-            ConsensusPhaser::run_with_gv_and_sample_offset(
+            ConsensusPhaser::run_with_gv_and_haploid_mask(
                 markers,
                 &chunk_haps,
                 gv,
                 prebuilt.consensus_base_seed,
                 global_sample_offset,
+                hap_mask.as_ref(),
+                samples,
             )
         }
     }

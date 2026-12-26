@@ -298,6 +298,283 @@ impl ConsensusPhaser {
         }
     }
 
+    /// Like [`Self::run_with_sample_offset`], anchoring male PAR heterozygotes outward from the
+    /// pseudoautosomal boundary (PAB) so `hap1` tracks maternal `hap_X` whenever `haploid_mask` is mixed.
+    pub fn run_with_haploid_mask(
+        markers: &MarkerTable,
+        hap_pairs: &[HapPair],
+        base_seed: u64,
+        sample_offset: usize,
+        haploid_mask: Option<&BitArray>,
+        samples: &SampleTable,
+    ) -> Vec<HapPair> {
+        let Some(hm) = haploid_mask else {
+            return Self::run_with_sample_offset(markers, hap_pairs, base_seed, sample_offset);
+        };
+        if !samples.any_hemizygous() || hap_pairs.is_empty() {
+            return Self::run_with_sample_offset(markers, hap_pairs, base_seed, sample_offset);
+        }
+        Self::run_grouped(markers, hap_pairs, base_seed, sample_offset, |grp, rng| {
+            let s = hap_pairs[grp[0]].sample_index;
+            if samples.is_hemizygous(s) {
+                Self::consensus_for_male_pab(markers, hap_pairs, grp, None, hm, rng)
+            } else if grp.len() == 1 {
+                hap_pairs[grp[0]].clone()
+            } else {
+                Self::consensus_for_sample(markers, hap_pairs, grp, rng)
+            }
+        })
+    }
+
+    /// Like [`Self::run_with_gv_and_sample_offset`], anchoring male PAR heterozygotes outward from
+    /// the pseudoautosomal boundary (PAB) so `hap1` tracks maternal `hap_X`.
+    pub fn run_with_gv_and_haploid_mask(
+        markers: &MarkerTable,
+        hap_pairs: &[HapPair],
+        gv: &GenotypeValues,
+        base_seed: u64,
+        sample_offset: usize,
+        haploid_mask: Option<&BitArray>,
+        samples: &SampleTable,
+    ) -> Vec<HapPair> {
+        let Some(hm) = haploid_mask else {
+            return Self::run_with_gv_and_sample_offset(
+                markers,
+                hap_pairs,
+                gv,
+                base_seed,
+                sample_offset,
+            );
+        };
+        if !samples.any_hemizygous() || hap_pairs.is_empty() {
+            return Self::run_with_gv_and_sample_offset(
+                markers,
+                hap_pairs,
+                gv,
+                base_seed,
+                sample_offset,
+            );
+        }
+        Self::run_grouped(markers, hap_pairs, base_seed, sample_offset, |grp, rng| {
+            let s = hap_pairs[grp[0]].sample_index;
+            if samples.is_hemizygous(s) {
+                Self::consensus_for_male_pab(markers, hap_pairs, grp, Some(gv), hm, rng)
+            } else {
+                Self::consensus_for_sample_with_gv(markers, hap_pairs, grp, gv, rng)
+            }
+        })
+    }
+
+    fn run_grouped(
+        markers: &MarkerTable,
+        hap_pairs: &[HapPair],
+        base_seed: u64,
+        sample_offset: usize,
+        run_one: impl Fn(&[usize], &mut fastrand::Rng) -> HapPair + Sync,
+    ) -> Vec<HapPair> {
+        let mut order: Vec<usize> = (0..hap_pairs.len()).collect();
+        order.sort_by_key(|&idx| hap_pairs[idx].sample_index);
+        let groups: Vec<&[usize]> = order
+            .chunk_by(|&a, &b| hap_pairs[a].sample_index == hap_pairs[b].sample_index)
+            .collect();
+        let seeds = draw_consensus_seeds(&groups, hap_pairs, base_seed, sample_offset);
+        if groups.len() == 1 {
+            let mut rng = fastrand::Rng::with_seed(seeds[0]);
+            return vec![run_one(groups[0], &mut rng)];
+        }
+        if groups.len().saturating_mul(markers.len()) >= 16_384 && rayon::current_num_threads() > 1 {
+            groups
+                .par_iter()
+                .zip(seeds.par_iter())
+                .with_max_len(1)
+                .map(|(&grp, &seed)| {
+                    let mut rng = fastrand::Rng::with_seed(seed);
+                    run_one(grp, &mut rng)
+                })
+                .collect()
+        } else {
+            groups
+                .iter()
+                .zip(seeds.iter())
+                .map(|(&grp, &seed)| {
+                    let mut rng = fastrand::Rng::with_seed(seed);
+                    run_one(grp, &mut rng)
+                })
+                .collect()
+        }
+    }
+
+    fn consensus_for_male_pab(
+        markers: &MarkerTable,
+        hap_pairs: &[HapPair],
+        grp: &[usize],
+        gv: Option<&GenotypeValues>,
+        haploid_mask: &BitArray,
+        rng: &mut fastrand::Rng,
+    ) -> HapPair {
+        const HIST_CAP: usize = 5;
+        const LAG_WEIGHTS: [u32; HIST_CAP] = [16, 8, 4, 2, 1];
+
+        let sample_index = hap_pairs[grp[0]].sample_index;
+        let n_markers = markers.len();
+        let n_copies = grp.len();
+        let mut alleles1 = vec![0u8; n_markers];
+        let mut alleles2 = vec![0u8; n_markers];
+        let mut gt_counts = Vec::new();
+
+        let pick_best = |m: usize, gt_counts: &mut Vec<usize>, rng: &mut fastrand::Rng| -> (u8, u8) {
+            if let Some(gv_ref) = gv {
+                let raw = gv_ref.raw_probs(m, sample_index);
+                if raw.iter().any(|&v| v > 0.0) {
+                    return gv_ref.best_gt(m, sample_index);
+                }
+            }
+            let n_gt = markers.n_genotypes(m) as usize;
+            gt_counts.clear();
+            gt_counts.resize(n_gt, 0usize);
+            for &idx in grp {
+                let hp = &hap_pairs[idx];
+                let gt = genotype_index(hp.allele1(m) as usize, hp.allele2(m) as usize);
+                gt_counts[gt] += 1;
+            }
+            let start = rng.usize(0..n_gt);
+            let mut best_gt = start;
+            for j in 1..n_gt {
+                let mut gt = start + j;
+                if gt >= n_gt {
+                    gt -= n_gt;
+                }
+                if gt_counts[gt] > gt_counts[best_gt] {
+                    best_gt = gt;
+                }
+            }
+            let mut chosen_hp = 0usize;
+            for (j, &idx) in grp.iter().enumerate() {
+                let hp = &hap_pairs[idx];
+                if genotype_index(hp.allele1(m) as usize, hp.allele2(m) as usize) == best_gt {
+                    chosen_hp = j;
+                    break;
+                }
+            }
+            let chosen = &hap_pairs[grp[chosen_hp]];
+            let a1 = chosen.allele1(m);
+            let a2 = chosen.allele2(m);
+            if a1 <= a2 { (a1, a2) } else { (a2, a1) }
+        };
+
+        let mut m = 0usize;
+        while m < n_markers {
+            if haploid_mask.get(m) {
+                let (ba1, _) = pick_best(m, &mut gt_counts, rng);
+                alleles1[m] = ba1;
+                alleles2[m] = ba1;
+                m += 1;
+                continue;
+            }
+            let seg_start = m;
+            while m < n_markers && !haploid_mask.get(m) {
+                m += 1;
+            }
+            let seg_end = m;
+            let anchor_from_right = seg_end < n_markers && haploid_mask.get(seg_end);
+            let mut hist: VecDeque<(Phase, Vec<Phase>)> = VecDeque::with_capacity(HIST_CAP);
+            let mut current_phase = vec![Phase::Inconsistent; n_copies];
+
+            let mut visit = |mi: usize| {
+                let (ba1, ba2) = pick_best(mi, &mut gt_counts, rng);
+                if ba1 == ba2 {
+                    alleles1[mi] = ba1;
+                    alleles2[mi] = ba2;
+                    return;
+                }
+                let mut n_consistent = 0usize;
+                let mut cur_ident = 0u32;
+                let mut cur_opp = 0u32;
+                for (j, &idx) in grp.iter().enumerate() {
+                    let hp = &hap_pairs[idx];
+                    let b1 = hp.allele1(mi);
+                    let b2 = hp.allele2(mi);
+                    let ph = if b1 == ba1 && b2 == ba2 {
+                        n_consistent += 1;
+                        cur_ident += 1;
+                        Phase::Identical
+                    } else if b1 == ba2 && b2 == ba1 {
+                        n_consistent += 1;
+                        cur_opp += 1;
+                        Phase::Opposite
+                    } else {
+                        Phase::Inconsistent
+                    };
+                    current_phase[j] = ph;
+                }
+                let chosen = if !hist.is_empty() {
+                    let mut ident_score = 0u32;
+                    let mut opp_score = 0u32;
+                    for (d, (prev_consensus, prev_phases)) in hist.iter().enumerate() {
+                        let w = LAG_WEIGHTS[d];
+                        for (&p1, &p2) in prev_phases.iter().zip(current_phase.iter()) {
+                            if p1 != Phase::Inconsistent && p2 != Phase::Inconsistent {
+                                let implied = if p1 == p2 {
+                                    *prev_consensus
+                                } else {
+                                    prev_consensus.flip()
+                                };
+                                if implied == Phase::Identical {
+                                    ident_score += w;
+                                } else {
+                                    opp_score += w;
+                                }
+                            }
+                        }
+                    }
+                    if ident_score > opp_score {
+                        Phase::Identical
+                    } else if opp_score > ident_score {
+                        Phase::Opposite
+                    } else if rng.bool() {
+                        Phase::Identical
+                    } else {
+                        Phase::Opposite
+                    }
+                } else if cur_ident > cur_opp {
+                    Phase::Identical
+                } else if cur_opp > cur_ident {
+                    Phase::Opposite
+                } else if rng.bool() {
+                    Phase::Identical
+                } else {
+                    Phase::Opposite
+                };
+                let (a1, a2) = if chosen == Phase::Identical {
+                    (ba1, ba2)
+                } else {
+                    (ba2, ba1)
+                };
+                alleles1[mi] = a1;
+                alleles2[mi] = a2;
+                if n_consistent > 0 {
+                    let recycled = if hist.len() == HIST_CAP {
+                        hist.pop_back().map(|(_, v)| v).unwrap()
+                    } else {
+                        vec![Phase::Inconsistent; n_copies]
+                    };
+                    let pushed = std::mem::replace(&mut current_phase, recycled);
+                    hist.push_front((chosen, pushed));
+                }
+            };
+            if anchor_from_right {
+                for mi in (seg_start..seg_end).rev() {
+                    visit(mi);
+                }
+            } else {
+                for mi in seg_start..seg_end {
+                    visit(mi);
+                }
+            }
+        }
+        HapPair::new(sample_index, alleles1, alleles2)
+    }
+
     fn consensus_for_sample_with_gv(
         markers: &MarkerTable,
         hap_pairs: &[HapPair],
@@ -493,16 +770,21 @@ impl ConsensusPhaser {
             let mut a2 = chosen.allele2(m);
 
             if a1 != a2 {
+                if a1 > a2 {
+                    std::mem::swap(&mut a1, &mut a2);
+                }
+                let mut cur_ident = 0usize;
+                let mut cur_opp = 0usize;
                 for (j, &idx) in grp.iter().enumerate() {
                     let hp = &hap_pairs[idx];
                     let b1 = hp.allele1(m);
                     let b2 = hp.allele2(m);
-                    current_phase[j] = if (a1 == b1 && a2 == b2) || (a1 == b2 && a2 == b1) {
-                        if b1 < b2 {
-                            Phase::Identical
-                        } else {
-                            Phase::Opposite
-                        }
+                    current_phase[j] = if a1 == b1 && a2 == b2 {
+                        cur_ident += 1;
+                        Phase::Identical
+                    } else if a1 == b2 && a2 == b1 {
+                        cur_opp += 1;
+                        Phase::Opposite
                     } else {
                         Phase::Inconsistent
                     };
@@ -514,11 +796,11 @@ impl ConsensusPhaser {
                     } else {
                         lc.flip()
                     };
-                    if (consensus == Phase::Identical && a1 > a2)
-                        || (consensus == Phase::Opposite && a1 < a2)
-                    {
+                    if consensus == Phase::Opposite {
                         std::mem::swap(&mut a1, &mut a2);
                     }
+                } else if cur_opp > cur_ident || (cur_opp == cur_ident && rng.bool()) {
+                    std::mem::swap(&mut a1, &mut a2);
                 }
                 last_consensus = Some(if a1 < a2 {
                     Phase::Identical
@@ -771,20 +1053,51 @@ impl GenotypeValues {
         &self,
         marker: usize,
         is_haploid_site: bool,
+        is_female_absent: bool,
         n_bio_haps: usize,
         scratch: &mut GvSiteScratch,
     ) -> GvSiteStats {
-        self.process_marker(marker, is_haploid_site, n_bio_haps, None, scratch)
+        self.process_marker(
+            marker,
+            is_haploid_site,
+            is_female_absent,
+            false,
+            n_bio_haps,
+            None,
+            scratch,
+        )
+    }
+
+    pub fn compute_marker_qc_stats_all1n(
+        &self,
+        marker: usize,
+        is_haploid_site: bool,
+        is_female_absent: bool,
+        is_all_1n: bool,
+        n_bio_haps: usize,
+        scratch: &mut GvSiteScratch,
+    ) -> GvSiteStats {
+        self.process_marker(
+            marker,
+            is_haploid_site,
+            is_female_absent,
+            is_all_1n,
+            n_bio_haps,
+            None,
+            scratch,
+        )
     }
 
     /// Populates `site.hap_alleles`, optional `dosages`/`genotype_probs`/`hap_allele_probs`,
     /// `af`, `dr2`, and `allele_dr2` from posterior `GenotypeValues` and phased target haplotypes,
     /// leaving `scratch.af_sums[0..n_al]` populated for chunked accumulation.
+    #[allow(clippy::too_many_arguments)]
     pub fn populate_site_summary(
         &self,
         marker: usize,
         phased_targ: &HaplotypeMatrix,
         is_haploid_site: bool,
+        is_female_absent: bool,
         n_bio_haps: usize,
         site: &mut ImputedSiteSummary,
         scratch: &mut GvSiteScratch,
@@ -792,16 +1105,44 @@ impl GenotypeValues {
         self.process_marker(
             marker,
             is_haploid_site,
+            is_female_absent,
+            false,
             n_bio_haps,
             Some((phased_targ, site)),
             scratch,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn populate_site_summary_all1n(
+        &self,
+        marker: usize,
+        phased_targ: &HaplotypeMatrix,
+        is_haploid_site: bool,
+        is_female_absent: bool,
+        is_all_1n: bool,
+        n_bio_haps: usize,
+        site: &mut ImputedSiteSummary,
+        scratch: &mut GvSiteScratch,
+    ) -> GvSiteStats {
+        self.process_marker(
+            marker,
+            is_haploid_site,
+            is_female_absent,
+            is_all_1n,
+            n_bio_haps,
+            Some((phased_targ, site)),
+            scratch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn process_marker(
         &self,
         marker: usize,
         is_haploid_site: bool,
+        is_female_absent: bool,
+        is_all_1n: bool,
         n_bio_haps: usize,
         mut out: Option<(&HaplotypeMatrix, &mut ImputedSiteSummary)>,
         scratch: &mut GvSiteScratch,
@@ -839,11 +1180,33 @@ impl GenotypeValues {
             let mut af0_sum = 0.0f64;
             let mut af1_sum = 0.0f64;
             for s in 0..n_samples {
+                if is_female_absent && gv_samples.is_female(s) {
+                    if let Some((_, ref mut site)) = out {
+                        site.hap_alleles.push(u8::MAX);
+                        site.hap_alleles.push(u8::MAX);
+                        if let Some(ref mut ds) = site.dosages {
+                            ds.push(crate::core::MISSING_F32);
+                        }
+                        if let Some(ref mut gp) = site.genotype_probs {
+                            gp.extend_from_slice(&[crate::core::MISSING_F32; 3]);
+                        }
+                        if let Some(ref mut ap) = site.hap_allele_probs {
+                            let h1 = s << 1;
+                            ap[h1 * 2..h1 * 2 + 4].fill(crate::core::MISSING_F32);
+                        }
+                    }
+                    continue;
+                }
                 let raw = self.raw_probs(marker, s);
                 let r0 = raw[0];
                 let r1 = raw[1];
                 let r2 = raw[2];
-                let is_hemi = is_haploid_site && gv_samples.is_hemizygous(s);
+                let is_hemi = gv_samples.is_site_hemizygous_all1n(
+                    s,
+                    is_haploid_site,
+                    is_female_absent,
+                    is_all_1n,
+                );
 
                 if is_hemi {
                     let ba = if r2 > r0 { 1u8 } else { 0u8 };
@@ -957,8 +1320,30 @@ impl GenotypeValues {
             scratch.gp_buf.resize(n_gt, 0.0);
             scratch.dose_buf.resize(n_al, 0.0);
             for s in 0..n_samples {
+                if is_female_absent && gv_samples.is_female(s) {
+                    if let Some((_, ref mut site)) = out {
+                        site.hap_alleles.push(u8::MAX);
+                        site.hap_alleles.push(u8::MAX);
+                        if let Some(ref mut ds) = site.dosages {
+                            ds.extend(std::iter::repeat_n(crate::core::MISSING_F32, n_alt));
+                        }
+                        if let Some(ref mut gp) = site.genotype_probs {
+                            gp.extend(std::iter::repeat_n(crate::core::MISSING_F32, n_gt));
+                        }
+                        if let Some(ref mut ap) = site.hap_allele_probs {
+                            let h1 = s << 1;
+                            ap[h1 * n_al..(h1 + 2) * n_al].fill(crate::core::MISSING_F32);
+                        }
+                    }
+                    continue;
+                }
                 let raw = self.raw_probs(marker, s);
-                let is_hemi = is_haploid_site && gv_samples.is_hemizygous(s);
+                let is_hemi = gv_samples.is_site_hemizygous_all1n(
+                    s,
+                    is_haploid_site,
+                    is_female_absent,
+                    is_all_1n,
+                );
                 if is_hemi {
                     scratch.gp_buf[..n_gt].fill(0.0);
                     let mut best_a = 0usize;

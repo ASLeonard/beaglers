@@ -1,6 +1,7 @@
 //! Composite reference haplotype state construction for Stage 1 HMM,
 //! matching `beagle5/phase/BasicPhaseStates.java` and `beagle5/beagleutil/CompHapSegment.java`.
 
+use crate::phase::fixed_phase_data::FixedPhaseData;
 use crate::phase::phase_data::{ClustType, MarkerCluster, SamplePhase};
 use crate::phase::phase_ibs::PbwtPhaseIbs;
 use crate::core::{BitArray, HaplotypeMatrix, MarkerTable, Steps};
@@ -168,6 +169,58 @@ impl<'a> BasicPhaseStates<'a> {
             }
             self.cur_gen = 1;
         }
+        let fpd = self.ibs_haps.fpd();
+        if fpd.is_stage1_all_non_recomb() {
+            let mut distinct = Vec::with_capacity(self.max_states);
+            for b in 0..self.ibs_haps.n_batches() {
+                let pairs = self.ibs_haps.sample_batch_pairs(b, sample);
+                for pair in pairs.as_chunks::<2>().0 {
+                    for &raw in pair {
+                        if raw >= 0 {
+                            let h = raw as usize;
+                            if is_valid_template_hap(fpd, sample, h) {
+                                if self.hap_state[h].0 != self.cur_gen {
+                                    self.hap_state[h] = (self.cur_gen, 1);
+                                    distinct.push(h);
+                                } else {
+                                    self.hap_state[h].1 = self.hap_state[h].1.saturating_add(1);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let hap_state = &self.hap_state;
+            distinct.sort_unstable_by(|&a, &b| {
+                hap_state[b].1.cmp(&hap_state[a].1).then_with(|| a.cmp(&b))
+            });
+            distinct.truncate(self.max_states);
+            let n_haps = self.all_haps.n_haps();
+            if distinct.len() < self.max_states && n_haps > 0 {
+                let mut rng =
+                    fastrand::Rng::with_seed(self.ibs_haps.seed().wrapping_add(sample as u64));
+                let start = rng.usize(0..n_haps);
+                for off in 0..n_haps {
+                    if distinct.len() >= self.max_states {
+                        break;
+                    }
+                    let h = (start + off) % n_haps;
+                    if self.hap_state[h].0 != self.cur_gen && is_valid_template_hap(fpd, sample, h) {
+                        self.hap_state[h] = (self.cur_gen, 0);
+                        distinct.push(h);
+                    }
+                }
+            }
+            let end_bit = self.markers.cum_hap_bits(self.n_markers) as usize;
+            let n_comp_haps = distinct.len();
+            for (j, &h) in distinct.iter().enumerate() {
+                self.comp_haps[j]
+                    .copy_from(self.all_haps.hap_bits(h), 0, end_bit)
+                    .expect("valid intact copy_from bit range");
+            }
+            self.transpose_comp_haps(n_comp_haps);
+            return n_comp_haps;
+        }
         for b in 0..self.ibs_haps.n_batches() {
             let base_step = self.ibs_haps.batch_start_step(b);
             let pairs = self.ibs_haps.sample_batch_pairs(b, sample);
@@ -177,9 +230,14 @@ impl<'a> BasicPhaseStates<'a> {
                 if ibs_hap1 >= 0 {
                     self.add_ibs_hap(ibs_hap1 as usize, step);
                 }
-                let ibs_hap2 = pair[1];
-                if ibs_hap2 >= 0 {
-                    self.add_ibs_hap(ibs_hap2 as usize, step);
+                let skip_pair1 = (fpd.is_stage1_step_all_1n(step)
+                    || fpd.stage1_targ_gt.samples().is_hemizygous(sample))
+                    && fpd.is_stage1_step_haploid(step);
+                if !skip_pair1 {
+                    let ibs_hap2 = pair[1];
+                    if ibs_hap2 >= 0 {
+                        self.add_ibs_hap(ibs_hap2 as usize, step);
+                    }
                 }
             }
         }
@@ -457,16 +515,20 @@ impl<'a> BasicPhaseStates<'a> {
     fn fill_q_with_random_haps(&mut self, sample: usize) {
         debug_assert!(self.q.is_empty());
         let n_haps = self.all_haps.n_haps();
-        if n_haps <= 2 {
+        if n_haps == 0 {
             return;
         }
-        let n_states = (n_haps - 2).min(self.max_states);
+        let fpd = self.ibs_haps.fpd();
         let mut rng = fastrand::Rng::with_seed(self.ibs_haps.seed().wrapping_add(sample as u64));
+        let start = rng.usize(0..n_haps);
         let mut comp_hap_index = 0usize;
-        for _ in 0..n_states {
-            let mut h = rng.usize(0..n_haps);
-            while (h >> 1) == sample {
-                h = rng.usize(0..n_haps);
+        for off in 0..n_haps {
+            if comp_hap_index >= self.max_states {
+                break;
+            }
+            let h = (start + off) % n_haps;
+            if !is_valid_template_hap(fpd, sample, h) {
+                continue;
             }
             if self.hap_state[h].0 != self.cur_gen {
                 self.q.push(Reverse(CompHapSegment {
@@ -480,6 +542,33 @@ impl<'a> BasicPhaseStates<'a> {
             }
         }
     }
+}
+
+#[inline]
+pub(crate) fn is_valid_template_hap(fpd: &FixedPhaseData, sample: usize, h: usize) -> bool {
+    let own = fpd.sample_hap_range_in_all_haps(sample);
+    if own.contains(&h) {
+        return false;
+    }
+    let n_targ_haps = fpd.stage1_targ_gt.n_haps();
+    if h < n_targ_haps {
+        let s = h >> 1;
+        if fpd.stage1_all_female_absent && fpd.stage1_targ_gt.samples().is_female(s) {
+            return false;
+        }
+        if fpd.stage1_all_haploid
+            && (h & 1) == 1
+            && fpd.stage1_targ_gt.samples().is_site_hemizygous_all1n(
+                s,
+                true,
+                fpd.stage1_all_female_absent,
+                fpd.stage1_all_1n,
+            )
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// In-place 64x64 SWAR bit-matrix transpose (Hacker's Delight).

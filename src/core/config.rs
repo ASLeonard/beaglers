@@ -191,8 +191,8 @@ pub struct Config {
     pub map: Option<PathBuf>,
     pub chrom_int: Option<ChromInterval>,
     pub haploid_regions: HaploidRegions,
-    pub sex_map: Option<PathBuf>,
-    pub haploid_samples: Option<PathBuf>,
+    pub haploid_region_files: Vec<PathBuf>,
+    pub sex_map: Vec<PathBuf>,
     pub exclude_samples: Option<PathBuf>,
     pub exclude_markers: Option<PathBuf>,
 
@@ -275,8 +275,8 @@ impl Default for Config {
             map: None,
             chrom_int: None,
             haploid_regions: HaploidRegions::default(),
-            sex_map: None,
-            haploid_samples: None,
+            haploid_region_files: Vec::new(),
+            sex_map: Vec::new(),
             exclude_samples: None,
             exclude_markers: None,
 

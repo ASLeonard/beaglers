@@ -32,9 +32,23 @@ pub struct ImpData<'a> {
     n_input_targ_haps: usize,
     n_diploid_cohort_haps: usize,
     n_haploid_cohort_haps: usize,
+    n_msy_cohort_haps: usize,
+    n_all_1n_cohort_haps: usize,
     ref_haploid_mask: Option<BitArray>,
+    all_ref_haploid: bool,
+    ref_female_absent_mask: Option<BitArray>,
+    all_ref_female_absent: bool,
+    ref_all_1n_mask: Option<BitArray>,
+    all_ref_all_1n: bool,
+    ref_non_recomb_mask: Option<BitArray>,
+    all_non_recombinant: bool,
+    pab_cluster_break: Option<BitArray>,
+    fa_cluster_break: Option<BitArray>,
+    cluster_haploid: Option<BitArray>,
     all_targ_haploid: bool,
     has_hemizygous_haploid_sites: bool,
+    has_female_absent_sites: bool,
+    has_all_1n_sites: bool,
     n_haps: usize,
 }
 
@@ -124,7 +138,12 @@ impl<'a> ImpData<'a> {
         let targ_clust_start_end = if config.cluster <= 0.0 {
             (0..=targ_pos.len()).collect()
         } else {
-            let block_end = targ_block_end(ref_gt, targ_to_ref);
+            let block_end = targ_block_end(
+                ref_gt,
+                targ_to_ref,
+                phased_targ.markers(),
+                &config.haploid_regions,
+            );
             targ_clust_start_end(&targ_pos, &block_end, config.cluster)
         };
         let pos = mid_pos(&targ_pos, &targ_clust_start_end);
@@ -139,16 +158,33 @@ impl<'a> ImpData<'a> {
             .sum();
         let n_diploid_cohort_haps = cohort_samples.n_bio_haps(false);
         let n_haploid_cohort_haps = cohort_samples.n_bio_haps(true);
-        let ref_haploid_mask = config
-            .haploid_regions
-            .marker_mask(ref_gt.markers())
-            .map(|(mask, _)| mask);
+        let n_msy_cohort_haps = cohort_samples.n_bio_haps_for_site_all1n(true, true, false);
+        let n_all_1n_cohort_haps = cohort_samples.n_bio_haps_for_site_all1n(true, false, true);
+        let ref_masks = config.haploid_regions.marker_masks(ref_gt.markers());
+        let (ref_haploid_mask, all_ref_haploid) = match ref_masks.haploid {
+            Some((mask, all_hap)) => (Some(mask), all_hap),
+            None => (None, false),
+        };
+        let (ref_female_absent_mask, all_ref_female_absent) = match ref_masks.female_absent {
+            Some((mask, all_fa)) => (Some(mask), all_fa),
+            None => (None, false),
+        };
+        let (ref_all_1n_mask, all_ref_all_1n) = match ref_masks.all_1n {
+            Some((mask, is_all)) => (Some(mask), is_all),
+            None => (None, false),
+        };
+        let (ref_non_recomb_mask, all_non_recombinant) = match ref_masks.non_recombinant {
+            Some((mask, all_nr)) => (Some(mask), all_nr),
+            None => (None, false),
+        };
         let all_targ_haploid = config
             .haploid_regions
             .marker_mask(phased_targ.markers())
             .is_some_and(|(_, all)| all);
         let has_hemizygous_haploid_sites =
             ref_haploid_mask.is_some() && cohort_samples.any_hemizygous();
+        let has_female_absent_sites = ref_female_absent_mask.is_some();
+        let has_all_1n_sites = ref_all_1n_mask.is_some();
         let n_haps = n_ref_haps + n_targ_haps;
 
         let coder = HaplotypeCoder::new(restrict_ref, phased_targ)?;
@@ -171,7 +207,61 @@ impl<'a> ImpData<'a> {
             .collect();
         // Stage 2 copies strictly from n_ref_haps; do not scale err by target batch size.
         let err_prob = compute_err_probs(config.err(n_ref_haps), &targ_clust_start_end);
-        let p_recomb = compute_p_recomb(config.ne, n_ref_haps, &pos);
+        let mut p_recomb = compute_p_recomb(config.ne, n_ref_haps, &pos);
+        let (pab_cluster_break, fa_cluster_break, cluster_haploid) = if ref_haploid_mask.is_some()
+        {
+            let n_bio_x_ref_haps = if ref_gt.is_compacted() {
+                n_ref_haps
+            } else {
+                ref_gt.samples().n_bio_haps_for_site(true, false).max(1)
+            };
+            let c_x = -0.04 * (0.75 * config.ne as f64) / (n_bio_x_ref_haps as f64);
+            let mut ch = BitArray::new(n_clusters);
+            let mut pab: Option<BitArray> = None;
+            let mut fa_break: Option<BitArray> = None;
+            let mut prev_props = config.haploid_regions.props_at(
+                ref_gt.markers().chrom_idx(ref_cluster_start[0]),
+                ref_gt.markers().pos(ref_cluster_start[0]),
+            );
+            if prev_props.is_some() {
+                ch.set(0);
+            }
+            for c in 1..n_clusters {
+                let rm = ref_cluster_start[c];
+                let cur_props = config
+                    .haploid_regions
+                    .props_at(ref_gt.markers().chrom_idx(rm), ref_gt.markers().pos(rm));
+                if cur_props.is_some() {
+                    ch.set(c);
+                }
+                if cur_props != prev_props {
+                    pab.get_or_insert_with(|| BitArray::new(n_clusters)).set(c);
+                    p_recomb[c] = 1.0;
+                }
+                if cur_props.is_some_and(|p| p.is_female_absent())
+                    != prev_props.is_some_and(|p| p.is_female_absent())
+                {
+                    fa_break
+                        .get_or_insert_with(|| BitArray::new(n_clusters))
+                        .set(c);
+                }
+                if prev_props.is_some_and(|p| !p.recombinant)
+                    && cur_props.is_some_and(|p| !p.recombinant)
+                {
+                    p_recomb[c] = 0.0;
+                } else if prev_props
+                    .is_some_and(|p| p.recombinant && !p.is_female_absent() && !p.is_all_1n())
+                    && cur_props
+                        .is_some_and(|p| p.recombinant && !p.is_female_absent() && !p.is_all_1n())
+                {
+                    p_recomb[c] = -((c_x * (pos[c] - pos[c - 1])).exp_m1()) as f32;
+                }
+                prev_props = cur_props;
+            }
+            (pab, fa_break, Some(ch))
+        } else {
+            (None, None, None)
+        };
         let weight = compute_weights(ref_gt.markers(), &ref_cluster_start, &ref_cluster_end, map)?;
 
         Ok(Self {
@@ -194,9 +284,23 @@ impl<'a> ImpData<'a> {
             n_input_targ_haps,
             n_diploid_cohort_haps,
             n_haploid_cohort_haps,
+            n_msy_cohort_haps,
+            n_all_1n_cohort_haps,
             ref_haploid_mask,
+            all_ref_haploid,
+            ref_female_absent_mask,
+            all_ref_female_absent,
+            ref_all_1n_mask,
+            all_ref_all_1n,
+            ref_non_recomb_mask,
+            all_non_recombinant,
+            pab_cluster_break,
+            fa_cluster_break,
+            cluster_haploid,
             all_targ_haploid,
             has_hemizygous_haploid_sites,
+            has_female_absent_sites,
+            has_all_1n_sites,
             n_haps,
         })
     }
@@ -242,8 +346,100 @@ impl<'a> ImpData<'a> {
     }
 
     #[inline]
+    pub fn is_ref_marker_female_absent(&self, ref_marker: usize) -> bool {
+        self.ref_female_absent_mask
+            .as_ref()
+            .is_some_and(|m| m.get(ref_marker))
+    }
+
+    #[inline]
+    pub fn is_all_ref_female_absent(&self) -> bool {
+        self.all_ref_female_absent
+    }
+
+    #[inline]
+    pub fn is_ref_marker_all_1n(&self, ref_marker: usize) -> bool {
+        self.ref_all_1n_mask
+            .as_ref()
+            .is_some_and(|m| m.get(ref_marker))
+    }
+
+    #[inline]
+    pub fn is_all_ref_all_1n(&self) -> bool {
+        self.all_ref_all_1n
+    }
+
+    #[inline]
+    pub fn has_all_1n_sites(&self) -> bool {
+        self.has_all_1n_sites
+    }
+
+    #[inline]
+    pub fn is_ref_marker_non_recomb(&self, ref_marker: usize) -> bool {
+        self.ref_non_recomb_mask
+            .as_ref()
+            .is_some_and(|m| m.get(ref_marker))
+    }
+
+    #[inline]
+    pub fn is_all_non_recombinant(&self) -> bool {
+        self.all_non_recombinant
+    }
+
+    #[inline]
+    pub fn is_all_ref_haploid(&self) -> bool {
+        self.all_ref_haploid
+    }
+
+    #[inline]
+    pub fn is_fa_cluster_break(&self, cluster: usize) -> bool {
+        self.fa_cluster_break
+            .as_ref()
+            .is_some_and(|m| m.get(cluster))
+    }
+
+    /// Returns `true` when every reference marker covered by `active` (including flanking subcluster
+    /// boundaries) lies inside a haploid region.
+    #[inline]
+    pub fn are_active_clusters_purely_haploid(&self, active: std::ops::Range<usize>) -> bool {
+        let Some(ref hm) = self.ref_haploid_mask else {
+            return false;
+        };
+        if active.is_empty() {
+            return true;
+        }
+        let lo = self.ref_cluster_start[active.start.saturating_sub(1)];
+        let hi_c = active.end.min(self.n_clusters.saturating_sub(1));
+        let hi = self.ref_cluster_end[hi_c];
+        (lo..hi).all(|m| hm.get(m))
+    }
+
+    #[inline]
+    pub fn has_pab_cluster_breaks(&self) -> bool {
+        self.pab_cluster_break.is_some()
+    }
+
+    #[inline]
+    pub fn is_pab_cluster_break(&self, cluster: usize) -> bool {
+        self.pab_cluster_break
+            .as_ref()
+            .is_some_and(|m| m.get(cluster))
+    }
+
+    #[inline]
+    pub fn is_cluster_haploid(&self, cluster: usize) -> bool {
+        self.cluster_haploid
+            .as_ref()
+            .is_some_and(|m| m.get(cluster))
+    }
+
+    #[inline]
     pub fn n_bio_haps_for_ref_marker(&self, ref_marker: usize) -> usize {
-        if self.is_ref_marker_haploid(ref_marker) {
+        if self.is_ref_marker_female_absent(ref_marker) {
+            self.n_msy_cohort_haps
+        } else if self.is_ref_marker_all_1n(ref_marker) {
+            self.n_all_1n_cohort_haps
+        } else if self.is_ref_marker_haploid(ref_marker) {
             self.n_haploid_cohort_haps
         } else {
             self.n_diploid_cohort_haps
@@ -252,7 +448,7 @@ impl<'a> ImpData<'a> {
 
     #[inline]
     pub fn has_hemizygous_haploid_sites(&self) -> bool {
-        self.has_hemizygous_haploid_sites
+        self.has_hemizygous_haploid_sites || self.has_female_absent_sites || self.has_all_1n_sites
     }
 
     #[inline]
@@ -398,13 +594,35 @@ fn cum_pos(markers: &MarkerTable, map: &GeneticMap) -> Result<Vec<f64>> {
     Ok(cum_pos)
 }
 
-fn targ_block_end(ref_gt: &RefPanel, targ_to_ref: &[usize]) -> Vec<usize> {
+fn targ_block_end(
+    ref_gt: &RefPanel,
+    targ_to_ref: &[usize],
+    targ_markers: &MarkerTable,
+    haploid_regions: &crate::core::HaploidRegions,
+) -> Vec<usize> {
     let mut list = Vec::with_capacity((targ_to_ref.len() >> 2).max(1));
     let mut prev_ref_idx: Option<usize> = None;
+    let check_haploid = !haploid_regions.is_empty();
+    let mut prev_props = if check_haploid && !targ_markers.is_empty() {
+        haploid_regions.props_at(targ_markers.chrom_idx(0), targ_markers.pos(0))
+    } else {
+        None
+    };
     for (j, &ref_idx) in targ_to_ref.iter().enumerate() {
+        let mut broke = false;
+        if check_haploid && j > 0 {
+            let cur_props =
+                haploid_regions.props_at(targ_markers.chrom_idx(j), targ_markers.pos(j));
+            if cur_props != prev_props {
+                list.push(j);
+                broke = true;
+            }
+            prev_props = cur_props;
+        }
         let rec = ref_gt.record(ref_idx);
         if matches!(rec, RefRecord::SeqCoded { .. }) {
-            if let Some(prev) = prev_ref_idx
+            if !broke
+                && let Some(prev) = prev_ref_idx
                 && !rec.same_seq_block(ref_gt.record(prev))
             {
                 list.push(j);

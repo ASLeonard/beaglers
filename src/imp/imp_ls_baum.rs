@@ -102,6 +102,57 @@ fn accumulate_mismatch_bits_row(
     }
 }
 
+fn apply_mixed_ref_male_multiplicity(
+    imp_data: &ImpData<'_>,
+    states: &mut crate::imp::ImpStates,
+    n_states: usize,
+    weights: &mut [f32],
+) {
+    let ref_gt = imp_data.ref_gt();
+    if ref_gt.is_compacted() || !ref_gt.has_haploid_skip_mask(false) {
+        return;
+    }
+    let Some(c_hap) = (0..imp_data.n_clusters()).find(|&c| imp_data.is_cluster_haploid(c)) else {
+        return;
+    };
+    let ref_m = imp_data.ref_cluster_start(c_hap);
+    let is_fa = imp_data.is_ref_marker_female_absent(ref_m);
+    let ref_samples = ref_gt.samples();
+    let n_ref_samples = ref_samples.len();
+    states.reset_segment_cursor(n_states);
+    states.advance_to_cluster(c_hap, n_states);
+    let active = states.active_haps(n_states);
+    let mut seen = vec![0u8; n_ref_samples];
+    for &raw_h in active {
+        let h = raw_h as usize;
+        let s = h >> 1;
+        if ref_samples.is_hemizygous(s) {
+            seen[s] |= 1u8 << (h & 1);
+        }
+    }
+    let mut changed = false;
+    for (j, &raw_h) in active.iter().enumerate() {
+        let h = raw_h as usize;
+        let s = h >> 1;
+        if is_fa && ref_gt.is_hap_skipped_at_haploid(h, true) {
+            weights[j] = 0.0;
+            changed = true;
+        } else if ref_samples.is_hemizygous(s) && seen[s] == 0b11 {
+            weights[j] *= 0.5;
+            changed = true;
+        }
+    }
+    if changed {
+        let sum: f32 = weights[..n_states].iter().sum();
+        if sum > 0.0 {
+            let inv = 1.0 / sum;
+            for w in &mut weights[..n_states] {
+                *w *= inv;
+            }
+        }
+    }
+}
+
 fn finalize_weights_from_mismatches(mismatch_counts: &[u32], out_weights: &mut Vec<f32>) {
     let n_states = mismatch_counts.len();
     out_weights.resize(n_states, 0.0);
@@ -193,7 +244,7 @@ fn eval_flanked_center<'a>(
 fn finalize_hap_err(base_err: f32, flanked_sites: usize, isolated_errs: usize) -> f32 {
     let raw = ((isolated_errs as f32) * AUTO_ERR_SCALE + base_err * AUTO_ERR_PRIOR_N)
         / ((flanked_sites as f32) + AUTO_ERR_PRIOR_N);
-    raw.clamp(base_err, 0.02_f32)
+    raw.clamp(base_err, 0.02_f32.max(base_err))
 }
 
 /// Estimates a per-target-haplotype genotyping/phasing emission error rate from isolated
@@ -339,6 +390,27 @@ impl ImpLSBaum {
         let active_start = active_clusters.start;
         let active_end = active_clusters.end;
         let active_len = active_end.saturating_sub(active_start);
+        if imp_data.is_all_ref_female_absent() && imp_data.targ_samples().is_female(targ_hap >> 1)
+        {
+            scratch.cluster_spans.clear();
+            scratch.cluster_spans.resize(active_len, (0, 0));
+            scratch.rev_cand_q16.clear();
+            return 0;
+        }
+        let is_hemi_sample = imp_data.is_all_ref_all_1n()
+            || (imp_data.has_hemizygous_haploid_sites()
+                && imp_data.targ_samples().is_hemizygous(targ_hap >> 1));
+        let is_odd_hap = (targ_hap & 1) == 1;
+        if is_hemi_sample
+            && is_odd_hap
+            && imp_data.is_all_ref_haploid()
+            && imp_data.is_all_targ_haploid()
+        {
+            scratch.cluster_spans.clear();
+            scratch.cluster_spans.resize(active_len, (0, 0));
+            scratch.rev_cand_q16.clear();
+            return 0;
+        }
         let active_pbwt_targ = if let Some(tv) = pbwt_targ {
             Some(tv)
         } else if imp_data.is_single_marker_clusters()
@@ -395,8 +467,12 @@ impl ImpLSBaum {
         let is_full_window = hmm_start == 0 && hmm_range.end == imp_data.n_clusters();
         let need_auto_err = imp_data.config().err.is_none();
 
+        enum WeightSrc<'a> {
+            Scratch,
+            Slice(&'a [f32]),
+        }
         let auto_hap_err: Option<f32>;
-        let state_weights_slice: &[f32] = if is_full_window {
+        let weight_src: WeightSrc<'_> = if is_full_window {
             auto_hap_err = if need_auto_err {
                 let base_err = imp_data.config().err(imp_data.n_ref_haps());
                 Some(estimate_hap_err(
@@ -415,7 +491,7 @@ impl ImpLSBaum {
                 &mut scratch.prior_match_counts,
                 &mut scratch.state_weights,
             );
-            &scratch.state_weights[..n_states]
+            WeightSrc::Scratch
         } else {
             let cached_err = if need_auto_err {
                 cached_hap_errs.and_then(|c| {
@@ -430,7 +506,7 @@ impl ImpLSBaum {
                 && (!need_auto_err || cached_err.is_some())
             {
                 auto_hap_err = cached_err;
-                w_box.as_ref()
+                WeightSrc::Slice(w_box.as_ref())
             } else {
                 let base_err = imp_data.config().err(imp_data.n_ref_haps());
                 let eval_err = need_auto_err && cached_err.is_none();
@@ -483,11 +559,45 @@ impl ImpLSBaum {
                     None
                 };
                 if let Some(cache) = cached_hap_weights {
-                    cache[targ_hap]
+                    let w_ref = cache[targ_hap]
                         .get_or_init(|| scratch.state_weights[..n_states].into())
-                        .as_ref()
+                        .as_ref();
+                    WeightSrc::Slice(w_ref)
                 } else {
-                    &scratch.state_weights[..n_states]
+                    WeightSrc::Scratch
+                }
+            }
+        };
+
+        let state_weights_final: Option<&[f32]> = {
+            let needs_mixed_mult = !imp_data.ref_gt().is_compacted()
+                && imp_data.ref_gt().has_haploid_skip_mask(false);
+            match weight_src {
+                WeightSrc::Scratch => {
+                    if needs_mixed_mult {
+                        apply_mixed_ref_male_multiplicity(
+                            imp_data,
+                            &mut scratch.states,
+                            n_states,
+                            &mut scratch.state_weights[..n_states],
+                        );
+                    }
+                    Some(&scratch.state_weights[..n_states])
+                }
+                WeightSrc::Slice(w_src) => {
+                    if needs_mixed_mult {
+                        scratch.state_weights.resize(n_states, 0.0);
+                        scratch.state_weights[..n_states].copy_from_slice(&w_src[..n_states]);
+                        apply_mixed_ref_male_multiplicity(
+                            imp_data,
+                            &mut scratch.states,
+                            n_states,
+                            &mut scratch.state_weights[..n_states],
+                        );
+                        Some(&scratch.state_weights[..n_states])
+                    } else {
+                        Some(w_src)
+                    }
                 }
             }
         };
@@ -511,7 +621,7 @@ impl ImpLSBaum {
             },
             |lm| imp_data.p_recomb(hmm_start + lm),
             &scratch.alleles_match_bits,
-            Some(state_weights_slice),
+            state_weights_final,
             &mut scratch.chk_rows,
             &mut scratch.chk_sums,
             &mut scratch.block_fwd,
@@ -2602,6 +2712,11 @@ mod tests {
         let expected = (5.0 * AUTO_ERR_SCALE + base_err * AUTO_ERR_PRIOR_N)
             / (flanked_noisy as f32 + AUTO_ERR_PRIOR_N);
         assert!((est_noisy - expected).abs() < 1e-6);
+
+        // Small reference panels (or explicit --err > 0.02) must not panic in clamp().
+        let (est_high_base, _, _) =
+            estimate_hap_err_with_counts(&noisy, n_clusters, n_states, 0.0585_f32);
+        assert_eq!(est_high_base, 0.0585_f32);
     }
 
     #[test]

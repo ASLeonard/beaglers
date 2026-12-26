@@ -8,6 +8,7 @@ use crate::core::marker::MarkerTable;
 use crate::core::sample::SampleTable;
 use anyhow::{Result, bail};
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -109,6 +110,14 @@ impl BitArray {
     #[inline]
     pub fn clear_all(&mut self) {
         self.words.fill(0);
+    }
+
+    #[inline]
+    pub fn or_assign(&mut self, other: &Self) {
+        debug_assert_eq!(self.size, other.size);
+        for (dst, &src) in self.words.iter_mut().zip(other.words.iter()) {
+            *dst |= src;
+        }
     }
 
     /// Reads 8 consecutive bits starting at `bit_start` as a little-endian `u8`.
@@ -297,6 +306,19 @@ impl HaplotypeMatrix {
         let expected_haps = 2 * samples.len();
         if haps.len() != expected_haps {
             bail!("haps.len() ({}) != 2*samples.len() ({expected_haps})", haps.len());
+        }
+        Self::from_ref_haps(markers, samples, haps)
+    }
+
+    /// Constructs a `HaplotypeMatrix` from variable-ploidy reference haplotypes (`haps.len() <= 2 * samples.len()`).
+    pub fn from_ref_haps(
+        markers: Arc<MarkerTable>,
+        samples: Arc<SampleTable>,
+        haps: Vec<BitArray>,
+    ) -> Result<Self> {
+        let max_haps = 2 * samples.len();
+        if haps.len() > max_haps {
+            bail!("haps.len() ({}) > 2*samples.len() ({max_haps})", haps.len());
         }
         let expected_bits = markers.total_hap_bits() as usize;
         for (h, ba) in haps.iter().enumerate() {
@@ -791,32 +813,55 @@ impl TargetRow {
     }
 
     /// Masks any contradictory heterozygous calls (`a1 >= 0 && a2 >= 0 && a1 != a2`) for
-    /// hemizygous samples to missing (`-1, -1`). Returns `None` if nothing changed.
-    pub fn sanitize_hemizygous_hets(&self, samples: &SampleTable) -> Option<(Self, usize)> {
-        if !samples.any_hemizygous() {
+    /// hemizygous samples (all samples when `is_all_1n`; and, when `is_female_absent`, any
+    /// non-missing call for female samples) to missing (`-1, -1`).
+    /// Returns `(new_row, het_masked_count)` or `None` if nothing changed.
+    pub fn sanitize_hemizygous_hets(
+        &self,
+        samples: &SampleTable,
+        is_female_absent: bool,
+    ) -> Option<(Self, usize)> {
+        self.sanitize_hemizygous_hets_all1n(samples, is_female_absent, false)
+    }
+
+    pub fn sanitize_hemizygous_hets_all1n(
+        &self,
+        samples: &SampleTable,
+        is_female_absent: bool,
+        is_all_1n: bool,
+    ) -> Option<(Self, usize)> {
+        if !samples.any_hemizygous() && !is_female_absent && !is_all_1n {
             return None;
         }
         let n_samples = samples.len();
         match self {
             Self::PhasedBiallelic(bytes) => {
-                let mut has_het = false;
+                let mut needs_change = false;
                 for s in 0..n_samples {
-                    if samples.is_hemizygous(s) {
+                    if is_female_absent && samples.is_female(s) {
+                        needs_change = true;
+                        break;
+                    }
+                    if samples.is_site_hemizygous_all1n(s, true, is_female_absent, is_all_1n) {
                         let code = (bytes[s >> 2] >> ((s & 3) << 1)) & 0b11;
                         if code == 1 || code == 2 {
-                            has_het = true;
+                            needs_change = true;
                             break;
                         }
                     }
                 }
-                if !has_het {
+                if !needs_change {
                     return None;
                 }
                 let mut data = vec![0u8; n_samples.div_ceil(2)];
                 let mut count = 0usize;
                 for s in 0..n_samples {
                     let mut code = (bytes[s >> 2] >> ((s & 3) << 1)) & 0b11;
-                    if samples.is_hemizygous(s) && (code == 1 || code == 2) {
+                    if is_female_absent && samples.is_female(s) {
+                        code = 8;
+                    } else if samples.is_site_hemizygous_all1n(s, true, is_female_absent, is_all_1n)
+                        && (code == 1 || code == 2)
+                    {
                         code = 8;
                         count += 1;
                     }
@@ -835,14 +880,19 @@ impl TargetRow {
                 let mut count = 0usize;
                 let mut new_data: Option<Box<[u8]>> = None;
                 for s in 0..n_samples {
-                    if samples.is_hemizygous(s) {
-                        let shift = (s & 1) << 2;
-                        let code = (data[s >> 1] >> shift) & 0x0F;
-                        if matches!(code, 1 | 2 | 5 | 6) {
+                    let shift = (s & 1) << 2;
+                    let code = (data[s >> 1] >> shift) & 0x0F;
+                    if is_female_absent && samples.is_female(s) {
+                        if code != 8 {
                             let buf = new_data.get_or_insert_with(|| data.clone());
                             buf[s >> 1] = (buf[s >> 1] & !(0x0F << shift)) | (8 << shift);
-                            count += 1;
                         }
+                    } else if samples.is_site_hemizygous_all1n(s, true, is_female_absent, is_all_1n)
+                        && matches!(code, 1 | 2 | 5 | 6)
+                    {
+                        let buf = new_data.get_or_insert_with(|| data.clone());
+                        buf[s >> 1] = (buf[s >> 1] & !(0x0F << shift)) | (8 << shift);
+                        count += 1;
                     }
                 }
                 new_data.map(|d| {
@@ -860,14 +910,19 @@ impl TargetRow {
                 let mut count = 0usize;
                 let mut new_bytes: Option<Box<[u8]>> = None;
                 for s in 0..n_samples {
-                    if samples.is_hemizygous(s) {
-                        let shift = (s & 3) << 1;
-                        let code = (bytes[s >> 2] >> shift) & 0b11;
-                        if code == 0b10 {
+                    let shift = (s & 3) << 1;
+                    let code = (bytes[s >> 2] >> shift) & 0b11;
+                    if is_female_absent && samples.is_female(s) {
+                        if code != 0b01 {
                             let buf = new_bytes.get_or_insert_with(|| bytes.clone());
                             buf[s >> 2] = (buf[s >> 2] & !(0b11 << shift)) | (0b01 << shift);
-                            count += 1;
                         }
+                    } else if samples.is_site_hemizygous_all1n(s, true, is_female_absent, is_all_1n)
+                        && code == 0b10
+                    {
+                        let buf = new_bytes.get_or_insert_with(|| bytes.clone());
+                        buf[s >> 2] = (buf[s >> 2] & !(0b11 << shift)) | (0b01 << shift);
+                        count += 1;
                     }
                 }
                 new_bytes.map(|b| (Self::PackedBed(b), count))
@@ -879,18 +934,28 @@ impl TargetRow {
                 let mut new_alleles: Option<Vec<i16>> = None;
                 let mut new_phased: Option<BitArray> = None;
                 for s in 0..n_samples {
-                    if samples.is_hemizygous(s) {
-                        let h = s << 1;
-                        let a1 = alleles[h];
-                        let a2 = alleles[h | 1];
-                        if a1 >= 0 && a2 >= 0 && a1 != a2 {
+                    let h = s << 1;
+                    let a1 = alleles[h];
+                    let a2 = alleles[h | 1];
+                    if is_female_absent && samples.is_female(s) {
+                        if a1 >= 0 || a2 >= 0 {
                             let al_buf = new_alleles.get_or_insert_with(|| alleles.to_vec());
                             let ph_buf = new_phased.get_or_insert_with(|| phased.clone());
                             al_buf[h] = -1;
                             al_buf[h | 1] = -1;
                             ph_buf.clear(s);
-                            count += 1;
                         }
+                    } else if samples.is_site_hemizygous_all1n(s, true, is_female_absent, is_all_1n)
+                        && a1 >= 0
+                        && a2 >= 0
+                        && a1 != a2
+                    {
+                        let al_buf = new_alleles.get_or_insert_with(|| alleles.to_vec());
+                        let ph_buf = new_phased.get_or_insert_with(|| phased.clone());
+                        al_buf[h] = -1;
+                        al_buf[h | 1] = -1;
+                        ph_buf.clear(s);
+                        count += 1;
                     }
                 }
                 match (new_alleles, new_phased) {
@@ -1359,18 +1424,23 @@ impl TargetGT {
         }
     }
 
-    /// Masks any contradictory heterozygous input genotypes for hemizygous samples
-    /// at markers inside `regions` to missing (`-1, -1`). Returns the count masked.
+    /// Masks contradictory heterozygous input genotypes for hemizygous samples (and any
+    /// non-missing input genotypes for female samples on `female_absent` MSY markers) to missing.
+    /// Returns the count of contradictory heterozygous genotypes masked.
     pub fn sanitize_haploid_regions(&mut self, regions: &crate::core::HaploidRegions) -> usize {
-        if regions.is_empty() || !self.samples.any_hemizygous() {
+        if regions.is_empty() {
             return 0;
         }
         let ov = self.spliced_overlap_markers();
         let mut replaced = 0usize;
         let mut any_row_changed = false;
         for m in ov..self.n_markers() {
-            if regions.contains(self.markers.chrom_idx(m), self.markers.pos(m))
-                && let Some((new_row, cnt)) = self.rows[m].sanitize_hemizygous_hets(&self.samples)
+            if let Some(props) = regions.props_at(self.markers.chrom_idx(m), self.markers.pos(m))
+                && let Some((new_row, cnt)) = self.rows[m].sanitize_hemizygous_hets_all1n(
+                    &self.samples,
+                    props.is_female_absent(),
+                    props.is_all_1n(),
+                )
             {
                 self.rows[m] = Arc::new(new_row);
                 replaced += cnt;
@@ -1379,9 +1449,11 @@ impl TargetGT {
         }
         if any_row_changed {
             self.all_phased = self.rows.iter().all(|r| r.is_all_phased());
-            log::warn!(
-                "Masked {replaced} contradictory heterozygous input genotype(s) for hemizygous samples in haploid region(s) to missing"
-            );
+            if replaced > 0 {
+                log::warn!(
+                    "Masked {replaced} contradictory heterozygous input genotype(s) for hemizygous samples in haploid region(s) to missing"
+                );
+            }
         }
         replaced
     }
@@ -1516,6 +1588,17 @@ impl TargetGT {
         max_carriers: usize,
         restrict_ref_gt: Option<&RefPanel>,
     ) -> Vec<Vec<CarrierList>> {
+        self.carriers_with_mask(max_carriers, restrict_ref_gt, None)
+    }
+
+    /// Computes per-marker, per-allele carrier sample lists, optionally excluding known female
+    /// target samples at `female_absent` (MSY) sites and respecting compacted reference ploidy.
+    pub fn carriers_with_mask(
+        &self,
+        max_carriers: usize,
+        restrict_ref_gt: Option<&RefPanel>,
+        female_absent_mask: Option<&BitArray>,
+    ) -> Vec<Vec<CarrierList>> {
         let n_markers = self.n_markers();
         let n_targ_samples = self.n_samples();
         let n_ref_samples = restrict_ref_gt.map_or(0, |r| r.n_samples());
@@ -1525,6 +1608,7 @@ impl TargetGT {
             let n_alleles = self.markers.n_alleles(m) as usize;
             let mut lists: Vec<Vec<u32>> = vec![Vec::new(); n_alleles];
             let mut hi_freq_alleles = 0usize;
+            let is_fa = female_absent_mask.is_some_and(|bm| bm.get(m));
 
             #[inline(always)]
             fn push_carrier(
@@ -1545,6 +1629,7 @@ impl TargetGT {
 
             if n_alleles == 2
                 && m >= spliced_ov
+                && !is_fa
                 && let TargetRow::PackedBed(bytes) = self.rows[m].as_ref()
             {
                 let full_bytes = n_targ_samples >> 2;
@@ -1576,6 +1661,9 @@ impl TargetGT {
                 }
             } else if n_alleles > 0 {
                 for s in 0..n_targ_samples {
+                    if is_fa && self.samples.is_female(s) {
+                        continue;
+                    }
                     let h1 = s << 1;
                     let a1 = self.allele(m, h1);
                     let a2 = self.allele(m, h1 | 1);
@@ -1607,13 +1695,24 @@ impl TargetGT {
                 && let Some(ref_gt) = restrict_ref_gt
             {
                 for s in 0..n_ref_samples {
-                    let h1 = s << 1;
-                    let a1 = ref_gt.allele(m, h1) as usize;
-                    let a2 = ref_gt.allele(m, h1 | 1) as usize;
+                    let h_range = ref_gt.sample_hap_range(s);
+                    if h_range.is_empty() {
+                        continue;
+                    }
+                    if is_fa && ref_gt.is_hap_skipped_at_haploid(h_range.start, true) {
+                        continue;
+                    }
                     let shifted = (n_targ_samples + s) as u32;
-                    push_carrier(&mut lists, a1, shifted, max_carriers, &mut hi_freq_alleles);
-                    if a2 != a1 {
-                        push_carrier(&mut lists, a2, shifted, max_carriers, &mut hi_freq_alleles);
+                    let mut prev_al: Option<usize> = None;
+                    for h in h_range {
+                        if is_fa && ref_gt.is_hap_skipped_at_haploid(h, true) {
+                            continue;
+                        }
+                        let a = ref_gt.allele(m, h) as usize;
+                        if prev_al != Some(a) {
+                            push_carrier(&mut lists, a, shifted, max_carriers, &mut hi_freq_alleles);
+                            prev_al = Some(a);
+                        }
                     }
                     if hi_freq_alleles == n_alleles {
                         break;
@@ -1812,12 +1911,20 @@ impl RefRecord {
     }
 }
 
-/// Phased, non-missing reference panel (`beagle5/vcf/RefGT.java`).
+/// Phased reference panel (`beagle5/vcf/RefGT.java`), supporting variable-ploidy
+/// (`0n`/`1n`/`2n`) compaction on all-haploid windows and skip masks on mixed PAR+haploid windows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefPanel {
     markers: Arc<MarkerTable>,
     samples: Arc<SampleTable>,
     records: Vec<RefRecord>,
+    n_haps: usize,
+    hap_offsets: Option<Arc<[u32]>>,
+    msy_missing_samples: Option<Arc<BitArray>>,
+    haploid_gt_samples: Option<Arc<BitArray>>,
+    haploid_skip_haps: Option<Arc<BitArray>>,
+    msy_skip_haps: Option<Arc<BitArray>>,
+    haploid_prepared: bool,
 }
 
 impl RefPanel {
@@ -1833,11 +1940,287 @@ impl RefPanel {
                 records.len()
             );
         }
+        let n_haps = 2 * samples.len();
         Ok(Self {
             markers,
             samples,
             records,
+            n_haps,
+            hap_offsets: None,
+            msy_missing_samples: None,
+            haploid_gt_samples: None,
+            haploid_skip_haps: None,
+            msy_skip_haps: None,
+            haploid_prepared: false,
         })
+    }
+
+    pub fn set_msy_missing_samples(&mut self, mask: Arc<BitArray>) {
+        self.msy_missing_samples = Some(mask);
+    }
+
+    pub fn set_haploid_gt_samples(&mut self, mask: Arc<BitArray>) {
+        self.haploid_gt_samples = Some(mask);
+    }
+
+    #[inline]
+    pub fn is_msy_missing_sample(&self, sample: usize) -> bool {
+        self.msy_missing_samples
+            .as_ref()
+            .is_some_and(|m| m.get(sample))
+    }
+
+    #[inline]
+    pub fn has_haploid_gt_samples(&self) -> bool {
+        self.haploid_gt_samples.is_some()
+    }
+
+    #[inline]
+    pub fn is_haploid_gt_sample(&self, sample: usize) -> bool {
+        self.haploid_gt_samples
+            .as_ref()
+            .is_some_and(|m| m.get(sample))
+    }
+
+    #[inline]
+    pub fn is_compacted(&self) -> bool {
+        self.hap_offsets.is_some()
+    }
+
+    #[inline]
+    pub fn has_haploid_skip_mask(&self, is_female_absent: bool) -> bool {
+        if is_female_absent {
+            self.msy_skip_haps.is_some()
+        } else {
+            self.haploid_skip_haps.is_some()
+        }
+    }
+
+    #[inline]
+    pub fn haploid_skip_mask(&self, is_female_absent: bool) -> Option<&BitArray> {
+        if is_female_absent {
+            self.msy_skip_haps.as_deref()
+        } else {
+            self.haploid_skip_haps.as_deref()
+        }
+    }
+
+    #[inline]
+    pub fn haploid_skip_mask_arc(&self, is_female_absent: bool) -> Option<&Arc<BitArray>> {
+        if is_female_absent {
+            self.msy_skip_haps.as_ref()
+        } else {
+            self.haploid_skip_haps.as_ref()
+        }
+    }
+
+    #[inline]
+    pub fn is_hap_skipped_at_haploid(&self, hap: usize, is_female_absent: bool) -> bool {
+        if is_female_absent {
+            self.msy_skip_haps.as_ref().is_some_and(|m| m.get(hap))
+        } else {
+            self.haploid_skip_haps.as_ref().is_some_and(|m| m.get(hap))
+        }
+    }
+
+    #[inline]
+    pub fn sample_hap_range(&self, sample: usize) -> Range<usize> {
+        if let Some(ref off) = self.hap_offsets {
+            (off[sample] as usize)..(off[sample + 1] as usize)
+        } else {
+            (sample << 1)..((sample << 1) + 2)
+        }
+    }
+
+    /// Deduplicates `1n` male reference haplotypes and removes `0n` MSY female/missing columns on
+    /// all-haploid windows, or populates per-haplotype skip masks on mixed PAR+haploid windows.
+    /// Idempotent across repeated calls.
+    pub fn prepare_for_haploid(&mut self, regions: &crate::core::marker::HaploidRegions) -> Result<()> {
+        if self.haploid_prepared || !regions.has_any_configured() {
+            return Ok(());
+        }
+        let masks = regions.marker_masks(&self.markers);
+        let Some((_, all_haploid)) = masks.haploid else {
+            self.haploid_prepared = true;
+            return Ok(());
+        };
+        let n_samples = self.samples.len();
+        let all_female_absent = masks.female_absent.as_ref().is_some_and(|&(_, all)| all);
+        let any_female_absent = masks.female_absent.is_some();
+        let all_1n = masks.all_1n.as_ref().is_some_and(|&(_, all)| all);
+        let any_all_1n = masks.all_1n.is_some();
+
+        if all_haploid && (all_female_absent || all_1n || (!any_female_absent && !any_all_1n)) {
+            let mut offsets = Vec::with_capacity(n_samples + 1);
+            let mut kept_old_haps = Vec::with_capacity(n_samples * 2);
+            let mut old_to_new = vec![u32::MAX; n_samples * 2];
+            offsets.push(0u32);
+            for s in 0..n_samples {
+                let msy_abs = all_female_absent
+                    && (self.samples.is_female(s)
+                        || self.msy_missing_samples.as_ref().is_some_and(|b| b.get(s)));
+                let copies = if msy_abs {
+                    0usize
+                } else if all_female_absent
+                    || all_1n
+                    || !self.samples.is_diploid(s)
+                    || self.samples.is_hemizygous(s)
+                    || self.haploid_gt_samples.as_ref().is_some_and(|b| b.get(s))
+                {
+                    1usize
+                } else {
+                    2usize
+                };
+                for c in 0..copies {
+                    let old_h = (s << 1) + c;
+                    let new_h = kept_old_haps.len() as u32;
+                    kept_old_haps.push(old_h);
+                    old_to_new[old_h] = new_h;
+                }
+                offsets.push(kept_old_haps.len() as u32);
+            }
+
+            if kept_old_haps.len() == n_samples * 2 {
+                self.haploid_prepared = true;
+                return Ok(());
+            }
+            if kept_old_haps.is_empty() {
+                bail!(
+                    "reference panel has 0 biological haplotypes after excluding female/missing samples in MSY region"
+                );
+            }
+
+            let new_n_haps = kept_old_haps.len();
+            let mut seq_cache: FxHashMap<usize, Arc<[u16]>> = FxHashMap::default();
+            let mut new_records = Vec::with_capacity(self.records.len());
+            for rec in &self.records {
+                let compacted = match rec {
+                    RefRecord::SeqCoded {
+                        block_id,
+                        hap_to_seq,
+                        seq_to_allele,
+                    } => {
+                        let key = Arc::as_ptr(hap_to_seq) as *const () as usize;
+                        let new_h2s = if let Some(cached) = seq_cache.get(&key) {
+                            Arc::clone(cached)
+                        } else {
+                            let mapped: Arc<[u16]> = kept_old_haps
+                                .iter()
+                                .map(|&old_h| hap_to_seq[old_h])
+                                .collect::<Vec<_>>()
+                                .into();
+                            seq_cache.insert(key, Arc::clone(&mapped));
+                            mapped
+                        };
+                        RefRecord::SeqCoded {
+                            block_id: *block_id,
+                            hap_to_seq: new_h2s,
+                            seq_to_allele: seq_to_allele.clone(),
+                        }
+                    }
+                    RefRecord::AlleleCoded {
+                        major_allele,
+                        minor_haps,
+                    } => {
+                        let new_minor: Vec<Box<[u32]>> = minor_haps
+                            .iter()
+                            .map(|list| {
+                                list.iter()
+                                    .filter_map(|&old_h| {
+                                        let nh = old_to_new[old_h as usize];
+                                        (nh != u32::MAX).then_some(nh)
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .into_boxed_slice()
+                            })
+                            .collect();
+                        RefRecord::AlleleCoded {
+                            major_allele: *major_allele,
+                            minor_haps: new_minor,
+                        }
+                    }
+                    RefRecord::DenseBits {
+                        bits_per_allele,
+                        words,
+                    } => {
+                        let bpa = *bits_per_allele as usize;
+                        if bpa == 0 {
+                            RefRecord::DenseBits {
+                                bits_per_allele: 0,
+                                words: Box::new([]),
+                            }
+                        } else {
+                            let total_bits = new_n_haps * bpa;
+                            let mut new_words = vec![0u64; total_bits.div_ceil(64)];
+                            let mask = (1u64 << bpa) - 1;
+                            for (new_h, &old_h) in kept_old_haps.iter().enumerate() {
+                                let al = if bpa == 1 {
+                                    (words[old_h >> 6] >> (old_h & 63)) & 1
+                                } else {
+                                    let start = old_h * bpa;
+                                    let wi = start >> 6;
+                                    let bo = start & 63;
+                                    if bo + bpa <= 64 {
+                                        (words[wi] >> bo) & mask
+                                    } else {
+                                        ((words[wi] >> bo) | (words[wi + 1] << (64 - bo))) & mask
+                                    }
+                                };
+                                if al != 0 {
+                                    let dst = new_h * bpa;
+                                    let wi = dst >> 6;
+                                    let bo = dst & 63;
+                                    new_words[wi] |= al << bo;
+                                    if bo + bpa > 64 {
+                                        new_words[wi + 1] |= al >> (64 - bo);
+                                    }
+                                }
+                            }
+                            RefRecord::DenseBits {
+                                bits_per_allele: *bits_per_allele,
+                                words: new_words.into_boxed_slice(),
+                            }
+                        }
+                    }
+                };
+                new_records.push(compacted);
+            }
+            self.records = new_records;
+            self.n_haps = new_n_haps;
+            self.hap_offsets = Some(Arc::from(offsets));
+            self.haploid_skip_haps = None;
+            self.msy_skip_haps = None;
+            self.haploid_prepared = true;
+            return Ok(());
+        }
+
+        // Mixed PAR+haploid (or mixed X+MSY) window: retain 2 slots/sample and flag skipped haps.
+        let mut hap_skip: Option<BitArray> = None;
+        let mut msy_skip: Option<BitArray> = None;
+        for s in 0..n_samples {
+            if all_1n
+                || !self.samples.is_diploid(s)
+                || self.samples.is_hemizygous(s)
+                || self.haploid_gt_samples.as_ref().is_some_and(|b| b.get(s))
+            {
+                hap_skip
+                    .get_or_insert_with(|| BitArray::new(n_samples * 2))
+                    .set((s << 1) | 1);
+            }
+            if any_female_absent {
+                let m = msy_skip.get_or_insert_with(|| BitArray::new(n_samples * 2));
+                let msy_abs = self.samples.is_female(s)
+                    || self.msy_missing_samples.as_ref().is_some_and(|b| b.get(s));
+                if msy_abs {
+                    m.set(s << 1);
+                }
+                m.set((s << 1) | 1);
+            }
+        }
+        self.haploid_skip_haps = hap_skip.map(Arc::new);
+        self.msy_skip_haps = msy_skip.map(Arc::new);
+        self.haploid_prepared = true;
+        Ok(())
     }
 
     #[inline]
@@ -1852,7 +2235,7 @@ impl RefPanel {
 
     #[inline]
     pub fn n_haps(&self) -> usize {
-        2 * self.samples.len()
+        self.n_haps
     }
 
     #[inline]
@@ -1915,14 +2298,36 @@ impl RefPanel {
             prev = Some(idx);
             recs.push(self.records[idx].clone());
         }
-        Self::new(restricted_markers, self.samples.clone(), recs)
+        Ok(Self {
+            markers: restricted_markers,
+            samples: self.samples.clone(),
+            records: recs,
+            n_haps: self.n_haps,
+            hap_offsets: self.hap_offsets.clone(),
+            msy_missing_samples: self.msy_missing_samples.clone(),
+            haploid_gt_samples: self.haploid_gt_samples.clone(),
+            haploid_skip_haps: self.haploid_skip_haps.clone(),
+            msy_skip_haps: self.msy_skip_haps.clone(),
+            haploid_prepared: self.haploid_prepared,
+        })
     }
 
     /// Restricts `RefPanel` to a contiguous marker range `range`.
     pub fn restrict_range(&self, range: Range<usize>) -> Result<Self> {
         let sub_markers = Arc::new(self.markers.restrict_range(range.clone())?);
         let recs = self.records[range].to_vec();
-        Self::new(sub_markers, self.samples.clone(), recs)
+        Ok(Self {
+            markers: sub_markers,
+            samples: self.samples.clone(),
+            records: recs,
+            n_haps: self.n_haps,
+            hap_offsets: self.hap_offsets.clone(),
+            msy_missing_samples: self.msy_missing_samples.clone(),
+            haploid_gt_samples: self.haploid_gt_samples.clone(),
+            haploid_skip_haps: self.haploid_skip_haps.clone(),
+            msy_skip_haps: self.msy_skip_haps.clone(),
+            haploid_prepared: self.haploid_prepared,
+        })
     }
 }
 

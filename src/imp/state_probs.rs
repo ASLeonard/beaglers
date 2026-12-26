@@ -395,10 +395,18 @@ impl CsrStateProbs {
         cand_q16: &[(u32, u16, u16)],
     ) -> Self {
         assert!(n_targ_markers > 0, "n_targ_markers must be positive");
-        assert!(n_states > 0, "n_states must be positive");
         assert_eq!(cluster_spans.len(), n_targ_markers);
-
         let use_u16_haps = n_ref_haps <= (u16::MAX as usize) + 1;
+        if n_states == 0 {
+            return Self::finalize_compact(
+                targ_hap,
+                n_targ_markers,
+                vec![0u32; n_targ_markers + 1],
+                StateHapIndices::with_capacity(use_u16_haps, 0),
+                Vec::new(),
+                Vec::new(),
+            );
+        }
         states.reset_segment_cursor(n_states);
 
         let est_cap = cand_q16.len();
@@ -826,7 +834,7 @@ impl BlockStateStaging {
         let active_start = active_clusters.start;
         let active_end = active_clusters.end;
         let active_len = active_end.saturating_sub(active_start);
-        if active_len == 0 {
+        if active_len == 0 || n_states == 0 {
             return;
         }
         debug_assert_eq!(cluster_spans.len(), active_len);
@@ -877,7 +885,7 @@ impl BlockStateStaging {
         let active_start = active_clusters.start;
         let active_end = active_clusters.end;
         let active_len = active_end.saturating_sub(active_start);
-        if active_len == 0 {
+        if active_len == 0 || n_states == 0 {
             return;
         }
         assert!(

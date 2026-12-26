@@ -236,6 +236,14 @@ pub struct Ibs2Sets {
 
 impl Ibs2Sets {
     pub fn new(targ_gt: &TargetGT, ibs2_markers: &Ibs2Markers) -> Self {
+        Self::new_filtered(targ_gt, ibs2_markers, None)
+    }
+
+    pub fn new_filtered(
+        targ_gt: &TargetGT,
+        ibs2_markers: &Ibs2Markers,
+        exclude_sample: Option<&[bool]>,
+    ) -> Self {
         assert_eq!(targ_gt.n_markers(), ibs2_markers.n_markers());
         let n_markers = targ_gt.n_markers();
         let n_markers_m1 = n_markers.saturating_sub(1);
@@ -244,7 +252,15 @@ impl Ibs2Sets {
 
         let ibs2_sets: Vec<Vec<SampleClusterRef>> = (0..window_starts.len())
             .into_par_iter()
-            .map(|w| Self::compute_window_sets(targ_gt, ibs2_markers, &window_starts, w))
+            .map(|w| {
+                Self::compute_window_sets(
+                    targ_gt,
+                    ibs2_markers,
+                    &window_starts,
+                    w,
+                    exclude_sample,
+                )
+            })
             .collect();
 
         Self {
@@ -260,6 +276,7 @@ impl Ibs2Sets {
         ibs2_markers: &Ibs2Markers,
         w_starts: &[usize],
         w: usize,
+        exclude_sample: Option<&[bool]>,
     ) -> Vec<SampleClusterRef> {
         let start = w_starts[w];
         let end = if w + 1 < w_starts.len() {
@@ -268,7 +285,7 @@ impl Ibs2Sets {
             targ_gt.n_markers()
         };
         let step_markers = ibs2_markers.markers(start, end);
-        let mut partition = vec![Self::init_cluster(targ_gt, &step_markers)];
+        let mut partition = vec![Self::init_cluster(targ_gt, &step_markers, exclude_sample)];
         for &m in &step_markers {
             let mut next_partition = Vec::with_capacity(partition.len() * 2);
             for clust in &partition {
@@ -279,11 +296,18 @@ impl Ibs2Sets {
         Self::collect_results(partition, targ_gt.n_samples())
     }
 
-    fn init_cluster(targ_gt: &TargetGT, step_markers: &[usize]) -> SampClust {
+    fn init_cluster(
+        targ_gt: &TargetGT,
+        step_markers: &[usize],
+        exclude_sample: Option<&[bool]>,
+    ) -> SampClust {
         let n_targ_samples = targ_gt.n_samples();
         let mut miss_cnt = vec![0u32; n_targ_samples];
         for &m in step_markers {
             for (s, cnt) in miss_cnt.iter_mut().enumerate() {
+                if exclude_sample.is_some_and(|ex| ex[s]) {
+                    continue;
+                }
                 let h1 = s << 1;
                 if targ_gt.allele(m, h1) < 0 || targ_gt.allele(m, h1 | 1) < 0 {
                     *cnt += 1;
@@ -292,7 +316,7 @@ impl Ibs2Sets {
         }
         let max_miss = (MAX_MISS_STEP_FREQ * (step_markers.len() as f32)).floor() as u32;
         let samples = (0..n_targ_samples)
-            .filter(|&s| miss_cnt[s] <= max_miss)
+            .filter(|&s| !exclude_sample.is_some_and(|ex| ex[s]) && miss_cnt[s] <= max_miss)
             .map(|s| u32::try_from(s).expect("sample index exceeds u32::MAX"))
             .collect();
         SampClust {
@@ -963,15 +987,34 @@ fn linear_probe_insert(n_buckets: usize, lo: u32, hi: u32, mut try_claim: impl F
 }
 
 impl Ibs2 {
-    fn build_upper_segs(targ_gt: &TargetGT, map: &MarkerMap, maf: &[f32]) -> Vec<Vec<SampleSeg>> {
+    fn empty(n_samples: usize) -> Self {
+        Self {
+            n_markers: 0,
+            seg_counts: vec![0u32; n_samples],
+            storage: Ibs2Storage::Empty,
+        }
+    }
+
+    fn build_upper_segs(
+        targ_gt: &TargetGT,
+        map: &MarkerMap,
+        maf: &[f32],
+        exclude_sample: Option<&[bool]>,
+    ) -> Vec<Vec<SampleSeg>> {
         let ibs2_markers = Ibs2Markers::new(targ_gt, map, maf);
-        let ibs2_sets = Ibs2Sets::new(targ_gt, &ibs2_markers);
+        let ibs2_sets = Ibs2Sets::new_filtered(targ_gt, &ibs2_markers, exclude_sample);
         let gen_pos = map.gen_pos();
         let n_samples = targ_gt.n_samples();
         let planes = BiallelicGenotypePlanes::try_build(targ_gt);
         (0..n_samples)
             .into_par_iter()
-            .map(|s| Self::ibs2_upper_segments(targ_gt, gen_pos, &ibs2_sets, planes.as_ref(), s))
+            .map(|s| {
+                if exclude_sample.is_some_and(|ex| ex[s]) {
+                    Vec::new()
+                } else {
+                    Self::ibs2_upper_segments(targ_gt, gen_pos, &ibs2_sets, planes.as_ref(), s)
+                }
+            })
             .collect()
     }
 
@@ -979,7 +1022,7 @@ impl Ibs2 {
         let _prof = crate::core::profiler::guard_ibs2_build();
         let n_markers = targ_gt.n_markers();
         let n_samples = targ_gt.n_samples();
-        let upper_segs = Self::build_upper_segs(targ_gt, map, maf);
+        let upper_segs = Self::build_upper_segs(targ_gt, map, maf, None);
 
         let (ibs2, total_directed_segs) =
             Self::from_upper_segs_impl(n_markers, n_samples, &upper_segs, false);
@@ -990,10 +1033,27 @@ impl Ibs2 {
     /// Builds an IBS2 lookup table indexed directly by PBWT `Steps` coordinates
     /// instead of raw marker indices, shrinking coordinate ranges ~3x for `Compact8`.
     pub fn new_for_steps(targ_gt: &TargetGT, map: &MarkerMap, maf: &[f32], steps: &Steps) -> Self {
+        Self::new_for_steps_filtered(targ_gt, map, maf, steps, None)
+    }
+
+    /// Like [`Self::new_for_steps`], omitting samples flagged in `exclude_sample` (e.g. `1n`/`0n`
+    /// individuals on haploid windows) and short-circuiting to empty when `< 2` diploid samples remain.
+    pub fn new_for_steps_filtered(
+        targ_gt: &TargetGT,
+        map: &MarkerMap,
+        maf: &[f32],
+        steps: &Steps,
+        exclude_sample: Option<&[bool]>,
+    ) -> Self {
         let _prof = crate::core::profiler::guard_ibs2_build();
         let n_markers = targ_gt.n_markers();
         let n_samples = targ_gt.n_samples();
-        let mut upper_segs = Self::build_upper_segs(targ_gt, map, maf);
+        if exclude_sample.is_some_and(|ex| ex.iter().filter(|&&b| !b).count() < 2) {
+            let ibs2 = Self::empty(n_samples);
+            crate::core::profiler::record_ibs2_stats(ibs2.n_targ_samples(), 0);
+            return ibs2;
+        }
+        let mut upper_segs = Self::build_upper_segs(targ_gt, map, maf, exclude_sample);
 
         let total_directed_segs = upper_segs.iter().map(|v| v.len()).sum::<usize>() * 2;
         if steps.is_empty() {

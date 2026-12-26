@@ -443,6 +443,8 @@ impl<'a> PbwtRecPhaser<'a> {
             self.inv_a[h as usize] = j;
         }
         let is_m_haploid = self.fpd.is_stage1_marker_haploid(marker);
+        let is_m_fa = self.fpd.is_stage1_marker_female_absent(marker);
+        let is_m_all_1n = self.fpd.is_stage1_marker_all_1n(marker);
         let samples = self.fpd.stage1_targ_gt.samples();
         let mut threshold: i32 = 2;
         let mut change_made = true;
@@ -459,7 +461,11 @@ impl<'a> PbwtRecPhaser<'a> {
                 } else {
                     let h1 = s << 1;
                     let h2 = h1 | 1;
-                    if is_m_haploid && samples.is_hemizygous(s) {
+                    if is_m_fa && samples.is_female(s) {
+                        alleles[h1] = 0;
+                        alleles[h2] = 0;
+                        false
+                    } else if samples.is_site_hemizygous_all1n(s, is_m_haploid, is_m_fa, is_m_all_1n) {
                         if alleles[h1] == -1 || alleles[h2] == -1 {
                             let mut imp =
                                 impute_from_neighbors(&self.a, alleles, unph_het, self.inv_a[h1]);
@@ -544,7 +550,10 @@ impl<'a> PbwtRecPhaser<'a> {
         let targ_gt = &self.fpd.stage1_targ_gt;
         let n_alleles = targ_gt.markers().n_alleles(m) as usize;
         let samples = targ_gt.samples();
-        let is_m_haploid = self.fpd.is_stage1_marker_haploid(m) && samples.any_hemizygous();
+        let is_m_fa = self.fpd.is_stage1_marker_female_absent(m);
+        let is_m_all_1n = self.fpd.is_stage1_marker_all_1n(m);
+        let is_m_haploid = self.fpd.is_stage1_marker_haploid(m)
+            && (samples.any_hemizygous() || is_m_fa || is_m_all_1n);
         al_cnts.clear();
         al_cnts.resize(n_alleles, 0);
         self.active.clear();
@@ -566,6 +575,14 @@ impl<'a> PbwtRecPhaser<'a> {
                     let s = base_s + k;
                     let h1 = s << 1;
                     let code = (raw & 0b11) as usize;
+                    if is_m_fa && samples.is_female(s) {
+                        alleles[h1] = 0;
+                        alleles[h1 | 1] = 0;
+                        unph_het[s] = false;
+                        missing[s] = false;
+                        raw >>= 2;
+                        continue;
+                    }
                     let (a1, a2) = BED_GT[code];
                     alleles[h1] = a1;
                     alleles[h1 | 1] = a2;
@@ -576,7 +593,7 @@ impl<'a> PbwtRecPhaser<'a> {
                     if is_het || is_miss {
                         self.active.push(s as u32);
                     }
-                    let wt = if is_m_haploid && samples.is_hemizygous(s) {
+                    let wt = if samples.is_site_hemizygous_all1n(s, is_m_haploid, is_m_fa, is_m_all_1n) {
                         1
                     } else {
                         2
@@ -602,6 +619,13 @@ impl<'a> PbwtRecPhaser<'a> {
             for s in 0..self.n_targ_samples {
                 let h1 = s << 1;
                 let h2 = h1 | 1;
+                if is_m_fa && samples.is_female(s) {
+                    alleles[h1] = 0;
+                    alleles[h2] = 0;
+                    unph_het[s] = false;
+                    missing[s] = false;
+                    continue;
+                }
                 let a1 = targ_gt.allele(m, h1) as i32;
                 let a2 = targ_gt.allele(m, h2) as i32;
                 alleles[h1] = a1;
@@ -613,7 +637,7 @@ impl<'a> PbwtRecPhaser<'a> {
                 if is_het || is_miss {
                     self.active.push(s as u32);
                 }
-                let hemi_m = is_m_haploid && samples.is_hemizygous(s);
+                let hemi_m = samples.is_site_hemizygous_all1n(s, is_m_haploid, is_m_fa, is_m_all_1n);
                 if a1 >= 0 {
                     al_cnts[a1 as usize] += 1;
                 }
@@ -624,19 +648,10 @@ impl<'a> PbwtRecPhaser<'a> {
         }
 
         if let Some(ref ref_gt) = self.fpd.stage1_ref_gt {
-            let mut ref_hap = 0usize;
-            let mut h1 = self.n_targ_haps;
-            while h1 < self.n_haps {
-                let h2 = h1 | 1;
-                let a1 = ref_gt.allele(m, ref_hap) as i32;
-                ref_hap += 1;
-                let a2 = ref_gt.allele(m, ref_hap) as i32;
-                ref_hap += 1;
-                alleles[h1] = a1;
-                alleles[h2] = a2;
-                al_cnts[a1 as usize] += 1;
-                al_cnts[a2 as usize] += 1;
-                h1 += 2;
+            for (ref_hap, h) in (self.n_targ_haps..self.n_haps).enumerate() {
+                let a = ref_gt.allele(m, ref_hap) as i32;
+                alleles[h] = a;
+                al_cnts[a as usize] += 1;
             }
         }
 
@@ -821,16 +836,22 @@ impl RevPbwtPhaser {
         rng: &mut fastrand::Rng,
     ) {
         let is_m_haploid = fpd.is_stage1_marker_haploid(m);
+        let is_m_fa = fpd.is_stage1_marker_female_absent(m);
+        let is_m_all_1n = fpd.is_stage1_marker_all_1n(m);
         let samples = fpd.stage1_targ_gt.samples();
         for (s, unph) in unph_het.iter_mut().enumerate() {
             let h1 = s << 1;
             let h2 = h1 | 1;
-            if *unph {
+            if is_m_fa && samples.is_female(s) {
+                alleles[h1] = 0;
+                alleles[h2] = 0;
+                *unph = false;
+            } else if *unph {
                 if rng.bool() {
                     alleles.swap(h1, h2);
                 }
                 *unph = false;
-            } else if is_m_haploid && samples.is_hemizygous(s) {
+            } else if samples.is_site_hemizygous_all1n(s, is_m_haploid, is_m_fa, is_m_all_1n) {
                 if alleles[h1] == -1 || alleles[h2] == -1 {
                     let imp = Self::impute_allele(allele_cdf, rng);
                     alleles[h1] = imp;
@@ -949,11 +970,17 @@ impl FwdPbwtPhaser {
         unph_het: &mut [bool],
     ) {
         let is_m_haploid = fpd.is_stage1_marker_haploid(m);
+        let is_m_fa = fpd.is_stage1_marker_female_absent(m);
+        let is_m_all_1n = fpd.is_stage1_marker_all_1n(m);
         let samples = fpd.stage1_targ_gt.samples();
         for (s, unph) in unph_het.iter_mut().enumerate() {
             let h1 = s << 1;
             let h2 = h1 | 1;
-            if *unph {
+            if is_m_fa && samples.is_female(s) {
+                alleles[h1] = 0;
+                alleles[h2] = 0;
+                *unph = false;
+            } else if *unph {
                 if let Some(ph) = last_het[s] {
                     let a1 = rev_pbwt.allele(ph, h1);
                     let a2 = rev_pbwt.allele(ph, h2);
@@ -969,7 +996,7 @@ impl FwdPbwtPhaser {
                     }
                 }
                 *unph = false;
-            } else if is_m_haploid && samples.is_hemizygous(s) {
+            } else if samples.is_site_hemizygous_all1n(s, is_m_haploid, is_m_fa, is_m_all_1n) {
                 if alleles[h1] == -1 || alleles[h2] == -1 {
                     let imp = Self::impute_allele(marker_to_bits, rev_pbwt, start, last_het[s], m, h1);
                     alleles[h1] = imp;
@@ -1101,7 +1128,7 @@ impl PbwtPhaser {
             let ss = s - s_start;
             let hh1 = ss << 1;
             let hh2 = hh1 | 1;
-            out.push(SamplePhase::new(
+            out.push(SamplePhase::new_with_region_masks(
                 s,
                 gt.markers_arc().clone(),
                 fpd.stage1_map.gen_pos(),
@@ -1109,6 +1136,8 @@ impl PbwtPhaser {
                 &haps[hh2],
                 &indices[ss].het_indices,
                 &indices[ss].miss_indices,
+                fpd.stage1_haploid_mask.as_ref(),
+                fpd.stage1_female_absent_mask.as_ref(),
             ));
         }
         out
@@ -1225,18 +1254,26 @@ impl PbwtPhaser {
         let len = s_end - s_start;
         let mut miss_indices = vec![Vec::new(); len];
         let mut het_indices = vec![Vec::new(); len];
-        let mut not_first_het = vec![false; len];
+        let is_mixed_hap = !fpd.stage1_all_haploid && fpd.stage1_haploid_mask.is_some();
+        let mut not_first_het: Vec<bool> = (s_start..s_end)
+            .map(|s| is_mixed_hap && gt.samples().is_hemizygous(s))
+            .collect();
 
         for m in 0..n_markers {
             for s in s_start..s_end {
                 let ss = s - s_start;
+                let eff_ov = if fpd.unphase_hemi_stage1_overlap && gt.samples().is_hemizygous(s) {
+                    0
+                } else {
+                    overlap
+                };
                 let h1 = s << 1;
                 let a1 = gt.allele(m, h1);
                 let a2 = gt.allele(m, h1 | 1);
                 if a1 < 0 || a2 < 0 {
                     miss_indices[ss].push(m);
                 } else if a1 != a2 {
-                    if m >= overlap && not_first_het[ss] {
+                    if m >= eff_ov && not_first_het[ss] {
                         het_indices[ss].push(m);
                     } else {
                         not_first_het[ss] = true;

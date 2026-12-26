@@ -16,7 +16,7 @@ pub mod vcf_meta;
 
 use anyhow::{Context, Result, bail};
 use crate::core::{
-    ChromIds, ChromInterval, GeneticMap, GlMatrix, MarkerTable, Pedigree, RefPanel,
+    BitArray, ChromIds, ChromInterval, GeneticMap, GlMatrix, MarkerTable, Pedigree, RefPanel,
     RefRecord, SampleTable, TargetGT, TargetRow,
 };
 use rustc_hash::FxHashSet;
@@ -322,6 +322,10 @@ pub struct TargetRecord {
 pub struct RefMarkerRecord {
     pub marker: MarkerMeta,
     pub record: RefRecord,
+    /// Optional bitmask of reference samples with missing (`./.`) calls on MSY (`female_absent`) sites.
+    pub missing_samples: Option<Arc<BitArray>>,
+    /// Optional bitmask of reference samples encoded with 1-allele haploid `GT` (`0`/`1`) on haploid sites.
+    pub haploid_gt_samples: Option<Arc<BitArray>>,
 }
 
 /// A single parsed genotype-likelihood marker record.
@@ -362,6 +366,10 @@ pub trait TargetRecordIter: Send {
 /// Streaming record-level iterator for phased reference panels.
 pub trait RefRecordIter: Send {
     fn samples(&self) -> &Arc<SampleTable>;
+
+    fn samples_mut(&mut self) -> &mut Arc<SampleTable>;
+
+    fn set_haploid_regions(&mut self, _regions: crate::core::HaploidRegions) {}
 
     fn chrom_ids(&self) -> &SharedChromIds;
 
@@ -498,6 +506,9 @@ pub fn build_target_gt(records: &[TargetRecord], samples: Arc<SampleTable>) -> R
 pub fn build_ref_panel(records: &[RefMarkerRecord], samples: Arc<SampleTable>) -> Result<RefPanel> {
     let mut mt = MarkerTable::with_capacity(records.len());
     let mut ref_recs = Vec::with_capacity(records.len());
+    let mut msy_missing: Option<BitArray> = None;
+    let mut haploid_gt: Option<BitArray> = None;
+    let n_samples = samples.len();
     for rec in records {
         let mm = &rec.marker;
         mt.push_raw_alleles(
@@ -510,8 +521,23 @@ pub fn build_ref_panel(records: &[RefMarkerRecord], samples: Arc<SampleTable>) -
             mm.meta.as_deref(),
         )?;
         ref_recs.push(rec.record.clone());
+        if let Some(ref mask) = rec.missing_samples {
+            let dst = msy_missing.get_or_insert_with(|| BitArray::new(n_samples));
+            dst.or_assign(mask);
+        }
+        if let Some(ref mask) = rec.haploid_gt_samples {
+            let dst = haploid_gt.get_or_insert_with(|| BitArray::new(n_samples));
+            dst.or_assign(mask);
+        }
     }
-    RefPanel::new(Arc::new(mt), samples, ref_recs)
+    let mut panel = RefPanel::new(Arc::new(mt), samples, ref_recs)?;
+    if let Some(mask) = msy_missing {
+        panel.set_msy_missing_samples(Arc::new(mask));
+    }
+    if let Some(mask) = haploid_gt {
+        panel.set_haploid_gt_samples(Arc::new(mask));
+    }
+    Ok(panel)
 }
 
 /// Builds a `GlMatrix` from a slice of `GlMarkerRecord`s.

@@ -510,7 +510,7 @@ fn run_gt_chunked_windows(
             summary.windows += 1;
             let win_cfg = crate::cli::resolve_window_config(
                 cfg,
-                &window,
+                &mut window,
                 full_samples,
                 &*read_chrom_ids(chrom_ids)?,
             )?;
@@ -699,7 +699,7 @@ fn run_gl_chunked_windows(
             summary.windows += 1;
             let win_cfg = crate::cli::resolve_window_config(
                 cfg,
-                &window,
+                &mut window,
                 full_samples,
                 &*read_chrom_ids(chrom_ids)?,
             )?;
@@ -1097,8 +1097,15 @@ fn emit_gv_chunk_to_shard(
                     let n_al = 1 + alt_alleles.len();
                     let n_alt = alt_alleles.len();
                     let n_gt = mt.n_genotypes(m) as usize;
-                    let is_haploid_site = cfg.haploid_regions.contains(chrom_idx, pos);
-                    let chunk_bio_haps = gv_samples.n_bio_haps(is_haploid_site);
+                    let hap_props = cfg.haploid_regions.props_at(chrom_idx, pos);
+                    let is_haploid_site = hap_props.is_some();
+                    let is_female_absent = hap_props.is_some_and(|p| p.is_female_absent());
+                    let is_all_1n = hap_props.is_some_and(|p| p.is_all_1n());
+                    let chunk_bio_haps = gv_samples.n_bio_haps_for_site_all1n(
+                        is_haploid_site,
+                        is_female_absent,
+                        is_all_1n,
+                    );
                     let has_alt = n_alt > 0;
                     let emit_ds = has_alt;
                     let emit_ap = include_ap && has_alt;
@@ -1122,10 +1129,12 @@ fn emit_gv_chunk_to_shard(
                             .then(|| Vec::with_capacity(2 * n_samples * n_al)),
                         genotype_probs: emit_gp.then(|| Vec::with_capacity(n_samples * n_gt)),
                     };
-                    let gst = gv.populate_site_summary(
+                    let gst = gv.populate_site_summary_all1n(
                         m,
                         phased_targ,
                         is_haploid_site,
+                        is_female_absent,
+                        is_all_1n,
                         chunk_bio_haps,
                         &mut site,
                         gv_scratch,
@@ -1153,7 +1162,10 @@ fn emit_gv_chunk_to_shard(
             .collect::<Result<Vec<_>>>()?;
 
         for item in batch {
-            let is_haploid_site = cfg.haploid_regions.contains(mt.chrom_idx(item.m), mt.pos(item.m));
+            let hap_props = cfg.haploid_regions.props_at(mt.chrom_idx(item.m), mt.pos(item.m));
+            let is_haploid_site = hap_props.is_some();
+            let is_female_absent = hap_props.is_some_and(|p| p.is_female_absent());
+            let is_all_1n = hap_props.is_some_and(|p| p.is_all_1n());
             record_or_accum_marker_meta(
                 site_metas,
                 site_cursor,
@@ -1165,7 +1177,8 @@ fn emit_gv_chunk_to_shard(
                 item.emit_ap,
                 item.emit_gp,
                 true,
-                full_samples.n_bio_haps(is_haploid_site) as f64,
+                full_samples.n_bio_haps_for_site_all1n(is_haploid_site, is_female_absent, is_all_1n)
+                    as f64,
                 &item.af_sums,
                 &item.af_sums,
                 Some(item.dr2_sums),
@@ -1220,14 +1233,32 @@ fn emit_phased_chunk_to_shard(
                 let n_gt = mt.n_genotypes(m) as usize;
                 let chrom_idx = mt.chrom_idx(m);
                 let pos = mt.pos(m);
-                let is_haploid_site = cfg.haploid_regions.contains(chrom_idx, pos);
-                let chunk_bio_haps = targ_samples.n_bio_haps(is_haploid_site);
+                let hap_props = cfg.haploid_regions.props_at(chrom_idx, pos);
+                let is_haploid_site = hap_props.is_some();
+                let is_female_absent = hap_props.is_some_and(|p| p.is_female_absent());
+                let is_all_1n = hap_props.is_some_and(|p| p.is_all_1n());
+                let chunk_bio_haps = targ_samples.n_bio_haps_for_site_all1n(
+                    is_haploid_site,
+                    is_female_absent,
+                    is_all_1n,
+                );
                 let mut counts = vec![0.0f64; n_al];
                 let mut hap_alleles = Vec::with_capacity(n_haps);
                 for h in 0..n_haps {
+                    let s = h >> 1;
+                    if is_female_absent && targ_samples.is_female(s) {
+                        hap_alleles.push(u8::MAX);
+                        continue;
+                    }
                     let a = phased_targ.allele(m, h);
                     if (a as usize) < n_al
-                        && !(is_haploid_site && (h & 1) == 1 && targ_samples.is_hemizygous(h >> 1))
+                        && !((h & 1) == 1
+                            && targ_samples.is_site_hemizygous_all1n(
+                                s,
+                                is_haploid_site,
+                                is_female_absent,
+                                is_all_1n,
+                            ))
                     {
                         counts[a as usize] += 1.0;
                     }
@@ -1315,7 +1346,10 @@ fn emit_phased_chunk_to_shard(
 
         for (m, want_ds, counts, encoded) in batch {
             // Counts also act as exact sum_al_probs / sum_al_probs2 for hard-called alleles (p=1 -> p^2=1).
-            let is_haploid_site = cfg.haploid_regions.contains(mt.chrom_idx(m), mt.pos(m));
+            let hap_props = cfg.haploid_regions.props_at(mt.chrom_idx(m), mt.pos(m));
+            let is_haploid_site = hap_props.is_some();
+            let is_female_absent = hap_props.is_some_and(|p| p.is_female_absent());
+            let is_all_1n = hap_props.is_some_and(|p| p.is_all_1n());
             record_or_accum_marker_meta(
                 site_metas,
                 site_cursor,
@@ -1327,7 +1361,8 @@ fn emit_phased_chunk_to_shard(
                 want_ds && has_ap_flag,
                 want_ds && has_gp_flag,
                 false,
-                full_samples.n_bio_haps(is_haploid_site) as f64,
+                full_samples.n_bio_haps_for_site_all1n(is_haploid_site, is_female_absent, is_all_1n)
+                    as f64,
                 &counts,
                 &counts,
                 None,
@@ -2380,6 +2415,9 @@ fn finalize_site_stats(
         return (1.0, maf, af, vec![1.0; na - 1]);
     }
 
+    if n_input_targ_haps_total <= 0.0 {
+        return (0.0, 0.0, vec![0.0; na - 1], vec![0.0; na - 1]);
+    }
     let (dr2, maf) = compute_site_dr2_and_maf(
         &meta.sum_al_probs,
         &meta.sum_al_probs2,

@@ -94,6 +94,12 @@ pub(crate) fn sample_2bit_gt_and_dosage<const IS_BED: bool>(
 ) -> (u8, Option<f32>) {
     let h1 = sample << 1;
     let h2 = h1 | 1;
+    if site.hap_alleles[h1] == u8::MAX || site.hap_alleles[h2] == u8::MAX {
+        return (
+            if IS_BED { 0b01 } else { 0b11 },
+            (!IS_BED).then_some(crate::core::MISSING_F32),
+        );
+    }
 
     let n_alt = n_al.saturating_sub(1);
     let ds_val = if !IS_BED && n_alt >= 1 && alt_idx >= 1 && alt_idx <= n_alt {

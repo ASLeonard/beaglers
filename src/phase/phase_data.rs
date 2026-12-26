@@ -44,6 +44,31 @@ impl SamplePhase {
         unphased_hets: &[usize],
         missing_gts: &[usize],
     ) -> Self {
+        Self::new_with_region_masks(
+            sample,
+            markers,
+            gen_pos,
+            hap1_alleles,
+            hap2_alleles,
+            unphased_hets,
+            missing_gts,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_region_masks(
+        sample: usize,
+        markers: Arc<MarkerTable>,
+        gen_pos: &[f64],
+        hap1_alleles: &[u8],
+        hap2_alleles: &[u8],
+        unphased_hets: &[usize],
+        missing_gts: &[usize],
+        haploid_mask: Option<&BitArray>,
+        female_absent_mask: Option<&BitArray>,
+    ) -> Self {
         let n_markers = markers.len();
         assert_eq!(gen_pos.len(), n_markers);
         assert_eq!(hap1_alleles.len(), n_markers);
@@ -79,6 +104,8 @@ impl SamplePhase {
             unphased_hets,
             gen_pos,
             MAX_CLUSTER_CM,
+            haploid_mask,
+            female_absent_mask,
             &mut clust_type,
             &mut clust_type_cnt,
             &mut clust_size,
@@ -308,6 +335,8 @@ fn set_clusters(
     unph_hets: &[usize],
     gen_pos: &[f64],
     max_cm: f64,
+    haploid_mask: Option<&BitArray>,
+    female_absent_mask: Option<&BitArray>,
     clust_type: &mut Vec<ClustType>,
     clust_type_cnt: &mut [usize; 5],
     clust_size: &mut Vec<u8>,
@@ -358,7 +387,14 @@ fn set_clusters(
             ctype,
             ClustType::MissingGt | ClustType::UnphasedHet | ClustType::PhasedHet
         );
-        if is_missing_or_het || prev_is_missing_or_het || gen_pos[m] > max_clust_end || size == 255
+        let pab_break = m > 0
+            && (haploid_mask.is_some_and(|hm| hm.get(m) != hm.get(m - 1))
+                || female_absent_mask.is_some_and(|fa| fa.get(m) != fa.get(m - 1)));
+        if is_missing_or_het
+            || prev_is_missing_or_het
+            || pab_break
+            || gen_pos[m] > max_clust_end
+            || size == 255
         {
             if m > 0 {
                 clust_type.push(prev_type);
@@ -401,6 +437,15 @@ impl MarkerCluster {
     }
 
     pub fn reset_from(&mut self, sample_phase: &SamplePhase, map_p_recomb: &[f32]) {
+        self.reset_from_with_pab(sample_phase, map_p_recomb, None);
+    }
+
+    pub fn reset_from_with_pab(
+        &mut self,
+        sample_phase: &SamplePhase,
+        map_p_recomb: &[f32],
+        hemi_pab_masks: Option<(&BitArray, Option<&BitArray>)>,
+    ) {
         let n_clusters = sample_phase.n_clusters();
         self.cluster_to_end.clear();
         self.cluster_to_end.reserve(n_clusters);
@@ -419,11 +464,20 @@ impl MarkerCluster {
             let mut start = self.cluster_to_end[0];
             for j in 1..n_clusters {
                 let end = self.cluster_to_end[j];
-                let mut p_no_recomb = 1.0f32;
-                for &pr in &map_p_recomb[start..end] {
-                    p_no_recomb *= 1.0f32 - pr;
+                let is_pab_break = hemi_pab_masks.is_some_and(|(hm, fa_opt)| {
+                    start > 0
+                        && (hm.get(start) != hm.get(start - 1)
+                            || fa_opt.is_some_and(|fa| fa.get(start) != fa.get(start - 1)))
+                });
+                if is_pab_break {
+                    self.p_recomb[j] = 1.0f32;
+                } else {
+                    let mut p_no_recomb = 1.0f32;
+                    for &pr in &map_p_recomb[start..end] {
+                        p_no_recomb *= 1.0f32 - pr;
+                    }
+                    self.p_recomb[j] = 1.0f32 - p_no_recomb;
                 }
-                self.p_recomb[j] = 1.0f32 - p_no_recomb;
                 start = end;
             }
         }
@@ -591,7 +645,7 @@ impl EstPhase {
             }
             haps
         };
-        HaplotypeMatrix::from_haps(
+        HaplotypeMatrix::from_ref_haps(
             self.fpd.stage1_targ_gt.markers_arc().clone(),
             self.fpd.stage1_all_samples.clone(),
             haps,
@@ -615,7 +669,8 @@ pub struct PhaseData {
 impl PhaseData {
     pub fn new(fpd: Arc<FixedPhaseData>, seed: u64) -> Result<Self> {
         let recomb_intensity = 0.04f32 * fpd.config.ne / (fpd.n_bio_haps as f32);
-        let p_recomb = fpd.stage1_map.p_recomb(recomb_intensity)?;
+        let mut p_recomb = fpd.stage1_map.p_recomb(recomb_intensity)?;
+        apply_non_recomb_mask(&fpd, &mut p_recomb);
         let p_mismatch = match fpd.config.err {
             Some(e) if e > 0.0 => e,
             _ => Config::li_stephens_p_mismatch(fpd.n_bio_haps),
@@ -660,7 +715,9 @@ impl PhaseData {
             "invalid recomb_intensity: {recomb_intensity}"
         );
         self.recomb_intensity = recomb_intensity;
-        self.p_recomb = self.stage1_map().p_recomb(recomb_intensity)?;
+        let mut p_recomb = self.stage1_map().p_recomb(recomb_intensity)?;
+        apply_non_recomb_mask(self.fpd(), &mut p_recomb);
+        self.p_recomb = p_recomb;
         Ok(())
     }
 
@@ -742,5 +799,17 @@ impl PhaseData {
     #[inline]
     pub fn into_phased_haps(self) -> Result<HaplotypeMatrix> {
         self.est_phase.into_phased_haps()
+    }
+}
+
+fn apply_non_recomb_mask(fpd: &FixedPhaseData, p_recomb: &mut [f32]) {
+    if fpd.stage1_all_non_recomb {
+        p_recomb.fill(0.0f32);
+    } else if let Some(ref mask) = fpd.stage1_non_recomb_mask {
+        for (m, pr) in p_recomb.iter_mut().enumerate().skip(1) {
+            if mask.get(m - 1) && mask.get(m) {
+                *pr = 0.0f32;
+            }
+        }
     }
 }

@@ -230,7 +230,12 @@ impl<R: Read + Send> Bref3Reader<R> {
                     .filters
                     .accept_marker(&chrom, marker.chrom_idx, marker.pos, &marker.id)
                 {
-                    self.block_buffer.push_back(RefMarkerRecord { marker, record });
+                    self.block_buffer.push_back(RefMarkerRecord {
+                        marker,
+                        record,
+                        missing_samples: None,
+                        haploid_gt_samples: None,
+                    });
                 }
             }
         }
@@ -327,6 +332,10 @@ impl<R: Read + Send> Bref3Reader<R> {
 impl<R: Read + Send> RefRecordIter for Bref3Reader<R> {
     fn samples(&self) -> &Arc<SampleTable> {
         &self.samples
+    }
+
+    fn samples_mut(&mut self) -> &mut Arc<SampleTable> {
+        &mut self.samples
     }
 
     fn chrom_ids(&self) -> &SharedChromIds {

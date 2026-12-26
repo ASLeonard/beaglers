@@ -788,13 +788,18 @@ impl PbwtPhaseIbs {
     }
 
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     fn find_non_ibs2_cand<const PROF: bool>(
         p: PendingSelect,
         a: &[u32],
         ibs2_step: crate::phase::ibs2::Ibs2StepView<'_>,
         n_targ_haps: usize,
         step_is_haploid: bool,
+        step_is_fa: bool,
+        step_is_all_1n: bool,
         hemi_samples: Option<&[bool]>,
+        female_samples: Option<&[bool]>,
+        ref_gt: Option<&crate::core::RefPanel>,
         bp: &mut BatchProf,
     ) -> i32 {
         let i = p.i as usize;
@@ -814,10 +819,20 @@ impl PbwtPhaseIbs {
                 let cand = a[idx] as usize;
                 let cand_s = cand >> 1;
                 let is_ibs2 = if cand_s == s1
+                    || (step_is_fa
+                        && cand < n_targ_haps
+                        && female_samples.is_some_and(|fm| fm[cand_s]))
                     || (step_is_haploid
                         && cand < n_targ_haps
                         && (cand & 1) == 1
-                        && hemi_samples.is_some_and(|hm| hm[cand_s]))
+                        && (step_is_fa
+                            || step_is_all_1n
+                            || hemi_samples.is_some_and(|hm| hm[cand_s])))
+                    || (step_is_haploid
+                        && cand >= n_targ_haps
+                        && ref_gt.is_some_and(|r| {
+                            r.is_hap_skipped_at_haploid(cand - n_targ_haps, step_is_fa)
+                        }))
                 {
                     true
                 } else if cand >= n_targ_haps {
@@ -875,11 +890,25 @@ impl PbwtPhaseIbs {
         let n_targ_haps = data.n_targ_haps;
         let ibs2_step = fpd.stage1_ibs2.step_view(step);
         let step_is_haploid = fpd.is_stage1_step_haploid(step);
+        let step_is_fa = fpd.is_stage1_step_female_absent(step);
+        let step_is_all_1n = fpd.is_stage1_step_all_1n(step);
         let hemi_samples = if step_is_haploid && fpd.stage1_targ_gt.samples().any_hemizygous() {
             Some(fpd.stage1_targ_gt.samples().is_hemizygous_slice())
         } else {
             None
         };
+        let female_samples = if step_is_fa && fpd.stage1_targ_gt.samples().any_female() {
+            Some(fpd.stage1_targ_gt.samples().is_female_slice())
+        } else {
+            None
+        };
+        let ref_gt_skip = (step_is_haploid
+            && fpd
+                .stage1_ref_gt
+                .as_ref()
+                .is_some_and(|r| r.has_haploid_skip_mask(step_is_fa)))
+        .then_some(fpd.stage1_ref_gt.as_ref())
+        .flatten();
         let mut ring = [PendingSelect::default(); PREFETCH_DEPTH];
         let mut head = 0usize;
         let mut tail = 0usize;
@@ -888,7 +917,9 @@ impl PbwtPhaseIbs {
             let hap = hap_u32 as usize;
             if hap < n_targ_haps {
                 let s1 = hap >> 1;
-                if active_sample.is_some_and(|m| !m[s1]) {
+                if active_sample.is_some_and(|m| !m[s1])
+                    || (step_is_fa && female_samples.is_some_and(|fm| fm[s1]))
+                {
                     continue;
                 }
                 let s1_has_ibs2 = ibs2_step.has_segments(s1);
@@ -920,7 +951,11 @@ impl PbwtPhaseIbs {
                             ibs2_step,
                             n_targ_haps,
                             step_is_haploid,
+                            step_is_fa,
+                            step_is_all_1n,
                             hemi_samples,
+                            female_samples,
+                            ref_gt_skip,
                             bp,
                         );
                         if chosen >= 0 {
@@ -948,7 +983,11 @@ impl PbwtPhaseIbs {
                 ibs2_step,
                 n_targ_haps,
                 step_is_haploid,
+                step_is_fa,
+                step_is_all_1n,
                 hemi_samples,
+                female_samples,
+                ref_gt_skip,
                 bp,
             );
             if chosen >= 0 {

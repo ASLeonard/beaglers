@@ -507,12 +507,16 @@ impl TargetRecordIter for BcfTargetReader {
     }
 }
 
-/// Binary `.bcf` reader for phased, non-missing reference panels (`RefPanel`).
+/// Binary `.bcf` reader for phased reference panels (`RefPanel`).
 pub struct BcfRefReader {
     stream: BcfStream,
     hap_scratch: Vec<u8>,
     counts_scratch: Vec<usize>,
     seq_coder: RefSeqCoder,
+    haploid_regions: crate::core::HaploidRegions,
+    resolved_haploid_chrom_len: usize,
+    resolved_haploid: crate::core::HaploidRegions,
+    warned_ref_het: bool,
     eof: bool,
     pending_err: Option<anyhow::Error>,
 }
@@ -547,9 +551,29 @@ impl BcfRefReader {
             hap_scratch: Vec::with_capacity(n_haps),
             counts_scratch: Vec::with_capacity(8),
             seq_coder: RefSeqCoder::new(n_samples),
+            haploid_regions: crate::core::HaploidRegions::default(),
+            resolved_haploid_chrom_len: 0,
+            resolved_haploid: crate::core::HaploidRegions::default(),
+            warned_ref_het: false,
             eof: false,
             pending_err: None,
         })
+    }
+
+    fn marker_haploid_props(&mut self, chrom_idx: u16, pos: u32) -> Option<crate::core::HaploidRegionProps> {
+        if !self.haploid_regions.has_any_configured() {
+            return None;
+        }
+        let ids = self
+            .stream
+            .chrom_ids
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if ids.len() != self.resolved_haploid_chrom_len {
+            self.resolved_haploid = self.haploid_regions.resolve_with_chrom_ids(&ids);
+            self.resolved_haploid_chrom_len = ids.len();
+        }
+        self.resolved_haploid.props_at(chrom_idx, pos)
     }
 
     /// Reads all remaining reference BCF records into a single `RefPanel`.
@@ -568,6 +592,10 @@ impl BcfRefReader {
         let Some(marker) = self.stream.next_accepted_record()? else {
             return Ok(false);
         };
+        let hap_props = self.marker_haploid_props(marker.chrom_idx, marker.pos);
+        let is_haploid = hap_props.is_some();
+        let is_female_absent = hap_props.is_some_and(|p| p.is_female_absent());
+        let is_all_1n = hap_props.is_some_and(|p| p.is_all_1n());
         let samples = self.stream.record_buf.samples()?;
         let gt_series = samples
             .select(&self.stream.header, "GT")
@@ -580,6 +608,8 @@ impl BcfRefReader {
         self.hap_scratch.clear();
         self.counts_scratch.clear();
         self.counts_scratch.resize(n_alleles, 0);
+        let mut missing_mask: Option<crate::core::BitArray> = None;
+        let mut haploid_gt_mask: Option<crate::core::BitArray> = None;
 
         let mut out_s = 0usize;
         for (orig_s, val_res) in gt_series.iter(&self.stream.header).enumerate() {
@@ -587,17 +617,59 @@ impl BcfRefReader {
             if !self.stream.all_samples_included && !self.stream.included_sample_mask[orig_s] {
                 continue;
             }
-            let is_dip = self.stream.samples.is_diploid(out_s);
+            let is_single_allele_gt = matches!(
+                &val_opt,
+                Some(SampleValue::Genotype(gt)) if gt.iter().count() == 1
+            );
+            let is_dip = self.stream.samples.is_diploid(out_s)
+                || self.haploid_regions.has_any_configured();
             let (a1, a2, is_p) = decode_bcf_sample_gt(val_opt, marker.n_alleles, is_dip)?;
-            if !is_p || a1 < 0 || a2 < 0 {
+            if is_haploid && a1 >= 0 && is_single_allele_gt {
+                haploid_gt_mask
+                    .get_or_insert_with(|| crate::core::BitArray::new(n_out))
+                    .set(out_s);
+            }
+            if a1 < 0 || a2 < 0 {
+                if is_female_absent && !self.stream.samples.is_hemizygous(out_s) {
+                    missing_mask
+                        .get_or_insert_with(|| crate::core::BitArray::new(n_out))
+                        .set(out_s);
+                    self.hap_scratch.push(0);
+                    self.hap_scratch.push(0);
+                    self.counts_scratch[0] += 2;
+                    out_s += 1;
+                    continue;
+                }
                 bail!(
-                    "reference BCF record at pos {} contains unphased or missing genotype for sample {}",
+                    "reference BCF record at pos {} contains missing genotype for sample {}",
                     marker.pos,
                     self.stream.samples.id(out_s)
                 );
             }
             let u1 = a1 as u8;
-            let u2 = a2 as u8;
+            let mut u2 = a2 as u8;
+            if is_haploid
+                && (is_all_1n
+                    || self.stream.samples.is_hemizygous(out_s)
+                    || (is_female_absent && !self.stream.samples.is_female(out_s)))
+                && u1 != u2
+            {
+                if !self.warned_ref_het {
+                    self.warned_ref_het = true;
+                    log::warn!(
+                        "Sanitizing heterozygous genotype in hemizygous reference sample {} at pos {} (keeping first allele)",
+                        self.stream.samples.id(out_s),
+                        marker.pos
+                    );
+                }
+                u2 = u1;
+            } else if !is_p && u1 != u2 {
+                bail!(
+                    "reference BCF record at pos {} contains unphased heterozygous genotype for sample {}",
+                    marker.pos,
+                    self.stream.samples.id(out_s)
+                );
+            }
             self.hap_scratch.push(u1);
             self.hap_scratch.push(u2);
             self.counts_scratch[u1 as usize] += 1;
@@ -611,8 +683,13 @@ impl BcfRefReader {
             );
         }
 
-        self.seq_coder
-            .push_marker(marker, &self.counts_scratch, &self.hap_scratch);
+        self.seq_coder.push_marker_with_flags(
+            marker,
+            &self.counts_scratch,
+            &self.hap_scratch,
+            missing_mask.map(Arc::new),
+            haploid_gt_mask.map(Arc::new),
+        );
         Ok(true)
     }
 }
@@ -620,6 +697,16 @@ impl BcfRefReader {
 impl RefRecordIter for BcfRefReader {
     fn samples(&self) -> &Arc<SampleTable> {
         &self.stream.samples
+    }
+
+    fn samples_mut(&mut self) -> &mut Arc<SampleTable> {
+        &mut self.stream.samples
+    }
+
+    fn set_haploid_regions(&mut self, regions: crate::core::HaploidRegions) {
+        self.haploid_regions = regions;
+        self.resolved_haploid_chrom_len = 0;
+        self.resolved_haploid = crate::core::HaploidRegions::default();
     }
 
     fn chrom_ids(&self) -> &SharedChromIds {
@@ -1980,13 +2067,27 @@ impl BcfFusedEncoder {
                     let h1 = s << 1;
                     let h2 = h1 | 1;
                     let is_dip = self.samples.is_diploid(s);
+                    let is_miss = site.hap_alleles[h1] == u8::MAX
+                        || (is_dip && site.hap_alleles[h2] == u8::MAX);
+                    if is_miss {
+                        for _ in 0..n_alt {
+                            bufs.indiv_buf
+                                .extend_from_slice(&BCF_MISSING_FLOAT_BITS.to_le_bytes());
+                        }
+                        continue;
+                    }
                     for al in 1..n_al {
                         let d = if is_dip {
                             ap[h1 * n_al + al] + ap[h2 * n_al + al]
                         } else {
                             ap[h1 * n_al + al]
                         };
-                        bufs.indiv_buf.extend_from_slice(&d.to_le_bytes());
+                        let bits = if d.is_finite() {
+                            d.to_bits()
+                        } else {
+                            BCF_MISSING_FLOAT_BITS
+                        };
+                        bufs.indiv_buf.extend_from_slice(&bits.to_le_bytes());
                     }
                 }
             } else if let Some(ref ds) = site.dosages {
@@ -1999,19 +2100,44 @@ impl BcfFusedEncoder {
             push_bcf_type_len(BCF_TYPE_FLOAT, n_alt, &mut bufs.indiv_buf);
             for s in 0..n_samples {
                 let h1 = s << 1;
+                let h2 = h1 | 1;
+                let is_dip = self.samples.is_diploid(s);
+                let is_miss = site.hap_alleles[h1] == u8::MAX
+                    || (is_dip && site.hap_alleles[h2] == u8::MAX);
+                if is_miss {
+                    for _ in 0..n_alt {
+                        bufs.indiv_buf
+                            .extend_from_slice(&BCF_MISSING_FLOAT_BITS.to_le_bytes());
+                    }
+                    continue;
+                }
                 for al in 1..n_al {
-                    bufs.indiv_buf
-                        .extend_from_slice(&ap[h1 * n_al + al].to_le_bytes());
+                    let v = ap[h1 * n_al + al];
+                    let bits = if v.is_finite() {
+                        v.to_bits()
+                    } else {
+                        BCF_MISSING_FLOAT_BITS
+                    };
+                    bufs.indiv_buf.extend_from_slice(&bits.to_le_bytes());
                 }
             }
             push_bcf_key(self.dict.idx_ap2, &mut bufs.indiv_buf);
             push_bcf_type_len(BCF_TYPE_FLOAT, n_alt, &mut bufs.indiv_buf);
             for s in 0..n_samples {
-                let h2 = (s << 1) | 1;
-                if self.samples.is_diploid(s) {
+                let h1 = s << 1;
+                let h2 = h1 | 1;
+                if self.samples.is_diploid(s)
+                    && site.hap_alleles[h1] != u8::MAX
+                    && site.hap_alleles[h2] != u8::MAX
+                {
                     for al in 1..n_al {
-                        bufs.indiv_buf
-                            .extend_from_slice(&ap[h2 * n_al + al].to_le_bytes());
+                        let v = ap[h2 * n_al + al];
+                        let bits = if v.is_finite() {
+                            v.to_bits()
+                        } else {
+                            BCF_MISSING_FLOAT_BITS
+                        };
+                        bufs.indiv_buf.extend_from_slice(&bits.to_le_bytes());
                     }
                 } else {
                     for _ in 0..n_alt {
@@ -2027,7 +2153,12 @@ impl BcfFusedEncoder {
             push_bcf_key(self.dict.idx_gp, &mut bufs.indiv_buf);
             push_bcf_type_len(BCF_TYPE_FLOAT, n_gt, &mut bufs.indiv_buf);
             for s in 0..n_samples {
-                if !self.samples.is_diploid(s) {
+                let h1 = s << 1;
+                let h2 = h1 | 1;
+                if !self.samples.is_diploid(s)
+                    || site.hap_alleles[h1] == u8::MAX
+                    || site.hap_alleles[h2] == u8::MAX
+                {
                     for _ in 0..n_gt {
                         bufs.indiv_buf
                             .extend_from_slice(&BCF_MISSING_FLOAT_BITS.to_le_bytes());
@@ -2036,17 +2167,27 @@ impl BcfFusedEncoder {
                 }
                 if let Some(ref gp) = site.genotype_probs {
                     let base = s * n_gt;
-                    push_f32_le_slice(&mut bufs.indiv_buf, &gp[base..base + n_gt]);
+                    for &v in &gp[base..base + n_gt] {
+                        let bits = if v.is_finite() {
+                            v.to_bits()
+                        } else {
+                            BCF_MISSING_FLOAT_BITS
+                        };
+                        bufs.indiv_buf.extend_from_slice(&bits.to_le_bytes());
+                    }
                 } else if let Some(ref ap) = site.hap_allele_probs {
-                    let h1 = s << 1;
-                    let h2 = h1 | 1;
                     for i2 in 0..n_al {
                         for i1 in 0..=i2 {
                             let mut p = ap[h1 * n_al + i1] * ap[h2 * n_al + i2];
                             if i1 != i2 {
                                 p += ap[h1 * n_al + i2] * ap[h2 * n_al + i1];
                             }
-                            bufs.indiv_buf.extend_from_slice(&p.to_le_bytes());
+                            let bits = if p.is_finite() {
+                                p.to_bits()
+                            } else {
+                                BCF_MISSING_FLOAT_BITS
+                            };
+                            bufs.indiv_buf.extend_from_slice(&bits.to_le_bytes());
                         }
                     }
                 }

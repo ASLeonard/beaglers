@@ -159,6 +159,9 @@ impl<'a> HmmParamData<'a> {
     }
 
     pub fn update(&mut self, sample: usize) {
+        if self.fpd.stage1_all_female_absent && self.fpd.stage1_targ_gt.samples().is_female(sample) {
+            return;
+        }
         let n_states = self.states.ibs_states_for_em(
             sample,
             &mut self.al_match_1_bits,
@@ -169,8 +172,11 @@ impl<'a> HmmParamData<'a> {
             let mut al_match_1_bits = std::mem::take(&mut self.al_match_1_bits);
             let mut al_match_2_bits = std::mem::take(&mut self.al_match_2_bits);
             self.get_param_data(&al_match_1_bits, n_states);
-            let skip_second = self.fpd.stage1_all_haploid
-                && self.fpd.stage1_targ_gt.samples().is_hemizygous(sample);
+            let skip_second = (self.fpd.stage1_haploid_mask.is_some()
+                && (self.fpd.stage1_all_1n
+                    || self.fpd.stage1_targ_gt.samples().is_hemizygous(sample)))
+                || (self.fpd.stage1_all_female_absent
+                    && !self.fpd.stage1_targ_gt.samples().is_female(sample));
             if !skip_second {
                 self.get_param_data(&al_match_2_bits, n_states);
             }
@@ -358,7 +364,8 @@ impl PhaseLS {
         {
             pd.update_p_mismatch(pm);
         }
-        if let Some(ri) = param_est.recomb_intensity()
+        if !pd.fpd().is_stage1_all_non_recomb()
+            && let Some(ri) = param_est.recomb_intensity()
             && ri.is_finite()
             && ri > 0.0
         {

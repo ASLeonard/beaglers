@@ -195,23 +195,96 @@ pub fn compute_weights(ped: &Pedigree, hap_pairs: &[HapPair], n_ref_haps: usize)
     weights
 }
 
-fn compute_weights_for_gl(
+/// Computes sex-aware per-haplotype DAG weights for `HapPairSampler` / `RecombHapPairSampler`.
+///
+/// - Autosomal / PAR (`!all_haploid`): delegates directly to [`compute_weights`].
+/// - Non-PAR X (`all_haploid && !all_female_absent`): hemizygous males inherit X solely from
+///   their mother (`1/sqrt(2)` if mother is in-cohort, `1.0` if founder or father-only duo);
+///   females keep diploid parent downweighting.
+/// - MSY (`all_haploid && all_female_absent`): known females receive weight `0.0`; non-females
+///   inherit Y solely from their father (`0.5` if non-female father is in-cohort, `1.0` otherwise).
+pub(crate) fn compute_weights_for_gl(
     ped: &Pedigree,
     gl: &GlView<'_>,
     hap_pairs: &[HapPair],
     n_ref_haps: usize,
 ) -> Vec<f32> {
-    let mut weights = compute_weights(ped, hap_pairs, n_ref_haps);
-    if gl.is_all_haploid() && gl.base().samples().any_hemizygous() {
-        let samples = gl.base().samples();
-        for (i, hp) in hap_pairs.iter().enumerate() {
-            if samples.is_hemizygous(hp.sample_index) {
-                weights[2 * i] *= 0.5;
-                weights[2 * i + 1] *= 0.5;
+    if !gl.is_all_haploid() {
+        return compute_weights(ped, hap_pairs, n_ref_haps);
+    }
+    let samples = gl.base().samples();
+    let all_fa = gl.is_all_female_absent();
+    let all_1n = gl.is_all_1n();
+    if !all_fa && !all_1n && !samples.any_hemizygous() {
+        return compute_weights(ped, hap_pairs, n_ref_haps);
+    }
+
+    let n_samples = ped.n_samples();
+    let mut cnts = vec![0usize; n_samples];
+    for hp in hap_pairs {
+        cnts[hp.sample_index] += 1;
+    }
+
+    let mut weights = Vec::with_capacity(2 * hap_pairs.len() + n_ref_haps);
+    for hp in hap_pairs {
+        let s = hp.sample_index;
+        let cnt = cnts[s].max(1) as f32;
+        if all_fa {
+            if samples.is_female(s) {
+                weights.push(0.0);
+                weights.push(0.0);
+            } else {
+                let has_father = ped.father(s).is_some_and(|f| !samples.is_female(f));
+                let w = if has_father { 0.5 / cnt } else { 1.0 / cnt };
+                weights.push(0.5 * w);
+                weights.push(0.5 * w);
             }
+        } else if all_1n {
+            let w = 1.0 / cnt;
+            weights.push(0.5 * w);
+            weights.push(0.5 * w);
+        } else if samples.is_hemizygous(s) {
+            let has_mother = ped.mother(s).is_some();
+            let w = if has_mother {
+                std::f32::consts::FRAC_1_SQRT_2 / cnt
+            } else {
+                1.0 / cnt
+            };
+            weights.push(0.5 * w);
+            weights.push(0.5 * w);
+        } else {
+            let parent_cnt = usize::from(ped.father(s).is_some()) + usize::from(ped.mother(s).is_some());
+            let wt = 1.0f32 / cnt;
+            let min_wt = 0.01f32 / cnt;
+            weights.push(if parent_cnt > 0 { min_wt } else { wt });
+            weights.push(if parent_cnt == 2 { min_wt } else { wt });
         }
     }
+    weights.resize(weights.len() + n_ref_haps, 1.0f32);
     weights
+}
+
+/// Zeroes transition probabilities `rr[j]` where both adjacent markers (`j - 1` and `j`)
+/// are marked non-recombinant in `non_recomb_mask` (forward marker coordinates).
+pub(crate) fn zero_non_recomb_rates(
+    rr: &mut [f32],
+    non_recomb_mask: Option<&crate::core::BitArray>,
+    reversed: bool,
+) {
+    let Some(mask) = non_recomb_mask else {
+        return;
+    };
+    let n = rr.len();
+    for (j, slot) in rr.iter_mut().enumerate().skip(1) {
+        let (prev_pm, cur_pm) = if reversed {
+            (n - j, n - 1 - j)
+        } else {
+            (j - 1, j)
+        };
+        if mask.get(prev_pm) && mask.get(cur_pm) {
+            *slot = 0.0;
+        }
+    }
 }
 
 /// Computes recombination probabilities between adjacent markers matching
@@ -423,14 +496,38 @@ impl HapPairSampler {
         iter_seed: u64,
         pool: &GlBaumPool,
     ) -> Result<Vec<HapPair>> {
+        let filtered_pairs: Option<Vec<HapPair>> =
+            if gl_fwd.is_all_female_absent() && gl_fwd.base().samples().any_female() {
+                Some(
+                    hap_pairs
+                        .iter()
+                        .filter(|hp| !gl_fwd.base().samples().is_female(hp.sample_index))
+                        .cloned()
+                        .collect(),
+                )
+            } else {
+                None
+            };
+        let active_pairs = filtered_pairs.as_deref().unwrap_or(hap_pairs);
+        let n_ref_haps_chk = ref_panel.map_or(0, |r| r.n_haps());
+        if active_pairs.is_empty() && n_ref_haps_chk == 0 {
+            let n_markers = gl_fwd.n_markers();
+            let mut out = Vec::with_capacity(gl_fwd.n_samples() * config.nsamples);
+            for s in 0..gl_fwd.n_samples() {
+                for _ in 0..config.nsamples {
+                    out.push(HapPair::new(s, vec![0u8; n_markers], vec![0u8; n_markers]));
+                }
+            }
+            return Ok(out);
+        }
         let dag = {
             let _prof = profiler::guard_gl_dag();
-            let n_ref_haps = ref_panel.map_or(0, |r| r.n_haps());
-            let weights = compute_weights_for_gl(ped, gl_fwd, hap_pairs, n_ref_haps);
+            let n_ref_haps = n_ref_haps_chk;
+            let weights = compute_weights_for_gl(ped, gl_fwd, active_pairs, n_ref_haps);
             let (mut flat_buf, mut chunk_costs) = pool.take_dag_buffers();
             let dag_res = MergeableDag::from_hap_pairs_pooled(
                 gl_fwd.base().markers_arc().clone(),
-                hap_pairs,
+                active_pairs,
                 ref_panel,
                 &weights,
                 config.modelscale,
@@ -518,6 +615,12 @@ impl HapPairSampler {
             sample_range.len(),
         );
         run_parallel_sampling(gl, sample_range, max_nodes, pool, gv, |ws, sample, offset, gv_slice| {
+            if gl.sample_is_absent_all(sample) {
+                let hps = (0..n_copies)
+                    .map(|_| HapPair::new(sample, vec![0u8; n_markers], vec![0u8; n_markers]))
+                    .collect();
+                return (hps, 0);
+            }
             ws.prepare_single(seeds[offset], n_copies, n_markers);
             let sink = match gv_slice {
                 Some(slice) => GtProbSink::AddGvF32(slice),
@@ -621,15 +724,44 @@ impl RecombHapPairSampler {
         pool: &GlBaumPool,
     ) -> Result<Vec<HapPair>> {
         let markers = gl_fwd.base().markers_arc();
+        let n_ref_haps_chk = ref_panel.map_or(0, |r| r.n_haps());
+        let filter_msy_females =
+            gl_fwd.is_all_female_absent() && gl_fwd.base().samples().any_female();
+        let mut sample_to_active: Option<Vec<usize>> = None;
         let (p_recomb, rdag) = {
             let _prof = profiler::guard_gl_dag();
             let consensus = ConsensusPhaser::run(markers, hap_pairs);
-            let n_ref_haps = ref_panel.map_or(0, |r| r.n_haps());
-            let weights = compute_weights_for_gl(ped, gl_fwd, &consensus, n_ref_haps);
+            let filtered_consensus: Option<Vec<HapPair>> = if filter_msy_females {
+                let mut map = vec![usize::MAX; gl_fwd.n_samples()];
+                let mut active = Vec::with_capacity(consensus.len());
+                for hp in &consensus {
+                    if !gl_fwd.base().samples().is_female(hp.sample_index) {
+                        map[hp.sample_index] = active.len();
+                        active.push(hp.clone());
+                    }
+                }
+                sample_to_active = Some(map);
+                Some(active)
+            } else {
+                None
+            };
+            let active_consensus = filtered_consensus.as_deref().unwrap_or(&consensus);
+            if active_consensus.is_empty() && n_ref_haps_chk == 0 {
+                let n_markers = gl_fwd.n_markers();
+                let mut out = Vec::with_capacity(gl_fwd.n_samples() * config.nsamples);
+                for s in 0..gl_fwd.n_samples() {
+                    for _ in 0..config.nsamples {
+                        out.push(HapPair::new(s, vec![0u8; n_markers], vec![0u8; n_markers]));
+                    }
+                }
+                return Ok(out);
+            }
+            let n_ref_haps = n_ref_haps_chk;
+            let weights = compute_weights_for_gl(ped, gl_fwd, active_consensus, n_ref_haps);
             let (mut flat_buf, mut chunk_costs) = pool.take_dag_buffers();
             let dag_res = MergeableDag::from_hap_pairs_pooled(
                 markers.clone(),
-                &consensus,
+                active_consensus,
                 ref_panel,
                 &weights,
                 config.modelscale,
@@ -640,11 +772,12 @@ impl RecombHapPairSampler {
             );
             pool.put_dag_buffers(flat_buf, chunk_costs);
             let dag = dag_res?;
-            let p_recomb =
+            let mut p_recomb =
                 compute_recomb_rate(markers, gen_map, config.mapscale, &dag, use_rev_dag)?;
+            zero_non_recomb_rates(&mut p_recomb, gl_fwd.non_recomb_mask(), use_rev_dag);
             let rdag = RestrictedDag::new(
                 dag,
-                &consensus,
+                active_consensus,
                 ref_panel,
                 use_rev_dag,
                 IBD_LENGTH,
@@ -668,8 +801,17 @@ impl RecombHapPairSampler {
             pool,
             gv,
             |ws, sample, _offset, gv_slice| {
+                if gl.sample_is_absent_all(sample) {
+                    let hps = (0..n_copies)
+                        .map(|_| HapPair::new(sample, vec![0u8; n_markers], vec![0u8; n_markers]))
+                        .collect();
+                    return (hps, 0);
+                }
                 ws.prepare_recomb(seeds[sample], n_copies, n_markers);
-                rdag.populate_single_states(sample, &mut ws.permitted);
+                let active_idx = sample_to_active
+                    .as_deref()
+                    .map_or(sample, |m| m[sample]);
+                rdag.populate_single_states(active_idx, &mut ws.permitted);
                 let sink = match gv_slice {
                     Some(slice) if gv_weight != 1.0 => GtProbSink::AddGvWeightedF32 {
                         dst: slice,
@@ -819,6 +961,12 @@ impl RecombHapPairSampler {
             pool,
             gv,
             |ws, sample, offset, gv_slice| {
+                if gl.sample_is_absent_all(sample) {
+                    let hps = (0..n_copies)
+                        .map(|_| HapPair::new(sample, vec![0u8; n_markers], vec![0u8; n_markers]))
+                        .collect();
+                    return (hps, 0);
+                }
                 ws.prepare_recomb(seeds[offset], n_copies, n_markers);
                 match chunk_consensus {
                     None => ws.permitted.reset_all_dag_edges(),
@@ -864,5 +1012,102 @@ impl RecombHapPairSampler {
                 (hps, visited)
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{
+        BitArray, GlMatrix, HaploidMarkerMasks, MarkerTable, SampleSex, SampleTable,
+    };
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    #[test]
+    fn compute_weights_for_gl_respects_msy_and_x_pedigree_biology() {
+        let mut mt = MarkerTable::new();
+        mt.push(0, 1000, -1, "m0", "A", &["G"], None).unwrap();
+        mt.push(0, 2000, -1, "m1", "C", &["T"], None).unwrap();
+        let markers = Arc::new(mt);
+
+        let ids = vec![
+            "F_mom".to_string(),
+            "M_dad".to_string(),
+            "M_son_trio".to_string(),
+            "M_son_mat_only".to_string(),
+            "F_dau_trio".to_string(),
+            "M_son_dad_only".to_string(),
+        ];
+        let mut samples = SampleTable::all_diploid(ids).unwrap();
+        let sex_tsv = "\
+IID\tSEX
+F_mom\t2
+M_dad\t1
+M_son_trio\t1
+M_son_mat_only\t1
+F_dau_trio\t2
+M_son_dad_only\t1
+";
+        samples
+            .apply_sex_map_reader(Cursor::new(sex_tsv), "test_sex_map")
+            .unwrap();
+        assert_eq!(samples.sex(0), SampleSex::Female);
+        assert_eq!(samples.sex(1), SampleSex::Male);
+        let ped_tsv = "\
+FAM F_mom 0 0 2 -9
+FAM M_dad 0 0 1 -9
+FAM M_son_trio M_dad F_mom 1 -9
+FAM M_son_mat_only 0 F_mom 1 -9
+FAM F_dau_trio M_dad F_mom 2 -9
+FAM M_son_dad_only M_dad 0 1 -9
+";
+        let ped = Pedigree::from_reader(&samples, Cursor::new(ped_tsv)).unwrap();
+
+        let mut builder = GlMatrix::builder(markers, Arc::new(samples));
+        builder.push_marker_pls(&[0u8; 6 * 3]).unwrap();
+        builder.push_marker_pls(&[0u8; 6 * 3]).unwrap();
+        let gl_mat = builder.build().unwrap();
+        let hap_pairs: Vec<HapPair> = (0..6)
+            .map(|s| HapPair::new(s, vec![0, 0], vec![0, 0]))
+            .collect();
+
+        let mut all_bits = BitArray::new(2);
+        all_bits.set(0);
+        all_bits.set(1);
+
+        // MSY: females -> 0.0; father-son -> 0.5 total; mother-only / founder -> 1.0 total.
+        let msy_masks = HaploidMarkerMasks {
+            haploid: Some((all_bits.clone(), true)),
+            female_absent: Some((all_bits.clone(), true)),
+            all_1n: None,
+            non_recombinant: Some((all_bits.clone(), true)),
+        };
+        let gl_msy = GlView::new(&gl_mat).with_region_masks(&msy_masks);
+        let w_msy = compute_weights_for_gl(&ped, &gl_msy, &hap_pairs, 0);
+        let sum_pair = |w: &[f32], s: usize| w[2 * s] + w[2 * s + 1];
+        assert_eq!(sum_pair(&w_msy, 0), 0.0); // F_mom
+        assert!((sum_pair(&w_msy, 1) - 1.0).abs() < 1e-6); // M_dad
+        assert!((sum_pair(&w_msy, 2) - 0.5).abs() < 1e-6); // M_son_trio
+        assert!((sum_pair(&w_msy, 3) - 1.0).abs() < 1e-6); // M_son_mat_only
+        assert_eq!(sum_pair(&w_msy, 4), 0.0); // F_dau_trio
+        assert!((sum_pair(&w_msy, 5) - 0.5).abs() < 1e-6); // M_son_dad_only
+
+        // Non-PAR X: male with mother -> FRAC_1_SQRT_2 total; male with father-only -> 1.0; females match diploid.
+        let x_masks = HaploidMarkerMasks {
+            haploid: Some((all_bits, true)),
+            female_absent: None,
+            all_1n: None,
+            non_recombinant: None,
+        };
+        let gl_x = GlView::new(&gl_mat).with_region_masks(&x_masks);
+        let w_x = compute_weights_for_gl(&ped, &gl_x, &hap_pairs, 0);
+        let w_dip = compute_weights(&ped, &hap_pairs, 0);
+        assert!((sum_pair(&w_x, 1) - 1.0).abs() < 1e-6); // M_dad
+        assert!((sum_pair(&w_x, 2) - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6); // M_son_trio
+        assert!((sum_pair(&w_x, 3) - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6); // M_son_mat_only
+        assert!((sum_pair(&w_x, 5) - 1.0).abs() < 1e-6); // M_son_dad_only
+        assert_eq!(&w_x[0..2], &w_dip[0..2]); // F_mom
+        assert_eq!(&w_x[8..10], &w_dip[8..10]); // F_dau_trio
     }
 }

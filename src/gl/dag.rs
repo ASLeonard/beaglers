@@ -367,11 +367,17 @@ impl LinkageEquilibriumDag {
             let n_al = gl.n_alleles(m);
             let mut freq = vec![0.0f32; n_al];
             scaled.resize(n_al, 0.0f32);
-            let m_haploid = samples.any_hemizygous() && gl.is_marker_haploid(m);
+            let m_haploid = gl.is_marker_haploid(m);
+            let m_fa = gl.is_marker_female_absent(m);
+            let m_all_1n = gl.is_marker_all_1n(m);
+            let m_any_hemi = m_haploid && (samples.any_hemizygous() || m_fa || m_all_1n);
 
             for s in 0..n_samples {
+                if m_fa && samples.is_female(s) {
+                    continue;
+                }
                 scaled.fill(0.0);
-                if m_haploid && samples.is_hemizygous(s) {
+                if samples.is_site_hemizygous_all1n(s, m_any_hemi, m_fa, m_all_1n) {
                     for (a, slot) in scaled.iter_mut().enumerate().take(n_al) {
                         *slot = gl.haploid_gl(m, s, a);
                     }
@@ -388,7 +394,7 @@ impl LinkageEquilibriumDag {
                         }
                     }
                     divide_by_sum_or_uniform(scaled);
-                    let wt = if m_haploid { 2.0f32 } else { 1.0f32 };
+                    let wt = if m_any_hemi { 2.0f32 } else { 1.0f32 };
                     for (dst, &src) in freq.iter_mut().zip(scaled.iter()) {
                         *dst += wt * src;
                     }

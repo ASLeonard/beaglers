@@ -184,6 +184,109 @@ impl Window {
             restrict_ref_gt,
         })
     }
+
+    /// Aligns overlap splice points (`prev_splice`/`next_splice` and their `targ_*` counterparts)
+    /// to any region-property / PAB boundary inside the overlap interval so neither window is forced
+    /// to phase/impute markers from a short stub adjacent to a decoupled PAB boundary.
+    pub fn align_pab_splices(&mut self, regions: &crate::core::marker::HaploidRegions) {
+        if regions.is_empty() {
+            return;
+        }
+        let markers = if let Some(ref r) = self.ref_gt {
+            r.markers()
+        } else if let Some(ref t) = self.targ_gt {
+            t.markers()
+        } else if let Some(ref g) = self.targ_gl {
+            g.markers()
+        } else {
+            return;
+        };
+        if self.indices.overlap_end > 0 {
+            let new_prev = overlap_pab_splice(
+                markers,
+                &self.indices.marker_to_targ,
+                0,
+                self.indices.overlap_end,
+                regions,
+            );
+            self.indices.prev_splice = new_prev;
+            self.indices.targ_prev_splice = self
+                .indices
+                .targ_to_marker
+                .partition_point(|&m| m < new_prev);
+        }
+        if !self.last_window && self.indices.overlap_start < self.indices.n_markers() {
+            let new_next = overlap_pab_splice(
+                markers,
+                &self.indices.marker_to_targ,
+                self.indices.overlap_start,
+                self.indices.n_markers(),
+                regions,
+            );
+            self.indices.next_splice = new_next;
+            self.indices.targ_next_splice = self
+                .indices
+                .targ_to_marker
+                .partition_point(|&m| m < new_next);
+        }
+    }
+
+    /// Prepares `ref_gt` (and `restrict_ref_gt`) for haploid/MSY reference haplotype deduplication
+    /// and female exclusion. Idempotent across repeated calls.
+    pub fn prepare_haploid_ref(&mut self, regions: &crate::core::marker::HaploidRegions) -> Result<()> {
+        if !regions.has_any_configured() {
+            return Ok(());
+        }
+        let Some(ref mut ref_gt) = self.ref_gt else {
+            return Ok(());
+        };
+        if ref_gt.is_compacted() || !regions.has_any_configured() {
+            return Ok(());
+        }
+        let was_skip_none = !ref_gt.has_haploid_skip_mask(false) && !ref_gt.has_haploid_skip_mask(true);
+        ref_gt.prepare_for_haploid(regions)?;
+        let changed = ref_gt.is_compacted()
+            || (was_skip_none
+                && (ref_gt.has_haploid_skip_mask(false) || ref_gt.has_haploid_skip_mask(true)));
+        if changed && let Some(ref cur_restrict) = self.restrict_ref_gt {
+            let t_markers = cur_restrict.markers_arc().clone();
+            self.restrict_ref_gt = Some(ref_gt.restrict(t_markers, &self.indices.targ_to_marker)?);
+        }
+        Ok(())
+    }
+}
+
+fn overlap_pab_splice(
+    markers: &crate::core::marker::MarkerTable,
+    marker_to_targ: &[i32],
+    start: usize,
+    end: usize,
+    regions: &crate::core::marker::HaploidRegions,
+) -> usize {
+    let len = end.saturating_sub(start);
+    let default_off = len >> 1;
+    if len <= 1 {
+        return start + default_off;
+    }
+    let mut best_off: Option<usize> = None;
+    let mut best_dist = usize::MAX;
+    let mut prev_props = regions.props_at(markers.chrom_idx(start), markers.pos(start));
+    for off in 1..len {
+        let idx = start + off;
+        let cur_props = regions.props_at(markers.chrom_idx(idx), markers.pos(idx));
+        if cur_props != prev_props {
+            let ok = off <= default_off || (idx..end).any(|m| marker_to_targ[m] >= 0);
+            if ok {
+                let dist = off.abs_diff(default_off);
+                if dist < best_dist {
+                    best_dist = dist;
+                    best_off = Some(off);
+                }
+            }
+        }
+        prev_props = cur_props;
+    }
+    start + best_off.unwrap_or(default_off)
 }
 
 #[cfg(test)]

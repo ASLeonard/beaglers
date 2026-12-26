@@ -145,21 +145,12 @@ impl PlinkGenMap {
             cms.push(cm);
         }
 
-        for (cidx, cms) in gen_pos.iter().enumerate() {
-            if !cms.is_empty() && cms[0] == cms[cms.len() - 1] {
-                bail!(
-                    "all loci on chromosome index {cidx} have identical genetic position {}",
-                    cms[0]
-                );
-            }
-        }
-
         Ok(Self { base_pos, gen_pos })
     }
 
     /// Constructs a `PlinkGenMap` directly from pre-grouped per-chromosome `(bp, cM)` vectors,
-    /// validating finiteness, strictly ascending base positions, non-decreasing genetic
-    /// positions, and non-constant cM span per non-empty chromosome.
+    /// validating finiteness, strictly ascending base positions, and non-decreasing genetic
+    /// positions (flat `0 cM` maps such as MSY/Y or MT are allowed).
     pub fn from_chrom_maps(base_pos: Vec<Vec<i32>>, gen_pos: Vec<Vec<f64>>) -> Result<Self> {
         if base_pos.len() != gen_pos.len() {
             bail!(
@@ -191,12 +182,6 @@ impl PlinkGenMap {
                 if b1 <= b0 {
                     bail!("base positions not strictly ascending on chrom index {cidx}");
                 }
-            }
-            if cms[0] == cms[cms.len() - 1] {
-                bail!(
-                    "all loci on chromosome index {cidx} have identical genetic position {}",
-                    cms[0]
-                );
             }
         }
         Ok(Self { base_pos, gen_pos })
@@ -254,6 +239,15 @@ impl PlinkGenMap {
                 let (a_index, b_index) = interp_indices(cms, ins_pt, 5.0_f64);
                 let a = cms[a_index];
                 let b = cms[b_index];
+                if (b - a).abs() <= f64::EPSILON {
+                    if genetic_position < a {
+                        return Ok(i32::MIN);
+                    } else if genetic_position > b {
+                        return Ok(i32::MAX);
+                    } else {
+                        return Ok(bps[a_index]);
+                    }
+                }
                 let fa = bps[a_index] as f64;
                 let fb = bps[b_index] as f64;
                 let interp = fa + ((genetic_position - a) / (b - a)) * (fb - fa);
@@ -404,7 +398,7 @@ impl MarkerMap {
         let pos_a = markers.pos(0);
         let pos_b = markers.pos(n - 1);
         if pos_a == pos_b {
-            bail!("window has only one physical position: {pos_a}");
+            return Ok(1e-8);
         }
         let ga = gen_map.gen_pos(chr_a, pos_a)?;
         let gb = gen_map.gen_pos(chr_b, pos_b)?;

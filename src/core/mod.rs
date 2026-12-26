@@ -21,9 +21,12 @@ pub use gt::{
     TargetRow,
 };
 pub use marker::{
-    ChromIds, ChromInterval, HaploidRegions, MarkerTable, NamedChromInterval, bits_per_allele,
-    n_genotypes,
+    ChromIds, ChromInterval, FemalePloidy, HaploidMarkerMasks, HaploidRegionProps, HaploidRegions,
+    MarkerTable, NamedChromInterval, bits_per_allele, n_genotypes,
 };
 pub use rng::{device_seed, shuffle_prefix};
 pub use sample::{Pedigree, SampleSex, SampleTable};
 pub use window::{MarkerIndices, Window};
+
+/// Canonical missing `f32` sentinel matching BCF missing float bits (`0x7F80_0001`).
+pub const MISSING_F32: f32 = f32::from_bits(0x7F80_0001);

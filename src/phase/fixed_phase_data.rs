@@ -38,9 +38,21 @@ pub struct FixedPhaseData {
     pub n_haps: usize,
     pub n_bio_haps: usize,
     pub targ_haploid_mask: Option<BitArray>,
+    pub targ_all_haploid: bool,
+    pub unphase_hemi_stage1_overlap: bool,
     pub stage1_haploid_mask: Option<BitArray>,
     pub stage1_all_haploid: bool,
     pub stage1_step_haploid: Option<BitArray>,
+    pub targ_female_absent_mask: Option<BitArray>,
+    pub stage1_female_absent_mask: Option<BitArray>,
+    pub stage1_all_female_absent: bool,
+    pub stage1_step_female_absent: Option<BitArray>,
+    pub targ_all_1n_mask: Option<BitArray>,
+    pub stage1_all_1n_mask: Option<BitArray>,
+    pub stage1_all_1n: bool,
+    pub stage1_step_all_1n: Option<BitArray>,
+    pub stage1_non_recomb_mask: Option<BitArray>,
+    pub stage1_all_non_recomb: bool,
     pub carriers: Vec<Vec<CarrierList>>,
 
     pub stage1_to_2: Vec<usize>,
@@ -74,19 +86,48 @@ impl FixedPhaseData {
             }
             _ => base_targ_gt.clone(),
         };
-        if !config.haploid_regions.is_empty() && targ_gt.samples().any_hemizygous() {
+        if !config.haploid_regions.is_empty() {
             targ_gt.sanitize_haploid_regions(&config.haploid_regions);
         }
 
-        let restricted_ref_gt = window.restrict_ref_gt.clone();
-        let n_ref_haps = window.ref_gt.as_ref().map_or(0, |r| r.n_haps());
+        let restricted_ref_gt = if let Some(ref r) = window.restrict_ref_gt {
+            if config.haploid_regions.has_any_configured() {
+                let mut r_prep = r.clone();
+                r_prep.prepare_for_haploid(&config.haploid_regions)?;
+                Some(r_prep)
+            } else {
+                Some(r.clone())
+            }
+        } else {
+            None
+        };
+        let n_ref_haps = restricted_ref_gt.as_ref().map_or_else(
+            || window.ref_gt.as_ref().map_or(0, |r| r.n_haps()),
+            |r| r.n_haps(),
+        );
         let n_haps = base_targ_gt.n_haps() + n_ref_haps;
 
-        let n_ref_samples = window.ref_gt.as_ref().map_or(0, |r| r.n_samples());
+        let targ_masks = config.haploid_regions.marker_masks(base_targ_gt.markers());
+        let (targ_haploid_mask, targ_all_haploid) = match targ_masks.haploid {
+            Some((mask, all_hap)) => (Some(mask), all_hap),
+            None => (None, false),
+        };
+        let targ_female_absent_mask = targ_masks.female_absent.map(|(mask, _)| mask);
+        let targ_all_1n_mask = targ_masks.all_1n.map(|(mask, _)| mask);
+        let unphase_hemi_stage1_overlap = overlap > 0
+            && (base_targ_gt.samples().any_hemizygous() || targ_all_1n_mask.is_some())
+            && targ_haploid_mask
+                .as_ref()
+                .is_some_and(|hm| !(0..overlap).any(|m| hm.get(m)));
+
+        let n_ref_samples = restricted_ref_gt.as_ref().map_or(0, |r| r.n_samples());
         let total_samples = base_targ_gt.n_samples() + n_ref_samples;
         let max_carriers = 3usize.max(((total_samples as f64) * (config.rare as f64)).floor() as usize);
-        let mut rare_carriers =
-            base_targ_gt.carriers(max_carriers, restricted_ref_gt.as_ref());
+        let mut rare_carriers = base_targ_gt.carriers_with_mask(
+            max_carriers,
+            restricted_ref_gt.as_ref(),
+            targ_female_absent_mask.as_ref(),
+        );
 
         let hi_freq_ind: Vec<usize> = (0..rare_carriers.len())
             .into_par_iter()
@@ -148,18 +189,26 @@ impl FixedPhaseData {
             .map(ref_panel_to_haplotype_matrix)
             .transpose()?;
 
-        let targ_haploid_mask = config
+        let s1_masks = config
             .haploid_regions
-            .marker_mask(targ_gt.markers())
-            .map(|(mask, _)| mask);
-        let (stage1_haploid_mask, stage1_all_haploid) = match config
-            .haploid_regions
-            .marker_mask(stage1_targ_gt.markers())
-        {
+            .marker_masks(stage1_targ_gt.markers());
+        let (stage1_haploid_mask, stage1_all_haploid) = match s1_masks.haploid {
             Some((mask, all_hap)) => (Some(mask), all_hap),
             None => (None, false),
         };
-        let stage1_step_haploid = stage1_haploid_mask.as_ref().map(|m_mask| {
+        let (stage1_female_absent_mask, stage1_all_female_absent) = match s1_masks.female_absent {
+            Some((mask, all_fa)) => (Some(mask), all_fa),
+            None => (None, false),
+        };
+        let (stage1_all_1n_mask, stage1_all_1n) = match s1_masks.all_1n {
+            Some((mask, is_all)) => (Some(mask), is_all),
+            None => (None, false),
+        };
+        let (stage1_non_recomb_mask, stage1_all_non_recomb) = match s1_masks.non_recombinant {
+            Some((mask, all_nr)) => (Some(mask), all_nr),
+            None => (None, false),
+        };
+        let build_step_all_mask = |m_mask: &BitArray| -> BitArray {
             let n_steps = stage1_steps.len();
             let mut s_mask = BitArray::new(n_steps);
             for step in 0..n_steps {
@@ -170,11 +219,26 @@ impl FixedPhaseData {
                 }
             }
             s_mask
-        });
-        let n_bio_haps = if stage1_all_haploid {
-            stage1_targ_gt.samples().n_bio_haps(true) + n_ref_haps
+        };
+        let stage1_step_haploid = stage1_haploid_mask.as_ref().map(build_step_all_mask);
+        let stage1_step_female_absent = stage1_female_absent_mask.as_ref().map(build_step_all_mask);
+        let stage1_step_all_1n = stage1_all_1n_mask.as_ref().map(build_step_all_mask);
+        let n_bio_haps = if stage1_all_female_absent {
+            (stage1_targ_gt
+                .samples()
+                .n_bio_haps_for_site_all1n(true, true, false)
+                + n_ref_haps)
+                .max(1)
+        } else if stage1_all_1n {
+            (stage1_targ_gt
+                .samples()
+                .n_bio_haps_for_site_all1n(true, false, true)
+                + n_ref_haps)
+                .max(1)
+        } else if stage1_all_haploid {
+            (stage1_targ_gt.samples().n_bio_haps(true) + n_ref_haps).max(1)
         } else {
-            n_haps
+            n_haps.max(1)
         };
 
         let max_maf_haps = 10_000;
@@ -182,6 +246,8 @@ impl FixedPhaseData {
             stage1_ref_gt.as_ref(),
             &stage1_targ_gt,
             stage1_haploid_mask.as_ref(),
+            stage1_female_absent_mask.as_ref(),
+            stage1_all_1n_mask.as_ref(),
             max_maf_haps,
             config.seed,
         );
@@ -189,8 +255,31 @@ impl FixedPhaseData {
             Some(ref_haps) => Arc::new(stage1_targ_gt.samples().combine(ref_haps.samples())?),
             None => stage1_targ_gt.samples_arc().clone(),
         };
-        let stage1_ibs2 =
-            Ibs2::new_for_steps(&stage1_targ_gt, &stage1_map, &stage1_maf, &stage1_steps);
+        let ibs2_exclude: Option<Vec<bool>> = if stage1_all_haploid {
+            let s = stage1_targ_gt.samples();
+            Some(
+                (0..s.len())
+                    .map(|idx| {
+                        s.is_site_absent(idx, stage1_all_female_absent)
+                            || s.is_site_hemizygous_all1n(
+                                idx,
+                                true,
+                                stage1_all_female_absent,
+                                stage1_all_1n,
+                            )
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let stage1_ibs2 = Ibs2::new_for_steps_filtered(
+            &stage1_targ_gt,
+            &stage1_map,
+            &stage1_maf,
+            &stage1_steps,
+            ibs2_exclude.as_deref(),
+        );
 
         Ok(Self {
             config: config.clone(),
@@ -213,9 +302,21 @@ impl FixedPhaseData {
             n_haps,
             n_bio_haps,
             targ_haploid_mask,
+            targ_all_haploid,
+            unphase_hemi_stage1_overlap,
             stage1_haploid_mask,
             stage1_all_haploid,
             stage1_step_haploid,
+            targ_female_absent_mask,
+            stage1_female_absent_mask,
+            stage1_all_female_absent,
+            stage1_step_female_absent,
+            targ_all_1n_mask,
+            stage1_all_1n_mask,
+            stage1_all_1n,
+            stage1_step_all_1n,
+            stage1_non_recomb_mask,
+            stage1_all_non_recomb,
             carriers: rare_carriers,
             stage1_to_2,
             prev_stage1_marker,
@@ -237,7 +338,43 @@ impl FixedPhaseData {
 
     #[inline]
     pub fn is_stage1_hemi_haploid(&self, marker: usize, sample: usize) -> bool {
-        self.is_stage1_marker_haploid(marker) && self.stage1_targ_gt.samples().is_hemizygous(sample)
+        self.stage1_targ_gt.samples().is_site_hemizygous_all1n(
+            sample,
+            self.is_stage1_marker_haploid(marker),
+            self.is_stage1_marker_female_absent(marker),
+            self.is_stage1_marker_all_1n(marker),
+        )
+    }
+
+    #[inline]
+    pub fn is_stage1_marker_female_absent(&self, marker: usize) -> bool {
+        self.stage1_female_absent_mask
+            .as_ref()
+            .is_some_and(|mask| mask.get(marker))
+    }
+
+    #[inline]
+    pub fn is_stage1_marker_all_1n(&self, marker: usize) -> bool {
+        self.stage1_all_1n_mask
+            .as_ref()
+            .is_some_and(|mask| mask.get(marker))
+    }
+
+    #[inline]
+    pub fn is_stage1_sample_absent(&self, marker: usize, sample: usize) -> bool {
+        self.is_stage1_marker_female_absent(marker) && self.stage1_targ_gt.samples().is_female(sample)
+    }
+
+    #[inline]
+    pub fn is_stage1_marker_non_recomb(&self, marker: usize) -> bool {
+        self.stage1_non_recomb_mask
+            .as_ref()
+            .is_some_and(|mask| mask.get(marker))
+    }
+
+    #[inline]
+    pub fn is_stage1_all_non_recomb(&self) -> bool {
+        self.stage1_all_non_recomb
     }
 
     #[inline]
@@ -248,8 +385,32 @@ impl FixedPhaseData {
     }
 
     #[inline]
+    pub fn is_targ_marker_female_absent(&self, marker: usize) -> bool {
+        self.targ_female_absent_mask
+            .as_ref()
+            .is_some_and(|mask| mask.get(marker))
+    }
+
+    #[inline]
+    pub fn is_targ_marker_all_1n(&self, marker: usize) -> bool {
+        self.targ_all_1n_mask
+            .as_ref()
+            .is_some_and(|mask| mask.get(marker))
+    }
+
+    #[inline]
+    pub fn is_targ_sample_absent(&self, marker: usize, sample: usize) -> bool {
+        self.is_targ_marker_female_absent(marker) && self.targ_gt.samples().is_female(sample)
+    }
+
+    #[inline]
     pub fn is_targ_hemi_haploid(&self, marker: usize, sample: usize) -> bool {
-        self.is_targ_marker_haploid(marker) && self.targ_gt.samples().is_hemizygous(sample)
+        self.targ_gt.samples().is_site_hemizygous_all1n(
+            sample,
+            self.is_targ_marker_haploid(marker),
+            self.is_targ_marker_female_absent(marker),
+            self.is_targ_marker_all_1n(marker),
+        )
     }
 
     #[inline]
@@ -257,6 +418,36 @@ impl FixedPhaseData {
         self.stage1_step_haploid
             .as_ref()
             .is_some_and(|mask| mask.get(step))
+    }
+
+    #[inline]
+    pub fn is_stage1_step_female_absent(&self, step: usize) -> bool {
+        self.stage1_step_female_absent
+            .as_ref()
+            .is_some_and(|mask| mask.get(step))
+    }
+
+    #[inline]
+    pub fn is_stage1_step_all_1n(&self, step: usize) -> bool {
+        self.stage1_step_all_1n
+            .as_ref()
+            .is_some_and(|mask| mask.get(step))
+    }
+
+    /// Maps a combined sample index `0..(n_targ_samples + n_ref_samples)` to its haplotype range
+    /// inside `all_haps` (`0..n_haps`), honoring compacted `0n`/`1n`/`2n` reference panel ploidy.
+    #[inline]
+    pub fn sample_hap_range_in_all_haps(&self, sample: usize) -> std::ops::Range<usize> {
+        let n_targ_samples = self.targ_gt.n_samples();
+        if sample < n_targ_samples {
+            (sample << 1)..((sample << 1) + 2)
+        } else if let Some(ref ref_gt) = self.stage1_ref_gt {
+            let n_targ_haps = self.targ_gt.n_haps();
+            let r = ref_gt.sample_hap_range(sample - n_targ_samples);
+            (n_targ_haps + r.start)..(n_targ_haps + r.end)
+        } else {
+            0..0
+        }
     }
 
     /// Returns `true` if every target genotype (respecting spliced overlap) is
@@ -371,7 +562,7 @@ pub fn ref_panel_to_haplotype_matrix(ref_gt: &RefPanel) -> Result<HaplotypeMatri
         haps
     };
 
-    HaplotypeMatrix::from_haps(
+    HaplotypeMatrix::from_ref_haps(
         ref_gt.markers_arc().clone(),
         ref_gt.samples_arc().clone(),
         haps,
@@ -414,6 +605,8 @@ fn compute_maf(
     opt_ref_gt: Option<&RefPanel>,
     targ_gt: &TargetGT,
     haploid_mask: Option<&BitArray>,
+    female_absent_mask: Option<&BitArray>,
+    all_1n_mask: Option<&BitArray>,
     max_haps: usize,
     seed: u64,
 ) -> Vec<f32> {
@@ -434,7 +627,18 @@ fn compute_maf(
         .into_par_iter()
         .map(|m| {
             let is_hap = haploid_mask.is_some_and(|mask| mask.get(m));
-            marker_maf(targ_gt, opt_ref_gt, &targ_haps, &ref_haps, m, is_hap)
+            let is_fa = female_absent_mask.is_some_and(|mask| mask.get(m));
+            let is_all_1n = all_1n_mask.is_some_and(|mask| mask.get(m));
+            marker_maf(
+                targ_gt,
+                opt_ref_gt,
+                &targ_haps,
+                &ref_haps,
+                m,
+                is_hap,
+                is_fa,
+                is_all_1n,
+            )
         })
         .collect()
 }
@@ -449,6 +653,7 @@ fn rand_haps(n_haps: usize, max_haps: usize, rng: &mut fastrand::Rng) -> Vec<usi
     ia
 }
 
+#[allow(clippy::too_many_arguments)]
 fn marker_maf(
     gt: &TargetGT,
     opt_ref_gt: Option<&RefPanel>,
@@ -456,13 +661,22 @@ fn marker_maf(
     ref_haps: &[usize],
     m: usize,
     is_haploid_marker: bool,
+    is_female_absent: bool,
+    is_all_1n: bool,
 ) -> f32 {
     let n_alleles = gt.markers().n_alleles(m) as usize;
     let mut mod_cnts = vec![0usize; n_alleles + 1];
     let samples = gt.samples();
-    let skip_odd_hemi = is_haploid_marker && samples.any_hemizygous();
+    let skip_odd_hemi = is_haploid_marker && (samples.any_hemizygous() || is_female_absent || is_all_1n);
     for &h in targ_haps {
-        if skip_odd_hemi && (h & 1) == 1 && samples.is_hemizygous(h >> 1) {
+        let s = h >> 1;
+        if is_female_absent && samples.is_female(s) {
+            continue;
+        }
+        if skip_odd_hemi
+            && (h & 1) == 1
+            && (is_female_absent || is_all_1n || samples.is_hemizygous(s))
+        {
             continue;
         }
         let idx = (gt.allele(m, h) + 1) as usize;
@@ -471,7 +685,11 @@ fn marker_maf(
     if let Some(ref_gt) = opt_ref_gt
         && !ref_haps.is_empty()
     {
+        let skip_ref = is_haploid_marker && ref_gt.has_haploid_skip_mask(is_female_absent);
         for &h in ref_haps {
+            if skip_ref && ref_gt.is_hap_skipped_at_haploid(h, is_female_absent) {
+                continue;
+            }
             let idx = (ref_gt.allele(m, h) + 1) as usize;
             mod_cnts[idx] += 1;
         }

@@ -120,14 +120,21 @@ fn phase_single_marker(
         return Ok((*ov).clone());
     }
     let samples = targ_gt.samples();
-    let is_hap = config
+    let hap_props = config
         .haploid_regions
-        .contains(targ_gt.markers().chrom_idx(0), targ_gt.markers().pos(0));
+        .props_at(targ_gt.markers().chrom_idx(0), targ_gt.markers().pos(0));
+    let is_hap = hap_props.is_some();
+    let is_fa = hap_props.is_some_and(|p| p.is_female_absent());
+    let is_all_1n = hap_props.is_some_and(|p| p.is_all_1n());
     let n_haps = targ_gt.n_haps();
     let n_al = targ_gt.markers().n_alleles(0) as usize;
     let mut counts = vec![0usize; n_al];
     for h in 0..n_haps {
-        if is_hap && (h & 1) == 1 && samples.is_hemizygous(h >> 1) {
+        let s = h >> 1;
+        if is_fa && samples.is_female(s) {
+            continue;
+        }
+        if is_hap && (h & 1) == 1 && samples.is_site_hemizygous_all1n(s, true, is_fa, is_all_1n) {
             continue;
         }
         let a = targ_gt.allele(0, h);
@@ -146,7 +153,10 @@ fn phase_single_marker(
         let h2 = h1 | 1;
         let a1 = targ_gt.allele(0, h1);
         let a2 = targ_gt.allele(0, h2);
-        if is_hap && samples.is_hemizygous(s) {
+        if is_fa && samples.is_female(s) {
+            alleles.push(0);
+            alleles.push(0);
+        } else if is_hap && samples.is_site_hemizygous_all1n(s, true, is_fa, is_all_1n) {
             let v = if a1 >= 0 && a1 == a2 { a1 as u8 } else { maj };
             alleles.push(v);
             alleles.push(v);

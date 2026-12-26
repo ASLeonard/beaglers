@@ -660,18 +660,67 @@ fn run_subcluster_sample_pass(
         let has_hemi_haploid = imp_data.has_hemizygous_haploid_sites();
         let subcluster_all_haploid = has_hemi_haploid
             && (range.sub_start..range.sub_end).all(|m| imp_data.is_ref_marker_haploid(m));
-        let skip_h2_for_all_hemi = subcluster_all_haploid && imp_data.is_all_targ_haploid();
+        let subcluster_all_fa = has_hemi_haploid
+            && (range.sub_start..range.sub_end).all(|m| imp_data.is_ref_marker_female_absent(m));
+        let subcluster_all_all1n = imp_data.has_all_1n_sites()
+            && (range.sub_start..range.sub_end).all(|m| imp_data.is_ref_marker_all_1n(m));
+        let skip_h2_pure_window = subcluster_all_haploid
+            && imp_data.is_all_ref_haploid()
+            && imp_data.is_all_targ_haploid();
+        let is_pab_gap_cluster = range.targ_cluster + 1 < imp_data.n_clusters()
+            && imp_data.is_pab_cluster_break(range.targ_cluster + 1);
+        let kept_len = kept_dense.map_or(n_m, <[usize]>::len);
         for s in 0..n_samples {
+            if subcluster_all_fa && targ_samples.is_female(s) {
+                if let Some(sites_slice) = sites.as_deref_mut() {
+                    for idx in 0..kept_len {
+                        let mm = kept_dense.map_or(idx, |k| k[idx]);
+                        let slot = if kept_dense.is_some() {
+                            scratch.out_slot_map[mm]
+                        } else {
+                            mm
+                        };
+                        record_missing_sample(&mut sites_slice[slot], s, scratch.n_alleles[mm], options);
+                    }
+                }
+                continue;
+            }
             let h = s << 1;
             let is_diploid = targ_samples.is_diploid(s);
-            let is_hemi = has_hemi_haploid && is_diploid && targ_samples.is_hemizygous(s);
-            let eval_two_haps = is_diploid && !(is_hemi && skip_h2_for_all_hemi);
-            eval_dense_sample(imp_data, cluster_sp, h, eval_two_haps, range, total_al, scratch);
+            let is_hemi_sample = targ_samples.is_hemizygous(s) || subcluster_all_all1n;
+            let is_hemi = has_hemi_haploid && is_diploid && is_hemi_sample;
+            let eval_two_haps = is_diploid && !(is_hemi && skip_h2_pure_window);
+            let clamp_h1 = is_pab_gap_cluster && is_hemi_sample;
+            let clamp_h2 = is_pab_gap_cluster && is_hemi_sample;
+            eval_dense_sample(
+                imp_data,
+                cluster_sp,
+                h,
+                eval_two_haps,
+                clamp_h1,
+                clamp_h2,
+                range,
+                total_al,
+                scratch,
+            );
 
-            for idx in 0..kept_dense.map_or(n_m, <[usize]>::len) {
+            for idx in 0..kept_len {
                 let mm = kept_dense.map_or(idx, |k| k[idx]);
+                let ref_m = range.sub_start + mm;
                 let off = scratch.al_offsets[mm];
                 let na = scratch.n_alleles[mm];
+                let is_m_fa = imp_data.is_ref_marker_female_absent(ref_m);
+                if is_m_fa && targ_samples.is_female(s) {
+                    if let Some(sites_slice) = sites.as_deref_mut() {
+                        let slot = if kept_dense.is_some() {
+                            scratch.out_slot_map[mm]
+                        } else {
+                            mm
+                        };
+                        record_missing_sample(&mut sites_slice[slot], s, na, options);
+                    }
+                    continue;
+                }
                 let a1 = &mut scratch.a1_probs[off..off + na];
                 let tm = scratch.targ_m[mm];
                 if tm.is_some() && imp_data.targ_gv().is_some() {
@@ -682,7 +731,11 @@ fn run_subcluster_sample_pass(
                     a1[targ_gt.allele(tmu as usize, h) as usize] = 1.0;
                 }
 
-                if is_hemi && imp_data.is_ref_marker_haploid(range.sub_start + mm) {
+                let is_m_haploid = imp_data.is_ref_marker_haploid(ref_m);
+                let is_m_all_1n = imp_data.is_ref_marker_all_1n(ref_m);
+                if targ_samples.is_site_hemizygous_all1n(s, is_m_haploid, is_m_fa, is_m_all_1n)
+                    && is_diploid
+                {
                     if tm.is_none() && eval_two_haps {
                         let a2 = &scratch.a2_probs[off..off + na];
                         for (p1, &p2) in a1.iter_mut().zip(a2.iter()) {
@@ -854,9 +907,11 @@ fn prepare_subcluster_and_qc_pass1(
         let na = scratch.n_alleles[mm];
         let n_bio_haps = imp_data.n_bio_haps_for_ref_marker(range.sub_start + mm);
         let (site_dr2, site_maf) = if let (Some(gv), Some(tmu)) = (imp_data.targ_gv(), scratch.targ_m[mm]) {
-            let gst = gv.compute_marker_qc_stats(
+            let gst = gv.compute_marker_qc_stats_all1n(
                 tmu as usize,
                 imp_data.is_ref_marker_haploid(range.sub_start + mm),
+                imp_data.is_ref_marker_female_absent(range.sub_start + mm),
+                imp_data.is_ref_marker_all_1n(range.sub_start + mm),
                 n_bio_haps,
                 &mut scratch.gv_scratch,
             );
@@ -947,10 +1002,12 @@ fn emit_subcluster(
         let na = scratch.n_alleles[mm];
         let n_bio_haps = imp_data.n_bio_haps_for_ref_marker(range.sub_start + mm);
         if let (Some(gv), Some(tmu)) = (imp_data.targ_gv(), scratch.targ_m[mm]) {
-            let gst = gv.populate_site_summary(
+            let gst = gv.populate_site_summary_all1n(
                 tmu as usize,
                 imp_data.phased_targ(),
                 imp_data.is_ref_marker_haploid(range.sub_start + mm),
+                imp_data.is_ref_marker_female_absent(range.sub_start + mm),
+                imp_data.is_ref_marker_all_1n(range.sub_start + mm),
                 n_bio_haps,
                 &mut sites[slot],
                 &mut scratch.gv_scratch,
@@ -2148,6 +2205,7 @@ fn eval_sparse_diploid_sample(
         &scratch.n_alleles,
         &mut scratch.seq,
         Some((&mut scratch.marker_gen, stamp, &mut scratch.dirty_markers)),
+        false,
         &mut scratch.a1_probs,
     );
     let (tot2, tot2_p1) = set_hap_al_probs_inner::<true>(
@@ -2160,6 +2218,7 @@ fn eval_sparse_diploid_sample(
         &scratch.n_alleles,
         &mut scratch.seq,
         Some((&mut scratch.marker_gen, stamp, &mut scratch.dirty_markers)),
+        false,
         &mut scratch.a2_probs,
     );
     mark_nonzero_targ_markers(
@@ -2178,12 +2237,15 @@ fn eval_sparse_diploid_sample(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn eval_dense_sample(
     imp_data: &ImpData<'_>,
     cluster_sp: &ClusterHandle<'_>,
     h: usize,
     is_diploid: bool,
+    clamp_h1: bool,
+    clamp_h2: bool,
     range: FusedTask,
     total_al: usize,
     scratch: &mut EmitterScratch,
@@ -2199,6 +2261,7 @@ fn eval_dense_sample(
         &scratch.n_alleles,
         &mut scratch.seq,
         None,
+        clamp_h1,
         &mut scratch.a1_probs,
     );
     if is_diploid {
@@ -2213,6 +2276,7 @@ fn eval_dense_sample(
             &scratch.n_alleles,
             &mut scratch.seq,
             None,
+            clamp_h2,
             &mut scratch.a2_probs,
         );
     }
@@ -2389,6 +2453,7 @@ fn set_hap_al_probs_inner<const SPARSE: bool>(
     n_alleles: &[usize],
     seq: &mut SeqScratch,
     mut dirty: Option<(&mut [u32], u32, &mut Vec<usize>)>,
+    is_hemi_pab_gap: bool,
     al_probs: &mut [f32],
 ) -> (f32, f32) {
     let ref_start = range.sub_start;
@@ -2463,7 +2528,17 @@ fn set_hap_al_probs_inner<const SPARSE: bool>(
             for &(mm_u32, al_u16) in &alts[split..] {
                 let mm = mm_u32 as usize;
                 mark_dirty(mm);
-                let wt_f32 = imp_data.weight_f32(ref_start + mm);
+                let ref_m = ref_start + mm;
+                let wt_f32 = if is_hemi_pab_gap {
+                    let left_hap = imp_data.is_cluster_haploid(range.targ_cluster);
+                    if imp_data.is_ref_marker_haploid(ref_m) == left_hap {
+                        1.0_f32
+                    } else {
+                        0.0_f32
+                    }
+                } else {
+                    imp_data.weight_f32(ref_m)
+                };
                 let off = al_offsets[mm];
                 al_probs[off + (al_u16 as usize)] += wt_f32.mul_add(prob - prob_p1, prob_p1);
             }
@@ -2479,7 +2554,17 @@ fn set_hap_al_probs_inner<const SPARSE: bool>(
         for mm in clust_rel_end..n_m {
             let off = al_offsets[mm];
             let na = n_alleles[mm];
-            let wt_f32 = imp_data.weight_f32(ref_start + mm);
+            let ref_m = ref_start + mm;
+            let wt_f32 = if is_hemi_pab_gap {
+                let left_hap = imp_data.is_cluster_haploid(range.targ_cluster);
+                if imp_data.is_ref_marker_haploid(ref_m) == left_hap {
+                    1.0_f32
+                } else {
+                    0.0_f32
+                }
+            } else {
+                imp_data.weight_f32(ref_m)
+            };
             let total_m = wt_f32.mul_add(tot_prob - tot_prob_p1, tot_prob_p1);
             normalize_marker_from_alt(&mut al_probs[off..off + na], total_m);
         }
@@ -2608,6 +2693,35 @@ fn record_diploid_sample(
 }
 
 #[inline]
+fn record_missing_sample(
+    site: &mut ImputedSiteSummary,
+    s: usize,
+    n_alleles: usize,
+    options: EmitOptions,
+) {
+    let h = s << 1;
+    site.hap_alleles[h] = u8::MAX;
+    site.hap_alleles[h + 1] = u8::MAX;
+    let n_alt = n_alleles.saturating_sub(1);
+    if options.include_ds
+        && n_alt >= 1
+        && let Some(ref mut ds) = site.dosages
+    {
+        let base = s * n_alt;
+        ds[base..base + n_alt].fill(crate::core::MISSING_F32);
+    }
+    if let Some(ref mut ap) = site.hap_allele_probs {
+        let base = h * n_alleles;
+        ap[base..base + 2 * n_alleles].fill(crate::core::MISSING_F32);
+    }
+    if let Some(ref mut gp) = site.genotype_probs {
+        let ngt = n_genotypes(n_alleles as u16) as usize;
+        let base = s * ngt;
+        gp[base..base + ngt].fill(crate::core::MISSING_F32);
+    }
+}
+
+#[inline]
 fn record_hemizygous_diploid_sample(
     site: &mut ImputedSiteSummary,
     s: usize,
@@ -2715,7 +2829,7 @@ pub fn compute_site_dr2_and_maf(
     n_input_targ_haps: f64,
 ) -> (f32, f32) {
     let na = sum_al_probs.len();
-    if na <= 1 {
+    if na <= 1 || n_input_targ_haps <= 0.0 {
         return (0.0, 0.0);
     }
     let mut max_dr2 = 0.0_f32;
@@ -2755,6 +2869,12 @@ fn finalize_site_qc(
 ) {
     let na = sum_al_probs.len();
     if na <= 1 {
+        site.dr2 = 0.0;
+        return;
+    }
+    if n_input_targ_haps <= 0.0 {
+        site.af.fill(0.0);
+        site.allele_dr2.fill(0.0);
         site.dr2 = 0.0;
         return;
     }

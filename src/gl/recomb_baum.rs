@@ -1543,6 +1543,17 @@ impl<'a> RecombSingleBaum<'a> {
         if n_markers == 0 {
             return 0;
         }
+        if gl.sample_is_absent_all(sample) {
+            for v in sample_state.alleles1.iter_mut().take(n_copies) {
+                let end = n_markers.min(v.len());
+                v[..end].fill(0);
+            }
+            for v in sample_state.alleles2.iter_mut().take(n_copies) {
+                let end = n_markers.min(v.len());
+                v[..end].fill(0);
+            }
+            return 0;
+        }
         if gl.sample_all_haploid(sample) {
             return Self::run_haploid_recomb_with_buffers(
                 rdag,

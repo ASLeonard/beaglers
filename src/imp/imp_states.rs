@@ -67,6 +67,8 @@ pub struct ImpStates {
     comp_hap_to_end: Vec<usize>,
     next_switch_cluster: usize,
     prev_q_len: usize,
+    tally_only: bool,
+    distinct_tally_haps: Vec<u32>,
     active_ref_seq1: Vec<u16>,
     switched_slots: Vec<usize>,
     cached_ref_seq_ptr: usize,
@@ -88,6 +90,8 @@ impl ImpStates {
             comp_hap_to_end: vec![0; max_states],
             next_switch_cluster: usize::MAX,
             prev_q_len: 0,
+            tally_only: false,
+            distinct_tally_haps: Vec::with_capacity(max_states),
             active_ref_seq1: vec![0; max_states],
             switched_slots: Vec::with_capacity(max_states),
             cached_ref_seq_ptr: 0,
@@ -296,6 +300,14 @@ impl ImpStates {
             return n_ref_haps;
         }
         self.initialize_fields(n_ref_haps);
+        if imp_data.is_all_non_recombinant() {
+            self.tally_only = true;
+            self.distinct_tally_haps.clear();
+            for &(step, hap) in picked {
+                self.update_step_hap(hap, step as usize, step_cluster_starts);
+            }
+            return self.finalize_intact_non_recomb_segments(imp_data, targ_hap);
+        }
         for &(step, hap) in picked {
             self.update_step_hap(hap, step as usize, step_cluster_starts);
         }
@@ -330,6 +342,14 @@ impl ImpStates {
             return n_ref_haps;
         }
         self.initialize_fields(n_ref_haps);
+        if imp_data.is_all_non_recombinant() && n_ref_haps > self.max_states {
+            self.tally_only = true;
+            self.distinct_tally_haps.clear();
+            let mut pbwt_scratch = std::mem::take(&mut self.pbwt_scratch);
+            ibs_haps.populate_states(imp_data, targ_hap, self, &mut pbwt_scratch);
+            self.pbwt_scratch = pbwt_scratch;
+            return self.finalize_intact_non_recomb_segments(imp_data, targ_hap);
+        }
         let mut pbwt_scratch = std::mem::take(&mut self.pbwt_scratch);
         ibs_haps.populate_states(imp_data, targ_hap, self, &mut pbwt_scratch);
         self.pbwt_scratch = pbwt_scratch;
@@ -423,12 +443,62 @@ impl ImpStates {
         self.q.clear();
     }
 
+    fn finalize_intact_non_recomb_segments(
+        &mut self,
+        imp_data: &ImpData<'_>,
+        targ_hap: usize,
+    ) -> usize {
+        self.tally_only = false;
+        let n_ref_haps = imp_data.n_ref_haps();
+        let n_clusters = imp_data.n_clusters();
+        let k = n_ref_haps.min(self.max_states);
+        if k == 0 {
+            self.prev_q_len = 0;
+            return 0;
+        }
+        let counts = &self.hap_last_step;
+        self.distinct_tally_haps
+            .sort_unstable_by(|&a, &b| counts[b as usize].cmp(&counts[a as usize]).then_with(|| a.cmp(&b)));
+        self.distinct_tally_haps.truncate(k);
+        if self.distinct_tally_haps.len() < k {
+            let mut rng = fastrand::Rng::with_seed(imp_data.config().seed ^ (targ_hap as u64));
+            let start = rng.usize(0..n_ref_haps);
+            for off in 0..n_ref_haps {
+                if self.distinct_tally_haps.len() >= k {
+                    break;
+                }
+                let h = (start + off) % n_ref_haps;
+                if self.hap_gen[h] != self.cur_gen {
+                    self.hap_gen[h] = self.cur_gen;
+                    self.distinct_tally_haps.push(h as u32);
+                }
+            }
+        }
+        let n_states = self.distinct_tally_haps.len();
+        for (j, &hap) in self.distinct_tally_haps.iter().enumerate() {
+            self.comp_hap_hap[j].push(hap);
+            self.comp_hap_end[j].push(n_clusters);
+        }
+        self.prev_q_len = n_states;
+        n_states
+    }
+
     #[inline]
     pub(crate) fn update_step_hap(&mut self, hap: u32, step: usize, step_starts: &[usize]) {
         if self.max_states == 0 {
             return;
         }
         let h_idx = hap as usize;
+        if self.tally_only {
+            if self.hap_gen[h_idx] != self.cur_gen {
+                self.hap_gen[h_idx] = self.cur_gen;
+                self.hap_last_step[h_idx] = 1;
+                self.distinct_tally_haps.push(hap);
+            } else {
+                self.hap_last_step[h_idx] = self.hap_last_step[h_idx].saturating_add(1);
+            }
+            return;
+        }
         if self.hap_gen[h_idx] != self.cur_gen {
             self.update_head_of_q();
             if self.q.len() == self.max_states {

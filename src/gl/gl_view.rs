@@ -4,7 +4,7 @@
 use crate::core::{BitArray, GlMatrix, HaplotypeMatrix};
 
 /// Lightweight view over a `GlMatrix` supporting Beagle 4's `SplicedGL`,
-/// `FuzzyGL`, `RevGL`, and sex-aware haploid regions without heap allocation.
+/// `FuzzyGL`, `RevGL`, and sex-aware haploid/MSY regions without heap allocation.
 #[derive(Debug, Clone, Copy)]
 pub struct GlView<'a> {
     base: &'a GlMatrix,
@@ -12,8 +12,14 @@ pub struct GlView<'a> {
     reversed: bool,
     fuzzy_err: Option<(f32, f32, f32)>, // (ee, ef, ff)
     raw_fuzzy_err: Option<f32>,
-    haploid_mask: Option<&'a BitArray>, // in forward marker coordinates
+    haploid_mask: Option<&'a BitArray>,      // in forward marker coordinates
     all_haploid: bool,
+    overlap_has_haploid: bool,
+    female_absent_mask: Option<&'a BitArray>, // in forward marker coordinates
+    all_female_absent: bool,
+    all_1n_mask: Option<&'a BitArray>,        // in forward marker coordinates
+    all_1n: bool,
+    non_recomb_mask: Option<&'a BitArray>,    // in forward marker coordinates
 }
 
 impl<'a> GlView<'a> {
@@ -28,7 +34,24 @@ impl<'a> GlView<'a> {
             raw_fuzzy_err: None,
             haploid_mask: None,
             all_haploid: false,
+            overlap_has_haploid: false,
+            female_absent_mask: None,
+            all_female_absent: false,
+            all_1n_mask: None,
+            all_1n: false,
+            non_recomb_mask: None,
         }
+    }
+
+    #[inline]
+    fn refresh_overlap_has_haploid(&mut self) {
+        self.overlap_has_haploid = match (self.overlap, self.haploid_mask) {
+            (Some(ov), Some(hm)) => {
+                let len = ov.n_markers().min(self.base.n_markers());
+                (0..len).any(|m| hm.get(m))
+            }
+            _ => false,
+        };
     }
 
     /// Prepends phased overlap haplotypes at forward markers `0..overlap.n_markers()`.
@@ -39,6 +62,7 @@ impl<'a> GlView<'a> {
             assert!(ov.n_markers() < self.base.n_markers());
         }
         self.overlap = overlap;
+        self.refresh_overlap_has_haploid();
         self
     }
 
@@ -73,12 +97,67 @@ impl<'a> GlView<'a> {
                 self.all_haploid = false;
             }
         }
+        self.refresh_overlap_has_haploid();
+        self
+    }
+
+    /// Attaches forward-order haploid, female-absent (MSY), all-1n (MT), and non-recombinant marker masks.
+    #[inline]
+    pub fn with_region_masks(mut self, masks: &'a crate::core::HaploidMarkerMasks) -> Self {
+        self = self.with_haploid_mask(masks.haploid.as_ref());
+        match masks.female_absent.as_ref() {
+            Some((bits, all_fa)) => {
+                debug_assert_eq!(bits.len(), self.base.n_markers());
+                self.female_absent_mask = Some(bits);
+                self.all_female_absent = *all_fa;
+            }
+            None => {
+                self.female_absent_mask = None;
+                self.all_female_absent = false;
+            }
+        }
+        match masks.all_1n.as_ref() {
+            Some((bits, is_all)) => {
+                debug_assert_eq!(bits.len(), self.base.n_markers());
+                self.all_1n_mask = Some(bits);
+                self.all_1n = *is_all;
+            }
+            None => {
+                self.all_1n_mask = None;
+                self.all_1n = false;
+            }
+        }
+        self.non_recomb_mask = masks.non_recombinant.as_ref().map(|(bits, _)| bits);
         self
     }
 
     #[inline]
     pub fn is_all_haploid(&self) -> bool {
         self.all_haploid
+    }
+
+    #[inline]
+    pub fn is_all_female_absent(&self) -> bool {
+        self.all_female_absent
+    }
+
+    #[inline]
+    pub fn is_all_1n(&self) -> bool {
+        self.all_1n
+    }
+
+    #[inline]
+    pub fn is_marker_all_1n(&self, marker: usize) -> bool {
+        if self.all_1n {
+            return true;
+        }
+        let pm = self.phys_marker(marker);
+        self.all_1n_mask.is_some_and(|mask| mask.get(pm))
+    }
+
+    #[inline]
+    pub fn non_recomb_mask(&self) -> Option<&'a BitArray> {
+        self.non_recomb_mask
     }
 
     #[inline]
@@ -91,18 +170,49 @@ impl<'a> GlView<'a> {
     }
 
     #[inline]
+    pub fn is_marker_female_absent(&self, marker: usize) -> bool {
+        if self.all_female_absent {
+            return true;
+        }
+        let pm = self.phys_marker(marker);
+        self.female_absent_mask.is_some_and(|mask| mask.get(pm))
+    }
+
+    #[inline]
+    pub fn is_absent(&self, marker: usize, sample: usize) -> bool {
+        self.is_marker_female_absent(marker) && self.base.samples().is_female(sample)
+    }
+
+    #[inline]
+    pub fn sample_is_absent_all(&self, sample: usize) -> bool {
+        self.all_female_absent && self.base.samples().is_female(sample)
+    }
+
+    #[inline]
     pub fn is_hemi_haploid(&self, marker: usize, sample: usize) -> bool {
-        self.is_marker_haploid(marker) && self.base.samples().is_hemizygous(sample)
+        self.base.samples().is_site_hemizygous_all1n(
+            sample,
+            self.is_marker_haploid(marker),
+            self.is_marker_female_absent(marker),
+            self.is_marker_all_1n(marker),
+        )
     }
 
     #[inline]
     pub fn sample_all_haploid(&self, sample: usize) -> bool {
-        self.all_haploid && self.base.samples().is_hemizygous(sample)
+        self.all_haploid
+            && self
+                .base
+                .samples()
+                .is_site_hemizygous_all1n(sample, true, self.all_female_absent, self.all_1n)
     }
 
     #[inline]
     pub fn sample_any_haploid(&self, sample: usize) -> bool {
-        self.haploid_mask.is_some() && self.base.samples().is_hemizygous(sample)
+        self.haploid_mask.is_some()
+            && (self.all_1n_mask.is_some()
+                || self.base.samples().is_hemizygous(sample)
+                || (self.female_absent_mask.is_some() && !self.base.samples().is_female(sample)))
     }
 
     #[inline]
@@ -179,6 +289,9 @@ impl<'a> GlView<'a> {
 
     #[inline]
     pub fn gl(&self, marker: usize, sample: usize, a1: usize, a2: usize) -> f32 {
+        if self.is_absent(marker, sample) {
+            return 1.0;
+        }
         if self.is_hemi_haploid(marker, sample) {
             return self.haploid_gl(marker, sample, a1);
         }
@@ -188,16 +301,35 @@ impl<'a> GlView<'a> {
         {
             let o1 = ov.allele(pm, sample << 1) as usize;
             let o2 = ov.allele(pm, (sample << 1) | 1) as usize;
+            let unpinned_par_male = !self.overlap_has_haploid
+                && self.haploid_mask.is_some()
+                && !self.is_marker_haploid(marker)
+                && self.base.samples().is_hemizygous(sample);
             if let Some((ee, ef, ff)) = self.fuzzy_err {
-                return if o1 == a1 {
+                let ord = if o1 == a1 {
                     if o2 == a2 { ff } else { ef }
                 } else if o2 == a2 {
                     ef
                 } else {
                     ee
                 };
+                if unpinned_par_male {
+                    let swp = if o1 == a2 {
+                        if o2 == a1 { ff } else { ef }
+                    } else if o2 == a1 {
+                        ef
+                    } else {
+                        ee
+                    };
+                    return ord.max(swp);
+                }
+                return ord;
             }
-            return if o1 == a1 && o2 == a2 { 1.0 } else { 0.0 };
+            return if (o1 == a1 && o2 == a2) || (unpinned_par_male && o1 == a2 && o2 == a1) {
+                1.0
+            } else {
+                0.0
+            };
         }
         self.base.gl(pm, sample, a1, a2)
     }
@@ -206,7 +338,7 @@ impl<'a> GlView<'a> {
     /// `PL` sites outside the overlap prefix.
     #[inline]
     pub fn biallelic_gl_4(&self, marker: usize, sample: usize) -> Option<[f32; 4]> {
-        if self.is_hemi_haploid(marker, sample) {
+        if self.is_absent(marker, sample) || self.is_hemi_haploid(marker, sample) {
             return None;
         }
         let pm = self.phys_marker(marker);

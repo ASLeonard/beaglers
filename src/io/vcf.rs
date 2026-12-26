@@ -651,12 +651,16 @@ impl TargetRecordIter for VcfTargetReader {
     }
 }
 
-/// Zero-copy `&[u8]` VCF / `.vcf.gz` reader for phased, non-missing reference panels (`RefPanel`).
+/// Zero-copy `&[u8]` VCF / `.vcf.gz` reader for phased reference panels (`RefPanel`).
 pub struct VcfRefReader {
     stream: VcfLineStream,
     hap_scratch: Vec<u8>,
     counts_scratch: Vec<usize>,
     seq_coder: RefSeqCoder,
+    haploid_regions: crate::core::HaploidRegions,
+    resolved_haploid_chrom_len: usize,
+    resolved_haploid: crate::core::HaploidRegions,
+    warned_ref_het: bool,
     eof: bool,
     pending_err: Option<anyhow::Error>,
 }
@@ -691,9 +695,29 @@ impl VcfRefReader {
             hap_scratch: Vec::with_capacity(n_haps),
             counts_scratch: Vec::with_capacity(8),
             seq_coder: RefSeqCoder::new(n_samples),
+            haploid_regions: crate::core::HaploidRegions::default(),
+            resolved_haploid_chrom_len: 0,
+            resolved_haploid: crate::core::HaploidRegions::default(),
+            warned_ref_het: false,
             eof: false,
             pending_err: None,
         })
+    }
+
+    fn marker_haploid_props(&mut self, chrom_idx: u16, pos: u32) -> Option<crate::core::HaploidRegionProps> {
+        if !self.haploid_regions.has_any_configured() {
+            return None;
+        }
+        let ids = self
+            .stream
+            .chrom_ids
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if ids.len() != self.resolved_haploid_chrom_len {
+            self.resolved_haploid = self.haploid_regions.resolve_with_chrom_ids(&ids);
+            self.resolved_haploid_chrom_len = ids.len();
+        }
+        self.resolved_haploid.props_at(chrom_idx, pos)
     }
 
     /// Reads all remaining reference records into a single `RefPanel`.
@@ -717,15 +741,22 @@ impl VcfRefReader {
         })?;
         let n_out = self.stream.samples.len();
         let n_alleles = marker.n_alleles as usize;
+        let hap_props = self.marker_haploid_props(marker.chrom_idx, marker.pos);
+        let is_haploid = hap_props.is_some();
+        let is_female_absent = hap_props.is_some_and(|p| p.is_female_absent());
+        let is_all_1n = hap_props.is_some_and(|p| p.is_all_1n());
         self.hap_scratch.clear();
         self.counts_scratch.clear();
         self.counts_scratch.resize(n_alleles, 0);
+        let mut missing_mask: Option<crate::core::BitArray> = None;
+        let mut haploid_gt_mask: Option<crate::core::BitArray> = None;
         let line = &self.stream.line_buf;
 
         let fast_gt0 = self.stream.all_samples_included
             && marker.n_alleles == 2
             && gt_idx == 0
-            && self.stream.samples.is_all_diploid();
+            && self.stream.samples.is_all_diploid()
+            && !is_haploid;
 
         if fast_gt0 {
             for out_s in 0..n_out {
@@ -737,9 +768,9 @@ impl VcfRefReader {
                         parse_gt_subfield(gt, 2, true)?
                     }
                 };
-                if !is_p || a1 < 0 || a2 < 0 {
+                if a1 < 0 || a2 < 0 || (!is_p && a1 != a2) {
                     bail!(
-                        "reference VCF record at pos {} contains unphased or missing genotype for sample {}",
+                        "reference VCF record at pos {} contains unphased het or missing genotype for sample {}",
                         marker.pos,
                         self.stream.samples.id(out_s)
                     );
@@ -760,17 +791,56 @@ impl VcfRefReader {
                     continue;
                 }
                 let gt = extract_colon_subfield(cell, gt_idx);
-                let is_dip = self.stream.samples.is_diploid(out_s);
+                let is_dip = self.stream.samples.is_diploid(out_s)
+                    || self.haploid_regions.has_any_configured();
                 let (a1, a2, is_p) = parse_gt_subfield(gt, marker.n_alleles, is_dip)?;
-                if !is_p || a1 < 0 || a2 < 0 {
+                let is_single_allele_gt = a1 >= 0 && !gt.contains(&b'|') && !gt.contains(&b'/');
+                if is_haploid && is_single_allele_gt {
+                    haploid_gt_mask
+                        .get_or_insert_with(|| crate::core::BitArray::new(n_out))
+                        .set(out_s);
+                }
+                if a1 < 0 || a2 < 0 {
+                    if is_female_absent && !self.stream.samples.is_hemizygous(out_s) {
+                        missing_mask
+                            .get_or_insert_with(|| crate::core::BitArray::new(n_out))
+                            .set(out_s);
+                        self.hap_scratch.push(0);
+                        self.hap_scratch.push(0);
+                        self.counts_scratch[0] += 2;
+                        out_s += 1;
+                        continue;
+                    }
                     bail!(
-                        "reference VCF record at pos {} contains unphased or missing genotype for sample {}",
+                        "reference VCF record at pos {} contains missing genotype for sample {}",
                         marker.pos,
                         self.stream.samples.id(out_s)
                     );
                 }
                 let u1 = a1 as u8;
-                let u2 = a2 as u8;
+                let mut u2 = a2 as u8;
+                if is_haploid
+                    && (is_all_1n
+                        || self.stream.samples.is_hemizygous(out_s)
+                        || (is_female_absent && !self.stream.samples.is_female(out_s)))
+                    && u1 != u2
+                {
+                    if !self.warned_ref_het {
+                        self.warned_ref_het = true;
+                        log::warn!(
+                            "Sanitizing heterozygous genotype in hemizygous reference sample {} at pos {} (keeping first allele)",
+                            self.stream.samples.id(out_s),
+                            marker.pos
+                        );
+                    }
+                    u2 = u1;
+                } else if !is_p && u1 != u2 {
+                    bail!(
+                        "reference VCF record at pos {} contains unphased heterozygous genotype for sample {}",
+                        marker.pos,
+                        self.stream.samples.id(out_s)
+                    );
+                }
                 self.hap_scratch.push(u1);
                 self.hap_scratch.push(u2);
                 self.counts_scratch[u1 as usize] += 1;
@@ -785,8 +855,13 @@ impl VcfRefReader {
             );
         }
 
-        self.seq_coder
-            .push_marker(marker, &self.counts_scratch, &self.hap_scratch);
+        self.seq_coder.push_marker_with_flags(
+            marker,
+            &self.counts_scratch,
+            &self.hap_scratch,
+            missing_mask.map(Arc::new),
+            haploid_gt_mask.map(Arc::new),
+        );
         Ok(true)
     }
 }
@@ -794,6 +869,16 @@ impl VcfRefReader {
 impl RefRecordIter for VcfRefReader {
     fn samples(&self) -> &Arc<SampleTable> {
         &self.stream.samples
+    }
+
+    fn samples_mut(&mut self) -> &mut Arc<SampleTable> {
+        &mut self.stream.samples
+    }
+
+    fn set_haploid_regions(&mut self, regions: crate::core::HaploidRegions) {
+        self.haploid_regions = regions;
+        self.resolved_haploid_chrom_len = 0;
+        self.resolved_haploid = crate::core::HaploidRegions::default();
     }
 
     fn chrom_ids(&self) -> &SharedChromIds {
@@ -2333,8 +2418,8 @@ fn format_biallelic_diploid_ds_scalar_range(
             pos += 6;
             continue;
         }
-        let ds_idx = ((dose.clamp(0.0, 2.0) * 100.0).round_ties_even() as usize).min(200);
-        if a1 <= 1 && a2 <= 1 {
+        if a1 <= 1 && a2 <= 1 && dose.is_finite() {
+            let ds_idx = ((dose.clamp(0.0, 2.0) * 100.0).round_ties_even() as usize).min(200);
             let gt_code = ((a1 as usize) << 1) | (a2 as usize);
             let (bytes16, len) = lut[gt_code * 201 + ds_idx];
             scratch[pos..pos + 16].copy_from_slice(&bytes16);
@@ -2349,6 +2434,15 @@ fn format_biallelic_diploid_ds_scalar_range(
             if a1 == u8::MAX || a2 == u8::MAX {
                 scratch[pos..pos + 4].copy_from_slice(b"./.:");
                 pos += 4;
+                if dose.is_finite() {
+                    let ds_idx = ((dose.clamp(0.0, 2.0) * 100.0).round_ties_even() as usize).min(200);
+                    let db = ds_vals[ds_idx].as_bytes();
+                    scratch[pos..pos + db.len()].copy_from_slice(db);
+                    pos += db.len();
+                } else {
+                    scratch[pos] = b'.';
+                    pos += 1;
+                }
             } else {
                 let s1 = ibuf.format(a1).as_bytes();
                 scratch[pos..pos + s1.len()].copy_from_slice(s1);
@@ -2360,10 +2454,16 @@ fn format_biallelic_diploid_ds_scalar_range(
                 pos += s2.len();
                 scratch[pos] = b':';
                 pos += 1;
+                if dose.is_finite() {
+                    let ds_idx = ((dose.clamp(0.0, 2.0) * 100.0).round_ties_even() as usize).min(200);
+                    let db = ds_vals[ds_idx].as_bytes();
+                    scratch[pos..pos + db.len()].copy_from_slice(db);
+                    pos += db.len();
+                } else {
+                    scratch[pos] = b'.';
+                    pos += 1;
+                }
             }
-            let db = ds_vals[ds_idx].as_bytes();
-            scratch[pos..pos + db.len()].copy_from_slice(db);
-            pos += db.len();
         }
     }
     pos
@@ -2795,6 +2895,15 @@ fn format_biallelic_diploid_ds_into_scratch(
                 pos += 6;
                 continue;
             }
+            if a1 == u8::MAX || a2 == u8::MAX {
+                let rem_min = (n_samples - s).saturating_mul(10).saturating_add(64);
+                if pos + rem_min > scratch.len() {
+                    scratch.resize(pos + rem_min, 0);
+                }
+                scratch[pos..pos + 6].copy_from_slice(b"\t./.:.");
+                pos += 6;
+                continue;
+            }
             let dose = f32::from(u8::from(a1 == 1)) + f32::from(u8::from(a2 == 1));
             let ds_idx = ((dose.clamp(0.0, 2.0) * 100.0).round_ties_even() as usize).min(200);
             if a1 <= 1 && a2 <= 1 {
@@ -2809,21 +2918,16 @@ fn format_biallelic_diploid_ds_into_scratch(
                 }
                 scratch[pos] = b'\t';
                 pos += 1;
-                if a1 == u8::MAX || a2 == u8::MAX {
-                    scratch[pos..pos + 4].copy_from_slice(b"./.:");
-                    pos += 4;
-                } else {
-                    let s1 = ibuf.format(a1).as_bytes();
-                    scratch[pos..pos + s1.len()].copy_from_slice(s1);
-                    pos += s1.len();
-                    scratch[pos] = b'|';
-                    pos += 1;
-                    let s2 = ibuf.format(a2).as_bytes();
-                    scratch[pos..pos + s2.len()].copy_from_slice(s2);
-                    pos += s2.len();
-                    scratch[pos] = b':';
-                    pos += 1;
-                }
+                let s1 = ibuf.format(a1).as_bytes();
+                scratch[pos..pos + s1.len()].copy_from_slice(s1);
+                pos += s1.len();
+                scratch[pos] = b'|';
+                pos += 1;
+                let s2 = ibuf.format(a2).as_bytes();
+                scratch[pos..pos + s2.len()].copy_from_slice(s2);
+                pos += s2.len();
+                scratch[pos] = b':';
+                pos += 1;
                 let db = ds_vals[ds_idx].as_bytes();
                 scratch[pos..pos + db.len()].copy_from_slice(db);
                 pos += db.len();
@@ -2889,26 +2993,36 @@ fn format_raw_sample_cells(
                     out.extend_from_slice(b"\t1|1:2");
                     continue;
                 }
-                let ds_idx = ((dose.clamp(0.0, 2.0) * 100.0).round_ties_even() as usize).min(200);
-                if a1 <= 1 && a2 <= 1 {
+                if a1 == u8::MAX || a2 == u8::MAX {
+                    out.extend_from_slice(b"\t./.:.");
+                    continue;
+                }
+                if a1 <= 1 && a2 <= 1 && dose.is_finite() {
+                    let ds_idx = ((dose.clamp(0.0, 2.0) * 100.0).round_ties_even() as usize).min(200);
                     let gt_code = ((a1 as usize) << 1) | (a2 as usize);
                     let (bytes, len) = lut[gt_code * 201 + ds_idx];
                     out.extend_from_slice(&bytes[..len as usize]);
                 } else {
                     out.push(b'\t');
-                    if a1 == u8::MAX || a2 == u8::MAX {
-                        out.extend_from_slice(b"./.:");
+                    out.extend_from_slice(ibuf.format(a1).as_bytes());
+                    out.push(b'|');
+                    out.extend_from_slice(ibuf.format(a2).as_bytes());
+                    out.push(b':');
+                    if dose.is_finite() {
+                        let ds_idx =
+                            ((dose.clamp(0.0, 2.0) * 100.0).round_ties_even() as usize).min(200);
+                        out.extend_from_slice(ds_vals[ds_idx].as_bytes());
                     } else {
-                        out.extend_from_slice(ibuf.format(a1).as_bytes());
-                        out.push(b'|');
-                        out.extend_from_slice(ibuf.format(a2).as_bytes());
-                        out.push(b':');
+                        out.push(b'.');
                     }
-                    out.extend_from_slice(ds_vals[ds_idx].as_bytes());
                 }
             }
         } else {
             for &[a1, a2] in hap_pairs {
+                if a1 == u8::MAX || a2 == u8::MAX {
+                    out.extend_from_slice(b"\t./.:.");
+                    continue;
+                }
                 let dose = f32::from(u8::from(a1 == 1)) + f32::from(u8::from(a2 == 1));
                 let ds_idx = ((dose.clamp(0.0, 2.0) * 100.0).round_ties_even() as usize).min(200);
                 if a1 <= 1 && a2 <= 1 {
@@ -2917,14 +3031,10 @@ fn format_raw_sample_cells(
                     out.extend_from_slice(&bytes[..len as usize]);
                 } else {
                     out.push(b'\t');
-                    if a1 == u8::MAX || a2 == u8::MAX {
-                        out.extend_from_slice(b"./.:");
-                    } else {
-                        out.extend_from_slice(ibuf.format(a1).as_bytes());
-                        out.push(b'|');
-                        out.extend_from_slice(ibuf.format(a2).as_bytes());
-                        out.push(b':');
-                    }
+                    out.extend_from_slice(ibuf.format(a1).as_bytes());
+                    out.push(b'|');
+                    out.extend_from_slice(ibuf.format(a2).as_bytes());
+                    out.push(b':');
                     out.extend_from_slice(ds_vals[ds_idx].as_bytes());
                 }
             }
@@ -2954,10 +3064,19 @@ fn format_raw_sample_cells(
             out.extend_from_slice(ibuf.format(a1).as_bytes());
         }
 
+        let is_missing_sample = if is_dip {
+            a1 == u8::MAX || a2 == u8::MAX
+        } else {
+            a1 == u8::MAX
+        };
         if emit_ds {
             let n_alt = n_al - 1;
             for al in 1..n_al {
                 out.push(if al == 1 { b':' } else { b',' });
+                if is_missing_sample {
+                    out.push(b'.');
+                    continue;
+                }
                 let dose = if let Some(ap) = hap_allele_probs {
                     if is_dip {
                         ap[h1 * n_al + al] + ap[h2 * n_al + al]
@@ -2971,8 +3090,12 @@ fn format_raw_sample_cells(
                 } else {
                     f32::from(u8::from(a1 as usize == al))
                 };
-                let idx = (dose.clamp(0.0, 2.0) * 100.0).round_ties_even() as usize;
-                out.extend_from_slice(ds_vals[idx.min(200)].as_bytes());
+                if dose.is_finite() {
+                    let idx = (dose.clamp(0.0, 2.0) * 100.0).round_ties_even() as usize;
+                    out.extend_from_slice(ds_vals[idx.min(200)].as_bytes());
+                } else {
+                    out.push(b'.');
+                }
             }
         }
 
@@ -2981,26 +3104,45 @@ fn format_raw_sample_cells(
         {
             for al in 1..n_al {
                 out.push(if al == 1 { b':' } else { b',' });
-                let idx = (ap[h1 * n_al + al].clamp(0.0, 1.0) * 100.0).round_ties_even() as usize;
-                out.extend_from_slice(ds_vals[idx.min(100)].as_bytes());
+                let v = ap[h1 * n_al + al];
+                if !is_missing_sample && v.is_finite() {
+                    let idx = (v.clamp(0.0, 1.0) * 100.0).round_ties_even() as usize;
+                    out.extend_from_slice(ds_vals[idx.min(100)].as_bytes());
+                } else {
+                    out.push(b'.');
+                }
             }
             if is_dip {
                 for al in 1..n_al {
                     out.push(if al == 1 { b':' } else { b',' });
-                    let idx =
-                        (ap[h2 * n_al + al].clamp(0.0, 1.0) * 100.0).round_ties_even() as usize;
-                    out.extend_from_slice(ds_vals[idx.min(100)].as_bytes());
+                    let v = ap[h2 * n_al + al];
+                    if !is_missing_sample && v.is_finite() {
+                        let idx = (v.clamp(0.0, 1.0) * 100.0).round_ties_even() as usize;
+                        out.extend_from_slice(ds_vals[idx.min(100)].as_bytes());
+                    } else {
+                        out.push(b'.');
+                    }
                 }
             }
         }
 
         if emit_gp && is_dip {
-            if let Some(gp) = genotype_probs {
+            if is_missing_sample {
+                for g in 0..n_gt {
+                    out.push(if g == 0 { b':' } else { b',' });
+                    out.push(b'.');
+                }
+            } else if let Some(gp) = genotype_probs {
                 let base = s * n_gt;
                 for g in 0..n_gt {
                     out.push(if g == 0 { b':' } else { b',' });
-                    let idx = (gp[base + g].clamp(0.0, 1.0) * 100.0).round_ties_even() as usize;
-                    out.extend_from_slice(ds_vals[idx.min(100)].as_bytes());
+                    let v = gp[base + g];
+                    if v.is_finite() {
+                        let idx = (v.clamp(0.0, 1.0) * 100.0).round_ties_even() as usize;
+                        out.extend_from_slice(ds_vals[idx.min(100)].as_bytes());
+                    } else {
+                        out.push(b'.');
+                    }
                 }
             } else if let Some(ap) = hap_allele_probs {
                 let mut first = true;
@@ -3012,8 +3154,12 @@ fn format_raw_sample_cells(
                         if i1 != i2 {
                             p += ap[h1 * n_al + i2] * ap[h2 * n_al + i1];
                         }
-                        let idx = (p.clamp(0.0, 1.0) * 100.0).round_ties_even() as usize;
-                        out.extend_from_slice(ds_vals[idx.min(100)].as_bytes());
+                        if p.is_finite() {
+                            let idx = (p.clamp(0.0, 1.0) * 100.0).round_ties_even() as usize;
+                            out.extend_from_slice(ds_vals[idx.min(100)].as_bytes());
+                        } else {
+                            out.push(b'.');
+                        }
                     }
                 }
             }
@@ -3214,15 +3360,19 @@ mod tests {
             let a1 = site.hap_alleles[2 * s];
             let a2 = site.hap_alleles[2 * s + 1];
             if a1 == u8::MAX || a2 == u8::MAX {
-                expected.extend_from_slice(b"./.");
+                expected.extend_from_slice(b"./.:.");
             } else {
                 expected.extend_from_slice(ibuf.format(a1).as_bytes());
                 expected.push(b'|');
                 expected.extend_from_slice(ibuf.format(a2).as_bytes());
+                expected.push(b':');
+                if ds[s].is_finite() {
+                    let idx = (ds[s].clamp(0.0, 2.0) * 100.0).round_ties_even() as usize;
+                    expected.extend_from_slice(ds_vals[idx.min(200)].as_bytes());
+                } else {
+                    expected.push(b'.');
+                }
             }
-            expected.push(b':');
-            let idx = (ds[s].clamp(0.0, 2.0) * 100.0).round_ties_even() as usize;
-            expected.extend_from_slice(ds_vals[idx.min(200)].as_bytes());
         }
         assert_eq!(fast_out, expected);
     }
