@@ -305,15 +305,16 @@ impl VcfLineStream {
                 }
                 if let Some(rest) = line_buf.strip_prefix(b"##contig=<") {
                     let body = rest.strip_suffix(b">").unwrap_or(rest);
-                    if let Ok(s) = std::str::from_utf8(body) {
-                        for part in s.split(',') {
-                            if let Some(id) = part.strip_prefix("ID=") {
-                                let id = id.trim();
-                                if !id.is_empty() {
-                                    let _ = intern_chrom(&chrom_ids, id);
-                                }
-                                break;
+                    for part in body.split(|&b| b == b',') {
+                        if let Some((k, v)) = part.split_once(|&b| b == b'=')
+                            && k.trim_ascii() == b"ID"
+                        {
+                            if let Ok(id) = std::str::from_utf8(v.trim_ascii())
+                                && !id.is_empty()
+                            {
+                                let _ = intern_chrom(&chrom_ids, id);
                             }
+                            break;
                         }
                     }
                 }

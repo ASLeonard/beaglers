@@ -1130,8 +1130,9 @@ impl RefPbwtIbs {
                 if eval_err {
                     let mut flanked = valid_mask;
                     for k in 1..=flank {
-                        let shl = (cur_w << k) | (prev_w >> (64 - k));
-                        let shr = (cur_w >> k) | (next_w << (64 - k));
+                        let shift = k as u32;
+                        let shl = cur_w.funnel_shl(prev_w, shift);
+                        let shr = next_w.funnel_shr(cur_w, shift);
                         flanked &= shl & shr;
                     }
                     any_flanked[w] |= flanked;

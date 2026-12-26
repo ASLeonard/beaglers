@@ -66,7 +66,8 @@ impl<'a> Record<'a> {
     pub fn info_value(&self, key: &str) -> Option<&'a [u8]> {
         let key = key.as_bytes();
         self.info.split(|&b| b == b';').find_map(|t| {
-            (t.len() > key.len() && t.starts_with(key) && t[key.len()] == b'=').then(|| &t[key.len() + 1..])
+            let (k, v) = t.split_once(|&b| b == b'=')?;
+            (k == key).then_some(v)
         })
     }
 
@@ -74,8 +75,8 @@ impl<'a> Record<'a> {
     #[inline]
     pub fn info_first(&self, key: &str) -> Option<f32> {
         let v = self.info_value(key)?;
-        let end = memchr(b',', v).unwrap_or(v.len());
-        parse_fast_f32(&v[..end])
+        let head = v.split_once(|&b| b == b',').map_or(v, |(h, _)| h);
+        parse_fast_f32(head)
     }
 
     /// Sum of a Number=A INFO field (e.g. total ALT frequency from `AF`).
@@ -187,8 +188,8 @@ pub fn printed_decimals(path: &Path) -> Result<(Option<u32>, Option<u32>)> {
         let Some(rec) = Record::parse(line) else { continue };
         if let Some(af_raw) = rec.info_value("AF") {
             for tok in af_raw.split(|&b| b == b',') {
-                if let Some(dot) = memchr(b'.', tok) {
-                    let d = tok[dot + 1..].iter().take_while(|c| c.is_ascii_digit()).count() as u32;
+                if let Some((_, frac)) = tok.split_once(|&b| b == b'.') {
+                    let d = frac.iter().take_while(|c| c.is_ascii_digit()).count() as u32;
                     if d > 0 {
                         af_any_best = Some(af_any_best.map_or(d, |b| b.max(d)));
                         if let Some(v) = parse_fast_f32(tok)
@@ -208,8 +209,8 @@ pub fn printed_decimals(path: &Path) -> Result<(Option<u32>, Option<u32>)> {
                     continue;
                 }
                 for num in tok.split(|&b| b == b',') {
-                    if let Some(dot) = memchr(b'.', num) {
-                        let d = num[dot + 1..].iter().take_while(|c| c.is_ascii_digit()).count() as u32;
+                    if let Some((_, frac)) = num.split_once(|&b| b == b'.') {
+                        let d = frac.iter().take_while(|c| c.is_ascii_digit()).count() as u32;
                         if d > 0 {
                             fmt_best = Some(fmt_best.map_or(d, |b| b.max(d)));
                         }

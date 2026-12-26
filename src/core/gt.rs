@@ -129,9 +129,7 @@ impl BitArray {
         if bit_off <= 56 {
             ((self.words[word_idx] >> bit_off) & 0xFF) as u8
         } else {
-            let lo = self.words[word_idx] >> bit_off;
-            let hi = self.words[word_idx + 1] << (64 - bit_off);
-            ((lo | hi) & 0xFF) as u8
+            (self.words[word_idx + 1].funnel_shr(self.words[word_idx], bit_off as u32) & 0xFF) as u8
         }
     }
 
@@ -189,17 +187,15 @@ impl BitArray {
             src_word += n_result_words_m1;
             result.words[n_result_words_m1] = self.words[src_word] & end_word_mask;
         } else {
-            let rshift = from_bit;
-            let lshift = 64 - from_bit;
+            let shift = from_bit as u32;
             for dst in &mut result.words[..n_result_words_m1] {
-                *dst = (self.words[src_word] >> rshift) | (self.words[src_word + 1] << lshift);
+                *dst = self.words[src_word + 1].funnel_shr(self.words[src_word], shift);
                 src_word += 1;
             }
             result.words[n_result_words_m1] = if to_m1_bit < from_bit {
-                (self.words[src_word] >> rshift)
-                    | ((self.words[src_word + 1] & end_word_mask) << lshift)
+                (self.words[src_word + 1] & end_word_mask).funnel_shr(self.words[src_word], shift)
             } else {
-                (self.words[src_word] & end_word_mask) >> rshift
+                (self.words[src_word] & end_word_mask) >> shift
             };
         }
         Ok(result)
@@ -1850,9 +1846,7 @@ impl RefRecord {
                 if bit_off + bpa <= 64 {
                     ((words[word_idx] >> bit_off) & mask) as u8
                 } else {
-                    let lo = words[word_idx] >> bit_off;
-                    let hi = words[word_idx + 1] << (64 - bit_off);
-                    ((lo | hi) & mask) as u8
+                    (words[word_idx + 1].funnel_shr(words[word_idx], bit_off as u32) & mask) as u8
                 }
             }
         }
@@ -2163,7 +2157,7 @@ impl RefPanel {
                                     if bo + bpa <= 64 {
                                         (words[wi] >> bo) & mask
                                     } else {
-                                        ((words[wi] >> bo) | (words[wi + 1] << (64 - bo))) & mask
+                                        words[wi + 1].funnel_shr(words[wi], bo as u32) & mask
                                     }
                                 };
                                 if al != 0 {
