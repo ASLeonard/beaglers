@@ -358,6 +358,11 @@ impl<'a> ImpData<'a> {
     }
 
     #[inline]
+    pub fn has_female_absent_sites(&self) -> bool {
+        self.has_female_absent_sites
+    }
+
+    #[inline]
     pub fn is_ref_marker_all_1n(&self, ref_marker: usize) -> bool {
         self.ref_all_1n_mask
             .as_ref()
