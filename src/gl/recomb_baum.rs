@@ -7,8 +7,8 @@ use crate::gl::consensus::HapPair;
 use crate::gl::dag::{Dag, ImmutableDag};
 use crate::gl::gl_view::GlView;
 use crate::gl::single_baum::{
-    BackwardScratch, EmCache, FlatCell, ForwardTraceArena, GtProbSink, SingleNodes, TraceElem,
-    build_hap_list, compute_marker_gt_offsets,
+    BackwardScratch, EmCache, FlatCell, ForwardTraceArena, GtProbSink, HapEmCache, SingleNodes,
+    TraceElem, build_hap_list, compute_marker_gt_offsets,
 };
 use crate::core::{RefPanel, genotype_index};
 use rayon::prelude::*;
@@ -17,6 +17,8 @@ use rustc_hash::FxHashMap;
 const UNDERFLOW_FLOOR: f32 = 100.0 * f32::MIN_POSITIVE;
 const END_FILTER: usize = 1;
 const EMPTY_IBS_FALLBACK_CAP: usize = 32;
+/// Marker-count threshold separating short/sparse external ref-DAG windows from dense WGS windows.
+pub(crate) const DENSE_EXT_WINDOW_MARKERS: usize = 16_384;
 
 /// Lookup table storing ordered DAG node pairs `(node1, node2)` along with marginal
 /// `node1` sums, marginal `node2` sums, and total sum for $O(1)$ Li-Stephens
@@ -317,8 +319,12 @@ pub struct RestrictedDag {
     hap_states: HapStates,
     /// CSR offsets into `top_fallback_edges` (`len = n_markers + 1`).
     top_fallback_offsets: Vec<u32>,
-    /// Top `<= 32` DAG edges per marker ordered ascending by edge index (selected by `edge_prob`).
+    /// Top `<= 32` allele-stratified DAG edges per marker (Round 1: #1 per allele, Round 2: balanced top edges per allele, Round 3: remaining by `edge_prob desc`).
     top_fallback_edges: Vec<u32>,
+    /// CSR offsets into `best_allele_edges` (empty unless `index_hashes` is enabled).
+    best_allele_offsets: Vec<u32>,
+    /// Per-marker highest-prior edge index for each symbol `0..n_alleles` (`u32::MAX` if absent).
+    best_allele_edges: Vec<u32>,
     pos: Vec<f64>,
     ibd_length: f64,
     ibd_extend: f64,
@@ -542,38 +548,117 @@ impl RestrictedDag {
             HapStates::U32(hs32)
         };
 
-        let per_marker_fallbacks: Vec<([u32; EMPTY_IBS_FALLBACK_CAP], u8)> = (0..n_markers)
+        let per_marker_meta: Vec<([u32; EMPTY_IBS_FALLBACK_CAP], u8, Vec<u32>)> = (0..n_markers)
             .into_par_iter()
-            .map_init(Vec::<(f32, u32)>::new, |ranked_buf, m| {
-                let n_e = dag.n_edges_at(m);
-                let ep_slice = dag.edge_prob_slice(m);
-                let mut arr = [0u32; EMPTY_IBS_FALLBACK_CAP];
-                ranked_buf.clear();
-                ranked_buf.extend(ep_slice.iter().enumerate().map(|(e, &p)| (p, e as u32)));
-                let keep = n_e.min(EMPTY_IBS_FALLBACK_CAP);
-                if keep > 0 {
-                    if n_e > EMPTY_IBS_FALLBACK_CAP {
-                        ranked_buf.select_nth_unstable_by(keep - 1, |a, b| {
-                            b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
-                        });
+            .map_init(
+                || (Vec::<(f32, u32)>::new(), Vec::<u32>::new(), Vec::<bool>::new()),
+                |(ranked_buf, al_counts, chosen), m| {
+                    let n_e = dag.n_edges_at(m);
+                    let ep_slice = dag.edge_prob_slice(m);
+                    let sym_slice = dag.edge_symbol_slice(m);
+                    let n_alleles = sym_slice.iter().copied().max().map_or(0, |s| s as usize + 1);
+                    let mut arr = [0u32; EMPTY_IBS_FALLBACK_CAP];
+                    ranked_buf.clear();
+                    ranked_buf.extend(ep_slice.iter().enumerate().map(|(e, &p)| (p, e as u32)));
+                    ranked_buf.sort_unstable_by(|a, b| {
+                        b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+                    });
+
+                    let mut best_by_al = if index_hashes {
+                        vec![u32::MAX; n_alleles]
+                    } else {
+                        Vec::new()
+                    };
+                    if index_hashes {
+                        for &(_, e) in ranked_buf.iter() {
+                            let sym = sym_slice[e as usize] as usize;
+                            if best_by_al[sym] == u32::MAX {
+                                best_by_al[sym] = e;
+                            }
+                        }
                     }
-                    ranked_buf[..keep]
-                        .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                    for (dst, &(_, e)) in arr.iter_mut().zip(ranked_buf[..keep].iter()) {
-                        *dst = e;
+
+                    let keep = n_e.min(EMPTY_IBS_FALLBACK_CAP);
+                    if n_e <= EMPTY_IBS_FALLBACK_CAP || n_alleles <= 1 {
+                        for (dst, &(_, e)) in arr.iter_mut().zip(ranked_buf[..keep].iter()) {
+                            *dst = e;
+                        }
+                    } else {
+                        let k_per_al = (EMPTY_IBS_FALLBACK_CAP / (2 * n_alleles)).clamp(4, 8) as u32;
+                        al_counts.clear();
+                        al_counts.resize(n_alleles, 0);
+                        chosen.clear();
+                        chosen.resize(n_e, false);
+                        let mut out_idx = 0usize;
+                        // Round 1: put the #1 edge for every present allele first so small caps
+                        // (e.g. MIN_PERMITTED_EDGES_EXT = 16) always cover REF and every ALT.
+                        for &(_, e) in ranked_buf.iter() {
+                            if out_idx >= keep {
+                                break;
+                            }
+                            let ei = e as usize;
+                            let sym = sym_slice[ei] as usize;
+                            if al_counts[sym] == 0 {
+                                chosen[ei] = true;
+                                al_counts[sym] = 1;
+                                arr[out_idx] = e;
+                                out_idx += 1;
+                            }
+                        }
+                        // Round 2: reserve up to k_per_al top edges per present allele directly
+                        // after Round 1 so balanced REF/ALT diversity stays in the front slots.
+                        for &(_, e) in ranked_buf.iter() {
+                            if out_idx >= keep {
+                                break;
+                            }
+                            let ei = e as usize;
+                            let sym = sym_slice[ei] as usize;
+                            if !chosen[ei] && al_counts[sym] < k_per_al {
+                                chosen[ei] = true;
+                                al_counts[sym] += 1;
+                                arr[out_idx] = e;
+                                out_idx += 1;
+                            }
+                        }
+                        // Round 3: fill remaining slots by highest unconditional edge probability.
+                        for &(_, e) in ranked_buf.iter() {
+                            if out_idx >= keep {
+                                break;
+                            }
+                            let ei = e as usize;
+                            if !chosen[ei] {
+                                chosen[ei] = true;
+                                arr[out_idx] = e;
+                                out_idx += 1;
+                            }
+                        }
                     }
-                }
-                (arr, keep as u8)
-            })
+                    (arr, keep as u8, best_by_al)
+                },
+            )
             .collect();
 
         let mut top_fallback_offsets = Vec::with_capacity(n_markers + 1);
-        let total_fallback: usize = per_marker_fallbacks.iter().map(|(_, n)| *n as usize).sum();
+        let total_fallback: usize = per_marker_meta.iter().map(|(_, n, _)| *n as usize).sum();
         let mut top_fallback_edges = Vec::with_capacity(total_fallback);
+        let mut best_allele_offsets = if index_hashes {
+            Vec::with_capacity(n_markers + 1)
+        } else {
+            Vec::new()
+        };
+        let total_best_al: usize = per_marker_meta.iter().map(|(_, _, b)| b.len()).sum();
+        let mut best_allele_edges = Vec::with_capacity(total_best_al);
         top_fallback_offsets.push(0);
-        for (arr, len) in per_marker_fallbacks {
+        if index_hashes {
+            best_allele_offsets.push(0);
+        }
+        for (arr, len, best_by_al) in per_marker_meta {
             top_fallback_edges.extend_from_slice(&arr[..len as usize]);
             top_fallback_offsets.push(top_fallback_edges.len() as u32);
+            if index_hashes {
+                best_allele_edges.extend_from_slice(&best_by_al);
+                best_allele_offsets.push(best_allele_edges.len() as u32);
+            }
         }
 
         let window_starts = Self::compute_window_starts(&pos, ibd_length);
@@ -599,6 +684,8 @@ impl RestrictedDag {
             hap_states,
             top_fallback_offsets,
             top_fallback_edges,
+            best_allele_offsets,
+            best_allele_edges,
             pos,
             ibd_length,
             ibd_extend,
@@ -621,6 +708,38 @@ impl RestrictedDag {
         let s = self.top_fallback_offsets[marker] as usize;
         let e = self.top_fallback_offsets[marker + 1] as usize;
         &self.top_fallback_edges[s..e]
+    }
+
+    #[inline]
+    fn best_allele_edge(&self, marker: usize, sym: usize) -> Option<u32> {
+        let edge = *self.best_allele_edges_slice(marker).get(sym)?;
+        (edge != u32::MAX).then_some(edge)
+    }
+
+    #[inline]
+    pub(crate) fn best_allele_edges_slice(&self, marker: usize) -> &[u32] {
+        if self.best_allele_offsets.is_empty() {
+            return &[];
+        }
+        let s = self.best_allele_offsets[marker] as usize;
+        let e = self.best_allele_offsets[marker + 1] as usize;
+        &self.best_allele_edges[s..e]
+    }
+
+    fn trace_external_path(&self, q_alleles: &[u8], out_edges: &mut Vec<u32>) {
+        out_edges.clear();
+        out_edges.reserve(self.n_markers);
+        let mut cur_node = 0usize;
+        for (m, &al) in q_alleles.iter().take(self.n_markers).enumerate() {
+            let sym = al as usize;
+            let edge = self
+                .dag
+                .out_edge_by_symbol(m, cur_node, sym)
+                .or_else(|| self.best_allele_edge(m, sym).map(|e| e as usize))
+                .unwrap_or(0);
+            out_edges.push(edge as u32);
+            cur_node = self.dag.child_node(m, edge);
+        }
     }
 
     fn compute_window_starts(pos: &[f64], min_length: f64) -> Vec<usize> {
@@ -1083,6 +1202,8 @@ impl RestrictedDag {
             out.query.segs2 = segs2;
         }
         out.all_edges = false;
+        out.has_ext_self = false;
+        out.top_fallback_cap = 0;
         out.sweep1.reset_from(&out.query.ext1);
         out.sweep2.reset_from(&out.query.ext2);
     }
@@ -1115,7 +1236,11 @@ impl RestrictedDag {
             out.query.segs1 = segs1;
             out.query.segs2 = segs2;
         }
+        self.trace_external_path(q_alleles1, &mut out.ext_self_edges1);
+        self.trace_external_path(q_alleles2, &mut out.ext_self_edges2);
+        out.has_ext_self = true;
         out.all_edges = false;
+        out.top_fallback_cap = 0;
         out.sweep1.reset_from(&out.query.ext1);
         out.sweep2.reset_from(&out.query.ext2);
     }
@@ -1192,6 +1317,10 @@ struct IbsQueryScratch {
 /// Permitted `(edge1, edge2)` state pairs per marker (`SinglePermittedStates`).
 pub struct PermittedStates {
     all_edges: bool,
+    has_ext_self: bool,
+    top_fallback_cap: u8,
+    ext_self_edges1: Vec<u32>,
+    ext_self_edges2: Vec<u32>,
     sweep1: HapSweepCursor,
     sweep2: HapSweepCursor,
     edges1: Vec<u32>,
@@ -1216,6 +1345,10 @@ impl PermittedStates {
     pub fn all_dag_edges() -> Self {
         Self {
             all_edges: true,
+            has_ext_self: false,
+            top_fallback_cap: 0,
+            ext_self_edges1: Vec::new(),
+            ext_self_edges2: Vec::new(),
             sweep1: HapSweepCursor::new(&[]),
             sweep2: HapSweepCursor::new(&[]),
             edges1: Vec::new(),
@@ -1239,6 +1372,15 @@ impl PermittedStates {
     #[inline]
     pub fn reset_all_dag_edges(&mut self) {
         self.all_edges = true;
+        self.has_ext_self = false;
+        self.top_fallback_cap = 0;
+    }
+
+    #[inline]
+    pub fn reset_top_fallback_only(&mut self, cap: usize) {
+        self.all_edges = false;
+        self.has_ext_self = false;
+        self.top_fallback_cap = cap.clamp(1, EMPTY_IBS_FALLBACK_CAP) as u8;
     }
 
     #[inline]
@@ -1262,6 +1404,32 @@ impl PermittedStates {
 
         self.edges1.clear();
         self.edges2.clear();
+        if self.top_fallback_cap > 0 {
+            for &e in rdag
+                .top_fallback_edges(marker)
+                .iter()
+                .take(self.top_fallback_cap as usize)
+            {
+                let eu = e as usize;
+                if eu < n_e {
+                    if self.stamp1[eu] != stamp_gen {
+                        self.stamp1[eu] = stamp_gen;
+                        self.edges1.push(e);
+                    }
+                    if self.stamp2[eu] != stamp_gen {
+                        self.stamp2[eu] = stamp_gen;
+                        self.edges2.push(e);
+                    }
+                }
+            }
+            if self.edges1.len() > 1 {
+                self.edges1.sort_unstable();
+            }
+            if self.edges2.len() > 1 {
+                self.edges2.sort_unstable();
+            }
+            return stamp_gen;
+        }
         match &rdag.hap_states {
             HapStates::U16(hs) => {
                 let row = &hs[base..base + rdag.n_dag_haps];
@@ -1298,15 +1466,56 @@ impl PermittedStates {
                 }
             }
         }
-        const MIN_PERMITTED_EDGES: usize = 6;
-        if self.edges1.is_empty() {
-            for &e in rdag.top_fallback_edges(marker) {
-                self.edges1.push(e);
-                self.stamp1[e as usize] = stamp_gen;
+        if self.has_ext_self {
+            if let Some(&e1) = self.ext_self_edges1.get(marker) {
+                let e1u = e1 as usize;
+                if e1u < n_e && self.stamp1[e1u] != stamp_gen {
+                    self.stamp1[e1u] = stamp_gen;
+                    self.edges1.push(e1);
+                }
             }
-        } else if self.edges1.len() < MIN_PERMITTED_EDGES {
+            if let Some(&e2) = self.ext_self_edges2.get(marker) {
+                let e2u = e2 as usize;
+                if e2u < n_e && self.stamp2[e2u] != stamp_gen {
+                    self.stamp2[e2u] = stamp_gen;
+                    self.edges2.push(e2);
+                }
+            }
+            // Unconditionally keep the highest-prior edge for every present allele on short/sparse
+            // windows so IBS-matched major-allele reference segments cannot starve ALT alleles; on
+            // ultra-dense windows (>16k markers) the Cartesian beam pays quadratically per marker.
+            if rdag.n_markers <= DENSE_EXT_WINDOW_MARKERS {
+                for &e in rdag.best_allele_edges_slice(marker) {
+                    if e == u32::MAX {
+                        continue;
+                    }
+                    let eu = e as usize;
+                    if eu < n_e {
+                        if self.stamp1[eu] != stamp_gen {
+                            self.stamp1[eu] = stamp_gen;
+                            self.edges1.push(e);
+                        }
+                        if self.stamp2[eu] != stamp_gen {
+                            self.stamp2[eu] = stamp_gen;
+                            self.edges2.push(e);
+                        }
+                    }
+                }
+            }
+        }
+        const MIN_PERMITTED_EDGES: usize = 6;
+        let min_edges = if self.has_ext_self {
+            if rdag.n_markers <= DENSE_EXT_WINDOW_MARKERS {
+                24
+            } else {
+                16
+            }
+        } else {
+            MIN_PERMITTED_EDGES
+        };
+        if self.edges1.len() < min_edges {
             for &e in rdag.top_fallback_edges(marker) {
-                if self.edges1.len() >= MIN_PERMITTED_EDGES {
+                if self.edges1.len() >= min_edges {
                     break;
                 }
                 if self.stamp1[e as usize] != stamp_gen {
@@ -1318,14 +1527,9 @@ impl PermittedStates {
         if self.edges1.len() > 1 {
             self.edges1.sort_unstable();
         }
-        if self.edges2.is_empty() {
+        if self.edges2.len() < min_edges {
             for &e in rdag.top_fallback_edges(marker) {
-                self.edges2.push(e);
-                self.stamp2[e as usize] = stamp_gen;
-            }
-        } else if self.edges2.len() < MIN_PERMITTED_EDGES {
-            for &e in rdag.top_fallback_edges(marker) {
-                if self.edges2.len() >= MIN_PERMITTED_EDGES {
+                if self.edges2.len() >= min_edges {
                     break;
                 }
                 if self.stamp2[e as usize] != stamp_gen {
@@ -1675,10 +1879,11 @@ impl<'a> RecombSingleBaum<'a> {
 
             let mut sum = 0.0f32;
             let mut used_fb = false;
+            let hap_em = HapEmCache::new(gl, m, sample);
             for e in 0..n_edges {
                 let trans = one_m_r * prev_node_slice[p_nodes[e] as usize] * cond_ep[e]
                     + r * e_probs[e];
-                let ep = gl.haploid_gl(m, sample, symbols[e] as usize);
+                let ep = hap_em.get(gl, m, sample, symbols[e] as usize);
                 let mut val = trans * ep;
                 if val < UNDERFLOW_FLOOR && trans > 0.0 && ep > 0.0 {
                     val = UNDERFLOW_FLOOR;
@@ -1836,6 +2041,7 @@ impl<'a> RecombSingleBaum<'a> {
             }
             scratch.gt_scratch[..n_gt].fill(0.0);
             let use_fb = scratch.h_used_fallback[m];
+            let hap_em = HapEmCache::new(gl, m, sample);
             let mut gt_probs_sum = 0.0f32;
             let n_parent = dag.n_parent_nodes(m);
             let r = p_recomb[m];
@@ -1856,7 +2062,7 @@ impl<'a> RecombSingleBaum<'a> {
                     let ep = if use_fb {
                         1.0
                     } else {
-                        gl.haploid_gl(m, sample, sym)
+                        hap_em.get(gl, m, sample, sym)
                     };
                     let mut q = bv * ep;
                     if q < UNDERFLOW_FLOOR && bv > 0.0 && ep > 0.0 {

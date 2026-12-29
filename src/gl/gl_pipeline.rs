@@ -3,7 +3,7 @@
 use crate::gl::consensus::{ConsensusPhaser, GenotypeValues, HapPair, hap_pairs_to_matrix};
 use crate::gl::dag::{Dag, ImmutableDag, MergeableDag};
 use crate::gl::gl_view::GlView;
-use crate::gl::recomb_baum::RestrictedDag;
+use crate::gl::recomb_baum::{DENSE_EXT_WINDOW_MARKERS, RestrictedDag};
 use crate::gl::sampler::{
     DEFAULT_N_INIT_LEVELS, GlBaumPool, HapPairSampler, IBD_EXTEND, IBD_LENGTH,
     RecombHapPairSampler, compute_recomb_rate,
@@ -362,8 +362,18 @@ impl RefDagModel {
                 nr_mask.as_ref().map(|(b, _)| b),
                 reversed,
             );
-            let rdag =
-                RestrictedDag::from_ref_panel(dag, ref_panel, reversed, IBD_LENGTH, IBD_EXTEND);
+            let ext_ibd_len = if ref_panel.n_markers() > DENSE_EXT_WINDOW_MARKERS {
+                IBD_LENGTH
+            } else {
+                0.5 * IBD_LENGTH
+            };
+            let rdag = RestrictedDag::from_ref_panel(
+                dag,
+                ref_panel,
+                reversed,
+                ext_ibd_len,
+                IBD_EXTEND,
+            );
             Ok(Self::Restricted { rdag, p_recomb })
         } else {
             Ok(Self::Plain(dag))
@@ -439,7 +449,8 @@ fn run_ref_dag_chunk_range(
     let gl_rev = gl_fwd.with_reversed(true);
     let gl_fuzzy_fwd = gl_fwd.with_fuzzy_err(config.gl_err);
     let gl_fuzzy_rev = gl_fuzzy_fwd.with_reversed(true);
-    let use_full_recomb_init = with_recomb && prebuilt.model_fwd.dag().max_edges() <= 64;
+    let use_full_recomb_init =
+        with_recomb && prebuilt.model_fwd.dag().max_edges() <= 64 && markers.len() <= 4096;
 
     let run_recomb_iters = |mut cur_consensus: Option<Vec<HapPair>>,
                             gv: &mut GenotypeValues|
@@ -468,7 +479,7 @@ fn run_ref_dag_chunk_range(
                         gv_weight,
                         pool,
                     );
-                if cur_consensus.is_some() {
+                if j + 1 < prebuilt.recomb_iter_seeds.len() {
                     let _prof = profiler::guard_gl_baum();
                     let _prof_post = profiler::guard_gl_baum_post();
                     let samples = gl_fwd.base().samples();
@@ -510,6 +521,41 @@ fn run_ref_dag_chunk_range(
 
     if use_full_recomb_init {
         run_recomb_iters(None, gv)
+    } else if with_recomb && markers.len() <= DENSE_EXT_WINDOW_MARKERS {
+        let init_haps = match &prebuilt.model_fwd {
+            RefDagModel::Restricted { rdag, p_recomb } => {
+                RecombHapPairSampler::sample_init_top_fallback_with_ref_rdag_offset(
+                    rdag,
+                    &gl_fuzzy_fwd,
+                    p_recomb,
+                    config.nsamples,
+                    prebuilt.single_pass_seeds[0],
+                    sample_range.clone(),
+                    global_sample_offset,
+                    pool,
+                )
+            }
+            RefDagModel::Plain(_) => unreachable!("with_recomb always builds Restricted model"),
+        };
+        let samples = gl_fwd.base().samples();
+        let hap_mask = if config.haploid_regions.is_empty() {
+            None
+        } else {
+            config.haploid_regions.marker_mask(markers).map(|(m, _)| m)
+        };
+        let cur_consensus = {
+            let _prof = profiler::guard_gl_baum();
+            let _prof_post = profiler::guard_gl_baum_post();
+            ConsensusPhaser::run_with_haploid_mask(
+                markers,
+                &init_haps,
+                prebuilt.consensus_base_seed,
+                global_sample_offset,
+                hap_mask.as_ref(),
+                samples,
+            )
+        };
+        run_recomb_iters(Some(cur_consensus), gv)
     } else {
         let mut chunk_haps = Vec::new();
         let est_gv_in_single = !with_recomb;
