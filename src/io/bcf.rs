@@ -26,7 +26,7 @@ use noodles_vcf::variant::record::samples::Series as _;
 use noodles_vcf::variant::record::samples::series::Value as SampleValue;
 use noodles_vcf::variant::record::samples::series::value::Array as SampleArray;
 use noodles_vcf::variant::record::samples::series::value::genotype::Phasing;
-use noodles_vcf::variant::record::{AlternateBases as _, Ids as _};
+use noodles_vcf::variant::record::{AlternateBases as _, Ids as _, Info as _};
 use rayon::prelude::*;
 use std::collections::VecDeque;
 use std::fs::File;
@@ -96,6 +96,10 @@ struct BcfStream {
     reader: BcfReaderInner,
     header: vcf::Header,
     header_meta: VcfHeaderMeta,
+    gt_id: Option<usize>,
+    gl_id: Option<usize>,
+    pl_id: Option<usize>,
+    end_id: Option<usize>,
     record_buf: bcf::Record,
     pending_first_record: Option<bcf::Record>,
     samples: Arc<SampleTable>,
@@ -157,10 +161,20 @@ impl BcfStream {
         } else {
             VcfHeaderMeta::default()
         };
+        let strings = header.string_maps().strings();
+        let gt_id = strings.get_index_of("GT");
+        let gl_id = strings.get_index_of("GL");
+        let pl_id = strings.get_index_of("PL");
+        let end_id = strings.get_index_of("END");
+
         Ok(Self {
             reader,
             header,
             header_meta,
+            gt_id,
+            gl_id,
+            pl_id,
+            end_id,
             record_buf: bcf::Record::default(),
             pending_first_record,
             samples,
@@ -173,7 +187,7 @@ impl BcfStream {
         })
     }
 
-    fn next_accepted_record(&mut self) -> Result<Option<MarkerMeta>> {
+    fn next_accepted_record(&mut self, defer_meta: bool) -> Result<Option<MarkerMeta>> {
         loop {
             if self.eof {
                 return Ok(None);
@@ -246,15 +260,13 @@ impl BcfStream {
                 .map_err(|_| anyhow::anyhow!("too many alleles in BCF record"))?;
 
             let (end_pos, meta) = if self.filters.keep_info {
-                extract_bcf_record_meta(&self.record_buf, &self.header)?
+                if defer_meta {
+                    (-1, None)
+                } else {
+                    extract_bcf_record_meta(&self.record_buf, &self.header)?
+                }
             } else {
-                let end_pos = match self.record_buf.info().get(&self.header, "END") {
-                    Some(res) => match res? {
-                        Some(InfoValue::Integer(end_val)) => end_val,
-                        _ => -1,
-                    },
-                    None => -1,
-                };
+                let end_pos = fast_extract_bcf_end(&self.record_buf, &self.header, self.end_id)?;
                 (end_pos, None)
             };
 
@@ -375,10 +387,235 @@ fn decode_bcf_sample_gt(
     }
 }
 
+const BCF_INT8_MISSING: i8 = i8::MIN;
+const BCF_INT8_EOV: i8 = i8::MIN + 1;
+const BCF_INT16_MISSING: i16 = i16::MIN;
+const BCF_INT16_EOV: i16 = i16::MIN + 1;
+const BCF_INT32_MISSING: i32 = i32::MIN;
+const BCF_INT32_EOV: i32 = i32::MIN + 1;
+const BCF_EOV_FLOAT_BITS: u32 = 0x7f80_0002;
+
+#[inline]
+fn read_bcf_typed_int(src: &mut &[u8]) -> Option<i32> {
+    let (&tb, rest) = src.split_first()?;
+    let elem_type = tb & 0x0f;
+    let count = usize::from(tb >> 4);
+    if count != 1 {
+        return None;
+    }
+    match elem_type {
+        1 => {
+            let (&b, r2) = rest.split_first()?;
+            *src = r2;
+            let v = b as i8;
+            if v == BCF_INT8_MISSING || v == BCF_INT8_EOV {
+                None
+            } else {
+                Some(i32::from(v))
+            }
+        }
+        2 => {
+            if rest.len() < 2 {
+                return None;
+            }
+            let (b, r2) = rest.split_at(2);
+            *src = r2;
+            let v = i16::from_le_bytes([b[0], b[1]]);
+            if v == BCF_INT16_MISSING || v == BCF_INT16_EOV {
+                None
+            } else {
+                Some(i32::from(v))
+            }
+        }
+        3 => {
+            if rest.len() < 4 {
+                return None;
+            }
+            let (b, r2) = rest.split_at(4);
+            *src = r2;
+            let v = i32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            if v == BCF_INT32_MISSING || v == BCF_INT32_EOV {
+                None
+            } else {
+                Some(v)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Scans raw BCF2 sample-column bytes for FORMAT key `wanted_id`, returning
+/// `(elem_type, elem_count, payload_bytes)` in O(format_count) skips without allocation.
+#[inline]
+fn find_bcf_format_field(
+    mut src: &[u8],
+    sample_count: usize,
+    format_count: usize,
+    wanted_id: usize,
+) -> Option<(u8, usize, &[u8])> {
+    for _ in 0..format_count {
+        let id = usize::try_from(read_bcf_typed_int(&mut src)?).ok()?;
+        let (&tb, rest) = src.split_first()?;
+        src = rest;
+        let elem_type = tb & 0x0f;
+        let mut elem_count = usize::from(tb >> 4);
+        if elem_count == 0x0f {
+            elem_count = usize::try_from(read_bcf_typed_int(&mut src)?).ok()?;
+        }
+        let elem_size = match elem_type {
+            1 | 7 => 1usize,
+            2 => 2usize,
+            3 | 5 => 4usize,
+            _ => return None,
+        };
+        let payload_len = elem_size.checked_mul(elem_count)?.checked_mul(sample_count)?;
+        if src.len() < payload_len {
+            return None;
+        }
+        let (payload, rest2) = src.split_at(payload_len);
+        src = rest2;
+        if id == wanted_id {
+            return Some((elem_type, elem_count, payload));
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RawGtElem {
+    Allele(i16, bool),
+    Missing,
+    Eov,
+    Fallback,
+}
+
+#[inline(always)]
+fn decode_raw_gt_i8(b: u8, n_alleles: u16) -> Result<RawGtElem> {
+    let signed = b as i8;
+    if signed == BCF_INT8_EOV {
+        return Ok(RawGtElem::Eov);
+    }
+    if signed == BCF_INT8_MISSING {
+        return Ok(RawGtElem::Missing);
+    }
+    if signed < 0 {
+        return Ok(RawGtElem::Fallback);
+    }
+    let raw_al = b >> 1;
+    if raw_al == 0 {
+        return Ok(RawGtElem::Missing);
+    }
+    let al = i16::from(raw_al - 1);
+    if al >= n_alleles as i16 {
+        bail!("BCF allele index {al} >= n_alleles {n_alleles}");
+    }
+    Ok(RawGtElem::Allele(al, (b & 1) != 0))
+}
+
+#[inline(always)]
+fn decode_raw_gt_i16(v: i16, n_alleles: u16) -> Result<RawGtElem> {
+    if v == BCF_INT16_EOV {
+        return Ok(RawGtElem::Eov);
+    }
+    if v == BCF_INT16_MISSING {
+        return Ok(RawGtElem::Missing);
+    }
+    if v < 0 {
+        return Ok(RawGtElem::Fallback);
+    }
+    let raw_al = (v as u16) >> 1;
+    if raw_al == 0 {
+        return Ok(RawGtElem::Missing);
+    }
+    let al = i16::try_from(raw_al - 1)
+        .map_err(|_| anyhow::anyhow!("BCF allele index overflows i16"))?;
+    if al >= n_alleles as i16 {
+        bail!("BCF allele index {al} >= n_alleles {n_alleles}");
+    }
+    Ok(RawGtElem::Allele(al, (v & 1) != 0))
+}
+
+/// Decodes one sample's raw BCF2 GT tuple when `elem_type` is `int8`/`int16` and `elem_count` is 1..=2.
+/// Returns `Ok(Some((a1, a2, is_phased, is_single_allele_gt)))`, or `Ok(None)` to fall back to `noodles`.
+#[inline(always)]
+fn decode_raw_bcf_gt_sample(
+    elem_type: u8,
+    elem_count: usize,
+    payload: &[u8],
+    orig_s: usize,
+    n_alleles: u16,
+    is_diploid: bool,
+) -> Result<Option<(i16, i16, bool, bool)>> {
+    let (e1, e2_opt) = match (elem_type, elem_count) {
+        (1, 1) => (decode_raw_gt_i8(payload[orig_s], n_alleles)?, None),
+        (1, 2) => {
+            let off = orig_s << 1;
+            (
+                decode_raw_gt_i8(payload[off], n_alleles)?,
+                Some(decode_raw_gt_i8(payload[off + 1], n_alleles)?),
+            )
+        }
+        (2, 1) => {
+            let off = orig_s << 1;
+            let v = i16::from_le_bytes([payload[off], payload[off + 1]]);
+            (decode_raw_gt_i16(v, n_alleles)?, None)
+        }
+        (2, 2) => {
+            let off = orig_s << 2;
+            let v1 = i16::from_le_bytes([payload[off], payload[off + 1]]);
+            let v2 = i16::from_le_bytes([payload[off + 2], payload[off + 3]]);
+            (
+                decode_raw_gt_i16(v1, n_alleles)?,
+                Some(decode_raw_gt_i16(v2, n_alleles)?),
+            )
+        }
+        _ => return Ok(None),
+    };
+    if matches!(e1, RawGtElem::Fallback) || matches!(e2_opt, Some(RawGtElem::Fallback)) {
+        return Ok(None);
+    }
+    let (count, a1_raw, a2_raw, p2) = match (e1, e2_opt) {
+        (RawGtElem::Eov, _) => (0usize, -1i16, -1i16, false),
+        (RawGtElem::Missing, None) | (RawGtElem::Missing, Some(RawGtElem::Eov)) => {
+            (1, -1, -1, false)
+        }
+        (RawGtElem::Allele(a1, _), None)
+        | (RawGtElem::Allele(a1, _), Some(RawGtElem::Eov)) => (1, a1, a1, false),
+        (RawGtElem::Missing, Some(RawGtElem::Missing)) => (2, -1, -1, false),
+        (RawGtElem::Missing, Some(RawGtElem::Allele(a2, p))) => (2, -1, a2, p),
+        (RawGtElem::Allele(a1, _), Some(RawGtElem::Missing)) => (2, a1, -1, false),
+        (RawGtElem::Allele(a1, _), Some(RawGtElem::Allele(a2, p))) => (2, a1, a2, p),
+        (RawGtElem::Fallback, _) | (_, Some(RawGtElem::Fallback)) => return Ok(None),
+    };
+    if is_diploid {
+        if count == 0 {
+            Ok(Some((-1, -1, false, false)))
+        } else if count == 1 {
+            Ok(Some((a1_raw, a1_raw, a1_raw >= 0, a1_raw >= 0)))
+        } else {
+            let (mut a1, mut a2) = (a1_raw, a2_raw);
+            if (a1 == -1) ^ (a2 == -1) {
+                a1 = -1;
+                a2 = -1;
+            }
+            let phased = p2 && a1 >= 0 && a2 >= 0;
+            Ok(Some((a1, a2, phased, false)))
+        }
+    } else {
+        if count > 1 {
+            bail!("haploid sample has diploid BCF genotype");
+        }
+        Ok(Some((a1_raw, a1_raw, a1_raw >= 0, count == 1 && a1_raw >= 0)))
+    }
+}
+
 /// Binary `.bcf` reader for target hard-called genotypes (`GT`).
 pub struct BcfTargetReader {
     stream: BcfStream,
     pedigree: Option<Pedigree>,
+    decoded_queue: VecDeque<TargetRecord>,
+    raw_batch: Vec<(MarkerMeta, bcf::Record)>,
+    rec_pool: Vec<bcf::Record>,
 }
 
 impl BcfTargetReader {
@@ -410,7 +647,81 @@ impl BcfTargetReader {
         Ok(Self {
             stream,
             pedigree,
+            decoded_queue: VecDeque::with_capacity(256),
+            raw_batch: Vec::with_capacity(256),
+            rec_pool: Vec::new(),
         })
+    }
+
+    fn fill_decoded_queue(&mut self) -> Result<()> {
+        let batch_cap = ((32 * 1024 * 1024) / (self.stream.samples.len().max(1) * 4)).clamp(8, 256);
+        let keep_info = self.stream.filters.keep_info;
+        self.raw_batch.clear();
+        while self.raw_batch.len() < batch_cap {
+            let Some(marker) = self.stream.next_accepted_record(keep_info)? else {
+                break;
+            };
+            let rec = std::mem::replace(
+                &mut self.stream.record_buf,
+                self.rec_pool.pop().unwrap_or_default(),
+            );
+            self.raw_batch.push((marker, rec));
+        }
+        if self.raw_batch.is_empty() {
+            return Ok(());
+        }
+
+        let header = &self.stream.header;
+        let gt_id = self.stream.gt_id;
+        let samples_tbl = &self.stream.samples;
+        let all_samples_included = self.stream.all_samples_included;
+        let included_sample_mask = &self.stream.included_sample_mask;
+        let unfiltered_n_samples = header.sample_names().len();
+
+        let decoded: Vec<Result<TargetRecord>> =
+            if self.raw_batch.len() > 1 && rayon::current_num_threads() > 1 {
+                self.raw_batch
+                    .par_iter()
+                    .map(|(marker, rec)| {
+                        decode_bcf_target_record(
+                            marker,
+                            rec,
+                            header,
+                            gt_id,
+                            keep_info,
+                            samples_tbl,
+                            unfiltered_n_samples,
+                            all_samples_included,
+                            included_sample_mask,
+                        )
+                    })
+                    .collect()
+            } else {
+                self.raw_batch
+                    .iter()
+                    .map(|(marker, rec)| {
+                        decode_bcf_target_record(
+                            marker,
+                            rec,
+                            header,
+                            gt_id,
+                            keep_info,
+                            samples_tbl,
+                            unfiltered_n_samples,
+                            all_samples_included,
+                            included_sample_mask,
+                        )
+                    })
+                    .collect()
+            };
+
+        for (_, rec) in self.raw_batch.drain(..) {
+            self.rec_pool.push(rec);
+        }
+        for rec in decoded {
+            self.decoded_queue.push_back(rec?);
+        }
+        Ok(())
     }
 
     /// Reads all remaining BCF records into a single `TargetGT`.
@@ -448,45 +759,131 @@ impl TargetRecordIter for BcfTargetReader {
     }
 
     fn next_record(&mut self) -> Result<Option<TargetRecord>> {
-        let Some(marker) = self.stream.next_accepted_record()? else {
-            return Ok(None);
-        };
-        let samples = self.stream.record_buf.samples()?;
-        let gt_series = samples
-            .select(&self.stream.header, "GT")
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "BCF record at {}:{} lacks GT FORMAT field",
-                    marker.chrom_idx,
-                    marker.pos
-                )
-            })??;
+        if self.decoded_queue.is_empty() {
+            self.fill_decoded_queue()?;
+        }
+        Ok(self.decoded_queue.pop_front())
+    }
+}
 
-        let n_out = self.stream.samples.len();
-        let mut out_s = 0usize;
-        let row = if marker.n_alleles <= 2 {
+#[allow(clippy::too_many_arguments)]
+fn decode_bcf_target_record(
+    marker: &MarkerMeta,
+    bcf_rec: &bcf::Record,
+    header: &vcf::Header,
+    gt_id: Option<usize>,
+    keep_info: bool,
+    samples_tbl: &SampleTable,
+    unfiltered_n_samples: usize,
+    all_samples_included: bool,
+    included_sample_mask: &[bool],
+) -> Result<TargetRecord> {
+    let mut marker_out = marker.clone();
+    if keep_info {
+        let (end_pos, meta) = extract_bcf_record_meta(bcf_rec, header)?;
+        marker_out.end_pos = end_pos;
+        marker_out.meta = meta;
+    }
+    let marker = &marker_out;
+    let samples = bcf_rec.samples()?;
+    let n_out = samples_tbl.len();
+    let all_dip = samples_tbl.is_all_diploid();
+
+    // Fast path: raw contiguous BCF2 int8/int16 GT array.
+    if let Some(gid) = gt_id
+        && let Some((elem_type, elem_count, payload)) =
+            find_bcf_format_field(samples.as_ref(), unfiltered_n_samples, samples.format_count(), gid)
+        && matches!(elem_type, 1 | 2)
+        && matches!(elem_count, 1 | 2)
+    {
+        let mut fallback = false;
+        if marker.n_alleles <= 2 {
             let mut builder = crate::core::BiallelicRowBuilder::new(n_out);
-            for (orig_s, val_res) in gt_series.iter(&self.stream.header).enumerate() {
-                let val_opt = val_res?;
-                if !self.stream.all_samples_included && !self.stream.included_sample_mask[orig_s] {
-                    continue;
+            let mut out_s = 0usize;
+            if all_samples_included && all_dip && elem_type == 1 && elem_count == 2 {
+                for s in 0..unfiltered_n_samples {
+                    let off = s << 1;
+                    let e1 = decode_raw_gt_i8(payload[off], marker.n_alleles)?;
+                    let e2 = decode_raw_gt_i8(payload[off + 1], marker.n_alleles)?;
+                    let (a1, a2, is_p) = match (e1, e2) {
+                        (RawGtElem::Allele(a1, _), RawGtElem::Allele(a2, p)) => (a1, a2, p),
+                        (RawGtElem::Missing, RawGtElem::Missing)
+                        | (RawGtElem::Missing, RawGtElem::Allele(..))
+                        | (RawGtElem::Allele(..), RawGtElem::Missing)
+                        | (RawGtElem::Eov, _) => (-1, -1, false),
+                        (RawGtElem::Allele(a1, _), RawGtElem::Eov) => (a1, a1, true),
+                        (RawGtElem::Missing, RawGtElem::Eov) => (-1, -1, false),
+                        (RawGtElem::Fallback, _) | (_, RawGtElem::Fallback) => {
+                            fallback = true;
+                            break;
+                        }
+                    };
+                    builder.push(s, a1, a2, is_p);
                 }
-                let is_dip = self.stream.samples.is_diploid(out_s);
-                let (a1, a2, is_p) = decode_bcf_sample_gt(val_opt, marker.n_alleles, is_dip)?;
-                builder.push(out_s, a1, a2, is_p);
-                out_s += 1;
+                out_s = unfiltered_n_samples;
+            } else {
+                for (orig_s, &included) in included_sample_mask
+                    .iter()
+                    .enumerate()
+                    .take(unfiltered_n_samples)
+                {
+                    if !all_samples_included && !included {
+                        continue;
+                    }
+                    let is_dip = samples_tbl.is_diploid(out_s);
+                    let Some((a1, a2, is_p, _)) = decode_raw_bcf_gt_sample(
+                        elem_type,
+                        elem_count,
+                        payload,
+                        orig_s,
+                        marker.n_alleles,
+                        is_dip,
+                    )?
+                    else {
+                        fallback = true;
+                        break;
+                    };
+                    builder.push(out_s, a1, a2, is_p);
+                    out_s += 1;
+                }
             }
-            Arc::new(builder.finish())
+            if !fallback {
+                if out_s != n_out {
+                    bail!(
+                        "BCF GT sample count mismatch at pos {}: expected {n_out}, got {out_s}",
+                        marker.pos
+                    );
+                }
+                return Ok(TargetRecord {
+                    marker: marker.clone(),
+                    row: Arc::new(builder.finish()),
+                });
+            }
         } else {
             let mut alleles = Vec::with_capacity(n_out * 2);
             let mut phased = crate::core::BitArray::new(n_out);
-            for (orig_s, val_res) in gt_series.iter(&self.stream.header).enumerate() {
-                let val_opt = val_res?;
-                if !self.stream.all_samples_included && !self.stream.included_sample_mask[orig_s] {
+            let mut out_s = 0usize;
+            for (orig_s, &included) in included_sample_mask
+                .iter()
+                .enumerate()
+                .take(unfiltered_n_samples)
+            {
+                if !all_samples_included && !included {
                     continue;
                 }
-                let is_dip = self.stream.samples.is_diploid(out_s);
-                let (a1, a2, is_p) = decode_bcf_sample_gt(val_opt, marker.n_alleles, is_dip)?;
+                let is_dip = samples_tbl.is_diploid(out_s);
+                let Some((a1, a2, is_p, _)) = decode_raw_bcf_gt_sample(
+                    elem_type,
+                    elem_count,
+                    payload,
+                    orig_s,
+                    marker.n_alleles,
+                    is_dip,
+                )?
+                else {
+                    fallback = true;
+                    break;
+                };
                 alleles.push(a1);
                 alleles.push(a2);
                 if is_p {
@@ -494,31 +891,96 @@ impl TargetRecordIter for BcfTargetReader {
                 }
                 out_s += 1;
             }
-            Arc::new(crate::core::TargetRow::dense(alleles, phased))
-        };
-        if out_s != n_out {
-            bail!(
-                "BCF GT sample count mismatch at pos {}: expected {n_out}, got {out_s}",
-                marker.pos
-            );
+            if !fallback {
+                if out_s != n_out {
+                    bail!(
+                        "BCF GT sample count mismatch at pos {}: expected {n_out}, got {out_s}",
+                        marker.pos
+                    );
+                }
+                return Ok(TargetRecord {
+                    marker: marker.clone(),
+                    row: Arc::new(crate::core::TargetRow::dense(alleles, phased)),
+                });
+            }
         }
-
-        Ok(Some(TargetRecord { marker, row }))
     }
+
+    let gt_series = samples.select(header, "GT").ok_or_else(|| {
+        anyhow::anyhow!(
+            "BCF record at {}:{} lacks GT FORMAT field",
+            marker.chrom_idx,
+            marker.pos
+        )
+    })??;
+
+    let mut out_s = 0usize;
+    let row = if marker.n_alleles <= 2 {
+        let mut builder = crate::core::BiallelicRowBuilder::new(n_out);
+        for (orig_s, val_res) in gt_series.iter(header).enumerate() {
+            let val_opt = val_res?;
+            if !all_samples_included && !included_sample_mask[orig_s] {
+                continue;
+            }
+            let is_dip = samples_tbl.is_diploid(out_s);
+            let (a1, a2, is_p) = decode_bcf_sample_gt(val_opt, marker.n_alleles, is_dip)?;
+            builder.push(out_s, a1, a2, is_p);
+            out_s += 1;
+        }
+        Arc::new(builder.finish())
+    } else {
+        let mut alleles = Vec::with_capacity(n_out * 2);
+        let mut phased = crate::core::BitArray::new(n_out);
+        for (orig_s, val_res) in gt_series.iter(header).enumerate() {
+            let val_opt = val_res?;
+            if !all_samples_included && !included_sample_mask[orig_s] {
+                continue;
+            }
+            let is_dip = samples_tbl.is_diploid(out_s);
+            let (a1, a2, is_p) = decode_bcf_sample_gt(val_opt, marker.n_alleles, is_dip)?;
+            alleles.push(a1);
+            alleles.push(a2);
+            if is_p {
+                phased.set(out_s);
+            }
+            out_s += 1;
+        }
+        Arc::new(crate::core::TargetRow::dense(alleles, phased))
+    };
+    if out_s != n_out {
+        bail!(
+            "BCF GT sample count mismatch at pos {}: expected {n_out}, got {out_s}",
+            marker.pos
+        );
+    }
+
+    Ok(TargetRecord {
+        marker: marker.clone(),
+        row,
+    })
 }
 
 /// Binary `.bcf` reader for phased reference panels (`RefPanel`).
 pub struct BcfRefReader {
     stream: BcfStream,
-    hap_scratch: Vec<u8>,
-    counts_scratch: Vec<usize>,
     seq_coder: RefSeqCoder,
     haploid_regions: crate::core::HaploidRegions,
     resolved_haploid_chrom_len: usize,
     resolved_haploid: crate::core::HaploidRegions,
+    raw_batch: Vec<(MarkerMeta, Option<crate::core::HaploidRegionProps>, bcf::Record)>,
+    rec_pool: Vec<bcf::Record>,
     warned_ref_het: bool,
     eof: bool,
     pending_err: Option<anyhow::Error>,
+}
+
+struct BcfRefDecoded {
+    marker: MarkerMeta,
+    haps: Vec<u8>,
+    counts: Vec<usize>,
+    missing_mask: Option<Arc<crate::core::BitArray>>,
+    haploid_gt_mask: Option<Arc<crate::core::BitArray>>,
+    first_het_warn: Option<(usize, u32)>,
 }
 
 impl BcfRefReader {
@@ -545,15 +1007,14 @@ impl BcfRefReader {
     ) -> Result<Self> {
         let stream = BcfStream::open(path, chrom_ids, filters, true, io_opts)?;
         let n_samples = stream.samples.len();
-        let n_haps = n_samples * 2;
         Ok(Self {
             stream,
-            hap_scratch: Vec::with_capacity(n_haps),
-            counts_scratch: Vec::with_capacity(8),
             seq_coder: RefSeqCoder::new(n_samples),
             haploid_regions: crate::core::HaploidRegions::default(),
             resolved_haploid_chrom_len: 0,
             resolved_haploid: crate::core::HaploidRegions::default(),
+            raw_batch: Vec::with_capacity(256),
+            rec_pool: Vec::new(),
             warned_ref_het: false,
             eof: false,
             pending_err: None,
@@ -588,41 +1049,285 @@ impl BcfRefReader {
         build_ref_panel(&recs, Arc::clone(&self.stream.samples))
     }
 
-    fn read_next_into_coder(&mut self) -> Result<bool> {
-        let Some(marker) = self.stream.next_accepted_record()? else {
-            return Ok(false);
-        };
-        let hap_props = self.marker_haploid_props(marker.chrom_idx, marker.pos);
-        let is_haploid = hap_props.is_some();
-        let is_female_absent = hap_props.is_some_and(|p| p.is_female_absent());
-        let is_all_1n = hap_props.is_some_and(|p| p.is_all_1n());
-        let samples = self.stream.record_buf.samples()?;
-        let gt_series = samples
-            .select(&self.stream.header, "GT")
-            .ok_or_else(|| {
-                anyhow::anyhow!("reference BCF record at pos {} lacks GT field", marker.pos)
-            })??;
-
+    fn fill_coder_batch(&mut self) -> Result<bool> {
         let n_out = self.stream.samples.len();
-        let n_alleles = marker.n_alleles as usize;
-        self.hap_scratch.clear();
-        self.counts_scratch.clear();
-        self.counts_scratch.resize(n_alleles, 0);
-        let mut missing_mask: Option<crate::core::BitArray> = None;
-        let mut haploid_gt_mask: Option<crate::core::BitArray> = None;
+        let batch_cap = ((32 * 1024 * 1024) / (n_out.max(1) * 4)).clamp(8, 256);
+        let keep_info = self.stream.filters.keep_info;
+        self.raw_batch.clear();
+        while self.raw_batch.len() < batch_cap {
+            let Some(marker) = self.stream.next_accepted_record(keep_info)? else {
+                break;
+            };
+            let hap_props = self.marker_haploid_props(marker.chrom_idx, marker.pos);
+            let rec = std::mem::replace(
+                &mut self.stream.record_buf,
+                self.rec_pool.pop().unwrap_or_default(),
+            );
+            self.raw_batch.push((marker, hap_props, rec));
+        }
+        if self.raw_batch.is_empty() {
+            return Ok(false);
+        }
 
+        let header = &self.stream.header;
+        let gt_id = self.stream.gt_id;
+        let samples_tbl = &self.stream.samples;
+        let all_samples_included = self.stream.all_samples_included;
+        let included_sample_mask = &self.stream.included_sample_mask;
+        let unfiltered_n_samples = header.sample_names().len();
+        let has_haploid_cfg = self.haploid_regions.has_any_configured();
+
+        let decoded: Vec<Result<BcfRefDecoded>> =
+            if self.raw_batch.len() > 1 && rayon::current_num_threads() > 1 {
+                self.raw_batch
+                    .par_iter()
+                    .map(|(marker, hap_props, rec)| {
+                        decode_bcf_ref_record(
+                            marker,
+                            *hap_props,
+                            rec,
+                            header,
+                            gt_id,
+                            keep_info,
+                            samples_tbl,
+                            unfiltered_n_samples,
+                            all_samples_included,
+                            included_sample_mask,
+                            has_haploid_cfg,
+                        )
+                    })
+                    .collect()
+            } else {
+                self.raw_batch
+                    .iter()
+                    .map(|(marker, hap_props, rec)| {
+                        decode_bcf_ref_record(
+                            marker,
+                            *hap_props,
+                            rec,
+                            header,
+                            gt_id,
+                            keep_info,
+                            samples_tbl,
+                            unfiltered_n_samples,
+                            all_samples_included,
+                            included_sample_mask,
+                            has_haploid_cfg,
+                        )
+                    })
+                    .collect()
+            };
+
+        for (_, _, rec) in self.raw_batch.drain(..) {
+            self.rec_pool.push(rec);
+        }
+
+        for item in decoded {
+            let dec = item?;
+            if let Some((out_s, pos)) = dec.first_het_warn
+                && !self.warned_ref_het
+            {
+                self.warned_ref_het = true;
+                log::warn!(
+                    "Sanitizing heterozygous genotype in hemizygous reference sample {} at pos {} (keeping first allele)",
+                    self.stream.samples.id(out_s),
+                    pos
+                );
+            }
+            self.seq_coder.push_marker_with_flags(
+                dec.marker,
+                &dec.counts,
+                &dec.haps,
+                dec.missing_mask,
+                dec.haploid_gt_mask,
+            );
+        }
+        Ok(true)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_bcf_ref_record(
+    marker: &MarkerMeta,
+    hap_props: Option<crate::core::HaploidRegionProps>,
+    bcf_rec: &bcf::Record,
+    header: &vcf::Header,
+    gt_id: Option<usize>,
+    keep_info: bool,
+    samples_tbl: &SampleTable,
+    unfiltered_n_samples: usize,
+    all_samples_included: bool,
+    included_sample_mask: &[bool],
+    has_haploid_cfg: bool,
+) -> Result<BcfRefDecoded> {
+    let mut marker_out = marker.clone();
+    if keep_info {
+        let (end_pos, meta) = extract_bcf_record_meta(bcf_rec, header)?;
+        marker_out.end_pos = end_pos;
+        marker_out.meta = meta;
+    }
+    let marker = &marker_out;
+    let is_haploid = hap_props.is_some();
+    let is_female_absent = hap_props.is_some_and(|p| p.is_female_absent());
+    let is_all_1n = hap_props.is_some_and(|p| p.is_all_1n());
+    let n_out = samples_tbl.len();
+    let n_alleles = marker.n_alleles as usize;
+    let mut haps = Vec::with_capacity(n_out * 2);
+    let mut counts = vec![0usize; n_alleles];
+    let mut missing_mask: Option<crate::core::BitArray> = None;
+    let mut haploid_gt_mask: Option<crate::core::BitArray> = None;
+    let mut first_het_warn: Option<(usize, u32)> = None;
+    let samples = bcf_rec.samples()?;
+
+    // Fast path: raw contiguous BCF2 int8/int16 GT array.
+    let mut used_fast = false;
+    if let Some(gid) = gt_id
+        && let Some((elem_type, elem_count, payload)) =
+            find_bcf_format_field(samples.as_ref(), unfiltered_n_samples, samples.format_count(), gid)
+        && matches!(elem_type, 1 | 2)
+        && matches!(elem_count, 1 | 2)
+    {
+        let mut fallback = false;
         let mut out_s = 0usize;
-        for (orig_s, val_res) in gt_series.iter(&self.stream.header).enumerate() {
+        if all_samples_included && samples_tbl.is_all_diploid() && !is_haploid && elem_type == 1 && elem_count == 2 {
+            for s in 0..unfiltered_n_samples {
+                let off = s << 1;
+                let e1 = decode_raw_gt_i8(payload[off], marker.n_alleles)?;
+                let e2 = decode_raw_gt_i8(payload[off + 1], marker.n_alleles)?;
+                let (a1, a2, is_p) = match (e1, e2) {
+                    (RawGtElem::Allele(a1, _), RawGtElem::Allele(a2, p)) => (a1, a2, p),
+                    (RawGtElem::Allele(a1, _), RawGtElem::Eov) => (a1, a1, true),
+                    (RawGtElem::Missing, _)
+                    | (_, RawGtElem::Missing)
+                    | (RawGtElem::Eov, _) => {
+                        bail!(
+                            "reference BCF record at pos {} contains missing genotype for sample {}",
+                            marker.pos,
+                            samples_tbl.id(s)
+                        );
+                    }
+                    (RawGtElem::Fallback, _) | (_, RawGtElem::Fallback) => {
+                        fallback = true;
+                        break;
+                    }
+                };
+                if !is_p && a1 != a2 {
+                    bail!(
+                        "reference BCF record at pos {} contains unphased heterozygous genotype for sample {}",
+                        marker.pos,
+                        samples_tbl.id(s)
+                    );
+                }
+                let u1 = a1 as u8;
+                let u2 = a2 as u8;
+                haps.push(u1);
+                haps.push(u2);
+                counts[u1 as usize] += 1;
+                counts[u2 as usize] += 1;
+            }
+            out_s = unfiltered_n_samples;
+        } else {
+            for (orig_s, &included) in included_sample_mask
+                .iter()
+                .enumerate()
+                .take(unfiltered_n_samples)
+            {
+                if !all_samples_included && !included {
+                    continue;
+                }
+                let is_dip = samples_tbl.is_diploid(out_s) || has_haploid_cfg;
+                let Some((a1, a2, is_p, is_single_allele_gt)) = decode_raw_bcf_gt_sample(
+                    elem_type,
+                    elem_count,
+                    payload,
+                    orig_s,
+                    marker.n_alleles,
+                    is_dip,
+                )?
+                else {
+                    fallback = true;
+                    break;
+                };
+                if is_haploid && is_single_allele_gt {
+                    haploid_gt_mask
+                        .get_or_insert_with(|| crate::core::BitArray::new(n_out))
+                        .set(out_s);
+                }
+                if a1 < 0 || a2 < 0 {
+                    if is_female_absent && !samples_tbl.is_hemizygous(out_s) {
+                        missing_mask
+                            .get_or_insert_with(|| crate::core::BitArray::new(n_out))
+                            .set(out_s);
+                        haps.push(0);
+                        haps.push(0);
+                        counts[0] += 2;
+                        out_s += 1;
+                        continue;
+                    }
+                    bail!(
+                        "reference BCF record at pos {} contains missing genotype for sample {}",
+                        marker.pos,
+                        samples_tbl.id(out_s)
+                    );
+                }
+                let u1 = a1 as u8;
+                let mut u2 = a2 as u8;
+                if is_haploid
+                    && (is_all_1n
+                        || samples_tbl.is_hemizygous(out_s)
+                        || (is_female_absent && !samples_tbl.is_female(out_s)))
+                    && u1 != u2
+                {
+                    if first_het_warn.is_none() {
+                        first_het_warn = Some((out_s, marker.pos));
+                    }
+                    u2 = u1;
+                } else if !is_p && u1 != u2 {
+                    bail!(
+                        "reference BCF record at pos {} contains unphased heterozygous genotype for sample {}",
+                        marker.pos,
+                        samples_tbl.id(out_s)
+                    );
+                }
+                haps.push(u1);
+                haps.push(u2);
+                counts[u1 as usize] += 1;
+                counts[u2 as usize] += 1;
+                out_s += 1;
+            }
+        }
+        if !fallback {
+            if out_s != n_out {
+                bail!(
+                    "reference BCF GT sample count mismatch at pos {}: expected {n_out}, got {out_s}",
+                    marker.pos
+                );
+            }
+            used_fast = true;
+        } else {
+            haps.clear();
+            counts.fill(0);
+            missing_mask = None;
+            haploid_gt_mask = None;
+            first_het_warn = None;
+        }
+    }
+
+    if !used_fast {
+        let gt_series = samples.select(header, "GT").ok_or_else(|| {
+            anyhow::anyhow!("reference BCF record at pos {} lacks GT field", marker.pos)
+        })??;
+        let mut out_s = 0usize;
+        for (orig_s, val_res) in gt_series.iter(header).enumerate() {
             let val_opt = val_res?;
-            if !self.stream.all_samples_included && !self.stream.included_sample_mask[orig_s] {
+            if !all_samples_included && !included_sample_mask[orig_s] {
                 continue;
             }
             let is_single_allele_gt = matches!(
                 &val_opt,
                 Some(SampleValue::Genotype(gt)) if gt.iter().count() == 1
             );
-            let is_dip = self.stream.samples.is_diploid(out_s)
-                || self.haploid_regions.has_any_configured();
+            let is_dip = samples_tbl.is_diploid(out_s) || has_haploid_cfg;
             let (a1, a2, is_p) = decode_bcf_sample_gt(val_opt, marker.n_alleles, is_dip)?;
             if is_haploid && a1 >= 0 && is_single_allele_gt {
                 haploid_gt_mask
@@ -630,50 +1335,45 @@ impl BcfRefReader {
                     .set(out_s);
             }
             if a1 < 0 || a2 < 0 {
-                if is_female_absent && !self.stream.samples.is_hemizygous(out_s) {
+                if is_female_absent && !samples_tbl.is_hemizygous(out_s) {
                     missing_mask
                         .get_or_insert_with(|| crate::core::BitArray::new(n_out))
                         .set(out_s);
-                    self.hap_scratch.push(0);
-                    self.hap_scratch.push(0);
-                    self.counts_scratch[0] += 2;
+                    haps.push(0);
+                    haps.push(0);
+                    counts[0] += 2;
                     out_s += 1;
                     continue;
                 }
                 bail!(
                     "reference BCF record at pos {} contains missing genotype for sample {}",
                     marker.pos,
-                    self.stream.samples.id(out_s)
+                    samples_tbl.id(out_s)
                 );
             }
             let u1 = a1 as u8;
             let mut u2 = a2 as u8;
             if is_haploid
                 && (is_all_1n
-                    || self.stream.samples.is_hemizygous(out_s)
-                    || (is_female_absent && !self.stream.samples.is_female(out_s)))
+                    || samples_tbl.is_hemizygous(out_s)
+                    || (is_female_absent && !samples_tbl.is_female(out_s)))
                 && u1 != u2
             {
-                if !self.warned_ref_het {
-                    self.warned_ref_het = true;
-                    log::warn!(
-                        "Sanitizing heterozygous genotype in hemizygous reference sample {} at pos {} (keeping first allele)",
-                        self.stream.samples.id(out_s),
-                        marker.pos
-                    );
+                if first_het_warn.is_none() {
+                    first_het_warn = Some((out_s, marker.pos));
                 }
                 u2 = u1;
             } else if !is_p && u1 != u2 {
                 bail!(
                     "reference BCF record at pos {} contains unphased heterozygous genotype for sample {}",
                     marker.pos,
-                    self.stream.samples.id(out_s)
+                    samples_tbl.id(out_s)
                 );
             }
-            self.hap_scratch.push(u1);
-            self.hap_scratch.push(u2);
-            self.counts_scratch[u1 as usize] += 1;
-            self.counts_scratch[u2 as usize] += 1;
+            haps.push(u1);
+            haps.push(u2);
+            counts[u1 as usize] += 1;
+            counts[u2 as usize] += 1;
             out_s += 1;
         }
         if out_s != n_out {
@@ -682,16 +1382,16 @@ impl BcfRefReader {
                 marker.pos
             );
         }
-
-        self.seq_coder.push_marker_with_flags(
-            marker,
-            &self.counts_scratch,
-            &self.hap_scratch,
-            missing_mask.map(Arc::new),
-            haploid_gt_mask.map(Arc::new),
-        );
-        Ok(true)
     }
+
+    Ok(BcfRefDecoded {
+        marker: marker.clone(),
+        haps,
+        counts,
+        missing_mask: missing_mask.map(Arc::new),
+        haploid_gt_mask: haploid_gt_mask.map(Arc::new),
+        first_het_warn,
+    })
 }
 
 impl RefRecordIter for BcfRefReader {
@@ -728,7 +1428,7 @@ impl RefRecordIter for BcfRefReader {
             if self.eof {
                 return Ok(None);
             }
-            match self.read_next_into_coder() {
+            match self.fill_coder_batch() {
                 Ok(true) => {}
                 Ok(false) => {
                     self.eof = true;
@@ -757,7 +1457,9 @@ pub struct BcfGlReader {
 #[derive(Default)]
 struct BcfGlDecodeScratch {
     gl_vals: Vec<Option<f64>>,
+    gl_f64: Vec<f64>,
     pl_vals: Vec<Option<i32>>,
+    pl_i32: Vec<i32>,
 }
 
 impl BcfGlReader {
@@ -826,9 +1528,10 @@ impl BcfGlReader {
     fn fill_decoded_queue(&mut self) -> Result<()> {
         let batch_cap = ((32 * 1024 * 1024) / (self.stream.samples.len().max(1) * 16)).clamp(8, 256);
 
+        let keep_info = self.stream.filters.keep_info;
         self.raw_batch.clear();
         while self.raw_batch.len() < batch_cap {
-            let Some(marker) = self.stream.next_accepted_record()? else {
+            let Some(marker) = self.stream.next_accepted_record(keep_info)? else {
                 break;
             };
             let rec = std::mem::replace(
@@ -843,6 +1546,9 @@ impl BcfGlReader {
         }
 
         let header = &self.stream.header;
+        let gl_id = self.stream.gl_id;
+        let pl_id = self.stream.pl_id;
+        let unfiltered_n_samples = header.sample_names().len();
         let samples_tbl = &self.stream.samples;
         let all_samples_included = self.stream.all_samples_included;
         let included_sample_mask = &self.stream.included_sample_mask;
@@ -857,6 +1563,10 @@ impl BcfGlReader {
                             marker,
                             rec,
                             header,
+                            gl_id,
+                            pl_id,
+                            keep_info,
+                            unfiltered_n_samples,
                             samples_tbl,
                             all_samples_included,
                             included_sample_mask,
@@ -874,6 +1584,10 @@ impl BcfGlReader {
                             marker,
                             rec,
                             header,
+                            gl_id,
+                            pl_id,
+                            keep_info,
+                            unfiltered_n_samples,
                             samples_tbl,
                             all_samples_included,
                             included_sample_mask,
@@ -929,13 +1643,218 @@ fn decode_bcf_gl_record(
     marker: &MarkerMeta,
     bcf_rec: &bcf::Record,
     header: &vcf::Header,
+    gl_id: Option<usize>,
+    pl_id: Option<usize>,
+    keep_info: bool,
+    unfiltered_n_samples: usize,
     samples_tbl: &SampleTable,
     all_samples_included: bool,
     included_sample_mask: &[bool],
     quantizer: &PlQuantizer,
     scratch: &mut BcfGlDecodeScratch,
 ) -> Result<GlMarkerRecord> {
+    let mut marker_out = marker.clone();
+    if keep_info {
+        let (end_pos, meta) = extract_bcf_record_meta(bcf_rec, header)?;
+        marker_out.end_pos = end_pos;
+        marker_out.meta = meta;
+    }
+    let marker = &marker_out;
     let samples = bcf_rec.samples()?;
+    let n_out = samples_tbl.len();
+    let n_alleles = marker.n_alleles as usize;
+    let n_gt = n_genotypes(marker.n_alleles) as usize;
+    let mut pls = vec![0u8; n_out * n_gt];
+
+    if scratch.gl_vals.len() < n_gt {
+        scratch.gl_vals.resize(n_gt, None);
+    }
+    if scratch.gl_f64.len() < n_gt {
+        scratch.gl_f64.resize(n_gt, 0.0);
+    }
+    if scratch.pl_vals.len() < n_gt {
+        scratch.pl_vals.resize(n_gt, None);
+    }
+    if scratch.pl_i32.len() < n_gt {
+        scratch.pl_i32.resize(n_gt, 0);
+    }
+
+    // Fast path: raw contiguous BCF2 GL (f32) or PL (i8/i16/i32) array.
+    let raw_samples = samples.as_ref();
+    let fmt_count = samples.format_count();
+    if let Some(gid) = gl_id
+        && let Some((elem_type, elem_count, payload)) =
+            find_bcf_format_field(raw_samples, unfiltered_n_samples, fmt_count, gid)
+        && elem_type == BCF_TYPE_FLOAT
+        && (elem_count == n_gt || (n_alleles >= 2 && elem_count == n_alleles))
+    {
+        let mut out_s = 0usize;
+        let stride = elem_count * 4;
+        for orig_s in 0..unfiltered_n_samples {
+            if !all_samples_included && !included_sample_mask[orig_s] {
+                continue;
+            }
+            if out_s >= n_out {
+                bail!("BCF GL/PL sample count mismatch at pos {}: exceeded {n_out}", marker.pos);
+            }
+            let dst = &mut pls[out_s * n_gt..(out_s + 1) * n_gt];
+            let chunk = &payload[orig_s * stride..(orig_s + 1) * stride];
+            let mut k = 0usize;
+            let mut any_missing = false;
+            for j in 0..elem_count {
+                let b = &chunk[j * 4..(j + 1) * 4];
+                let bits = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                if bits == BCF_EOV_FLOAT_BITS {
+                    break;
+                }
+                if bits == BCF_MISSING_FLOAT_BITS {
+                    scratch.gl_vals[k] = None;
+                    any_missing = true;
+                } else {
+                    let f = f32::from_bits(bits);
+                    if f.is_nan() {
+                        scratch.gl_vals[k] = None;
+                        any_missing = true;
+                    } else {
+                        let g = f as f64;
+                        scratch.gl_vals[k] = Some(g);
+                        scratch.gl_f64[k] = g;
+                    }
+                }
+                k += 1;
+            }
+            if k == 0 || (k == 1 && any_missing) {
+                dst.fill(0);
+            } else if k == n_gt && !any_missing {
+                quantizer.quantize_gls(&scratch.gl_f64[..n_gt], dst);
+            } else if k != n_gt && !(n_alleles >= 2 && k == n_alleles) {
+                bail!(
+                    "unexpected number of BCF GL subfields at pos {}: got {k}, expected {n_gt}",
+                    marker.pos
+                );
+            } else {
+                quantizer.quantize_opt_gls(&scratch.gl_vals[..k], n_alleles, dst);
+            }
+            out_s += 1;
+        }
+        if out_s != n_out {
+            bail!(
+                "BCF GL/PL sample count mismatch at pos {}: expected {n_out}, got {out_s}",
+                marker.pos
+            );
+        }
+        return Ok(GlMarkerRecord {
+            marker: marker.clone(),
+            pls,
+        });
+    }
+
+    if gl_id
+        .and_then(|gid| find_bcf_format_field(raw_samples, unfiltered_n_samples, fmt_count, gid))
+        .is_none()
+        && let Some(pid) = pl_id
+        && let Some((elem_type, elem_count, payload)) =
+            find_bcf_format_field(raw_samples, unfiltered_n_samples, fmt_count, pid)
+        && matches!(elem_type, 1..=3)
+        && (elem_count == n_gt || (n_alleles >= 2 && elem_count == n_alleles))
+    {
+        let elem_size = match elem_type {
+            1 => 1usize,
+            2 => 2usize,
+            _ => 4usize,
+        };
+        let stride = elem_count * elem_size;
+        let mut out_s = 0usize;
+        for orig_s in 0..unfiltered_n_samples {
+            if !all_samples_included && !included_sample_mask[orig_s] {
+                continue;
+            }
+            if out_s >= n_out {
+                bail!("BCF GL/PL sample count mismatch at pos {}: exceeded {n_out}", marker.pos);
+            }
+            let dst = &mut pls[out_s * n_gt..(out_s + 1) * n_gt];
+            let chunk = &payload[orig_s * stride..(orig_s + 1) * stride];
+            let mut k = 0usize;
+            let mut any_missing = false;
+            match elem_type {
+                1 => {
+                    for &b in chunk {
+                        let v = b as i8;
+                        if v == BCF_INT8_EOV {
+                            break;
+                        }
+                        if v == BCF_INT8_MISSING {
+                            scratch.pl_vals[k] = None;
+                            any_missing = true;
+                        } else {
+                            let iv = i32::from(v);
+                            scratch.pl_vals[k] = Some(iv);
+                            scratch.pl_i32[k] = iv;
+                        }
+                        k += 1;
+                    }
+                }
+                2 => {
+                    for j in 0..elem_count {
+                        let v = i16::from_le_bytes([chunk[j * 2], chunk[j * 2 + 1]]);
+                        if v == BCF_INT16_EOV {
+                            break;
+                        }
+                        if v == BCF_INT16_MISSING {
+                            scratch.pl_vals[k] = None;
+                            any_missing = true;
+                        } else {
+                            let iv = i32::from(v);
+                            scratch.pl_vals[k] = Some(iv);
+                            scratch.pl_i32[k] = iv;
+                        }
+                        k += 1;
+                    }
+                }
+                _ => {
+                    for j in 0..elem_count {
+                        let b = &chunk[j * 4..(j + 1) * 4];
+                        let v = i32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                        if v == BCF_INT32_EOV {
+                            break;
+                        }
+                        if v == BCF_INT32_MISSING {
+                            scratch.pl_vals[k] = None;
+                            any_missing = true;
+                        } else {
+                            scratch.pl_vals[k] = Some(v);
+                            scratch.pl_i32[k] = v;
+                        }
+                        k += 1;
+                    }
+                }
+            }
+            if k == 0 || (k == 1 && any_missing) {
+                dst.fill(0);
+            } else if k == n_gt && !any_missing {
+                quantizer.quantize_pls(&scratch.pl_i32[..n_gt], dst);
+            } else if k != n_gt && !(n_alleles >= 2 && k == n_alleles) {
+                bail!(
+                    "unexpected number of BCF PL subfields at pos {}: got {k}, expected {n_gt}",
+                    marker.pos
+                );
+            } else {
+                quantizer.quantize_opt_pls(&scratch.pl_vals[..k], n_alleles, dst);
+            }
+            out_s += 1;
+        }
+        if out_s != n_out {
+            bail!(
+                "BCF GL/PL sample count mismatch at pos {}: expected {n_out}, got {out_s}",
+                marker.pos
+            );
+        }
+        return Ok(GlMarkerRecord {
+            marker: marker.clone(),
+            pls,
+        });
+    }
+
     let gl_series = samples.select(header, "GL").transpose()?;
     let pl_series = if gl_series.is_none() {
         samples.select(header, "PL").transpose()?
@@ -948,18 +1867,6 @@ fn decode_bcf_gl_record(
             "BCF record at pos {} lacks required GL/PL FORMAT field",
             marker.pos
         );
-    }
-
-    let n_out = samples_tbl.len();
-    let n_alleles = marker.n_alleles as usize;
-    let n_gt = n_genotypes(marker.n_alleles) as usize;
-    let mut pls = vec![0u8; n_out * n_gt];
-
-    if scratch.gl_vals.len() < n_gt {
-        scratch.gl_vals.resize(n_gt, None);
-    }
-    if scratch.pl_vals.len() < n_gt {
-        scratch.pl_vals.resize(n_gt, None);
     }
 
     if let Some(gl_ser) = gl_series {
@@ -1200,56 +2107,164 @@ fn extract_bcf_header_meta(header: &vcf::Header) -> VcfHeaderMeta {
     out
 }
 
-fn format_bcf_info_array_val(arr: noodles_vcf::variant::record::info::field::value::Array<'_>) -> Result<String> {
+fn fast_extract_bcf_end(
+    rec: &bcf::Record,
+    header: &vcf::Header,
+    end_id: Option<usize>,
+) -> Result<i32> {
+    let Some(target_id) = end_id else {
+        return Ok(-1);
+    };
+    let info = rec.info();
+    let mut src = info.as_ref();
+    if src.is_empty() {
+        return Ok(-1);
+    }
+    let info_count = info.len();
+    for _ in 0..info_count {
+        let Some(id_i32) = read_bcf_typed_int(&mut src) else {
+            // Unexpected encoding; fall back to noodles lookup.
+            return match info.get(header, "END") {
+                Some(res) => match res? {
+                    Some(InfoValue::Integer(ev)) => Ok(ev),
+                    _ => Ok(-1),
+                },
+                None => Ok(-1),
+            };
+        };
+        let Ok(id) = usize::try_from(id_i32) else {
+            return Ok(-1);
+        };
+        let Some((&tb, rest)) = src.split_first() else {
+            return Ok(-1);
+        };
+        src = rest;
+        let elem_type = tb & 0x0f;
+        let mut elem_count = usize::from(tb >> 4);
+        if elem_count == 0x0f {
+            let Some(len_i32) = read_bcf_typed_int(&mut src) else {
+                return Ok(-1);
+            };
+            let Ok(len_u) = usize::try_from(len_i32) else {
+                return Ok(-1);
+            };
+            elem_count = len_u;
+        }
+        let elem_size = match elem_type {
+            0 => 0usize,
+            1 | 7 => 1usize,
+            2 => 2usize,
+            3 | 5 => 4usize,
+            _ => {
+                return match info.get(header, "END") {
+                    Some(res) => match res? {
+                        Some(InfoValue::Integer(ev)) => Ok(ev),
+                        _ => Ok(-1),
+                    },
+                    None => Ok(-1),
+                };
+            }
+        };
+        let Some(payload_len) = elem_size.checked_mul(elem_count) else {
+            return Ok(-1);
+        };
+        if src.len() < payload_len {
+            return Ok(-1);
+        }
+        let (payload, rest2) = src.split_at(payload_len);
+        src = rest2;
+        if id == target_id {
+            if elem_count != 1 {
+                return Ok(-1);
+            }
+            return Ok(match elem_type {
+                1 => {
+                    let v = payload[0] as i8;
+                    if v == BCF_INT8_MISSING || v == BCF_INT8_EOV {
+                        -1
+                    } else {
+                        i32::from(v)
+                    }
+                }
+                2 => {
+                    let v = i16::from_le_bytes([payload[0], payload[1]]);
+                    if v == BCF_INT16_MISSING || v == BCF_INT16_EOV {
+                        -1
+                    } else {
+                        i32::from(v)
+                    }
+                }
+                3 => {
+                    let v = i32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                    if v == BCF_INT32_MISSING || v == BCF_INT32_EOV {
+                        -1
+                    } else {
+                        v
+                    }
+                }
+                _ => -1,
+            });
+        }
+    }
+    Ok(-1)
+}
+
+fn push_bcf_info_array_val(
+    arr: noodles_vcf::variant::record::info::field::value::Array<'_>,
+    ibuf: &mut itoa::Buffer,
+    out: &mut String,
+) -> Result<()> {
     use noodles_vcf::variant::record::info::field::value::Array;
-    let mut s = String::new();
     match arr {
         Array::Integer(vals) => {
             for (i, v) in vals.iter().enumerate() {
                 if i > 0 {
-                    s.push(',');
+                    out.push(',');
                 }
                 match v? {
-                    Some(n) => s.push_str(&n.to_string()),
-                    None => s.push('.'),
+                    Some(n) => out.push_str(ibuf.format(n)),
+                    None => out.push('.'),
                 }
             }
         }
         Array::Float(vals) => {
             for (i, v) in vals.iter().enumerate() {
                 if i > 0 {
-                    s.push(',');
+                    out.push(',');
                 }
                 match v? {
-                    Some(f) if f.is_finite() => s.push_str(&f.to_string()),
-                    _ => s.push('.'),
+                    Some(f) if f.is_finite() => {
+                        use std::fmt::Write as _;
+                        let _ = write!(out, "{f}");
+                    }
+                    _ => out.push('.'),
                 }
             }
         }
         Array::Character(vals) => {
             for (i, v) in vals.iter().enumerate() {
                 if i > 0 {
-                    s.push(',');
+                    out.push(',');
                 }
                 match v? {
-                    Some(c) => s.push(c),
-                    None => s.push('.'),
+                    Some(c) => out.push(c),
+                    None => out.push('.'),
                 }
             }
         }
         Array::String(vals) => {
             for (i, v) in vals.iter().enumerate() {
                 if i > 0 {
-                    s.push(',');
+                    out.push(',');
                 }
                 match v? {
-                    Some(st) => s.push_str(&st),
-                    None => s.push('.'),
+                    Some(st) => out.push_str(&st),
+                    None => out.push('.'),
                 }
             }
         }
     }
-    Ok(s)
+    Ok(())
 }
 
 fn extract_bcf_record_meta(
@@ -1257,10 +2272,16 @@ fn extract_bcf_record_meta(
     header: &vcf::Header,
 ) -> Result<(i32, Option<String>)> {
     use noodles_vcf::variant::record::{Filters as _, Info as _};
-    let qual_s = match rec.quality_score()? {
-        Some(q) if q.is_finite() => q.to_string(),
-        _ => ".".to_owned(),
-    };
+    use std::fmt::Write as _;
+
+    let mut ibuf = itoa::Buffer::new();
+    let mut qual_s = String::new();
+    match rec.quality_score()? {
+        Some(q) if q.is_finite() => {
+            let _ = write!(qual_s, "{q}");
+        }
+        _ => qual_s.push('.'),
+    }
     let mut filter_s = String::new();
     for (i, f_res) in rec.filters().iter(header).enumerate() {
         if i > 0 {
@@ -1282,6 +2303,10 @@ fn extract_bcf_record_meta(
             }
             continue;
         }
+        // Skip stale cohort tags before formatting values (matches vcf_meta sanitization).
+        if crate::io::vcf_meta::is_stale_cohort_tag(k) {
+            continue;
+        }
         if !info_s.is_empty() {
             info_s.push(';');
         }
@@ -1290,13 +2315,13 @@ fn extract_bcf_record_meta(
             Some(InfoValue::Integer(n)) => {
                 info_s.push_str(k);
                 info_s.push('=');
-                info_s.push_str(&n.to_string());
+                info_s.push_str(ibuf.format(n));
             }
             Some(InfoValue::Float(f)) => {
                 info_s.push_str(k);
                 info_s.push('=');
                 if f.is_finite() {
-                    info_s.push_str(&f.to_string());
+                    let _ = write!(info_s, "{f}");
                 } else {
                     info_s.push('.');
                 }
@@ -1314,7 +2339,7 @@ fn extract_bcf_record_meta(
             Some(InfoValue::Array(arr)) => {
                 info_s.push_str(k);
                 info_s.push('=');
-                info_s.push_str(&format_bcf_info_array_val(arr)?);
+                push_bcf_info_array_val(arr, &mut ibuf, &mut info_s)?;
             }
             None => {
                 info_s.push_str(k);
@@ -1935,7 +2960,9 @@ impl BcfFusedEncoder {
         let mut l_indiv = bufs.indiv_buf.len();
 
         #[cfg(target_endian = "little")]
-        if let Some(ds) = ds_slice {
+        if let Some(ds) = ds_slice
+            && (memchr::memchr(u8::MAX, hap_alleles).is_none() || ds.iter().all(|v| v.is_finite()))
+        {
             if ds.len() != n_samples * n_alt {
                 bail!(
                     "BCF DS len mismatch at {}:{}: expected {}, got {}",
@@ -1978,7 +3005,15 @@ impl BcfFusedEncoder {
             }
             push_bcf_key(self.dict.idx_ds, &mut bufs.indiv_buf);
             push_bcf_type_len(BCF_TYPE_FLOAT, n_alt, &mut bufs.indiv_buf);
-            push_f32_le_slice(&mut bufs.indiv_buf, ds);
+            bufs.indiv_buf.reserve(ds.len() * 4);
+            for &v in ds {
+                let bits = if v.is_finite() {
+                    v.to_bits()
+                } else {
+                    BCF_MISSING_FLOAT_BITS
+                };
+                bufs.indiv_buf.extend_from_slice(&bits.to_le_bytes());
+            }
             l_indiv = bufs.indiv_buf.len();
         }
 
@@ -2091,7 +3126,19 @@ impl BcfFusedEncoder {
                     }
                 }
             } else if let Some(ref ds) = site.dosages {
-                push_f32_le_slice(&mut bufs.indiv_buf, ds);
+                if ds.iter().all(|v| v.is_finite()) {
+                    push_f32_le_slice(&mut bufs.indiv_buf, ds);
+                } else {
+                    bufs.indiv_buf.reserve(ds.len() * 4);
+                    for &v in ds {
+                        let bits = if v.is_finite() {
+                            v.to_bits()
+                        } else {
+                            BCF_MISSING_FLOAT_BITS
+                        };
+                        bufs.indiv_buf.extend_from_slice(&bits.to_le_bytes());
+                    }
+                }
             }
         }
 
@@ -3059,5 +4106,93 @@ mod tests {
             read_count += 1;
         }
         assert_eq!(read_count, n_sites);
+    }
+
+    #[test]
+    fn raw_bcf_gt_and_gl_pl_decoders_and_keep_info_parallel() {
+        // Test decode_raw_bcf_gt_sample on int8/int16, 1-allele haploid, EOV-padded haploid, missing, phased/unphased.
+        // int8 allele encoding: ((al + 1) << 1) | phased -> 0 unphased = 2, 0 phased = 3, 1 unphased = 4, 1 phased = 5, missing = 0, EOV = 0x81.
+        let i8_dip_payload = [
+            2u8, 5u8, // S0: 0|1 (phased=true)
+            4u8, 2u8, // S1: 1/0 (phased=false)
+            0u8, 0u8, // S2: ./.
+            2u8, BCF_INT8_VECTOR_END, // S3: haploid 0 padded with EOV
+            0u8, BCF_INT8_VECTOR_END, // S4: haploid missing padded with EOV
+        ];
+        assert_eq!(decode_raw_bcf_gt_sample(1, 2, &i8_dip_payload, 0, 2, true).unwrap(), Some((0, 1, true, false)));
+        assert_eq!(decode_raw_bcf_gt_sample(1, 2, &i8_dip_payload, 1, 2, true).unwrap(), Some((1, 0, false, false)));
+        assert_eq!(decode_raw_bcf_gt_sample(1, 2, &i8_dip_payload, 2, 2, true).unwrap(), Some((-1, -1, false, false)));
+        assert_eq!(decode_raw_bcf_gt_sample(1, 2, &i8_dip_payload, 3, 2, true).unwrap(), Some((0, 0, true, true)));
+        assert_eq!(decode_raw_bcf_gt_sample(1, 2, &i8_dip_payload, 3, 2, false).unwrap(), Some((0, 0, true, true)));
+        assert_eq!(decode_raw_bcf_gt_sample(1, 2, &i8_dip_payload, 4, 2, false).unwrap(), Some((-1, -1, false, false)));
+
+        // int16 diploid + EOV-padded haploid (alleles >= 64)
+        let mut i16_payload = Vec::new();
+        for v in [
+            1i16 << 1,
+            ((65i16 + 1) << 1) | 1,
+            ((70i16 + 1) << 1),
+            BCF_INT16_EOV,
+        ] {
+            i16_payload.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(decode_raw_bcf_gt_sample(2, 2, &i16_payload, 0, 80, true).unwrap(), Some((0, 65, true, false)));
+        assert_eq!(decode_raw_bcf_gt_sample(2, 2, &i16_payload, 1, 80, true).unwrap(), Some((70, 70, true, true)));
+        assert_eq!(decode_raw_bcf_gt_sample(2, 2, &i16_payload, 1, 80, false).unwrap(), Some((70, 70, true, true)));
+
+        // 1-allele haploid int8 array
+        let i8_hap = [4u8, 0u8];
+        assert_eq!(decode_raw_bcf_gt_sample(1, 1, &i8_hap, 0, 2, false).unwrap(), Some((1, 1, true, true)));
+        assert_eq!(decode_raw_bcf_gt_sample(1, 1, &i8_hap, 1, 2, false).unwrap(), Some((-1, -1, false, false)));
+
+        // Test raw BCF2 PL (i8/i16/i32) & GL (f32) decoding + EOV/missing handling via BcfGlReader.
+        let dir = tempdir().unwrap();
+        let bcf_path = dir.path().join("gl_raw_test.bcf");
+        let vcf_text = concat!(
+            "##fileformat=VCFv4.2\n",
+            "##contig=<ID=1,length=10000>\n",
+            "##FILTER=<ID=LOWQ,Description=\"Low qual\">\n",
+            "##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n",
+            "##INFO=<ID=SVLEN,Number=1,Type=Integer,Description=\"SV length\">\n",
+            "##INFO=<ID=AC,Number=A,Type=Integer,Description=\"Allele count\">\n",
+            "##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Phred likelihoods\">\n",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS0\tS1\tS2\n",
+            "1\t100\ts1\tA\tG\t42\tLOWQ\tEND=150;SVLEN=50;AC=2\tPL\t0,10,50\t0,3,30\t.\n",
+            "1\t200\ts2\tC\tT\t.\tPASS\tEND=210;SVLEN=-10;AC=1\tPL\t300,20,0\t0,20,400\t.,.,.\n",
+        );
+        let vcf_path = dir.path().join("gl_raw_test.vcf");
+        std::fs::write(&vcf_path, vcf_text).unwrap();
+        let status = std::process::Command::new("bcftools")
+            .args(["view", "-Ob", "-o"])
+            .arg(&bcf_path)
+            .arg(&vcf_path)
+            .status();
+        if status.is_ok_and(|s| s.success()) {
+            let filters = ExcludeFilters {
+                keep_info: true,
+                ..ExcludeFilters::default()
+            };
+            let mut reader = BcfGlReader::open_with(&bcf_path, new_shared_chrom_ids(), filters, None, 100_000.0).unwrap();
+            let r1 = GlRecordIter::next_record(&mut reader).unwrap().unwrap();
+            let r2 = GlRecordIter::next_record(&mut reader).unwrap().unwrap();
+            assert!(GlRecordIter::next_record(&mut reader).unwrap().is_none());
+            assert_eq!(r1.marker.end_pos, 150);
+            let meta1 = r1.marker.meta.as_deref().unwrap();
+            assert!(meta1.contains("LOWQ"), "meta1={meta1}");
+            assert!(meta1.contains("SVLEN=50"), "meta1={meta1}");
+            assert!(!meta1.contains("AC="), "stale tag AC should be skipped: {meta1}");
+            assert_eq!(&r1.pls[0..3], &[0, 10, 50]);
+            assert_eq!(&r1.pls[6..9], &[0, 0, 0]);
+            assert_eq!(r2.marker.end_pos, 210);
+            assert_eq!(r2.pls[2], 0);
+            assert!(r2.pls[0] > 0);
+            // Also verify fast_extract_bcf_end when keep_info=false
+            let mut reader_no_info = BcfGlReader::open_gl(&bcf_path, 100_000.0).unwrap();
+            let n1 = GlRecordIter::next_record(&mut reader_no_info).unwrap().unwrap();
+            let n2 = GlRecordIter::next_record(&mut reader_no_info).unwrap().unwrap();
+            assert_eq!(n1.marker.end_pos, 150);
+            assert_eq!(n2.marker.end_pos, 210);
+            assert!(n1.marker.meta.is_none());
+        }
     }
 }
