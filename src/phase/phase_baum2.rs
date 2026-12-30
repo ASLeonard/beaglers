@@ -325,16 +325,35 @@ impl<'a> PhaseBaum2<'a> {
                 if ok {
                     let gamma = self.em_probs[1] / self.em_probs[0];
                     let one_m_gamma = 1.0f32 - gamma;
-                    for k in 0..active_end {
-                        let ratio = self.bwd_shifts[k] / self.bwd_scales[k];
-                        let delta = sparse_affine_step(
-                            &mut self.bwd[k][..n_states],
+                    let ratio = self.bwd_shifts[0] / self.bwd_scales[0];
+                    let delta = sparse_affine_step(
+                        &mut self.bwd[0][..n_states],
+                        mm0,
+                        gamma,
+                        one_m_gamma,
+                        ratio,
+                    );
+                    let _ = delta;
+                    if active_end == 1 {
+                        self.bwd_raw_sums[0] += delta;
+                    } else {
+                        let ratio1 = self.bwd_shifts[1] / self.bwd_scales[1];
+                        let ratio2 = self.bwd_shifts[2] / self.bwd_scales[2];
+                        let [_, b1, b2] = &mut self.bwd;
+                        let d12 = sparse_affine_step_2chains(
+                            &mut b1[..n_states],
+                            &mut b2[..n_states],
                             mm0,
                             gamma,
                             one_m_gamma,
-                            ratio,
+                            ratio1,
+                            ratio2,
                         );
-                        self.bwd_raw_sums[k] += delta;
+                        self.bwd_raw_sums[0] += delta;
+                        self.bwd_raw_sums[1] += d12[0];
+                        self.bwd_raw_sums[2] += d12[1];
+                    }
+                    for k in 0..active_end {
                         let new_total = self.bwd_scales[k]
                             .mul_add(self.bwd_raw_sums[k], n_states_f * self.bwd_shifts[k]);
                         if new_total > 0.0 {
@@ -368,16 +387,31 @@ impl<'a> PhaseBaum2<'a> {
         }
 
         if self.bwd12_equal_0 {
-            let (b0, rest) = self.bwd.split_at_mut(1);
-            rest[0][..n_states].copy_from_slice(&b0[0][..n_states]);
-            rest[1][..n_states].copy_from_slice(&b0[0][..n_states]);
-            self.bwd_scales[1] = self.bwd_scales[0];
-            self.bwd_scales[2] = self.bwd_scales[0];
-            self.bwd_shifts[1] = self.bwd_shifts[0];
-            self.bwd_shifts[2] = self.bwd_shifts[0];
-            self.bwd_raw_sums[1] = self.bwd_raw_sums[0];
-            self.bwd_raw_sums[2] = self.bwd_raw_sums[0];
+            let mm0 = &self.mismatches_0_bits[off..];
+            let mm1 = &self.mismatches_1_bits[off..];
+            let mm2 = &self.mismatches_2_bits[off..];
+            self.bwd_raw_sums = hmm::affine_emit_split_1to3_bits_with_isa(
+                &mut self.bwd,
+                self.bwd_scales[0],
+                self.bwd_shifts[0],
+                &self.em_probs,
+                mm0,
+                mm1,
+                mm2,
+                n_states,
+                self.use_avx512,
+            );
             self.bwd12_equal_0 = false;
+            for k in 0..3 {
+                if self.bwd_raw_sums[k] > 0.0 {
+                    self.bwd_shifts[k] = p_rec / (n_states as f32);
+                    self.bwd_scales[k] = one_m / self.bwd_raw_sums[k];
+                } else {
+                    self.bwd_shifts[k] = 1.0f32 / (n_states as f32);
+                    self.bwd_scales[k] = 0.0;
+                }
+            }
+            return;
         }
 
         let mm0 = &self.mismatches_0_bits[off..];
@@ -524,16 +558,34 @@ impl<'a> PhaseBaum2<'a> {
                 if ok {
                     let gamma = self.em_probs[1] / self.em_probs[0];
                     let one_m_gamma = 1.0f32 - gamma;
-                    for k in 0..active_end {
-                        let ratio = shift_pre[k] / scale_pre[k];
-                        let delta = sparse_affine_step(
-                            &mut self.fwd[k][..n_states],
+                    let ratio = shift_pre[0] / scale_pre[0];
+                    let delta = sparse_affine_step(
+                        &mut self.fwd[0][..n_states],
+                        mm0,
+                        gamma,
+                        one_m_gamma,
+                        ratio,
+                    );
+                    if active_end == 1 {
+                        self.fwd_raw_sums[0] += delta;
+                    } else {
+                        let ratio1 = shift_pre[1] / scale_pre[1];
+                        let ratio2 = shift_pre[2] / scale_pre[2];
+                        let [_, f1, f2] = &mut self.fwd;
+                        let d12 = sparse_affine_step_2chains(
+                            &mut f1[..n_states],
+                            &mut f2[..n_states],
                             mm0,
                             gamma,
                             one_m_gamma,
-                            ratio,
+                            ratio1,
+                            ratio2,
                         );
-                        self.fwd_raw_sums[k] += delta;
+                        self.fwd_raw_sums[0] += delta;
+                        self.fwd_raw_sums[1] += d12[0];
+                        self.fwd_raw_sums[2] += d12[1];
+                    }
+                    for k in 0..active_end {
                         let new_total = scale_pre[k]
                             .mul_add(self.fwd_raw_sums[k], n_states_f * shift_pre[k]);
                         if new_total > 0.0 {
@@ -573,16 +625,32 @@ impl<'a> PhaseBaum2<'a> {
         }
 
         if self.fwd12_equal_0 {
-            let (f0, rest) = self.fwd.split_at_mut(1);
-            rest[0][..n_states].copy_from_slice(&f0[0][..n_states]);
-            rest[1][..n_states].copy_from_slice(&f0[0][..n_states]);
-            scale_pre[1] = scale_pre[0];
-            scale_pre[2] = scale_pre[0];
-            shift_pre[1] = shift_pre[0];
-            shift_pre[2] = shift_pre[0];
-            self.fwd_raw_sums[1] = self.fwd_raw_sums[0];
-            self.fwd_raw_sums[2] = self.fwd_raw_sums[0];
+            let mm0 = &self.mismatches_0_bits[off..];
+            let mm1 = &self.mismatches_1_bits[off..];
+            let mm2 = &self.mismatches_2_bits[off..];
+            let sums = hmm::affine_emit_split_1to3_bits_with_isa(
+                &mut self.fwd,
+                scale_pre[0],
+                shift_pre[0],
+                &self.em_probs,
+                mm0,
+                mm1,
+                mm2,
+                n_states,
+                self.use_avx512,
+            );
+            self.fwd_raw_sums = sums;
             self.fwd12_equal_0 = false;
+            for k in 0..3 {
+                if sums[k] > 0.0 {
+                    self.fwd_scales[k] = 1.0 / sums[k];
+                    self.fwd_shifts[k] = 0.0;
+                } else {
+                    self.fwd_scales[k] = 0.0;
+                    self.fwd_shifts[k] = inv_k;
+                }
+            }
+            return;
         }
 
         let mm0 = &self.mismatches_0_bits[off..];
@@ -818,6 +886,39 @@ fn active_cluster_bounds(mc: &MarkerCluster, sample_phase: &SamplePhase) -> (usi
         }
     }
     (first_need_bwd, last_need_fwd)
+}
+
+#[inline]
+fn sparse_affine_step_2chains(
+    raw1: &mut [f32],
+    raw2: &mut [f32],
+    mm_bits: &[u64],
+    gamma: f32,
+    one_m_gamma: f32,
+    ratio1: f32,
+    ratio2: f32,
+) -> [f32; 2] {
+    let mut delta1 = 0.0f32;
+    let mut delta2 = 0.0f32;
+    let s1 = -one_m_gamma * ratio1;
+    let s2 = -one_m_gamma * ratio2;
+    for (w_idx, &word_val) in mm_bits.iter().enumerate() {
+        let mut w = word_val;
+        let base = w_idx << 6;
+        while w != 0 {
+            let j = base + w.trailing_zeros() as usize;
+            let o1 = raw1[j];
+            let n1 = gamma.mul_add(o1, s1);
+            raw1[j] = n1;
+            delta1 += n1 - o1;
+            let o2 = raw2[j];
+            let n2 = gamma.mul_add(o2, s2);
+            raw2[j] = n2;
+            delta2 += n2 - o2;
+            w &= w - 1;
+        }
+    }
+    [delta1, delta2]
 }
 
 #[inline]

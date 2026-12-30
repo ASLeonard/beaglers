@@ -228,22 +228,41 @@ impl<'a> BasicPhaseStates<'a> {
             self.transpose_comp_haps(n_comp_haps);
             return n_comp_haps;
         }
-        for b in 0..self.ibs_haps.n_batches() {
-            let base_step = self.ibs_haps.batch_start_step(b);
-            let pairs = self.ibs_haps.sample_batch_pairs(b, sample);
-            for (local_step, pair) in pairs.as_chunks::<2>().0.iter().enumerate() {
-                let step = base_step + local_step;
-                let ibs_hap1 = pair[0];
-                if ibs_hap1 >= 0 {
-                    self.add_ibs_hap(ibs_hap1 as usize, step);
-                }
-                let skip_pair1 = (fpd.is_stage1_step_all_1n(step)
-                    || fpd.stage1_targ_gt.samples().is_hemizygous(sample))
-                    && fpd.is_stage1_step_haploid(step);
-                if !skip_pair1 {
+        let has_haploid_steps = fpd.stage1_step_haploid.is_some();
+        let sample_is_hemi = has_haploid_steps && fpd.stage1_targ_gt.samples().is_hemizygous(sample);
+        if !has_haploid_steps {
+            for b in 0..self.ibs_haps.n_batches() {
+                let base_step = self.ibs_haps.batch_start_step(b);
+                let pairs = self.ibs_haps.sample_batch_pairs(b, sample);
+                for (local_step, pair) in pairs.as_chunks::<2>().0.iter().enumerate() {
+                    let step = base_step + local_step;
+                    let ibs_hap1 = pair[0];
+                    if ibs_hap1 >= 0 {
+                        self.add_ibs_hap(ibs_hap1 as usize, step);
+                    }
                     let ibs_hap2 = pair[1];
                     if ibs_hap2 >= 0 {
                         self.add_ibs_hap(ibs_hap2 as usize, step);
+                    }
+                }
+            }
+        } else {
+            for b in 0..self.ibs_haps.n_batches() {
+                let base_step = self.ibs_haps.batch_start_step(b);
+                let pairs = self.ibs_haps.sample_batch_pairs(b, sample);
+                for (local_step, pair) in pairs.as_chunks::<2>().0.iter().enumerate() {
+                    let step = base_step + local_step;
+                    let ibs_hap1 = pair[0];
+                    if ibs_hap1 >= 0 {
+                        self.add_ibs_hap(ibs_hap1 as usize, step);
+                    }
+                    let skip_pair1 = (sample_is_hemi || fpd.is_stage1_step_all_1n(step))
+                        && fpd.is_stage1_step_haploid(step);
+                    if !skip_pair1 {
+                        let ibs_hap2 = pair[1];
+                        if ibs_hap2 >= 0 {
+                            self.add_ibs_hap(ibs_hap2 as usize, step);
+                        }
                     }
                 }
             }

@@ -1055,6 +1055,156 @@ impl RefPbwtIbs {
         }
     }
 
+    /// Fused bit-parallel match-bit transpose and full-window mismatch/isolated-error scan
+    /// over `0..n_targ_markers`, computing each 64-marker `state_match_word` once instead of twice.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fill_match_bits_and_scan_fast(
+        &self,
+        states: &ImpStates,
+        n_states: usize,
+        need_err: bool,
+        flank: usize,
+        targ_bits: &[u64],
+        targ_multi_mask: &[u64],
+        targ_alleles: &[u8],
+        alleles_match_bits: &mut Vec<u64>,
+        mismatch_counts: &mut Vec<u32>,
+        any_flanked: &mut Vec<u64>,
+        any_flanked_match: &mut Vec<u64>,
+    ) -> (usize, usize) {
+        let m_tot = self.n_targ_markers;
+        let nw = self.n_words;
+        let n_words_states = n_states.div_ceil(64);
+        alleles_match_bits.resize(m_tot * n_words_states, 0);
+        mismatch_counts.clear();
+        mismatch_counts.resize(n_states, 0);
+        if n_states == 0 || m_tot == 0 || nw == 0 {
+            return (0, 0);
+        }
+        let eval_err = need_err && m_tot > 2 * flank;
+        if eval_err {
+            any_flanked.clear();
+            any_flanked.resize(nw, 0);
+            any_flanked_match.clear();
+            any_flanked_match.resize(nw, 0);
+        }
+
+        for sw in 0..n_words_states {
+            let j0 = sw * 64;
+            let j_cnt = (n_states - j0).min(64);
+            let mut seg_indices = [0usize; 64];
+            let mut prev_words = [0u64; 64];
+            let mut cur_words = [0u64; 64];
+            let m_hi0 = m_tot.min(64);
+            let tb0 = targ_bits[0];
+            let tmm0 = targ_multi_mask[0];
+            for (lj, seg_idx) in seg_indices.iter_mut().enumerate().take(j_cnt) {
+                let j = j0 + lj;
+                cur_words[lj] = self.state_match_word(
+                    &states.comp_hap_hap[j],
+                    &states.comp_hap_end[j],
+                    seg_idx,
+                    0,
+                    0,
+                    m_hi0,
+                    tb0,
+                    tmm0,
+                    targ_alleles,
+                );
+            }
+            for w in 0..nw {
+                let w_lo = w << 6;
+                let m_hi = m_tot.min(w_lo + 64);
+                let valid_mask = range_mask(0, m_hi - w_lo);
+                let mut tile = cur_words;
+                let mut flanked_acc = 0u64;
+                let mut flanked_match_acc = 0u64;
+                if w + 1 < nw {
+                    let nw_lo = (w + 1) << 6;
+                    let nm_hi = m_tot.min(nw_lo + 64);
+                    let tb_n = targ_bits[w + 1];
+                    let tmm_n = targ_multi_mask[w + 1];
+                    for (lj, seg_idx) in seg_indices.iter_mut().enumerate().take(j_cnt) {
+                        let j = j0 + lj;
+                        let cw = cur_words[lj];
+                        mismatch_counts[j] += (!cw & valid_mask).count_ones();
+                        let next_w = self.state_match_word(
+                            &states.comp_hap_hap[j],
+                            &states.comp_hap_end[j],
+                            seg_idx,
+                            w + 1,
+                            nw_lo,
+                            nm_hi,
+                            tb_n,
+                            tmm_n,
+                            targ_alleles,
+                        );
+                        if eval_err {
+                            let pw = prev_words[lj];
+                            let mut flanked = valid_mask;
+                            for k in 1..=flank {
+                                let shift = k as u32;
+                                flanked &= cw.funnel_shl(pw, shift) & next_w.funnel_shr(cw, shift);
+                            }
+                            flanked_acc |= flanked;
+                            flanked_match_acc |= flanked & cw;
+                        }
+                        prev_words[lj] = cw;
+                        cur_words[lj] = next_w;
+                    }
+                } else {
+                    for lj in 0..j_cnt {
+                        let j = j0 + lj;
+                        let cw = cur_words[lj];
+                        mismatch_counts[j] += (!cw & valid_mask).count_ones();
+                        if eval_err {
+                            let pw = prev_words[lj];
+                            let mut flanked = valid_mask;
+                            for k in 1..=flank {
+                                let shift = k as u32;
+                                flanked &= cw.funnel_shl(pw, shift) & 0u64.funnel_shr(cw, shift);
+                            }
+                            flanked_acc |= flanked;
+                            flanked_match_acc |= flanked & cw;
+                        }
+                        prev_words[lj] = cw;
+                        cur_words[lj] = 0u64;
+                    }
+                }
+                if eval_err {
+                    any_flanked[w] |= flanked_acc;
+                    any_flanked_match[w] |= flanked_match_acc;
+                }
+                transpose_64x64_bits(&mut tile);
+                for m in w_lo..m_hi {
+                    alleles_match_bits[m * n_words_states + sw] = tile[m - w_lo];
+                }
+            }
+        }
+
+        if !eval_err {
+            return (0, 0);
+        }
+        let valid_lo = flank;
+        let valid_hi = m_tot - flank;
+        let mut flanked_sites = 0usize;
+        let mut isolated_errs = 0usize;
+        for w in 0..nw {
+            let w_lo = w << 6;
+            let w_hi = (w_lo + 64).min(m_tot);
+            let lo = w_lo.max(valid_lo);
+            let hi = w_hi.min(valid_hi);
+            if lo < hi {
+                let cmask = range_mask(lo - w_lo, hi - w_lo);
+                let f = any_flanked[w] & cmask;
+                let fm = any_flanked_match[w] & cmask;
+                flanked_sites += f.count_ones() as usize;
+                isolated_errs += (f & !fm).count_ones() as usize;
+            }
+        }
+        (flanked_sites, isolated_errs)
+    }
+
     /// Bit-parallel full-window mismatch count and isolated-error scan across all
     /// `0..n_targ_markers` when clusters are 1-to-1 with target markers, matching
     /// `estimate_hap_err_with_counts` + `compute_prior_weights_from_bits` bit for bit.
@@ -1967,6 +2117,44 @@ mod tests {
             st2.advance_to_cluster(m, ns2);
             assert_eq!(st1.active_haps(ns1), st2.active_haps(ns2));
         }
+    }
+
+    #[test]
+    fn fused_fill_match_bits_and_scan_matches_separate_bit_exact() {
+        let (cfg, w, targ) = build_fixture(200, 64, 4, true);
+        let imp_data = ImpData::new(&cfg, &w, &targ).unwrap();
+        let ibs = ImpIbs::new(&imp_data);
+        let pbwt = ibs.pbwt_ref().expect("pbwt ref");
+        let n_clusters = imp_data.n_clusters();
+        let mut st = ImpStates::new(24);
+        let mut bits_sep = Vec::new();
+        let ns = st.ibs_states_bits_range(&imp_data, &ibs, 0, 0..n_clusters, &mut bits_sep);
+        let mut ta = Vec::new();
+        let mut tb = Vec::new();
+        let mut tmm = Vec::new();
+        pbwt.extract_targ_hap(imp_data.targ_gt(), 0, &mut ta, &mut tb, &mut tmm);
+
+        let mut mm_sep = Vec::new();
+        let mut af_sep = Vec::new();
+        let mut afm_sep = Vec::new();
+        let (fl_sep, err_sep) = pbwt.scan_err_and_weights_fast(
+            &st, ns, true, 3, &tb, &tmm, &ta, &mut mm_sep, &mut af_sep, &mut afm_sep,
+        );
+
+        let mut bits_fused = Vec::new();
+        let mut mm_fused = Vec::new();
+        let mut af_fused = Vec::new();
+        let mut afm_fused = Vec::new();
+        let (fl_fused, err_fused) = pbwt.fill_match_bits_and_scan_fast(
+            &st, ns, true, 3, &tb, &tmm, &ta, &mut bits_fused, &mut mm_fused, &mut af_fused,
+            &mut afm_fused,
+        );
+
+        assert_eq!(bits_fused, bits_sep);
+        assert_eq!(mm_fused, mm_sep);
+        assert_eq!(af_fused, af_sep);
+        assert_eq!(afm_fused, afm_sep);
+        assert_eq!((fl_fused, err_fused), (fl_sep, err_sep));
     }
 
     #[test]

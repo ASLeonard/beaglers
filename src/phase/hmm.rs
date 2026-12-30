@@ -212,6 +212,45 @@ pub fn affine_emit_update_3chains_bits_with_isa(
     )
 }
 
+/// Fused single-pass split update from 1 shared chain (`vals[0]`) into 3 diverged chains
+/// (`vals[0]`, `vals[1]`, `vals[2]`), reading `vals[0]` once without copying it first.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn affine_emit_split_1to3_bits_with_isa(
+    vals: &mut [Vec<f32>; 3],
+    scale: f32,
+    shift: f32,
+    p_mismatch: &[f32; 2],
+    mm0: &[u64],
+    mm1: &[u64],
+    mm2: &[u64],
+    n_states: usize,
+    use_avx512: bool,
+) -> [f32; 3] {
+    if n_states == 0 {
+        return [0.0; 3];
+    }
+    let n_words = n_states.div_ceil(64);
+    assert!(mm0.len() >= n_words && mm1.len() >= n_words && mm2.len() >= n_words);
+    let [v0, v1, v2] = vals;
+    assert!(v0.len() >= n_states && v1.len() >= n_states && v2.len() >= n_states);
+
+    dispatch_f32_simd!(
+        use_avx512,
+        affine_emit_split_1to3(
+            &mut v0[..n_states],
+            &mut v1[..n_states],
+            &mut v2[..n_states],
+            scale,
+            shift,
+            p_mismatch,
+            mm0,
+            mm1,
+            mm2,
+        )
+    )
+}
+
 /// Single-pass lazily scaled backward HMM update for one chain, returning the raw sum.
 #[allow(clippy::too_many_arguments)]
 #[inline]
@@ -507,8 +546,9 @@ macro_rules! impl_phase_hmm_isa {
                 let (pairs, rem) = chunks.as_chunks_mut::<2>();
                 for (p_idx, [c0, c1]) in pairs.iter_mut().enumerate() {
                     let j = p_idx * (S::LANES * 2);
-                    let em0 = S::select(S::mask_from_bits(bits, j), pm0_v, pm1_v);
-                    let em1 = S::select(S::mask_from_bits(bits, j + S::LANES), pm0_v, pm1_v);
+                    let (m0, m1) = S::mask_pair_from_bits(bits, j);
+                    let em0 = S::select(m0, pm0_v, pm1_v);
+                    let em1 = S::select(m1, pm0_v, pm1_v);
                     let v0 = S::mul(S::load(c0), em0);
                     let v1 = S::mul(S::load(c1), em1);
                     S::store(c0, v0);
@@ -555,9 +595,9 @@ macro_rules! impl_phase_hmm_isa {
                 let (pairs, rem) = chunks.as_chunks_mut::<2>();
                 for (p_idx, [c0, c1]) in pairs.iter_mut().enumerate() {
                     let j = p_idx * (S::LANES * 2);
-                    let em0 = S::select(S::mask_from_bits(mismatch_bits, j), pm0_v, pm1_v);
-                    let em1 =
-                        S::select(S::mask_from_bits(mismatch_bits, j + S::LANES), pm0_v, pm1_v);
+                    let (m0, m1) = S::mask_pair_from_bits(mismatch_bits, j);
+                    let em0 = S::select(m0, pm0_v, pm1_v);
+                    let em1 = S::select(m1, pm0_v, pm1_v);
                     let v0 = S::mul(em0, S::fmadd(scale_v, S::load(c0), shift_v));
                     let v1 = S::mul(em1, S::fmadd(scale_v, S::load(c1), shift_v));
                     S::store(c0, v0);
@@ -697,10 +737,47 @@ macro_rules! impl_phase_hmm_isa {
                 let (ch0, tl0) = c0.as_chunks_mut::<{ S::LANES }>();
                 let (ch1, tl1) = c1.as_chunks_mut::<{ S::LANES }>();
                 let (ch2, tl2) = c2.as_chunks_mut::<{ S::LANES }>();
-                for (c_idx, ((k0, k1), k2)) in
-                    ch0.iter_mut().zip(ch1.iter_mut()).zip(ch2.iter_mut()).enumerate()
+                let (p0, r0) = ch0.as_chunks_mut::<2>();
+                let (p1, r1) = ch1.as_chunks_mut::<2>();
+                let (p2, r2) = ch2.as_chunks_mut::<2>();
+                for (p_idx, (([k0a, k0b], [k1a, k1b]), [k2a, k2b])) in
+                    p0.iter_mut().zip(p1.iter_mut()).zip(p2.iter_mut()).enumerate()
                 {
-                    let j = c_idx * S::LANES;
+                    let j = p_idx * (S::LANES * 2);
+                    let (m0a, m0b) = S::mask_pair_from_bits(mm0, j);
+                    let em0a = S::select(m0a, pm0_v, pm1_v);
+                    let em0b = S::select(m0b, pm0_v, pm1_v);
+                    let (em1a, em1b, em2a, em2b) = if DISTINCT_MASKS {
+                        let (m1a, m1b) = S::mask_pair_from_bits(mm1, j);
+                        let (m2a, m2b) = S::mask_pair_from_bits(mm2, j);
+                        (
+                            S::select(m1a, pm0_v, pm1_v),
+                            S::select(m1b, pm0_v, pm1_v),
+                            S::select(m2a, pm0_v, pm1_v),
+                            S::select(m2b, pm0_v, pm1_v),
+                        )
+                    } else {
+                        (em0a, em0b, em0a, em0b)
+                    };
+                    let v0a = S::mul(em0a, S::fmadd(sc0, S::load(k0a), sh0));
+                    let v0b = S::mul(em0b, S::fmadd(sc0, S::load(k0b), sh0));
+                    let v1a = S::mul(em1a, S::fmadd(sc1, S::load(k1a), sh1));
+                    let v1b = S::mul(em1b, S::fmadd(sc1, S::load(k1b), sh1));
+                    let v2a = S::mul(em2a, S::fmadd(sc2, S::load(k2a), sh2));
+                    let v2b = S::mul(em2b, S::fmadd(sc2, S::load(k2b), sh2));
+                    S::store(k0a, v0a);
+                    S::store(k0b, v0b);
+                    S::store(k1a, v1a);
+                    S::store(k1b, v1b);
+                    S::store(k2a, v2a);
+                    S::store(k2b, v2b);
+                    // Preserve exact left-to-right accumulator addition order for IEEE-754 parity.
+                    a0 = S::add(S::add(a0, v0a), v0b);
+                    a1 = S::add(S::add(a1, v1a), v1b);
+                    a2 = S::add(S::add(a2, v2a), v2b);
+                }
+                if let ([k0], [k1], [k2]) = (r0, r1, r2) {
+                    let j = p0.len() * (S::LANES * 2);
                     let em0 = S::select(S::mask_from_bits(mm0, j), pm0_v, pm1_v);
                     let (em1, em2) = if DISTINCT_MASKS {
                         (
@@ -738,6 +815,98 @@ macro_rules! impl_phase_hmm_isa {
                     let v0 = em0 * scales[0].mul_add(*x0, shifts[0]);
                     let v1 = em1 * scales[1].mul_add(*x1, shifts[1]);
                     let v2 = em2 * scales[2].mul_add(*x2, shifts[2]);
+                    *x0 = v0;
+                    *x1 = v1;
+                    *x2 = v2;
+                    ts0 += v0;
+                    ts1 += v1;
+                    ts2 += v2;
+                }
+                [
+                    S::reduce_add(a0) + ts0,
+                    S::reduce_add(a1) + ts1,
+                    S::reduce_add(a2) + ts2,
+                ]
+            }
+
+            #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+            #[allow(clippy::too_many_arguments)]
+            $(#[$tf])?
+            pub fn affine_emit_split_1to3(
+                c0: &mut [f32],
+                c1: &mut [f32],
+                c2: &mut [f32],
+                scale: f32,
+                shift: f32,
+                p_mismatch: &[f32; 2],
+                mm0: &[u64],
+                mm1: &[u64],
+                mm2: &[u64],
+            ) -> [f32; 3] {
+                let pm0 = p_mismatch[0];
+                let pm1 = p_mismatch[1];
+                let pm0_v = S::splat(pm0);
+                let pm1_v = S::splat(pm1);
+                let sc = S::splat(scale);
+                let sh = S::splat(shift);
+                let mut a0 = S::zero();
+                let mut a1 = S::zero();
+                let mut a2 = S::zero();
+
+                let (ch0, tl0) = c0.as_chunks_mut::<{ S::LANES }>();
+                let (ch1, tl1) = c1.as_chunks_mut::<{ S::LANES }>();
+                let (ch2, tl2) = c2.as_chunks_mut::<{ S::LANES }>();
+                let (p0, r0) = ch0.as_chunks_mut::<2>();
+                let (p1, r1) = ch1.as_chunks_mut::<2>();
+                let (p2, r2) = ch2.as_chunks_mut::<2>();
+                for (p_idx, (([k0a, k0b], [k1a, k1b]), [k2a, k2b])) in
+                    p0.iter_mut().zip(p1.iter_mut()).zip(p2.iter_mut()).enumerate()
+                {
+                    let j = p_idx * (S::LANES * 2);
+                    let (m0a, m0b) = S::mask_pair_from_bits(mm0, j);
+                    let (m1a, m1b) = S::mask_pair_from_bits(mm1, j);
+                    let (m2a, m2b) = S::mask_pair_from_bits(mm2, j);
+                    let base_a = S::fmadd(sc, S::load(k0a), sh);
+                    let base_b = S::fmadd(sc, S::load(k0b), sh);
+                    let v0a = S::mul(S::select(m0a, pm0_v, pm1_v), base_a);
+                    let v0b = S::mul(S::select(m0b, pm0_v, pm1_v), base_b);
+                    let v1a = S::mul(S::select(m1a, pm0_v, pm1_v), base_a);
+                    let v1b = S::mul(S::select(m1b, pm0_v, pm1_v), base_b);
+                    let v2a = S::mul(S::select(m2a, pm0_v, pm1_v), base_a);
+                    let v2b = S::mul(S::select(m2b, pm0_v, pm1_v), base_b);
+                    S::store(k0a, v0a);
+                    S::store(k0b, v0b);
+                    S::store(k1a, v1a);
+                    S::store(k1b, v1b);
+                    S::store(k2a, v2a);
+                    S::store(k2b, v2b);
+                    a0 = S::add(S::add(a0, v0a), v0b);
+                    a1 = S::add(S::add(a1, v1a), v1b);
+                    a2 = S::add(S::add(a2, v2a), v2b);
+                }
+                if let ([k0], [k1], [k2]) = (r0, r1, r2) {
+                    let j = p0.len() * (S::LANES * 2);
+                    let base = S::fmadd(sc, S::load(k0), sh);
+                    let v0 = S::mul(S::select(S::mask_from_bits(mm0, j), pm0_v, pm1_v), base);
+                    let v1 = S::mul(S::select(S::mask_from_bits(mm1, j), pm0_v, pm1_v), base);
+                    let v2 = S::mul(S::select(S::mask_from_bits(mm2, j), pm0_v, pm1_v), base);
+                    S::store(k0, v0);
+                    S::store(k1, v1);
+                    S::store(k2, v2);
+                    a0 = S::add(a0, v0);
+                    a1 = S::add(a1, v1);
+                    a2 = S::add(a2, v2);
+                }
+                let base_idx = ch0.len() * S::LANES;
+                let (mut ts0, mut ts1, mut ts2) = (0.0f32, 0.0f32, 0.0f32);
+                for (off, ((x0, x1), x2)) in
+                    tl0.iter_mut().zip(tl1.iter_mut()).zip(tl2.iter_mut()).enumerate()
+                {
+                    let j = base_idx + off;
+                    let base = scale.mul_add(*x0, shift);
+                    let v0 = (if bit_at(mm0, j) == 0 { pm0 } else { pm1 }) * base;
+                    let v1 = (if bit_at(mm1, j) == 0 { pm0 } else { pm1 }) * base;
+                    let v2 = (if bit_at(mm2, j) == 0 { pm0 } else { pm1 }) * base;
                     *x0 = v0;
                     *x1 = v1;
                     *x2 = v2;
@@ -920,8 +1089,9 @@ macro_rules! impl_phase_hmm_isa {
                     let (pairs, rem) = chunks.as_chunks_mut::<2>();
                     for (p_idx, [c0, c1]) in pairs.iter_mut().enumerate() {
                         let j = p_idx * (S::LANES * 2);
-                        let em0 = S::select(S::mask_from_bits(bits0, j), pm0_v, pm1_v);
-                        let em1 = S::select(S::mask_from_bits(bits0, j + S::LANES), pm0_v, pm1_v);
+                        let (m0, m1) = S::mask_pair_from_bits(bits0, j);
+                        let em0 = S::select(m0, pm0_v, pm1_v);
+                        let em1 = S::select(m1, pm0_v, pm1_v);
                         S::store(c0, em0);
                         S::store(c1, em1);
                         acc0 = S::add(acc0, em0);
@@ -964,9 +1134,9 @@ macro_rules! impl_phase_hmm_isa {
                         p_pairs.iter().zip(c_pairs.iter_mut()).enumerate()
                     {
                         let j = p_idx * (S::LANES * 2);
-                        let em0 = S::select(S::mask_from_bits(bits_m, j), pm0_v, pm1_v);
-                        let em1 =
-                            S::select(S::mask_from_bits(bits_m, j + S::LANES), pm0_v, pm1_v);
+                        let (m0, m1) = S::mask_pair_from_bits(bits_m, j);
+                        let em0 = S::select(m0, pm0_v, pm1_v);
+                        let em1 = S::select(m1, pm0_v, pm1_v);
                         let v0 = S::mul(em0, S::fmadd(scale_v, S::load(pr0), shift_v));
                         let v1 = S::mul(em1, S::fmadd(scale_v, S::load(pr1), shift_v));
                         S::store(cu0, v0);

@@ -558,6 +558,11 @@ impl<'a> ImpData<'a> {
     }
 
     #[inline]
+    pub fn err_probs_slice(&self) -> &[f32] {
+        &self.err_prob
+    }
+
+    #[inline]
     pub fn pos(&self, cluster: usize) -> f64 {
         self.pos[cluster]
     }
@@ -570,6 +575,11 @@ impl<'a> ImpData<'a> {
     #[inline]
     pub fn p_recomb(&self, cluster: usize) -> f32 {
         self.p_recomb[cluster]
+    }
+
+    #[inline]
+    pub fn p_recomb_slice(&self) -> &[f32] {
+        &self.p_recomb
     }
 
     #[inline]

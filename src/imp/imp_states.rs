@@ -22,6 +22,15 @@ enum CompactHapSegs {
     },
 }
 
+/// Output buffers for fused bit-packing and error/weight scanning.
+pub(crate) type FusedScanOut<'a> = (
+    bool,
+    usize,
+    &'a mut Vec<u32>,
+    &'a mut Vec<u64>,
+    &'a mut Vec<u64>,
+);
+
 /// Compact per-haplotype mosaic state snapshot reused across multi-pass sub-window streaming.
 #[derive(Debug, Clone)]
 pub(crate) struct CachedHapMosaic {
@@ -157,6 +166,33 @@ impl ImpStates {
         pbwt_picked: Option<&[(u32, u32)]>,
         pbwt_targ: Option<PbwtTargView<'_>>,
     ) -> usize {
+        self.ibs_states_bits_only_or_scan(
+            imp_data,
+            ibs_haps,
+            targ_hap,
+            hmm_range,
+            alleles_match_bits,
+            cached_mosaic,
+            pbwt_picked,
+            pbwt_targ,
+            None,
+        )
+        .0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ibs_states_bits_only_or_scan(
+        &mut self,
+        imp_data: &ImpData<'_>,
+        ibs_haps: &ImpIbs,
+        targ_hap: usize,
+        hmm_range: Range<usize>,
+        alleles_match_bits: &mut Vec<u64>,
+        cached_mosaic: Option<&OnceLock<CachedHapMosaic>>,
+        pbwt_picked: Option<&[(u32, u32)]>,
+        pbwt_targ: Option<PbwtTargView<'_>>,
+        fused_scan: Option<FusedScanOut<'_>>,
+    ) -> (usize, Option<(usize, usize)>) {
         let n_states = if let Some(cell) = cached_mosaic {
             if let Some(mosaic) = cell.get() {
                 self.load_mosaic(mosaic)
@@ -191,6 +227,25 @@ impl ImpStates {
         if imp_data.is_single_marker_clusters()
             && let Some(tv) = pbwt_targ
         {
+            if let Some((need_err, flank, mm_counts, any_flanked, any_flanked_match)) = fused_scan
+                && hmm_range.start == 0
+                && hmm_range.end == tv.pbwt.n_targ_markers()
+            {
+                let res = tv.pbwt.fill_match_bits_and_scan_fast(
+                    self,
+                    n_states,
+                    need_err,
+                    flank,
+                    tv.targ_bits,
+                    tv.targ_multi_mask,
+                    tv.targ_alleles,
+                    alleles_match_bits,
+                    mm_counts,
+                    any_flanked,
+                    any_flanked_match,
+                );
+                return (n_states, Some(res));
+            }
             tv.pbwt.fill_match_bits_fast(
                 self,
                 n_states,
@@ -205,7 +260,7 @@ impl ImpStates {
             alleles_match_bits.resize(hmm_range.len() * n_words, 0);
             self.copy_data_bits_range(imp_data, targ_hap, n_states, hmm_range, alleles_match_bits);
         }
-        n_states
+        (n_states, None)
     }
 
     fn export_mosaic(

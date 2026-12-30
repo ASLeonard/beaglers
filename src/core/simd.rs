@@ -108,6 +108,18 @@ pub mod wide_f32x8 {
         let byte = ((word >> (j & 63)) & 0xFF) as u32;
         (u32x8::splat(byte) & u32x8::new([1, 2, 4, 8, 16, 32, 64, 128])).simd_eq(u32x8::ZERO)
     }
+
+    #[inline(always)]
+    pub fn mask_pair_from_bits(bits: &[u64], j: usize) -> (Mask, Mask) {
+        debug_assert_eq!(j & (LANES * 2 - 1), 0);
+        let word = bits[j >> 6];
+        let w16 = ((word >> (j & 63)) & 0xFFFF) as u32;
+        let lane_bits = u32x8::new([1, 2, 4, 8, 16, 32, 64, 128]);
+        (
+            (u32x8::splat(w16 & 0xFF) & lane_bits).simd_eq(u32x8::ZERO),
+            (u32x8::splat(w16 >> 8) & lane_bits).simd_eq(u32x8::ZERO),
+        )
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -199,6 +211,14 @@ pub mod avx512_f32x16 {
         debug_assert_eq!(j & (LANES - 1), 0);
         let word = bits[j >> 6];
         ((word >> (j & 63)) as u16) as __mmask16
+    }
+
+    #[inline(always)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+    pub fn mask_pair_from_bits(bits: &[u64], j: usize) -> (Mask, Mask) {
+        debug_assert_eq!(j & (LANES * 2 - 1), 0);
+        let w32 = (bits[j >> 6] >> (j & 63)) as u32;
+        ((w32 as u16) as __mmask16, ((w32 >> 16) as u16) as __mmask16)
     }
 }
 
@@ -298,6 +318,17 @@ pub mod avx2_f32x8 {
         let byte = ((word >> (j & 63)) & 0xFF) as i32;
         let shifts = _mm256_setr_epi32(31, 30, 29, 28, 27, 26, 25, 24);
         _mm256_castsi256_ps(_mm256_sllv_epi32(_mm256_set1_epi32(byte), shifts))
+    }
+
+    #[inline(always)]
+    #[target_feature(enable = "avx2,fma")]
+    pub fn mask_pair_from_bits(bits: &[u64], j: usize) -> (Mask, Mask) {
+        debug_assert_eq!(j & (LANES * 2 - 1), 0);
+        let w16 = ((bits[j >> 6] >> (j & 63)) & 0xFFFF) as i32;
+        let shifts = _mm256_setr_epi32(31, 30, 29, 28, 27, 26, 25, 24);
+        let m0 = _mm256_castsi256_ps(_mm256_sllv_epi32(_mm256_set1_epi32(w16 & 0xFF), shifts));
+        let m1 = _mm256_castsi256_ps(_mm256_sllv_epi32(_mm256_set1_epi32(w16 >> 8), shifts));
+        (m0, m1)
     }
 }
 
@@ -415,6 +446,22 @@ pub mod neon_f32x8 {
         let m0: uint32x4_t = unsafe { vld1q_u32(LO_BITS.as_ptr()) };
         let m1: uint32x4_t = unsafe { vld1q_u32(HI_BITS.as_ptr()) };
         (vtstq_u32(wv, m0), vtstq_u32(wv, m1))
+    }
+
+    #[inline(always)]
+    #[target_feature(enable = "neon")]
+    pub fn mask_pair_from_bits(bits: &[u64], j: usize) -> (Mask, Mask) {
+        debug_assert_eq!(j & (LANES * 2 - 1), 0);
+        let w16 = ((bits[j >> 6] >> (j & 63)) & 0xFFFF) as u32;
+        let wv0 = vdupq_n_u32(w16 & 0xFF);
+        let wv1 = vdupq_n_u32(w16 >> 8);
+        // SAFETY: `LO_BITS` and `HI_BITS` are 4-element `u32` constant arrays.
+        let m0: uint32x4_t = unsafe { vld1q_u32(LO_BITS.as_ptr()) };
+        let m1: uint32x4_t = unsafe { vld1q_u32(HI_BITS.as_ptr()) };
+        (
+            (vtstq_u32(wv0, m0), vtstq_u32(wv0, m1)),
+            (vtstq_u32(wv1, m0), vtstq_u32(wv1, m1)),
+        )
     }
 }
 
