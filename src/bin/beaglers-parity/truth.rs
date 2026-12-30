@@ -42,11 +42,11 @@ pub struct CalibrationBin {
 
 impl CalibrationBin {
     pub fn mean_dr2(&self) -> Option<f64> {
-        (self.markers > 0).then(|| self.dr2_sum / self.markers as f64)
+        (self.markers > 0).then_some(self.dr2_sum / self.markers as f64)
     }
 
     pub fn mean_marker_r2(&self) -> Option<f64> {
-        (self.marker_r2_n > 0).then(|| self.marker_r2_sum / self.marker_r2_n as f64)
+        (self.marker_r2_n > 0).then_some(self.marker_r2_sum / self.marker_r2_n as f64)
     }
 }
 

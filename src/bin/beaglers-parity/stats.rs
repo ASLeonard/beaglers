@@ -129,12 +129,12 @@ impl Moments {
     /// OLS slope of y on x (< 1: test is shrunk toward the mean relative to reference).
     pub fn slope(&self) -> Option<f64> {
         let (_, _, vx, _, c) = self.cov()?;
-        (vx > 1e-12).then(|| c / vx)
+        (vx > 1e-12).then_some(c / vx)
     }
 
     pub fn intercept(&self) -> Option<f64> {
         let (mx, my, vx, _, c) = self.cov()?;
-        (vx > 1e-12).then(|| my - (c / vx) * mx)
+        (vx > 1e-12).then_some(my - (c / vx) * mx)
     }
 }
 
@@ -225,7 +225,7 @@ impl Agreement {
             .filter(|&&t| t != Tier::MissingMismatch && keep(t))
             .map(|&t| self.tiers[t as usize])
             .sum();
-        (c > 0).then(|| k as f64 / c as f64)
+        (c > 0).then_some(k as f64 / c as f64)
     }
 
     pub fn gt_concordance(&self) -> Option<f64> {
@@ -233,7 +233,7 @@ impl Agreement {
     }
 
     pub fn nonref_concordance(&self) -> Option<f64> {
-        (self.nonref_compared > 0).then(|| self.nonref_concordant as f64 / self.nonref_compared as f64)
+        (self.nonref_compared > 0).then_some(self.nonref_concordant as f64 / self.nonref_compared as f64)
     }
 
     pub fn float_equivalent(&self) -> Option<f64> {
@@ -291,11 +291,11 @@ pub struct Accuracy {
 
 impl Accuracy {
     pub fn concordance(&self) -> Option<f64> {
-        (self.n > 0).then(|| self.concordant as f64 / self.n as f64)
+        (self.n > 0).then_some(self.concordant as f64 / self.n as f64)
     }
 
     pub fn nonref_concordance(&self) -> Option<f64> {
-        (self.nonref_n > 0).then(|| self.nonref_concordant as f64 / self.nonref_n as f64)
+        (self.nonref_n > 0).then_some(self.nonref_concordant as f64 / self.nonref_n as f64)
     }
 }
 
@@ -342,6 +342,6 @@ impl Phase {
     }
 
     pub fn rate(&self) -> Option<f64> {
-        (self.opportunities > 0).then(|| self.switches as f64 / self.opportunities as f64)
+        (self.opportunities > 0).then_some(self.switches as f64 / self.opportunities as f64)
     }
 }
