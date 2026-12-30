@@ -891,6 +891,8 @@ impl TargetRecordIter for PlinkBedReader {
     }
 }
 
+const BED_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
 /// Streaming PLINK1 `.bed`/`.bim`/`.fam` writer + `<out>.dr2.tsv` sidecar.
 pub struct PlinkBedWriter {
     bed_path: PathBuf,
@@ -898,6 +900,7 @@ pub struct PlinkBedWriter {
     fam_path: PathBuf,
     dr2_path: PathBuf,
     bed_out: Option<AsyncStreamWriter>,
+    pending_bed_buf: Vec<u8>,
     bim_out: Option<BufWriter<File>>,
     dr2_out: Option<BufWriter<File>>,
     n_samples: usize,
@@ -1121,6 +1124,7 @@ impl PlinkBedWriter {
             fam_path,
             dr2_path,
             bed_out: None,
+            pending_bed_buf: Vec::new(),
             bim_out: None,
             dr2_out: None,
             n_samples: 0,
@@ -1236,6 +1240,21 @@ impl PlinkBedWriter {
         self.finish()
     }
 
+    #[inline]
+    fn flush_pending_bed(&mut self) -> Result<()> {
+        if self.pending_bed_buf.is_empty() {
+            return Ok(());
+        }
+        let bed = self
+            .bed_out
+            .as_mut()
+            .context("PlinkBedWriter::write_header must be called before write_site")?;
+        let cap = self.pending_bed_buf.capacity().max(BED_BATCH_BYTES);
+        let batch = std::mem::replace(&mut self.pending_bed_buf, Vec::with_capacity(cap));
+        bed.send_chunks(vec![batch])?;
+        Ok(())
+    }
+
     /// Writes a prebuilt biallelic `.bed` row alongside its `.bim` and `.dr2.tsv` entries
     /// (used by `--sample-chunk` bit-aligned assembly).
     #[allow(clippy::too_many_arguments)]
@@ -1270,9 +1289,15 @@ impl PlinkBedWriter {
             .context("PlinkBedWriter::write_header must be called before write_site")?;
         write_bim_record(bim, chrom, id, cm, pos, ref_allele, alt_str)?;
 
-        let bed = self.bed_out.as_mut().unwrap();
+        if self.pending_bed_buf.capacity() == 0 {
+            self.pending_bed_buf
+                .reserve(BED_BATCH_BYTES.max(bed_row.len()));
+        }
+        self.pending_bed_buf.extend_from_slice(bed_row);
         profiler::add_uncompressed_bytes_out(bed_row.len() as u64);
-        bed.send_chunks(vec![bed_row.to_vec()])?;
+        if self.pending_bed_buf.len() >= BED_BATCH_BYTES {
+            self.flush_pending_bed()?;
+        }
 
         let dr2_out = self.dr2_out.as_mut().unwrap();
         write_dr2_record(
@@ -1593,7 +1618,6 @@ impl ImputedWriter for PlinkBedWriter {
             .collect();
 
         let bim = self.bim_out.as_mut().unwrap();
-        let bed = self.bed_out.as_mut().unwrap();
         let dr2 = self.dr2_out.as_mut().unwrap();
         let n_encoded = encoded.len();
         let mut bed_chunks = Vec::with_capacity(n_encoded);
@@ -1604,6 +1628,8 @@ impl ImputedWriter for PlinkBedWriter {
             uncomp_bytes += bed_row.len() as u64;
             bed_chunks.push(bed_row);
         }
+        self.flush_pending_bed()?;
+        let bed = self.bed_out.as_mut().unwrap();
         profiler::add_uncompressed_bytes_out(uncomp_bytes);
         bed.send_chunks(bed_chunks)?;
         self.written_sites += n_encoded;
@@ -1645,6 +1671,7 @@ impl ImputedWriter for PlinkBedWriter {
             dr2.write_all(&chunk.sidecar_secondary)?;
         }
         if !chunk.primary.is_empty() {
+            self.flush_pending_bed()?;
             let bed = self
                 .bed_out
                 .as_mut()
@@ -1659,6 +1686,7 @@ impl ImputedWriter for PlinkBedWriter {
         if self.finished {
             return Ok(());
         }
+        self.flush_pending_bed()?;
         if let Some(bed) = self.bed_out.take() {
             bed.finish()?;
         }

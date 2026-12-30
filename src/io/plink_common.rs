@@ -301,6 +301,24 @@ pub(crate) fn write_bim_record(
     alt_str: &str,
 ) -> io::Result<()> {
     let id_str = if id.is_empty() { "." } else { id };
+    if chrom.len() + id_str.len() + ref_allele.len() + alt_str.len() <= 180 {
+        let mut stack = [0u8; 256];
+        let mut cur = io::Cursor::new(&mut stack[..]);
+        let mut ib = itoa::Buffer::new();
+        cur.write_all(chrom.as_bytes())?;
+        cur.write_all(b"\t")?;
+        cur.write_all(id_str.as_bytes())?;
+        cur.write_all(b"\t")?;
+        write!(&mut cur, "{cm:.6}\t")?;
+        cur.write_all(ib.format(pos).as_bytes())?;
+        cur.write_all(b"\t")?;
+        cur.write_all(alt_str.as_bytes())?;
+        cur.write_all(b"\t")?;
+        cur.write_all(ref_allele.as_bytes())?;
+        cur.write_all(b"\n")?;
+        let n = cur.position() as usize;
+        return out.write_all(&stack[..n]);
+    }
     writeln!(out, "{chrom}\t{id_str}\t{cm:.6}\t{pos}\t{alt_str}\t{ref_allele}")
 }
 
@@ -318,6 +336,27 @@ pub(crate) fn write_dr2_record(
     imputed: bool,
 ) -> io::Result<()> {
     let id_str = if id.is_empty() { "." } else { id };
+    if chrom.len() + id_str.len() + ref_allele.len() + alt_str.len() <= 180 {
+        let mut stack = [0u8; 256];
+        let mut cur = io::Cursor::new(&mut stack[..]);
+        let mut ib = itoa::Buffer::new();
+        cur.write_all(chrom.as_bytes())?;
+        cur.write_all(b"\t")?;
+        cur.write_all(ib.format(pos).as_bytes())?;
+        cur.write_all(b"\t")?;
+        cur.write_all(id_str.as_bytes())?;
+        cur.write_all(b"\t")?;
+        cur.write_all(ref_allele.as_bytes())?;
+        cur.write_all(b"\t")?;
+        cur.write_all(alt_str.as_bytes())?;
+        writeln!(
+            &mut cur,
+            "\t{af_val:.4}\t{dr2_val:.2}\t{}",
+            u8::from(imputed)
+        )?;
+        let n = cur.position() as usize;
+        return out.write_all(&stack[..n]);
+    }
     writeln!(
         out,
         "{chrom}\t{pos}\t{id_str}\t{ref_allele}\t{alt_str}\t{af_val:.4}\t{dr2_val:.2}\t{}",

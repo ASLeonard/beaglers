@@ -728,6 +728,7 @@ pub struct PlinkPgenWriter {
     body_tmp_path: Option<TempPath>,
     compress_scratch: PgenCompressScratch,
     rec_buf: Vec<u8>,
+    pending_pgen_buf: Vec<u8>,
     vrtypes: Vec<u8>,
     vrec_lens: Vec<u32>,
     any_dosage: bool,
@@ -1001,6 +1002,7 @@ impl PlinkPgenWriter {
             body_tmp_path: None,
             compress_scratch: PgenCompressScratch::default(),
             rec_buf: Vec::new(),
+            pending_pgen_buf: Vec::new(),
             vrtypes: Vec::new(),
             vrec_lens: Vec::new(),
             any_dosage: false,
@@ -1081,6 +1083,25 @@ impl PlinkPgenWriter {
         )
     }
 
+    #[inline]
+    fn flush_pending_pgen(&mut self) -> Result<()> {
+        if self.pending_pgen_buf.is_empty() {
+            return Ok(());
+        }
+        const PGEN_BATCH_BYTES: usize = 4 * 1024 * 1024;
+        let cap = self.pending_pgen_buf.capacity().max(PGEN_BATCH_BYTES);
+        let batch = std::mem::replace(&mut self.pending_pgen_buf, Vec::with_capacity(cap));
+        if let Some(ref mut direct) = self.direct_pgen_out {
+            direct.send_chunks(vec![batch])?;
+        } else {
+            self.body_tmp_out
+                .as_mut()
+                .context("PlinkPgenWriter::write_header must be called before write_site")?
+                .send_chunks(vec![batch])?;
+        }
+        Ok(())
+    }
+
     /// Writes a prebuilt biallelic variant row with optional `END` and raw `QUAL\tFILTER\tINFO` metadata.
     #[allow(clippy::too_many_arguments)]
     pub fn write_prebuilt_biallelic_row_with_meta(
@@ -1141,16 +1162,24 @@ impl PlinkPgenWriter {
             pvar_meta,
         )?;
 
-        if let Some(ref mut direct) = self.direct_pgen_out {
+        const PGEN_BATCH_BYTES: usize = 4 * 1024 * 1024;
+        if self.direct_pgen_out.is_some() {
+            if self.pending_pgen_buf.capacity() == 0 {
+                self.pending_pgen_buf
+                    .reserve(PGEN_BATCH_BYTES.max(gt_2bit_row.len()));
+            }
+            self.pending_pgen_buf.extend_from_slice(gt_2bit_row);
             profiler::add_uncompressed_bytes_out(gt_2bit_row.len() as u64);
-            direct.send_chunks(vec![gt_2bit_row.to_vec()])?;
+            if self.pending_pgen_buf.len() >= PGEN_BATCH_BYTES {
+                self.flush_pending_pgen()?;
+            }
             self.written_sites += 1;
             return Ok(());
         }
 
-        let body = self
+        let _ = self
             .body_tmp_out
-            .as_mut()
+            .as_ref()
             .context("PlinkPgenWriter::write_header must be called before write_site")?;
         let ds_opt = want_ds.then(|| ds_u16_le_bytes.unwrap());
         self.rec_buf.clear();
@@ -1167,7 +1196,14 @@ impl PlinkPgenWriter {
         profiler::add_uncompressed_bytes_out(
             (gt_2bit_row.len() + ds_opt.map_or(0, <[u8]>::len)) as u64,
         );
-        body.send_chunks(vec![std::mem::take(&mut self.rec_buf)])?;
+        if self.pending_pgen_buf.capacity() == 0 {
+            self.pending_pgen_buf
+                .reserve(PGEN_BATCH_BYTES.max(self.rec_buf.len()));
+        }
+        self.pending_pgen_buf.extend_from_slice(&self.rec_buf);
+        if self.pending_pgen_buf.len() >= PGEN_BATCH_BYTES {
+            self.flush_pending_pgen()?;
+        }
         self.written_sites += 1;
         Ok(())
     }
@@ -1519,6 +1555,7 @@ impl ImputedWriter for PlinkPgenWriter {
             uncomp_bytes += uncomp;
             chunks.push(bytes);
         }
+        self.flush_pending_pgen()?;
         profiler::add_uncompressed_bytes_out(uncomp_bytes);
 
         if let Some(ref mut direct) = self.direct_pgen_out {
@@ -1568,6 +1605,7 @@ impl ImputedWriter for PlinkPgenWriter {
             self.any_dosage |= chunk.pgen_any_dosage;
         }
         if !chunk.primary.is_empty() {
+            self.flush_pending_pgen()?;
             if let Some(ref mut direct) = self.direct_pgen_out {
                 direct.send_chunks(vec![chunk.primary])?;
             } else {
@@ -1586,6 +1624,7 @@ impl ImputedWriter for PlinkPgenWriter {
         if self.finished {
             return Ok(());
         }
+        self.flush_pending_pgen()?;
         if let Some(ref mut pvar) = self.pvar_out {
             pvar.flush()?;
         }

@@ -589,7 +589,7 @@ fn run_gt_chunked_windows(
                             phased_targ.samples(),
                             n_c,
                             &mut site_metas,
-                            &mut shard_w,
+                            shard_w,
                         )?;
                     } else {
                         emit_phased_chunk_to_shard(
@@ -603,8 +603,8 @@ fn run_gt_chunked_windows(
                             &mut site_metas,
                             &mut shard_w,
                         )?;
+                        shard_w.flush()?;
                     }
-                    shard_w.flush()?;
                 }
                 if has_ref {
                     window.ref_gt = chunk_window.ref_gt.take();
@@ -810,7 +810,7 @@ fn run_gl_chunked_windows(
                             phased_chunk.samples(),
                             n_c,
                             &mut site_metas,
-                            &mut shard_w,
+                            shard_w,
                         )?;
                     } else {
                         emit_gv_chunk_to_shard(
@@ -825,8 +825,8 @@ fn run_gl_chunked_windows(
                             &mut site_metas,
                             &mut shard_w,
                         )?;
+                        shard_w.flush()?;
                     }
-                    shard_w.flush()?;
                 }
                 if has_ref {
                     window.ref_gt = chunk_window.ref_gt.take();
@@ -939,6 +939,55 @@ pub fn run_targ_only_chunked(
     Ok(summary)
 }
 
+struct AsyncShardWriter {
+    tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    handle: Option<std::thread::JoinHandle<Result<()>>>,
+}
+
+impl AsyncShardWriter {
+    fn new(mut w: BufWriter<File>) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
+        let handle = std::thread::Builder::new()
+            .name("beaglers-shard-wr".into())
+            .spawn(move || -> Result<()> {
+                while let Ok(bytes) = rx.recv() {
+                    if !bytes.is_empty() {
+                        w.write_all(&bytes)?;
+                    }
+                }
+                w.flush()?;
+                Ok(())
+            })
+            .expect("spawn shard writer thread");
+        Self {
+            tx: Some(tx),
+            handle: Some(handle),
+        }
+    }
+
+    #[inline]
+    fn send(&mut self, bytes: Vec<u8>) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.tx
+            .as_ref()
+            .context("AsyncShardWriter already finished")?
+            .send(bytes)
+            .map_err(|_| anyhow::anyhow!("shard writer thread terminated early"))
+    }
+
+    fn finish(mut self) -> Result<()> {
+        drop(self.tx.take());
+        if let Some(h) = self.handle.take() {
+            return h
+                .join()
+                .map_err(|_| anyhow::anyhow!("shard writer thread panicked"))?;
+        }
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn impute_chunk_to_shard(
     cfg: &Config,
@@ -951,95 +1000,101 @@ fn impute_chunk_to_shard(
     chunk_samples: &SampleTable,
     n_c: usize,
     site_metas: &mut Vec<WindowSiteMeta>,
-    shard_w: &mut BufWriter<File>,
+    shard_w: BufWriter<File>,
 ) -> Result<()> {
-    let imp_data =
-        ImpData::new_with_cohort_samples(cfg, chunk_window, phased_targ, full_samples)?
-            .with_targ_gv(targ_gv)?;
-    let win_start = chunk_window.indices.prev_splice;
-    let win_end = chunk_window.indices.next_splice;
-    let active = crate::imp::active_cluster_range(&imp_data, win_start, win_end);
-    if active.is_empty() {
-        return Ok(());
-    }
-    let ibs_haps = {
-        let _prof = profiler::guard_imp_setup();
-        ImpIbs::new(&imp_data)
-    };
-    let subwindows = plan_imp_subwindows(&imp_data, &ibs_haps, active);
-    let sub_cache = ImpSubwindowCache::new(cfg, imp_data.n_targ_haps(), subwindows.len());
-    let options = EmitOptions::from_config(cfg);
-    let ref_markers = imp_data.ref_gt().markers();
-    let mut site_cursor = 0usize;
+    let mut async_w = AsyncShardWriter::new(shard_w);
+    let run_res = (|| -> Result<()> {
+        let imp_data =
+            ImpData::new_with_cohort_samples(cfg, chunk_window, phased_targ, full_samples)?
+                .with_targ_gv(targ_gv)?;
+        let win_start = chunk_window.indices.prev_splice;
+        let win_end = chunk_window.indices.next_splice;
+        let active = crate::imp::active_cluster_range(&imp_data, win_start, win_end);
+        if active.is_empty() {
+            return Ok(());
+        }
+        let ibs_haps = {
+            let _prof = profiler::guard_imp_setup();
+            ImpIbs::new(&imp_data)
+        };
+        let subwindows = plan_imp_subwindows(&imp_data, &ibs_haps, active);
+        let sub_cache = ImpSubwindowCache::new(cfg, imp_data.n_targ_haps(), subwindows.len());
+        let options = EmitOptions::from_config(cfg);
+        let ref_markers = imp_data.ref_gt().markers();
+        let mut site_cursor = 0usize;
 
-    for (hmm_range, emit_range) in subwindows {
-        let sub_ref_start = cluster_ref_bounds(&imp_data, win_start, win_end, emit_range.start).0;
-        let sub_ref_end =
-            cluster_ref_bounds(&imp_data, win_start, win_end, emit_range.end - 1).2;
-        let state_probs = ImpLS::window_state_probs_with_ibs_cached(
-            &imp_data,
-            &ibs_haps,
-            hmm_range,
-            emit_range,
-            Some(&sub_cache),
-        );
-        stream_imputed_window_shard(
-            &imp_data,
-            &state_probs,
-            chrom_ids,
-            sub_ref_start,
-            sub_ref_end,
-            options,
-            fmt.hardcall_thresh(),
-            ChunkShardWorkerBufs::default,
-            |raw, bufs, out| {
-                encode_raw_site_to_buf(
-                    fmt,
-                    ref_markers,
-                    chrom_ids,
-                    chunk_samples,
-                    n_c,
-                    raw,
-                    bufs,
-                    out,
-                )
-            },
-            |site, bufs, out| {
-                encode_summary_site_to_buf(fmt, chunk_samples, n_c, site, bufs, out)
-            },
-            |task_out: ShardTaskOutput| {
-                let _prof = profiler::guard_output_write();
-                shard_w.write_all(&task_out.shard_bytes)?;
-                for i in 0..task_out.ref_markers.len() {
-                    let m = task_out.ref_markers[i] as usize;
-                    let (off, na) = task_out.al_spans[i];
-                    let off = off as usize;
-                    let na = na as usize;
-                    let s_probs = &task_out.sum_al_probs[off..off + na];
-                    let s_probs2 = &task_out.sum_al_probs2[off..off + na];
-                    record_or_accum_marker_meta(
-                        site_metas,
-                        site_cursor,
+        for (hmm_range, emit_range) in subwindows {
+            let sub_ref_start =
+                cluster_ref_bounds(&imp_data, win_start, win_end, emit_range.start).0;
+            let sub_ref_end =
+                cluster_ref_bounds(&imp_data, win_start, win_end, emit_range.end - 1).2;
+            let state_probs = ImpLS::window_state_probs_with_ibs_cached(
+                &imp_data,
+                &ibs_haps,
+                hmm_range,
+                emit_range,
+                Some(&sub_cache),
+            );
+            stream_imputed_window_shard(
+                &imp_data,
+                &state_probs,
+                chrom_ids,
+                sub_ref_start,
+                sub_ref_end,
+                options,
+                fmt.hardcall_thresh(),
+                ChunkShardWorkerBufs::default,
+                |raw, bufs, out| {
+                    encode_raw_site_to_buf(
+                        fmt,
                         ref_markers,
                         chrom_ids,
-                        m,
-                        task_out.imputed_flags[i] != 0,
-                        task_out.has_dosage_flags[i] != 0,
-                        task_out.has_ap,
-                        task_out.has_gp,
-                        true,
-                        imp_data.n_bio_haps_for_ref_marker(m) as f64,
-                        s_probs,
-                        s_probs2,
-                        task_out.gl_dr2_sums[i],
-                    );
-                    site_cursor += 1;
-                }
-                Ok(())
-            },
-        )?;
-    }
-    Ok(())
+                        chunk_samples,
+                        n_c,
+                        raw,
+                        bufs,
+                        out,
+                    )
+                },
+                |site, bufs, out| {
+                    encode_summary_site_to_buf(fmt, chunk_samples, n_c, site, bufs, out)
+                },
+                |task_out: ShardTaskOutput| {
+                    let _prof = profiler::guard_output_write();
+                    for i in 0..task_out.ref_markers.len() {
+                        let m = task_out.ref_markers[i] as usize;
+                        let (off, na) = task_out.al_spans[i];
+                        let off = off as usize;
+                        let na = na as usize;
+                        let s_probs = &task_out.sum_al_probs[off..off + na];
+                        let s_probs2 = &task_out.sum_al_probs2[off..off + na];
+                        record_or_accum_marker_meta(
+                            site_metas,
+                            site_cursor,
+                            ref_markers,
+                            chrom_ids,
+                            m,
+                            task_out.imputed_flags[i] != 0,
+                            task_out.has_dosage_flags[i] != 0,
+                            task_out.has_ap,
+                            task_out.has_gp,
+                            true,
+                            imp_data.n_bio_haps_for_ref_marker(m) as f64,
+                            s_probs,
+                            s_probs2,
+                            task_out.gl_dr2_sums[i],
+                        );
+                        site_cursor += 1;
+                    }
+                    async_w.send(task_out.shard_bytes)
+                },
+            )?;
+        }
+        Ok(())
+    })();
+    let finish_res = async_w.finish();
+    run_res?;
+    finish_res
 }
 
 #[allow(clippy::too_many_arguments)]
