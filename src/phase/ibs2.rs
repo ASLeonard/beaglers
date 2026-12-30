@@ -669,16 +669,28 @@ const COMPACT_SAMPLE_BITS: u32 = 18;
 const COMPACT_MAX_SAMPLES: usize = 1 << COMPACT_SAMPLE_BITS;
 const COMPACT_MARKER_BITS: u32 = 13;
 const COMPACT_MAX_MARKERS: usize = 1 << COMPACT_MARKER_BITS;
-const COMPACT_KEY_MASK: u64 = (1u64 << (COMPACT_SAMPLE_BITS * 2)) - 1;
-const COMPACT_MARKER_MASK: u64 = (1u64 << COMPACT_MARKER_BITS) - 1;
 const COMPACT_OV_OFF_BITS: u32 = 27;
 const COMPACT_MAX_OV_LEN: usize = 1 << COMPACT_OV_OFF_BITS;
-const COMPACT_OV_OFF_MASK: u64 = (1u64 << COMPACT_OV_OFF_BITS) - 1;
+
+const COMPACT21_SAMPLE_BITS: u32 = 21;
+const COMPACT21_MAX_SAMPLES: usize = 1 << COMPACT21_SAMPLE_BITS;
+const COMPACT21_MARKER_BITS: u32 = 10;
+const COMPACT21_MAX_MARKERS: usize = 1 << COMPACT21_MARKER_BITS;
+const COMPACT21_OV_OFF_BITS: u32 = 21;
+const COMPACT21_MAX_OV_LEN: usize = 1 << COMPACT21_OV_OFF_BITS;
+
 const COMPACT_OV_FLAG: u64 = 1u64 << 63;
 
 const WIDE_VAL_MASK: u64 = 0x7FFF_FFFF;
 const WIDE_OV_FLAG: u64 = 1u64 << 31;
 const OV_LAST_FLAG: u64 = 1u64 << 63;
+
+const _: () = {
+    assert!(COMPACT_SAMPLE_BITS * 2 + COMPACT_MARKER_BITS * 2 <= 63);
+    assert!(COMPACT_SAMPLE_BITS * 2 + COMPACT_OV_OFF_BITS <= 63);
+    assert!(COMPACT21_SAMPLE_BITS * 2 + COMPACT21_MARKER_BITS * 2 <= 63);
+    assert!(COMPACT21_SAMPLE_BITS * 2 + COMPACT21_OV_OFF_BITS <= 63);
+};
 
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy)]
@@ -726,10 +738,95 @@ const _: () = {
     assert!(std::mem::align_of::<AtomicWideBucket>() == 64);
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompactTier {
+    Compact8,
+    Compact21,
+    Wide16,
+}
+
+enum AtomicTableView<'a> {
+    Empty,
+    Compact8(&'a [AtomicCompactBucket]),
+    Compact21(&'a [AtomicCompactBucket]),
+    Wide16(&'a [AtomicWideBucket]),
+}
+
+struct EpochInsertView<'a> {
+    table: AtomicTableView<'a>,
+    overflow: &'a [AtomicU64],
+    has_segs: &'a [AtomicU64],
+}
+
+impl<'a> EpochInsertView<'a> {
+    fn new(table: &'a mut Ibs2Table, overflow: &'a mut [u64], has_segs: &'a mut [u64]) -> Self {
+        let ov_len = overflow.len();
+        // SAFETY: `overflow` and `has_segs` are uniquely borrowed for `'a`, and `AtomicU64`
+        // shares identical size and alignment with `u64`.
+        let atomic_ov = unsafe {
+            std::slice::from_raw_parts(
+                overflow
+                    .as_mut_ptr()
+                    .try_cast_aligned::<AtomicU64>()
+                    .expect("aligned AtomicU64 overflow slice"),
+                ov_len,
+            )
+        };
+        let atomic_has = if has_segs.is_empty() {
+            &[]
+        } else {
+            unsafe {
+                std::slice::from_raw_parts(
+                    has_segs
+                        .as_mut_ptr()
+                        .try_cast_aligned::<AtomicU64>()
+                        .expect("aligned AtomicU64 has_segs slice"),
+                    has_segs.len(),
+                )
+            }
+        };
+        // SAFETY: `CompactBucket`/`AtomicCompactBucket` and `WideBucket`/`AtomicWideBucket`
+        // share identical 64-byte C layouts (`u64` / `AtomicU64`).
+        let tv = match table {
+            Ibs2Table::Empty => AtomicTableView::Empty,
+            Ibs2Table::Compact8(b) => AtomicTableView::Compact8(unsafe {
+                std::slice::from_raw_parts(
+                    b.as_mut_ptr()
+                        .try_cast_aligned::<AtomicCompactBucket>()
+                        .expect("aligned AtomicCompactBucket slice"),
+                    b.len(),
+                )
+            }),
+            Ibs2Table::Compact21(b) => AtomicTableView::Compact21(unsafe {
+                std::slice::from_raw_parts(
+                    b.as_mut_ptr()
+                        .try_cast_aligned::<AtomicCompactBucket>()
+                        .expect("aligned AtomicCompactBucket slice"),
+                    b.len(),
+                )
+            }),
+            Ibs2Table::Wide16(b) => AtomicTableView::Wide16(unsafe {
+                std::slice::from_raw_parts(
+                    b.as_mut_ptr()
+                        .try_cast_aligned::<AtomicWideBucket>()
+                        .expect("aligned AtomicWideBucket slice"),
+                    b.len(),
+                )
+            }),
+        };
+        Self {
+            table: tv,
+            overflow: atomic_ov,
+            has_segs: atomic_has,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Ibs2Table {
     Empty,
     Compact8(Vec<CompactBucket>),
+    Compact21(Vec<CompactBucket>),
     Wide16(Vec<WideBucket>),
 }
 
@@ -841,13 +938,52 @@ fn prefetch_table(table: &Ibs2Table, lo: u32, hi: u32) {
     let h = hash_pair(lo, hi);
     match table {
         Ibs2Table::Empty => {}
-        Ibs2Table::Compact8(buckets) => {
+        Ibs2Table::Compact8(buckets) | Ibs2Table::Compact21(buckets) => {
             let b = fast_range(h, buckets.len());
             prefetch_read(&buckets[b]);
         }
         Ibs2Table::Wide16(buckets) => {
             let b = fast_range(h, buckets.len());
             prefetch_read(&buckets[b]);
+        }
+    }
+}
+
+#[inline(always)]
+fn query_compact_range<const SAMPLE_BITS: u32, const MARKER_BITS: u32, const OV_BITS: u32>(
+    buckets: &[CompactBucket],
+    overflow: &[u64],
+    h: u64,
+    lo: u32,
+    hi: u32,
+    start_u32: u32,
+    incl_end_u32: u32,
+) -> bool {
+    let key_mask = (1u64 << (SAMPLE_BITS * 2)) - 1;
+    let marker_mask = (1u64 << MARKER_BITS) - 1;
+    let ov_mask = (1u64 << OV_BITS) - 1;
+    let n_buckets = buckets.len();
+    let mut b = fast_range(h, n_buckets);
+    let pair_key = ((lo as u64) << SAMPLE_BITS) | (hi as u64);
+    loop {
+        for &slot in &buckets[b].slots {
+            if slot == 0 {
+                return false;
+            }
+            if (slot & key_mask) == pair_key {
+                if (slot & COMPACT_OV_FLAG) == 0 {
+                    let seg_start = ((slot >> (SAMPLE_BITS * 2)) & marker_mask) as u32;
+                    let seg_end =
+                        ((slot >> (SAMPLE_BITS * 2 + MARKER_BITS)) & marker_mask) as u32;
+                    return start_u32 <= seg_end && seg_start <= incl_end_u32;
+                }
+                let ov_off = ((slot >> (SAMPLE_BITS * 2)) & ov_mask) as usize;
+                return check_overflow_until_last(overflow, ov_off, start_u32, incl_end_u32);
+            }
+        }
+        b += 1;
+        if b == n_buckets {
+            b = 0;
         }
     }
 }
@@ -864,36 +1000,16 @@ fn query_table_range(
     let h = hash_pair(lo, hi);
     match table {
         Ibs2Table::Empty => false,
-        Ibs2Table::Compact8(buckets) => {
-            let n_buckets = buckets.len();
-            let mut b = fast_range(h, n_buckets);
-            let pair_key = ((lo as u64) << COMPACT_SAMPLE_BITS) | (hi as u64);
-            loop {
-                for &slot in &buckets[b].slots {
-                    if slot == 0 {
-                        return false;
-                    }
-                    if (slot & COMPACT_KEY_MASK) == pair_key {
-                        if (slot & COMPACT_OV_FLAG) == 0 {
-                            let seg_start =
-                                ((slot >> (COMPACT_SAMPLE_BITS * 2)) & COMPACT_MARKER_MASK) as u32;
-                            let seg_end = ((slot
-                                >> (COMPACT_SAMPLE_BITS * 2 + COMPACT_MARKER_BITS))
-                                & COMPACT_MARKER_MASK)
-                                as u32;
-                            return start_u32 <= seg_end && seg_start <= incl_end_u32;
-                        }
-                        let ov_off =
-                            ((slot >> (COMPACT_SAMPLE_BITS * 2)) & COMPACT_OV_OFF_MASK) as usize;
-                        return check_overflow_until_last(overflow, ov_off, start_u32, incl_end_u32);
-                    }
-                }
-                b += 1;
-                if b == n_buckets {
-                    b = 0;
-                }
-            }
-        }
+        Ibs2Table::Compact8(buckets) => query_compact_range::<
+            COMPACT_SAMPLE_BITS,
+            COMPACT_MARKER_BITS,
+            COMPACT_OV_OFF_BITS,
+        >(buckets, overflow, h, lo, hi, start_u32, incl_end_u32),
+        Ibs2Table::Compact21(buckets) => query_compact_range::<
+            COMPACT21_SAMPLE_BITS,
+            COMPACT21_MARKER_BITS,
+            COMPACT21_OV_OFF_BITS,
+        >(buckets, overflow, h, lo, hi, start_u32, incl_end_u32),
         Ibs2Table::Wide16(buckets) => {
             let n_buckets = buckets.len();
             let mut b = fast_range(h, n_buckets);
@@ -1112,6 +1228,205 @@ impl Ibs2 {
         Self::from_upper_segs_impl(n_markers, n_samples, upper_segs, false).0
     }
 
+    fn choose_compact_tier(
+        n_coords: usize,
+        n_samples: usize,
+        total_ov: usize,
+        force_wide: bool,
+    ) -> CompactTier {
+        if force_wide {
+            CompactTier::Wide16
+        } else if n_samples <= COMPACT_MAX_SAMPLES
+            && n_coords <= COMPACT_MAX_MARKERS
+            && total_ov < COMPACT_MAX_OV_LEN
+        {
+            CompactTier::Compact8
+        } else if n_samples <= COMPACT21_MAX_SAMPLES
+            && n_coords <= COMPACT21_MAX_MARKERS
+            && total_ov < COMPACT21_MAX_OV_LEN
+        {
+            CompactTier::Compact21
+        } else {
+            CompactTier::Wide16
+        }
+    }
+
+    fn alloc_empty_epoch(
+        n_coords: usize,
+        n_samples: usize,
+        n_unique_pairs: usize,
+        total_ov: usize,
+        force_wide: bool,
+        track_has_segs: bool,
+    ) -> (Ibs2Table, Vec<u64>, Vec<u64>, CompactTier) {
+        if n_unique_pairs == 0 {
+            return (Ibs2Table::Empty, Vec::new(), Vec::new(), CompactTier::Wide16);
+        }
+        let overflow = vec![0u64; total_ov];
+        let has_segs = if track_has_segs {
+            vec![0u64; n_samples.div_ceil(64)]
+        } else {
+            Vec::new()
+        };
+        let tier = Self::choose_compact_tier(n_coords, n_samples, total_ov, force_wide);
+        let table = match tier {
+            CompactTier::Compact8 => {
+                let n_buckets = (n_unique_pairs / 4) + 1;
+                Ibs2Table::Compact8(vec![CompactBucket::ZERO; n_buckets])
+            }
+            CompactTier::Compact21 => {
+                let n_buckets = (n_unique_pairs / 4) + 1;
+                Ibs2Table::Compact21(vec![CompactBucket::ZERO; n_buckets])
+            }
+            CompactTier::Wide16 => {
+                assert!(
+                    n_coords <= WIDE_VAL_MASK as usize,
+                    "Ibs2 Wide16 marker count {n_coords} exceeds 31-bit limit"
+                );
+                assert!(
+                    total_ov <= WIDE_VAL_MASK as usize,
+                    "Ibs2 Wide16 overflow length {total_ov} exceeds 31-bit limit"
+                );
+                let n_buckets = (n_unique_pairs / 2) + 1;
+                Ibs2Table::Wide16(vec![WideBucket::ZERO; n_buckets])
+            }
+        };
+        (table, overflow, has_segs, tier)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_compact_run<const SAMPLE_BITS: u32, const MARKER_BITS: u32>(
+        atomic_buckets: &[AtomicCompactBucket],
+        atomic_ov: &[AtomicU64],
+        lo_u32: u32,
+        hi: u32,
+        run: &[SampleSeg],
+        start_sub: u32,
+        end_sub: u32,
+        ov_cursor: &mut usize,
+    ) {
+        let n_buckets = atomic_buckets.len();
+        let run_len = run.len();
+        let pair_key = ((lo_u32 as u64) << SAMPLE_BITS) | (hi as u64);
+        let slot_val = if run_len == 1 {
+            let ss = run[0];
+            let ls = ss.start.max(start_sub) - start_sub;
+            let le = ss.incl_end.min(end_sub) - start_sub;
+            pair_key
+                | ((ls as u64) << (SAMPLE_BITS * 2))
+                | ((le as u64) << (SAMPLE_BITS * 2 + MARKER_BITS))
+        } else {
+            let ov_off = *ov_cursor;
+            for (idx, ss) in run.iter().enumerate() {
+                let ls = ss.start.max(start_sub) - start_sub;
+                let le = ss.incl_end.min(end_sub) - start_sub;
+                atomic_ov[*ov_cursor].store(
+                    pack_span(ls, le, idx + 1 == run_len),
+                    AtomicOrdering::Relaxed,
+                );
+                *ov_cursor += 1;
+            }
+            COMPACT_OV_FLAG | pair_key | ((ov_off as u64) << (SAMPLE_BITS * 2))
+        };
+        linear_probe_insert(n_buckets, lo_u32, hi, |b| {
+            atomic_buckets[b].slots.iter().any(|slot| {
+                slot.compare_exchange(
+                    0,
+                    slot_val,
+                    AtomicOrdering::Relaxed,
+                    AtomicOrdering::Relaxed,
+                )
+                .is_ok()
+            })
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_run_into_view(
+        view: &EpochInsertView<'_>,
+        lo: usize,
+        hi: u32,
+        run: &[SampleSeg],
+        start_sub: u32,
+        end_sub: u32,
+        ov_cursor: &mut usize,
+    ) {
+        if !view.has_segs.is_empty() {
+            view.has_segs[lo >> 6].fetch_or(1u64 << (lo & 63), AtomicOrdering::Relaxed);
+            let h = hi as usize;
+            view.has_segs[h >> 6].fetch_or(1u64 << (h & 63), AtomicOrdering::Relaxed);
+        }
+        let lo_u32 = lo as u32;
+        match view.table {
+            AtomicTableView::Empty => {}
+            AtomicTableView::Compact8(atomic_buckets) => {
+                Self::insert_compact_run::<COMPACT_SAMPLE_BITS, COMPACT_MARKER_BITS>(
+                    atomic_buckets,
+                    view.overflow,
+                    lo_u32,
+                    hi,
+                    run,
+                    start_sub,
+                    end_sub,
+                    ov_cursor,
+                );
+            }
+            AtomicTableView::Compact21(atomic_buckets) => {
+                Self::insert_compact_run::<COMPACT21_SAMPLE_BITS, COMPACT21_MARKER_BITS>(
+                    atomic_buckets,
+                    view.overflow,
+                    lo_u32,
+                    hi,
+                    run,
+                    start_sub,
+                    end_sub,
+                    ov_cursor,
+                );
+            }
+            AtomicTableView::Wide16(atomic_buckets) => {
+                let n_buckets = atomic_buckets.len();
+                let run_len = run.len();
+                let pair_key = ((lo_u32 as u64) << 32) | (hi as u64);
+                let span_val = if run_len == 1 {
+                    let ss = run[0];
+                    let ls = ss.start.max(start_sub) - start_sub;
+                    let le = ss.incl_end.min(end_sub) - start_sub;
+                    pack_span(ls, le, true) & !(OV_LAST_FLAG)
+                } else {
+                    let ov_off = *ov_cursor;
+                    for (idx, ss) in run.iter().enumerate() {
+                        let ls = ss.start.max(start_sub) - start_sub;
+                        let le = ss.incl_end.min(end_sub) - start_sub;
+                        view.overflow[*ov_cursor].store(
+                            pack_span(ls, le, idx + 1 == run_len),
+                            AtomicOrdering::Relaxed,
+                        );
+                        *ov_cursor += 1;
+                    }
+                    (ov_off as u64) | WIDE_OV_FLAG
+                };
+                linear_probe_insert(n_buckets, lo_u32, hi, |b| {
+                    for k in 0..4 {
+                        if atomic_buckets[b].keys[k]
+                            .compare_exchange(
+                                0,
+                                pair_key,
+                                AtomicOrdering::Relaxed,
+                                AtomicOrdering::Relaxed,
+                            )
+                            .is_ok()
+                        {
+                            atomic_buckets[b].spans[k]
+                                .store(span_val, AtomicOrdering::Relaxed);
+                            return true;
+                        }
+                    }
+                    false
+                });
+            }
+        }
+    }
+
     fn build_table_from_upper_segs(
         n_coords: usize,
         n_samples: usize,
@@ -1144,274 +1459,116 @@ impl Ibs2 {
             total_ov += ov_len;
         }
 
-        if n_unique_pairs == 0 {
-            return (Ibs2Table::Empty, Vec::new(), Vec::new());
+        let (mut table, mut overflow, mut has_segs, _tier) = Self::alloc_empty_epoch(
+            n_coords,
+            n_samples,
+            n_unique_pairs,
+            total_ov,
+            force_wide,
+            track_has_segs,
+        );
+        if matches!(table, Ibs2Table::Empty) {
+            return (table, overflow, has_segs);
         }
 
-        let mut overflow = vec![0u64; total_ov];
-        let mut has_segs = if track_has_segs {
-            vec![0u64; n_samples.div_ceil(64)]
-        } else {
-            Vec::new()
-        };
-
-        let use_compact = !force_wide
-            && n_samples <= COMPACT_MAX_SAMPLES
-            && n_coords <= COMPACT_MAX_MARKERS
-            && total_ov < COMPACT_MAX_OV_LEN;
-
-        let table = if use_compact {
-            let n_buckets = (n_unique_pairs / 4) + 1;
-            let mut buckets = vec![CompactBucket::ZERO; n_buckets];
-            {
-                // SAFETY: `buckets` is uniquely borrowed here, `CompactBucket` and
-                // `AtomicCompactBucket` share identical 64-byte C layout (`u64` / `AtomicU64`),
-                // `overflow` slots in `ov_base[lo]..ov_base[lo] + per_lo[lo].1` are disjoint
-                // per `lo`, and every `(lo, hi)` pair is unique.
-                let atomic_buckets = unsafe {
-                    std::slice::from_raw_parts(
-                        buckets
-                            .as_mut_ptr()
-                            .try_cast_aligned::<AtomicCompactBucket>()
-                            .expect("aligned AtomicCompactBucket slice"),
-                        n_buckets,
-                    )
-                };
-                let atomic_ov = unsafe {
-                    std::slice::from_raw_parts(
-                        overflow
-                            .as_mut_ptr()
-                            .try_cast_aligned::<AtomicU64>()
-                            .expect("aligned AtomicU64 overflow slice"),
-                        total_ov,
-                    )
-                };
-                let atomic_has = if track_has_segs {
-                    Some(unsafe {
-                        std::slice::from_raw_parts(
-                            has_segs
-                                .as_mut_ptr()
-                                .try_cast_aligned::<AtomicU64>()
-                                .expect("aligned AtomicU64 has_segs slice"),
-                            has_segs.len(),
-                        )
-                    })
-                } else {
-                    None
-                };
-                upper_segs.par_iter().enumerate().for_each(|(lo, segs)| {
-                    if segs.is_empty() {
-                        return;
-                    }
-                    if let Some(bits) = atomic_has {
-                        bits[lo >> 6].fetch_or(1u64 << (lo & 63), AtomicOrdering::Relaxed);
-                    }
-                    let lo_u32 = lo as u32;
-                    let mut ov_cursor = ov_base[lo];
-                    for run in segs.chunk_by(|a, b| a.sample == b.sample) {
-                        let hi = run[0].sample;
-                        if let Some(bits) = atomic_has {
-                            let h = hi as usize;
-                            bits[h >> 6].fetch_or(1u64 << (h & 63), AtomicOrdering::Relaxed);
-                        }
-                        let run_len = run.len();
-                        let pair_key = ((lo_u32 as u64) << COMPACT_SAMPLE_BITS) | (hi as u64);
-                        let slot_val = if run_len == 1 {
-                            let ss = run[0];
-                            pair_key
-                                | ((ss.start as u64) << (COMPACT_SAMPLE_BITS * 2))
-                                | ((ss.incl_end as u64)
-                                    << (COMPACT_SAMPLE_BITS * 2 + COMPACT_MARKER_BITS))
-                        } else {
-                            let ov_off = ov_cursor;
-                            for (idx, ss) in run.iter().enumerate() {
-                                atomic_ov[ov_cursor].store(
-                                    pack_span(ss.start, ss.incl_end, idx + 1 == run_len),
-                                    AtomicOrdering::Relaxed,
-                                );
-                                ov_cursor += 1;
-                            }
-                            COMPACT_OV_FLAG
-                                | pair_key
-                                | ((ov_off as u64) << (COMPACT_SAMPLE_BITS * 2))
-                        };
-                        linear_probe_insert(n_buckets, lo_u32, hi, |b| {
-                            atomic_buckets[b].slots.iter().any(|slot| {
-                                slot.compare_exchange(
-                                    0,
-                                    slot_val,
-                                    AtomicOrdering::Relaxed,
-                                    AtomicOrdering::Relaxed,
-                                )
-                                .is_ok()
-                            })
-                        });
-                    }
-                });
-            }
-            Ibs2Table::Compact8(buckets)
-        } else {
-            assert!(
-                n_coords <= WIDE_VAL_MASK as usize,
-                "Ibs2 Wide16 marker count {n_coords} exceeds 31-bit limit"
-            );
-            assert!(
-                total_ov <= WIDE_VAL_MASK as usize,
-                "Ibs2 Wide16 overflow length {total_ov} exceeds 31-bit limit"
-            );
-            let n_buckets = (n_unique_pairs / 2) + 1;
-            let mut buckets = vec![WideBucket::ZERO; n_buckets];
-            {
-                // SAFETY: `buckets` is uniquely borrowed here, `WideBucket` and
-                // `AtomicWideBucket` share identical 64-byte C layout (`u64` / `AtomicU64`),
-                // `overflow` slots per `lo` are disjoint, and every thread writes `spans[k]`
-                // only for the `keys[k]` slot it claimed.
-                let atomic_buckets = unsafe {
-                    std::slice::from_raw_parts(
-                        buckets
-                            .as_mut_ptr()
-                            .try_cast_aligned::<AtomicWideBucket>()
-                            .expect("aligned AtomicWideBucket slice"),
-                        n_buckets,
-                    )
-                };
-                let atomic_ov = unsafe {
-                    std::slice::from_raw_parts(
-                        overflow
-                            .as_mut_ptr()
-                            .try_cast_aligned::<AtomicU64>()
-                            .expect("aligned AtomicU64 overflow slice"),
-                        total_ov,
-                    )
-                };
-                let atomic_has = if track_has_segs {
-                    Some(unsafe {
-                        std::slice::from_raw_parts(
-                            has_segs
-                                .as_mut_ptr()
-                                .try_cast_aligned::<AtomicU64>()
-                                .expect("aligned AtomicU64 has_segs slice"),
-                            has_segs.len(),
-                        )
-                    })
-                } else {
-                    None
-                };
-                upper_segs.par_iter().enumerate().for_each(|(lo, segs)| {
-                    if segs.is_empty() {
-                        return;
-                    }
-                    if let Some(bits) = atomic_has {
-                        bits[lo >> 6].fetch_or(1u64 << (lo & 63), AtomicOrdering::Relaxed);
-                    }
-                    let lo_u32 = lo as u32;
-                    let mut ov_cursor = ov_base[lo];
-                    for run in segs.chunk_by(|a, b| a.sample == b.sample) {
-                        let hi = run[0].sample;
-                        if let Some(bits) = atomic_has {
-                            let h = hi as usize;
-                            bits[h >> 6].fetch_or(1u64 << (h & 63), AtomicOrdering::Relaxed);
-                        }
-                        let run_len = run.len();
-                        let pair_key = ((lo_u32 as u64) << 32) | (hi as u64);
-                        let span_val = if run_len == 1 {
-                            let ss = run[0];
-                            pack_span(ss.start, ss.incl_end, true) & !(OV_LAST_FLAG)
-                        } else {
-                            let ov_off = ov_cursor;
-                            for (idx, ss) in run.iter().enumerate() {
-                                atomic_ov[ov_cursor].store(
-                                    pack_span(ss.start, ss.incl_end, idx + 1 == run_len),
-                                    AtomicOrdering::Relaxed,
-                                );
-                                ov_cursor += 1;
-                            }
-                            (ov_off as u64) | WIDE_OV_FLAG
-                        };
-                        linear_probe_insert(n_buckets, lo_u32, hi, |b| {
-                            for k in 0..4 {
-                                if atomic_buckets[b].keys[k]
-                                    .compare_exchange(
-                                        0,
-                                        pair_key,
-                                        AtomicOrdering::Relaxed,
-                                        AtomicOrdering::Relaxed,
-                                    )
-                                    .is_ok()
-                                {
-                                    atomic_buckets[b].spans[k]
-                                        .store(span_val, AtomicOrdering::Relaxed);
-                                    return true;
-                                }
-                            }
-                            false
-                        });
-                    }
-                });
-            }
-            Ibs2Table::Wide16(buckets)
-        };
+        {
+            let view = EpochInsertView::new(&mut table, &mut overflow, &mut has_segs);
+            upper_segs.par_iter().enumerate().for_each(|(lo, segs)| {
+                if segs.is_empty() {
+                    return;
+                }
+                let mut ov_cursor = ov_base[lo];
+                for run in segs.chunk_by(|a, b| a.sample == b.sample) {
+                    Self::insert_run_into_view(
+                        &view,
+                        lo,
+                        run[0].sample,
+                        run,
+                        0,
+                        u32::MAX,
+                        &mut ov_cursor,
+                    );
+                }
+            });
+        }
         (table, overflow, has_segs)
     }
 
     fn choose_epoch_count(
         n_markers: usize,
+        n_samples: usize,
         upper_segs: &[Vec<SampleSeg>],
         n_unique_pairs: usize,
     ) -> usize {
         if n_markers < 128 || n_unique_pairs == 0 {
             return 1;
         }
-        let len2 = n_markers.div_ceil(2);
-        let len4 = n_markers.div_ceil(4);
-        let len8 = n_markers.div_ceil(8);
-        let check4 = n_markers >= 64 * 4;
-        let check8 = n_markers >= 64 * 8;
-        let (e2, e4, e8) = upper_segs
+        let need_compact21 =
+            n_samples > COMPACT_MAX_SAMPLES && n_samples <= COMPACT21_MAX_SAMPLES;
+        let max_k = if need_compact21 || n_markers >= 16_384 { 5 } else { 3 };
+        const CANDIDATES: [usize; 5] = [2, 4, 8, 16, 32];
+        let lens = CANDIDATES.map(|e| n_markers.div_ceil(e));
+        let enabled = [
+            true,
+            n_markers >= 64 * 4,
+            n_markers >= 64 * 8,
+            max_k > 3 && n_markers >= 64 * 16,
+            max_k > 4 && n_markers >= 64 * 32,
+        ];
+        let counts = upper_segs
             .par_iter()
             .map(|segs| {
-                let mut c2 = 0usize;
-                let mut c4 = 0usize;
-                let mut c8 = 0usize;
+                let mut c = [0usize; 5];
                 for run in segs.chunk_by(|a, b| a.sample == b.sample) {
-                    let mut m2 = 0u8;
-                    let mut m4 = 0u8;
-                    let mut m8 = 0u8;
+                    let mut masks = [0u32; 5];
                     for ss in run {
                         let s = ss.start as usize;
                         let e = ss.incl_end as usize;
-                        let a2 = s / len2;
-                        let b2 = e / len2;
-                        m2 |= ((1u8 << (b2 - a2 + 1)) - 1) << a2;
-                        if check4 {
-                            let a4 = s / len4;
-                            let b4 = e / len4;
-                            m4 |= ((1u8 << (b4 - a4 + 1)) - 1) << a4;
-                        }
-                        if check8 {
-                            let a8 = s / len8;
-                            let b8 = e / len8;
-                            m8 |= (((1u16 << (b8 - a8 + 1)) - 1) << a8) as u8;
+                        for k in 0..max_k {
+                            if enabled[k] {
+                                let ak = s / lens[k];
+                                let bk = e / lens[k];
+                                let span = bk - ak + 1;
+                                let bits = if span >= 32 {
+                                    u32::MAX
+                                } else {
+                                    ((1u32 << span) - 1) << ak
+                                };
+                                masks[k] |= bits;
+                            }
                         }
                     }
-                    c2 += m2.count_ones() as usize;
-                    c4 += m4.count_ones() as usize;
-                    c8 += m8.count_ones() as usize;
+                    for k in 0..max_k {
+                        c[k] += masks[k].count_ones() as usize;
+                    }
                 }
-                (c2, c4, c8)
+                c
             })
-            .reduce(|| (0, 0, 0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
+            .reduce(
+                || [0usize; 5],
+                |mut a, b| {
+                    for k in 0..max_k {
+                        a[k] += b[k];
+                    }
+                    a
+                },
+            );
 
         let limit = (n_unique_pairs * 3) / 2;
-        if check8 && e8 <= limit {
-            8
-        } else if check4 && e4 <= limit {
-            4
-        } else if e2 <= limit {
-            2
-        } else {
-            1
+        if need_compact21 {
+            // Prefer the smallest epoch count that fits Compact21's 1,024-coord limit.
+            for k in 0..max_k {
+                if enabled[k] && lens[k] <= COMPACT21_MAX_MARKERS && counts[k] <= limit * 2 {
+                    return CANDIDATES[k];
+                }
+            }
         }
+        for k in (0..max_k).rev() {
+            if enabled[k] && counts[k] <= limit {
+                return CANDIDATES[k];
+            }
+        }
+        1
     }
 
     fn from_upper_segs_impl(
@@ -1478,7 +1635,7 @@ impl Ibs2 {
             if force_wide {
                 1
             } else {
-                Self::choose_epoch_count(n_markers, upper_segs, n_unique_pairs)
+                Self::choose_epoch_count(n_markers, n_samples, upper_segs, n_unique_pairs)
             }
         });
 
@@ -1488,46 +1645,196 @@ impl Ibs2 {
             Ibs2Storage::Single { table, overflow }
         } else {
             let epoch_len = n_markers.div_ceil(n_epochs);
-            let epochs: Vec<EpochTable> = (0..n_epochs)
-                .map(|e| {
-                    let e_start = e * epoch_len;
-                    let e_end = ((e + 1) * epoch_len).min(n_markers);
-                    let e_len = e_end - e_start;
-                    let e_incl_end = (e_end - 1) as u32;
-                    let e_start_u32 = e_start as u32;
-                    let epoch_upper: Vec<Vec<SampleSeg>> = upper_segs
-                        .par_iter()
-                        .map(|segs| {
-                            let mut out = Vec::new();
-                            for &ss in segs {
-                                if ss.incl_end >= e_start_u32 && ss.start <= e_incl_end {
-                                    let ls = ss.start.max(e_start_u32) - e_start_u32;
-                                    let le = ss.incl_end.min(e_incl_end) - e_start_u32;
-                                    out.push(SampleSeg {
-                                        sample: ss.sample,
-                                        start: ls,
-                                        incl_end: le,
-                                    });
+            let mut ep_bounds: Vec<(u32, u32)> = Vec::with_capacity(n_epochs);
+            for e in 0..n_epochs {
+                let e_start = (e * epoch_len) as u32;
+                let e_end = (((e + 1) * epoch_len).min(n_markers) - 1) as u32;
+                ep_bounds.push((e_start, e_end));
+            }
+            // Single parallel pass counting (n_pairs, ov_len) for all epochs at once.
+            let per_lo_ep: Vec<Vec<(u32, u32)>> = if n_epochs <= 8 {
+                let ep_len_u32 = epoch_len as u32;
+                let flat: Vec<[(u32, u32); 8]> = upper_segs
+                    .par_iter()
+                    .map(|segs| {
+                        let mut counts = [(0u32, 0u32); 8];
+                        if segs.is_empty() {
+                            return counts;
+                        }
+                        for run in segs.chunk_by(|a, b| a.sample == b.sample) {
+                            if run.len() == 1 {
+                                let ss = run[0];
+                                let ea = (ss.start / ep_len_u32) as usize;
+                                let eb = ((ss.incl_end / ep_len_u32) as usize).min(n_epochs - 1);
+                                for c in &mut counts[ea..=eb] {
+                                    c.0 += 1;
+                                }
+                            } else {
+                                let mut per_e = [0u32; 8];
+                                let mut touched = 0u8;
+                                for ss in run {
+                                    let ea = (ss.start / ep_len_u32) as usize;
+                                    let eb =
+                                        ((ss.incl_end / ep_len_u32) as usize).min(n_epochs - 1);
+                                    for (e, slot) in per_e.iter_mut().enumerate().take(eb + 1).skip(ea)
+                                    {
+                                        *slot += 1;
+                                        touched |= 1u8 << e;
+                                    }
+                                }
+                                let mut m = touched;
+                                while m != 0 {
+                                    let e = m.trailing_zeros() as usize;
+                                    let cnt = per_e[e];
+                                    counts[e].0 += 1;
+                                    if cnt >= 2 {
+                                        counts[e].1 += cnt;
+                                    }
+                                    m &= m - 1;
                                 }
                             }
-                            out
-                        })
-                        .collect();
-                    let (table, overflow, has_segs) = Self::build_table_from_upper_segs(
-                        e_len,
-                        n_samples,
-                        &epoch_upper,
-                        force_wide,
-                        true,
-                    );
-                    EpochTable {
-                        has_segs,
-                        table,
-                        overflow,
+                        }
+                        counts
+                    })
+                    .collect();
+                let mut ep_pairs = vec![0usize; n_epochs];
+                let mut ep_ov = vec![0usize; n_epochs];
+                let mut ep_ov_base: Vec<Vec<usize>> = vec![vec![0usize; n_samples]; n_epochs];
+                for (lo, counts) in flat.iter().enumerate() {
+                    for e in 0..n_epochs {
+                        ep_ov_base[e][lo] = ep_ov[e];
+                        ep_pairs[e] += counts[e].0 as usize;
+                        ep_ov[e] += counts[e].1 as usize;
                     }
-                })
-                .collect();
-            Ibs2Storage::Epoched { epoch_len, epochs }
+                }
+                drop(flat);
+                return Self::finish_epoched(
+                    n_markers,
+                    n_samples,
+                    upper_segs,
+                    force_wide,
+                    epoch_len,
+                    &ep_bounds,
+                    &ep_pairs,
+                    &ep_ov,
+                    &ep_ov_base,
+                    seg_counts,
+                    total_directed_segs,
+                );
+            } else if n_epochs <= 32 {
+                let flat: Vec<[(u32, u32); 32]> = upper_segs
+                    .par_iter()
+                    .map(|segs| {
+                    let mut counts = [(0u32, 0u32); 32];
+                    if segs.is_empty() {
+                        return counts;
+                    }
+                    let ep_len_u32 = epoch_len as u32;
+                    for run in segs.chunk_by(|a, b| a.sample == b.sample) {
+                        let mut per_e = [0u32; 32];
+                        let mut touched = 0u32;
+                        for ss in run {
+                            let ea = (ss.start / ep_len_u32) as usize;
+                            let eb = ((ss.incl_end / ep_len_u32) as usize).min(n_epochs - 1);
+                                    for (e, slot) in
+                                        per_e.iter_mut().enumerate().take(eb + 1).skip(ea)
+                                    {
+                                        *slot += 1;
+                                        touched |= 1u32 << e;
+                                    }
+                        }
+                        let mut m = touched;
+                        while m != 0 {
+                            let e = m.trailing_zeros() as usize;
+                            let cnt = per_e[e];
+                            counts[e].0 += 1;
+                            if cnt >= 2 {
+                                counts[e].1 += cnt;
+                            }
+                            m &= m - 1;
+                        }
+                    }
+                    counts
+                    })
+                    .collect();
+                let mut ep_pairs = vec![0usize; n_epochs];
+                let mut ep_ov = vec![0usize; n_epochs];
+                let mut ep_ov_base: Vec<Vec<usize>> = vec![vec![0usize; n_samples]; n_epochs];
+                for (lo, counts) in flat.iter().enumerate() {
+                    for e in 0..n_epochs {
+                        ep_ov_base[e][lo] = ep_ov[e];
+                        ep_pairs[e] += counts[e].0 as usize;
+                        ep_ov[e] += counts[e].1 as usize;
+                    }
+                }
+                drop(flat);
+                return Self::finish_epoched(
+                    n_markers,
+                    n_samples,
+                    upper_segs,
+                    force_wide,
+                    epoch_len,
+                    &ep_bounds,
+                    &ep_pairs,
+                    &ep_ov,
+                    &ep_ov_base,
+                    seg_counts,
+                    total_directed_segs,
+                );
+            } else {
+                upper_segs
+                    .par_iter()
+                    .map(|segs| {
+                        let mut counts = vec![(0u32, 0u32); n_epochs];
+                        if segs.is_empty() {
+                            return counts;
+                        }
+                        for run in segs.chunk_by(|a, b| a.sample == b.sample) {
+                            for (e, &(e_start, e_end)) in ep_bounds.iter().enumerate() {
+                                let mut cnt = 0u32;
+                                for ss in run {
+                                    if ss.incl_end >= e_start && ss.start <= e_end {
+                                        cnt += 1;
+                                    }
+                                }
+                                if cnt > 0 {
+                                    counts[e].0 += 1;
+                                    if cnt >= 2 {
+                                        counts[e].1 += cnt;
+                                    }
+                                }
+                            }
+                        }
+                        counts
+                    })
+                    .collect()
+            };
+
+            let mut ep_pairs = vec![0usize; n_epochs];
+            let mut ep_ov = vec![0usize; n_epochs];
+            let mut ep_ov_base: Vec<Vec<usize>> = vec![vec![0usize; n_samples]; n_epochs];
+            for (lo, counts) in per_lo_ep.iter().enumerate() {
+                for e in 0..n_epochs {
+                    ep_ov_base[e][lo] = ep_ov[e];
+                    ep_pairs[e] += counts[e].0 as usize;
+                    ep_ov[e] += counts[e].1 as usize;
+                }
+            }
+            drop(per_lo_ep);
+
+            return Self::finish_epoched(
+                n_markers,
+                n_samples,
+                upper_segs,
+                force_wide,
+                epoch_len,
+                &ep_bounds,
+                &ep_pairs,
+                &ep_ov,
+                &ep_ov_base,
+                seg_counts,
+                total_directed_segs,
+            );
         };
 
         (
@@ -1535,6 +1842,103 @@ impl Ibs2 {
                 n_markers,
                 seg_counts,
                 storage,
+            },
+            total_directed_segs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_epoched(
+        n_markers: usize,
+        n_samples: usize,
+        upper_segs: &[Vec<SampleSeg>],
+        force_wide: bool,
+        epoch_len: usize,
+        ep_bounds: &[(u32, u32)],
+        ep_pairs: &[usize],
+        ep_ov: &[usize],
+        ep_ov_base: &[Vec<usize>],
+        seg_counts: Vec<u32>,
+        total_directed_segs: usize,
+    ) -> (Self, usize) {
+        let n_epochs = ep_bounds.len();
+        let mut epochs: Vec<EpochTable> = (0..n_epochs)
+            .map(|e| {
+                let e_start = e * epoch_len;
+                let e_end = ((e + 1) * epoch_len).min(n_markers);
+                let e_len = e_end.saturating_sub(e_start);
+                let (table, overflow, has_segs, _) = Self::alloc_empty_epoch(
+                    e_len,
+                    n_samples,
+                    ep_pairs[e],
+                    ep_ov[e],
+                    force_wide,
+                    true,
+                );
+                EpochTable {
+                    has_segs,
+                    table,
+                    overflow,
+                }
+            })
+            .collect();
+
+        // Populate one epoch at a time so each hash table stays hot in cache/TLB
+        // without materializing filtered `epoch_upper` copies.
+        for (e, ep) in epochs.iter_mut().enumerate() {
+            let (e_start, e_end) = ep_bounds[e];
+            let ov_base = &ep_ov_base[e];
+            let view = EpochInsertView::new(&mut ep.table, &mut ep.overflow, &mut ep.has_segs);
+            upper_segs.par_iter().enumerate().for_each_init(
+                || Vec::<SampleSeg>::with_capacity(8),
+                |sub_run, (lo, segs)| {
+                    if segs.is_empty() {
+                        return;
+                    }
+                    let mut ov_cursor = ov_base[lo];
+                    for run in segs.chunk_by(|a, b| a.sample == b.sample) {
+                        let hi = run[0].sample;
+                        if run.len() == 1 {
+                            let ss = run[0];
+                            if ss.incl_end >= e_start && ss.start <= e_end {
+                                Self::insert_run_into_view(
+                                    &view,
+                                    lo,
+                                    hi,
+                                    run,
+                                    e_start,
+                                    e_end,
+                                    &mut ov_cursor,
+                                );
+                            }
+                        } else {
+                            sub_run.clear();
+                            for &ss in run {
+                                if ss.incl_end >= e_start && ss.start <= e_end {
+                                    sub_run.push(ss);
+                                }
+                            }
+                            if !sub_run.is_empty() {
+                                Self::insert_run_into_view(
+                                    &view,
+                                    lo,
+                                    hi,
+                                    sub_run,
+                                    e_start,
+                                    e_end,
+                                    &mut ov_cursor,
+                                );
+                            }
+                        }
+                    }
+                },
+            );
+        }
+        (
+            Self {
+                n_markers,
+                seg_counts,
+                storage: Ibs2Storage::Epoched { epoch_len, epochs },
             },
             total_directed_segs,
         )
@@ -2376,5 +2780,65 @@ mod tests {
         ev.prefetch_pair(0, 1);
         assert!(ev.are_ibs2(0, 0));
         assert!(!ev.are_ibs2(0, 1));
+    }
+
+    #[test]
+    fn ibs2_compact21_supports_over_262k_samples_and_matches_wide16() {
+        let n_samples = 300_000usize;
+        let n_markers = 4_096usize;
+        // Sparse upper_segs so test uses minimal memory while exercising sample IDs > 262,144.
+        let mut upper_segs: Vec<Vec<SampleSeg>> = vec![Vec::new(); n_samples];
+        upper_segs[5].push(SampleSeg::new(299_999, 100, 900));
+        upper_segs[262_144].push(SampleSeg::new(299_500, 500, 2_500));
+        // Multi-segment overflow on >262k IDs.
+        for k in 0..10 {
+            let s = k * 350;
+            upper_segs[270_000].push(SampleSeg::new(280_000, s, s + 120));
+        }
+
+        let (epoched, dir_e) =
+            Ibs2::from_upper_segs_with_epochs(n_markers, n_samples, &upper_segs, false, None);
+        let (wide, dir_w) =
+            Ibs2::from_upper_segs_with_epochs(n_markers, n_samples, &upper_segs, true, Some(1));
+        assert_eq!(dir_e, dir_w);
+        match &epoched.storage {
+            Ibs2Storage::Epoched { epochs, .. } => {
+                assert!(epochs.len() >= 4, "expected >=4 epochs for 4096 markers");
+                assert!(
+                    epochs
+                        .iter()
+                        .any(|ep| matches!(ep.table, Ibs2Table::Compact21(_))),
+                    "expected Compact21 tier for 300k samples"
+                );
+            }
+            other => panic!("expected Epoched Compact21 storage, got {other:?}"),
+        }
+
+        for &(a, b) in &[
+            (5, 299_999),
+            (262_144, 299_500),
+            (270_000, 280_000),
+            (5, 280_000),
+        ] {
+            for step in (0..n_markers).step_by(97) {
+                assert_eq!(
+                    epoched.are_ibs2_step(a, b, step),
+                    wide.are_ibs2_step(a, b, step),
+                    "pair=({a},{b}) step={step}"
+                );
+                assert_eq!(
+                    epoched.are_ibs2_step(b, a, step),
+                    wide.are_ibs2_step(b, a, step),
+                    "rev pair=({b},{a}) step={step}"
+                );
+            }
+            for &(lo, hi) in &[(0, 99), (100, 101), (899, 905), (0, 4_095)] {
+                assert_eq!(
+                    epoched.are_ibs2_range(a, b, lo, hi),
+                    wide.are_ibs2_range(a, b, lo, hi),
+                    "range pair=({a},{b}) [{lo},{hi}]"
+                );
+            }
+        }
     }
 }

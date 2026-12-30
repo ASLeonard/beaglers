@@ -788,7 +788,7 @@ impl PbwtPhaseIbs {
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn find_non_ibs2_cand<const PROF: bool>(
+    fn find_non_ibs2_cand<const PROF: bool, const DIPLOID_AUTOSOME: bool>(
         p: PendingSelect,
         a: &[u32],
         ibs2_step: crate::phase::ibs2::Ibs2StepView<'_>,
@@ -806,8 +806,9 @@ impl PbwtPhaseIbs {
         let s1 = hap >> 1;
         let u = p.u as usize;
         let v = p.v as usize;
+        let n = v - u;
         let mut idx = p.idx as usize;
-        for _ in 0..(v - u) {
+        for _attempt in 0..n {
             if idx == v {
                 idx = u;
             }
@@ -817,7 +818,30 @@ impl PbwtPhaseIbs {
                 }
                 let cand = a[idx] as usize;
                 let cand_s = cand >> 1;
-                let is_ibs2 = if cand_s == s1
+                let is_ibs2 = if DIPLOID_AUTOSOME {
+                    if cand_s == s1 {
+                        true
+                    } else if cand >= n_targ_haps {
+                        if PROF {
+                            bp.ref_skips += 1;
+                        }
+                        false
+                    } else if !p.s1_has_ibs2 {
+                        if PROF {
+                            bp.empty_skips += 1;
+                        }
+                        false
+                    } else {
+                        let rej = ibs2_step.are_ibs2(s1, cand_s);
+                        if PROF {
+                            bp.ibs2_queries += 1;
+                            if rej {
+                                bp.ibs2_rejects += 1;
+                            }
+                        }
+                        rej
+                    }
+                } else if cand_s == s1
                     || (step_is_fa
                         && cand < n_targ_haps
                         && female_samples.is_some_and(|fm| fm[cand_s]))
@@ -876,6 +900,60 @@ impl PbwtPhaseIbs {
         selected: &mut [i32],
         bp: &mut BatchProf,
     ) {
+        let step_is_haploid = fpd.is_stage1_step_haploid(step);
+        let step_is_fa = fpd.is_stage1_step_female_absent(step);
+        let step_is_all_1n = fpd.is_stage1_step_all_1n(step);
+        if !step_is_haploid && !step_is_fa && !step_is_all_1n && active_sample.is_none() {
+            Self::select_inner::<FWD, PROF, true>(
+                fpd,
+                seed,
+                data,
+                step,
+                a,
+                d,
+                st,
+                false,
+                false,
+                false,
+                None,
+                selected,
+                bp,
+            );
+        } else {
+            Self::select_inner::<FWD, PROF, false>(
+                fpd,
+                seed,
+                data,
+                step,
+                a,
+                d,
+                st,
+                step_is_haploid,
+                step_is_fa,
+                step_is_all_1n,
+                active_sample,
+                selected,
+                bp,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_inner<const FWD: bool, const PROF: bool, const DIPLOID_AUTOSOME: bool>(
+        fpd: &FixedPhaseData,
+        seed: u64,
+        data: &PbwtIbsData,
+        step: usize,
+        a: &[u32],
+        d: &mut [i32],
+        st: &mut SparseExtrema,
+        step_is_haploid: bool,
+        step_is_fa: bool,
+        step_is_all_1n: bool,
+        active_sample: Option<&[bool]>,
+        selected: &mut [i32],
+        bp: &mut BatchProf,
+    ) {
         let step_seed = seed.wrapping_add((step as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let step_i32 = step as i32;
         let sentinel = if FWD { step_i32 + 2 } else { step_i32 - 2 };
@@ -888,20 +966,24 @@ impl PbwtPhaseIbs {
 
         let n_targ_haps = data.n_targ_haps;
         let ibs2_step = fpd.stage1_ibs2.step_view(step);
-        let step_is_haploid = fpd.is_stage1_step_haploid(step);
-        let step_is_fa = fpd.is_stage1_step_female_absent(step);
-        let step_is_all_1n = fpd.is_stage1_step_all_1n(step);
-        let hemi_samples = if step_is_haploid && fpd.stage1_targ_gt.samples().any_hemizygous() {
+        let hemi_samples = if !DIPLOID_AUTOSOME
+            && step_is_haploid
+            && fpd.stage1_targ_gt.samples().any_hemizygous()
+        {
             Some(fpd.stage1_targ_gt.samples().is_hemizygous_slice())
         } else {
             None
         };
-        let female_samples = if step_is_fa && fpd.stage1_targ_gt.samples().any_female() {
+        let female_samples = if !DIPLOID_AUTOSOME
+            && step_is_fa
+            && fpd.stage1_targ_gt.samples().any_female()
+        {
             Some(fpd.stage1_targ_gt.samples().is_female_slice())
         } else {
             None
         };
-        let ref_gt_skip = (step_is_haploid
+        let ref_gt_skip = (!DIPLOID_AUTOSOME
+            && step_is_haploid
             && fpd
                 .stage1_ref_gt
                 .as_ref()
@@ -916,8 +998,9 @@ impl PbwtPhaseIbs {
             let hap = hap_u32 as usize;
             if hap < n_targ_haps {
                 let s1 = hap >> 1;
-                if active_sample.is_some_and(|m| !m[s1])
-                    || (step_is_fa && female_samples.is_some_and(|fm| fm[s1]))
+                if !DIPLOID_AUTOSOME
+                    && (active_sample.is_some_and(|m| !m[s1])
+                        || (step_is_fa && female_samples.is_some_and(|fm| fm[s1])))
                 {
                     continue;
                 }
@@ -944,7 +1027,7 @@ impl PbwtPhaseIbs {
                     if head - tail == PREFETCH_DEPTH {
                         let p = ring[tail & PREFETCH_MASK];
                         tail += 1;
-                        let chosen = Self::find_non_ibs2_cand::<PROF>(
+                        let chosen = Self::find_non_ibs2_cand::<PROF, DIPLOID_AUTOSOME>(
                             p,
                             a,
                             ibs2_step,
@@ -976,7 +1059,7 @@ impl PbwtPhaseIbs {
         while tail < head {
             let p = ring[tail & PREFETCH_MASK];
             tail += 1;
-            let chosen = Self::find_non_ibs2_cand::<PROF>(
+            let chosen = Self::find_non_ibs2_cand::<PROF, DIPLOID_AUTOSOME>(
                 p,
                 a,
                 ibs2_step,
@@ -1067,7 +1150,6 @@ impl SparseExtrema {
         }
         self.levels.resize(needed_levels * n, 0);
 
-        // Level 0: span = 2 directly from `d`
         {
             let dst = &mut self.levels[..n - 1];
             for (out, (&a, &b)) in dst.iter_mut().zip(d.iter().zip(&d[1..])) {
@@ -1075,7 +1157,6 @@ impl SparseExtrema {
             }
         }
 
-        // Levels 1..needed_levels: span = 2 << lvl_idx
         for lvl_idx in 1..needed_levels {
             let half = 1usize << lvl_idx;
             let span = half << 1;
@@ -1255,7 +1336,7 @@ mod tests {
         let mut st_bwd = SparseExtrema::default();
 
         for &n_haps in &[2usize, 5, 32, 128, 300] {
-            for &n_candidates in &[1usize, 2, 5, 12, 13, 14, 32, 64, 90, 100] {
+            for &n_candidates in &[1usize, 2, 5, 12, 13, 14, 32, 64, 90, 100, 128, 200] {
                 let step = 50i32;
                 let mut d_fwd = vec![0i32; n_haps + 1];
                 let mut d_bwd = vec![0i32; n_haps + 1];
