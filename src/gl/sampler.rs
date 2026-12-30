@@ -7,7 +7,8 @@ use crate::gl::consensus::{ConsensusPhaser, GenotypeValues, HapPair};
 use crate::gl::dag::{Dag, ImmutableDag, LinkageEquilibriumDag, MergeableDag};
 use crate::gl::gl_view::GlView;
 use crate::gl::recomb_baum::{
-    PermittedStates, RecombSamplingState, RecombSingleBaum, RecombSingleNodes, RestrictedDag,
+    DENSE_EXT_WINDOW_MARKERS, PermittedStates, RecombSamplingState, RecombSingleBaum,
+    RecombSingleNodes, RestrictedDag,
 };
 use crate::gl::single_baum::{
     BackwardScratch, ForwardTraceArena, GtProbSink, SingleBaum, SingleSamplingState, build_hap_list,
@@ -1001,6 +1002,75 @@ impl RecombHapPairSampler {
                     &mut ws.bwd_nodes,
                     &mut ws.bwd_scratch,
                     sink,
+                );
+                let hps = if n_markers == 0 {
+                    (0..n_copies)
+                        .map(|_| HapPair::new(sample, Vec::new(), Vec::new()))
+                        .collect()
+                } else {
+                    build_hap_list(sample, &ws.recomb_state.alleles1, &ws.recomb_state.alleles2)
+                };
+                (hps, visited)
+            },
+        )
+    }
+
+    /// Runs a recombinant initialization pass restricted to each marker's allele-stratified
+    /// `top_fallback_edges` (`<= 32` edges/hap), avoiding non-recombinant `SingleBaum` crashes
+    /// on ref-only DAGs while staying invariant to `--sample-chunk`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_init_top_fallback_with_ref_rdag_offset(
+        rdag: &RestrictedDag,
+        gl: &GlView<'_>,
+        p_recomb: &[f32],
+        n_copies: usize,
+        iter_seed: u64,
+        sample_range: std::ops::Range<usize>,
+        global_sample_offset: usize,
+        pool: &GlBaumPool,
+    ) -> Vec<HapPair> {
+        let _prof = profiler::guard_gl_baum();
+        let _prof_recomb = profiler::guard_gl_baum_recomb();
+        let n_markers = gl.n_markers();
+        let max_nodes = rdag.dag().max_nodes().max(1);
+        let seeds = per_sample_seeds_offset(
+            iter_seed,
+            global_sample_offset + sample_range.start,
+            sample_range.len(),
+        );
+        run_parallel_sampling(
+            gl,
+            sample_range,
+            max_nodes,
+            pool,
+            None,
+            |ws, sample, offset, _gv_slice| {
+                if gl.sample_is_absent_all(sample) {
+                    let hps = (0..n_copies)
+                        .map(|_| HapPair::new(sample, vec![0u8; n_markers], vec![0u8; n_markers]))
+                        .collect();
+                    return (hps, 0);
+                }
+                ws.prepare_recomb(seeds[offset], n_copies, n_markers);
+                let init_cap = if n_markers > DENSE_EXT_WINDOW_MARKERS {
+                    16
+                } else {
+                    24
+                };
+                ws.permitted.reset_top_fallback_only(init_cap);
+                let visited = RecombSingleBaum::run_with_buffers(
+                    rdag,
+                    gl,
+                    p_recomb,
+                    sample,
+                    n_copies,
+                    &mut ws.permitted,
+                    &mut ws.recomb_state,
+                    &mut ws.trace,
+                    &mut ws.fwd_nodes,
+                    &mut ws.bwd_nodes,
+                    &mut ws.bwd_scratch,
+                    GtProbSink::None,
                 );
                 let hps = if n_markers == 0 {
                     (0..n_copies)
