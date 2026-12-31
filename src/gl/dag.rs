@@ -12,17 +12,16 @@ use std::sync::Arc;
 
 const MAX_THRESHOLD_RATIO: f32 = 1.4;
 const MIN_DEPTH: usize = 10;
-const MAX_LOOKAHEAD_DEPTH: usize = 500;
-const CHUNK_MAX_LOOKAHEAD: usize = 200;
-const CHUNK_ZERO_INIT_DEPTH: usize = 128;
-const CHUNK_INIT_DEPTH: usize = 24;
-const PAR_CHUNK_THRESHOLD: usize = 512;
+const CHUNK_MAX_LOOKAHEAD: usize = 2500;
+const CHUNK_ZERO_INIT_DEPTH: usize = 500;
+const CHUNK_INIT_DEPTH: usize = 500;
+const PAR_CHUNK_THRESHOLD: usize = 1536;
 const CHUNK_LARGE_THRESHOLD: usize = 16_384;
-const CHUNK_LEN_SMALL: usize = 256;
-const CHUNK_LEN_LARGE: usize = 768;
-const MIN_CHUNK_RUNT: usize = 128;
-const BURNIN_LEN_SMALL: usize = 96;
-const BURNIN_LEN_LARGE: usize = 160;
+const CHUNK_LEN_SMALL: usize = 1536;
+const CHUNK_LEN_LARGE: usize = 3072;
+const MIN_CHUNK_RUNT: usize = 512;
+const BURNIN_LEN_SMALL: usize = 600;
+const BURNIN_LEN_LARGE: usize = 900;
 const MAX_FLAT_ALLELE_BYTES: usize = 1024 * 1024 * 1024;
 
 #[repr(C)]
@@ -1163,7 +1162,8 @@ impl MergeableDag {
         }
         Self::validate_build_args(n_markers, n_haps, weights, scale, n_init_levels)?;
 
-        let max_chunk_depth = n_init_levels.min(CHUNK_MAX_LOOKAHEAD);
+        let max_chunk_depth = CHUNK_MAX_LOOKAHEAD.min(n_markers);
+        let init_cap = n_init_levels.min(max_chunk_depth);
         let (chunk_len, burnin_len) = if n_markers >= CHUNK_LARGE_THRESHOLD {
             (CHUNK_LEN_LARGE, BURNIN_LEN_LARGE)
         } else {
@@ -1205,9 +1205,9 @@ impl MergeableDag {
                 .map(|(chunk_idx, (s_k, e_k))| -> Result<(usize, ChunkDag, u64)> {
                     let t0 = track_costs.then(std::time::Instant::now);
                     let chunk_init = if chunk_idx == 0 {
-                        CHUNK_ZERO_INIT_DEPTH.min(max_chunk_depth)
+                        CHUNK_ZERO_INIT_DEPTH.min(init_cap)
                     } else {
-                        CHUNK_INIT_DEPTH.min(max_chunk_depth)
+                        CHUNK_INIT_DEPTH.min(init_cap)
                     };
                     let start_read = s_k.saturating_sub(burnin_len);
                     let read_limit = (e_k + max_chunk_depth).min(n_markers);
@@ -1216,7 +1216,7 @@ impl MergeableDag {
                     let mut step_allele_buf = vec![0u8; n_haps];
                     let mut cur_hap_node = vec![0u32; n_haps];
                     let mut level_pool: Vec<MergeableDagLevel> =
-                        Vec::with_capacity(max_chunk_depth + 4);
+                        Vec::with_capacity(chunk_init + 4);
                     let mut hap_next_pool: Vec<Vec<i32>> = Vec::with_capacity(4);
                     let mut parent_rank = Vec::new();
                     let mut child_rank = Vec::new();
@@ -1483,7 +1483,7 @@ impl MergeableDag {
         let n_markers = markers.len();
         Self::validate_build_args(n_markers, n_haps, weights, scale, n_init_levels)?;
 
-        let eff_init = n_init_levels.min(MAX_LOOKAHEAD_DEPTH);
+        let eff_init = n_init_levels.min(n_markers);
         let max_unmerged = 0.01f32 * weights.iter().sum::<f32>();
         let mut last_read_depth = eff_init;
         let mut allele_buf = vec![0u8; n_haps];
@@ -1567,7 +1567,7 @@ impl MergeableDag {
             if next_level_idx < n_markers {
                 let ratio = n_unmerged_at_leaf / max_unmerged;
                 let depth = window.len() - 1; // leaf.index - current.index
-                let read_depth = next_read_depth(ratio, depth, last_read_depth, eff_init);
+                let read_depth = next_read_depth(ratio, depth, last_read_depth, n_markers);
                 if read_depth > depth {
                     let to_read = read_depth - depth;
                     for _ in 0..to_read {
@@ -1774,28 +1774,49 @@ where
         scratch.rout_child.resize(dense_n_p * n_al, u32::MAX);
         scratch.rout_weight.clear();
         scratch.rout_weight.resize(dense_n_p * n_al, 0.0);
-        for (p_u, &dp) in scratch.p_dense_map.iter().enumerate() {
-            if dp != u32::MAX {
-                let src = &scratch.orig_child[p_u * n_al..(p_u + 1) * n_al];
-                let dst = &mut scratch.rout_child[dp as usize * n_al..(dp as usize + 1) * n_al];
-                dst.copy_from_slice(src);
+        scratch.pairs_buf.clear();
+        for h in 0..n_haps {
+            let sym = scratch.allele_buf[h] as usize;
+            let c_orig = scratch.orig_child[scratch.orig_node[h] as usize * n_al + sym];
+            debug_assert!(c_orig != u32::MAX);
+            let dp = scratch.p_dense_map[scratch.routed_node[h] as usize] as usize;
+            let slot = (dp * n_al + sym) as u32;
+            scratch.pairs_buf.push((slot, c_orig, ctx.weights[h]));
+        }
+        scratch.pairs_buf.sort_unstable_by_key(|&(slot, c, _)| (slot, c));
+        let mut v_idx = 0usize;
+        while v_idx < scratch.pairs_buf.len() {
+            let slot = scratch.pairs_buf[v_idx].0;
+            let mut best_c = scratch.pairs_buf[v_idx].1;
+            let mut best_w = -1.0f32;
+            let mut total_w = 0.0f32;
+            while v_idx < scratch.pairs_buf.len() && scratch.pairs_buf[v_idx].0 == slot {
+                let c = scratch.pairs_buf[v_idx].1;
+                let mut w_sum = 0.0f32;
+                while v_idx < scratch.pairs_buf.len()
+                    && scratch.pairs_buf[v_idx].0 == slot
+                    && scratch.pairs_buf[v_idx].1 == c
+                {
+                    w_sum += scratch.pairs_buf[v_idx].2;
+                    v_idx += 1;
+                }
+                total_w += w_sum;
+                if w_sum > best_w {
+                    best_w = w_sum;
+                    best_c = c;
+                }
             }
+            scratch.rout_child[slot as usize] = best_c;
+            scratch.rout_weight[slot as usize] = total_w;
         }
 
         let mut all_converged = true;
         for h in 0..n_haps {
             let sym = scratch.allele_buf[h] as usize;
             let c_orig = scratch.orig_child[scratch.orig_node[h] as usize * n_al + sym];
-            debug_assert!(c_orig != u32::MAX);
             let dp = scratch.p_dense_map[scratch.routed_node[h] as usize] as usize;
-            let slot = dp * n_al + sym;
-            let c_rout = if scratch.rout_child[slot] != u32::MAX {
-                scratch.rout_child[slot]
-            } else {
-                scratch.rout_child[slot] = c_orig;
-                c_orig
-            };
-            scratch.rout_weight[slot] += ctx.weights[h];
+            let c_rout = scratch.rout_child[dp * n_al + sym];
+            debug_assert!(c_rout != u32::MAX);
             scratch.orig_node[h] = c_orig;
             scratch.routed_node[h] = c_rout;
             if c_rout != c_orig {
