@@ -1549,14 +1549,14 @@ fn finalize_report(
         allele_mismatches,
         genotypes_compared: stats.gt_total,
         genotype_concordance: (stats.gt_total > 0)
-            .then(|| stats.gt_concordant as f64 / stats.gt_total as f64),
+            .then_some(stats.gt_concordant as f64 / stats.gt_total as f64),
         nonref_genotypes_compared: stats.gt_nonref_total,
         nonref_genotype_concordance: (stats.gt_nonref_total > 0)
-            .then(|| stats.gt_nonref_concordant as f64 / stats.gt_nonref_total as f64),
+            .then_some(stats.gt_nonref_concordant as f64 / stats.gt_nonref_total as f64),
         switch_errors,
         switch_opportunities,
         switch_error_rate: (switch_opportunities > 0)
-            .then(|| switch_errors as f64 / switch_opportunities as f64),
+            .then_some(switch_errors as f64 / switch_opportunities as f64),
         gt_dosage_r: gt_r,
         gt_dosage_r2: gt_r2,
         ds_dosage_r: ds_r,

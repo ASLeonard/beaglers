@@ -721,6 +721,7 @@ pub struct CliArgs {
 
 impl CliArgs {
     /// Converts parsed `CliArgs` into a validated [`Config`], interning `--chrom` if present.
+    #[optimize(size)]
     pub fn into_config(self, chrom_ids: &mut ChromIds) -> Result<Config> {
         let mut cfg = Config::default();
 

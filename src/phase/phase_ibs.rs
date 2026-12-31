@@ -297,11 +297,10 @@ impl CodedSteps {
                     hap_to_seq.push(Self::intern_lut(scratch, cur_gen, idx, &mut next_id));
                 }
             } else {
-                let rshift = shift;
-                let lshift = 64 - shift;
+                let shift_u32 = shift as u32;
                 for h in 0..n_haps {
                     let words = gt.hap_bits(h).words();
-                    let raw = (words[word] >> rshift) | (words[word + 1] << lshift);
+                    let raw = words[word + 1].funnel_shr(words[word], shift_u32);
                     let idx = (raw as usize) & mask;
                     hap_to_seq.push(Self::intern_lut(scratch, cur_gen, idx, &mut next_id));
                 }

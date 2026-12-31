@@ -208,8 +208,8 @@ pub fn print_parity(r: &ParityRun) {
     );
     for t in Tier::ALL {
         let cnt = all.tiers[t as usize];
-        let p_all = (tot > 0).then(|| cnt as f64 / tot as f64);
-        let p_diff = (t != Tier::Exact && diff_tot > 0).then(|| cnt as f64 / diff_tot as f64);
+        let p_all = (tot > 0).then_some(cnt as f64 / tot as f64);
+        let p_diff = (t != Tier::Exact && diff_tot > 0).then_some(cnt as f64 / diff_tot as f64);
         println!(
             "  {:<20}{:>14}{:>11}{:>12}  {}",
             t.name(),
@@ -247,8 +247,8 @@ fn print_attribution(r: &ParityRun) {
     );
     for cat in MarkerCategory::ALL {
         let cnt = p.categories[cat as usize];
-        let pm = (matched > 0).then(|| cnt as f64 / matched as f64);
-        let pd = (cat != MarkerCategory::Exact && diff_markers > 0).then(|| cnt as f64 / diff_markers as f64);
+        let pm = (matched > 0).then_some(cnt as f64 / matched as f64);
+        let pd = (cat != MarkerCategory::Exact && diff_markers > 0).then_some(cnt as f64 / diff_markers as f64);
         println!(
             "  {:<24}{:>10}{:>11}{:>13}  {}",
             cat.name(),

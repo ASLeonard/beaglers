@@ -63,6 +63,7 @@ pub struct VcfInfoDef {
 
 impl VcfInfoDef {
     /// Formats this definition as a `##INFO=<...>` header line (with optional BCF `IDX=`).
+    #[optimize(size)]
     pub fn format_vcf_line(&self, bcf_idx: Option<i32>) -> String {
         let desc = escape_vcf_desc(&self.description);
         if let Some(idx) = bcf_idx {
@@ -92,6 +93,7 @@ pub struct VcfFilterDef {
 
 impl VcfFilterDef {
     /// Formats this definition as a `##FILTER=<...>` header line (with optional BCF `IDX=`).
+    #[optimize(size)]
     pub fn format_vcf_line(&self, bcf_idx: Option<i32>) -> String {
         let desc = escape_vcf_desc(&self.description);
         if let Some(idx) = bcf_idx {
@@ -114,6 +116,7 @@ pub struct VcfHeaderMeta {
 
 /// Parses comma-separated `KEY=VALUE` attributes inside `##INFO=<...>` or `##FILTER=<...>`,
 /// respecting double-quoted values and `\"` / `\\` escapes.
+#[optimize(size)]
 fn parse_structured_header_kv(body: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let bytes = body.as_bytes();
@@ -205,6 +208,7 @@ fn is_core_emitted_tag(key: &str) -> bool {
 
 impl VcfHeaderMeta {
     /// Parses a raw VCF `##` header line, recording `##FILTER` and `##INFO` definitions.
+    #[optimize(size)]
     pub fn parse_vcf_header_line(&mut self, line: &[u8]) {
         if let Some(rest) = line.strip_prefix(b"##INFO=<") {
             let body = rest.strip_suffix(b">").unwrap_or(rest);
@@ -270,6 +274,7 @@ impl VcfHeaderMeta {
     ///   definitions not already declared by target.
     /// - When `has_ref` is `true`, registers `Panel_ID` plus `Panel_<TAG>` for reference `AF`,
     ///   `DR2`, `AR2`, and any reference tag (`END` or non-stale) that also exists in target.
+    #[optimize(size)]
     pub fn merge_for_output(
         ref_hdr: Option<&Self>,
         targ_hdr: Option<&Self>,

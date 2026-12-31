@@ -55,7 +55,7 @@
 
 ## Building & Basic Usage
 
-Build or install the release binary with Cargo (Rust Edition 2024, `rustc` 1.100+):
+Build or install the release binary with Cargo (Rust Edition 2024, `rustc` 1.101+):
 
 ```bash
 cargo build --release

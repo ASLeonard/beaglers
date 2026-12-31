@@ -119,81 +119,81 @@ pub mod avx512_f32x16 {
     pub type Vec = __m512;
     pub type Mask = __mmask16;
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
     pub fn splat(v: f32) -> Vec {
         _mm512_set1_ps(v)
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
     pub fn zero() -> Vec {
         _mm512_setzero_ps()
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
     pub fn add(a: Vec, b: Vec) -> Vec {
         _mm512_add_ps(a, b)
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
     pub fn mul(a: Vec, b: Vec) -> Vec {
         _mm512_mul_ps(a, b)
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
     pub fn max(a: Vec, b: Vec) -> Vec {
         _mm512_max_ps(a, b)
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
     pub fn fmadd(scale: Vec, x: Vec, shift: Vec) -> Vec {
         _mm512_fmadd_ps(scale, x, shift)
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
     pub fn select(mask: Mask, if_zero: Vec, if_one: Vec) -> Vec {
         _mm512_mask_blend_ps(mask, if_zero, if_one)
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
     pub fn gt_bitmask(a: Vec, cut: Vec) -> u32 {
         _mm512_cmp_ps_mask::<_CMP_GT_OQ>(a, cut) as u32
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
     pub fn store_lanes(v: Vec, out: &mut [f32; 16]) {
         unsafe { _mm512_storeu_ps(out.as_mut_ptr(), v) };
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
     pub fn reduce_add(v: Vec) -> f32 {
         _mm512_reduce_add_ps(v)
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
     pub fn load(chunk: &[f32; LANES]) -> Vec {
         // SAFETY: `chunk` is a valid reference to `LANES` floats.
         unsafe { _mm512_loadu_ps(chunk.as_ptr()) }
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
     pub fn store(chunk: &mut [f32; LANES], v: Vec) {
         // SAFETY: `chunk` is a valid mutable reference to `LANES` floats.
         unsafe { _mm512_storeu_ps(chunk.as_mut_ptr(), v) };
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
     pub fn mask_from_bits(bits: &[u64], j: usize) -> Mask {
         debug_assert_eq!(j & (LANES - 1), 0);
@@ -211,61 +211,61 @@ pub mod avx2_f32x8 {
     pub type Vec = __m256;
     pub type Mask = __m256;
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx2,fma")]
     pub fn splat(v: f32) -> Vec {
         _mm256_set1_ps(v)
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx2,fma")]
     pub fn zero() -> Vec {
         _mm256_setzero_ps()
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx2,fma")]
     pub fn add(a: Vec, b: Vec) -> Vec {
         _mm256_add_ps(a, b)
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx2,fma")]
     pub fn mul(a: Vec, b: Vec) -> Vec {
         _mm256_mul_ps(a, b)
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx2,fma")]
     pub fn max(a: Vec, b: Vec) -> Vec {
         _mm256_max_ps(a, b)
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx2,fma")]
     pub fn fmadd(scale: Vec, x: Vec, shift: Vec) -> Vec {
         _mm256_fmadd_ps(scale, x, shift)
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx2,fma")]
     pub fn select(mask: Mask, if_zero: Vec, if_one: Vec) -> Vec {
         _mm256_blendv_ps(if_zero, if_one, mask)
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx2,fma")]
     pub fn gt_bitmask(a: Vec, cut: Vec) -> u32 {
         _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(a, cut)) as u32
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx2,fma")]
     pub fn store_lanes(v: Vec, out: &mut [f32; 16]) {
         unsafe { _mm256_storeu_ps(out.as_mut_ptr(), v) };
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx2,fma")]
     pub fn reduce_add(v: Vec) -> f32 {
         let hi = _mm256_extractf128_ps::<1>(v);
@@ -276,21 +276,21 @@ pub mod avx2_f32x8 {
         _mm_cvtss_f32(s1)
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx2,fma")]
     pub fn load(chunk: &[f32; LANES]) -> Vec {
         // SAFETY: `chunk` is a valid reference to `LANES` floats.
         unsafe { _mm256_loadu_ps(chunk.as_ptr()) }
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx2,fma")]
     pub fn store(chunk: &mut [f32; LANES], v: Vec) {
         // SAFETY: `chunk` is a valid mutable reference to `LANES` floats.
         unsafe { _mm256_storeu_ps(chunk.as_mut_ptr(), v) };
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx2,fma")]
     pub fn mask_from_bits(bits: &[u64], j: usize) -> Mask {
         debug_assert_eq!(j & (LANES - 1), 0);
@@ -312,39 +312,39 @@ pub mod neon_f32x8 {
     const LO_BITS: [u32; 4] = [1, 2, 4, 8];
     const HI_BITS: [u32; 4] = [16, 32, 64, 128];
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "neon")]
     pub fn splat(v: f32) -> Vec {
         let x = vdupq_n_f32(v);
         (x, x)
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "neon")]
     pub fn zero() -> Vec {
         let x = vdupq_n_f32(0.0);
         (x, x)
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "neon")]
     pub fn add(a: Vec, b: Vec) -> Vec {
         (vaddq_f32(a.0, b.0), vaddq_f32(a.1, b.1))
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "neon")]
     pub fn mul(a: Vec, b: Vec) -> Vec {
         (vmulq_f32(a.0, b.0), vmulq_f32(a.1, b.1))
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "neon")]
     pub fn max(a: Vec, b: Vec) -> Vec {
         (vmaxq_f32(a.0, b.0), vmaxq_f32(a.1, b.1))
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "neon")]
     pub fn fmadd(scale: Vec, x: Vec, shift: Vec) -> Vec {
         (
@@ -353,7 +353,7 @@ pub mod neon_f32x8 {
         )
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "neon")]
     pub fn select(mask: Mask, if_zero: Vec, if_one: Vec) -> Vec {
         (
@@ -362,7 +362,7 @@ pub mod neon_f32x8 {
         )
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "neon")]
     pub fn gt_bitmask(a: Vec, cut: Vec) -> u32 {
         // SAFETY: `LO_BITS` is a 4-element `u32` constant array.
@@ -372,7 +372,7 @@ pub mod neon_f32x8 {
         m0 | (m1 << 4)
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "neon")]
     pub fn store_lanes(v: Vec, out: &mut [f32; 16]) {
         // SAFETY: `out` has 16 `f32` elements (>= 8).
@@ -382,20 +382,20 @@ pub mod neon_f32x8 {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "neon")]
     pub fn reduce_add(v: Vec) -> f32 {
         vaddvq_f32(vaddq_f32(v.0, v.1))
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "neon")]
     pub fn load(chunk: &[f32; LANES]) -> Vec {
         // SAFETY: `chunk` has 8 `f32` elements.
         unsafe { (vld1q_f32(chunk.as_ptr()), vld1q_f32(chunk.as_ptr().add(4))) }
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "neon")]
     pub fn store(chunk: &mut [f32; LANES], v: Vec) {
         // SAFETY: `chunk` has 8 mutable `f32` elements.
@@ -405,7 +405,7 @@ pub mod neon_f32x8 {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "neon")]
     pub fn mask_from_bits(bits: &[u64], j: usize) -> Mask {
         debug_assert_eq!(j & (LANES - 1), 0);
