@@ -9,11 +9,74 @@ use crate::io::{
 };
 use anyhow::{Result, bail};
 use crate::core::{
-    GeneticMap, MarkerIndices, Pedigree, SampleTable, Window, profiler,
+    GeneticMap, HaploidRegionProps, HaploidRegions, MarkerIndices, Pedigree, SampleTable, Window,
+    profiler,
 };
+use crate::io::SharedChromIds;
 use crossbeam_channel::{Receiver, bounded};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+
+pub(crate) struct SlidingHaploidFilter {
+    raw: HaploidRegions,
+    chrom_ids: SharedChromIds,
+    resolved: HaploidRegions,
+    resolved_len: usize,
+}
+
+impl SlidingHaploidFilter {
+    fn from_opt(ctx: Option<(HaploidRegions, SharedChromIds)>) -> Option<Self> {
+        ctx.filter(|(r, _)| r.has_any_configured())
+            .map(|(raw, chrom_ids)| Self {
+                raw,
+                chrom_ids,
+                resolved: HaploidRegions::default(),
+                resolved_len: 0,
+            })
+    }
+
+    #[inline]
+    fn props_at(&mut self, chrom_idx: u16, pos: u32) -> Option<HaploidRegionProps> {
+        let len = self.chrom_ids.read().map(|ids| ids.len()).unwrap_or(0);
+        if len != self.resolved_len
+            && let Ok(ids) = self.chrom_ids.read()
+        {
+            self.resolved = self.raw.resolve_with_chrom_ids(&ids);
+            self.resolved_len = ids.len();
+        }
+        self.resolved.props_at(chrom_idx, pos)
+    }
+}
+
+#[inline]
+fn opt_hap_props(
+    filter: &mut Option<SlidingHaploidFilter>,
+    chrom_idx: u16,
+    pos: u32,
+) -> Option<HaploidRegionProps> {
+    filter.as_mut().and_then(|f| f.props_at(chrom_idx, pos))
+}
+
+#[inline]
+fn marker_count_overlap_start<T>(
+    recs: &[T],
+    pos_fn: impl Fn(&T) -> u32,
+    overlap_markers: usize,
+    overlap_end: usize,
+) -> usize {
+    if overlap_markers == 0 {
+        return recs.len();
+    }
+    let mut idx = recs.len().saturating_sub(overlap_markers);
+    let p = pos_fn(&recs[idx]);
+    while idx > 0 && pos_fn(&recs[idx - 1]) == p {
+        idx -= 1;
+    }
+    if idx <= overlap_end && recs.len() > overlap_end {
+        idx = (overlap_end + 1).min(recs.len());
+    }
+    idx
+}
 
 pub(crate) fn validate_cm_window_params(
     window_cm: f32,
@@ -104,12 +167,26 @@ pub struct TargSlidingWindow {
 impl TargSlidingWindow {
     /// Spawns a background reader thread pushing `Window`s into a bounded(0) channel.
     pub fn new<T: TargetRecordIter + 'static>(
+        targ_it: T,
+        gen_map: Arc<GeneticMap>,
+        ped: Option<Pedigree>,
+        window_cm: f32,
+        window_markers: usize,
+        overlap_cm: f32,
+    ) -> Result<Self> {
+        Self::new_with_haploid(targ_it, gen_map, ped, window_cm, window_markers, overlap_cm, None)
+    }
+
+    /// Like [`Self::new`], enforcing hard `0`-overlap region boundaries across `haploid_ctx`
+    /// and avoiding cM splits or `--map` lookups on non-recombinant regions (`Y`/`MSY`, `MT`).
+    pub fn new_with_haploid<T: TargetRecordIter + 'static>(
         mut targ_it: T,
         gen_map: Arc<GeneticMap>,
         ped: Option<Pedigree>,
         window_cm: f32,
         window_markers: usize,
         overlap_cm: f32,
+        haploid_ctx: Option<(HaploidRegions, SharedChromIds)>,
     ) -> Result<Self> {
         validate_cm_window_params(window_cm, overlap_cm, window_markers)?;
         let samples = Arc::clone(targ_it.samples());
@@ -130,6 +207,7 @@ impl TargSlidingWindow {
                     window_cm,
                     window_markers,
                     overlap_cm,
+                    haploid_ctx,
                     &tx,
                 );
                 if let Err(e) = res {
@@ -190,6 +268,18 @@ fn compute_cm_overlap_start<T>(
     overlap_end: usize,
 ) -> Result<usize> {
     let end_gen_pos = gen_map.gen_pos(chrom_idx, ref_cm_pos)?;
+    let first_gen_pos = recs
+        .first()
+        .map(|r| gen_map.gen_pos(chrom_idx, pos_fn(r)))
+        .transpose()?;
+    if first_gen_pos.is_some_and(|fg| (end_gen_pos - fg).abs() <= f64::EPSILON) {
+        let ov = recs
+            .len()
+            .saturating_sub(overlap_markers)
+            .max(overlap_end.saturating_add(1))
+            .min(recs.len());
+        return Ok(ov);
+    }
     let start_gen_pos = end_gen_pos - overlap_cm as f64;
     let key = gen_map.base_pos(chrom_idx, start_gen_pos)? as i64;
     let mut ov = find_overlap_start_pos(recs, pos_fn, key, overlap_markers);
@@ -201,6 +291,7 @@ fn compute_cm_overlap_start<T>(
 
 pub(crate) trait HasMarkerMeta {
     fn marker(&self) -> &crate::io::MarkerMeta;
+    fn marker_mut(&mut self) -> &mut crate::io::MarkerMeta;
 }
 
 impl HasMarkerMeta for TargetRecord {
@@ -208,12 +299,22 @@ impl HasMarkerMeta for TargetRecord {
     fn marker(&self) -> &crate::io::MarkerMeta {
         &self.marker
     }
+
+    #[inline]
+    fn marker_mut(&mut self) -> &mut crate::io::MarkerMeta {
+        &mut self.marker
+    }
 }
 
 impl HasMarkerMeta for GlMarkerRecord {
     #[inline]
     fn marker(&self) -> &crate::io::MarkerMeta {
         &self.marker
+    }
+
+    #[inline]
+    fn marker_mut(&mut self) -> &mut crate::io::MarkerMeta {
+        &mut self.marker
     }
 }
 
@@ -228,6 +329,7 @@ pub(crate) fn run_ref_synced_loop<R, TRec, Ctx>(
     window_markers: usize,
     overlap_cm: f32,
     impute: bool,
+    haploid_ctx: Option<(HaploidRegions, SharedChromIds)>,
     missing_msg: &str,
     tx: &crossbeam_channel::Sender<Result<Window>>,
     ctx: &mut Ctx,
@@ -240,6 +342,7 @@ pub(crate) fn run_ref_synced_loop<R, TRec, Ctx>(
         MarkerIndices,
         &[TRec],
         &[RefMarkerRecord],
+        &Arc<GeneticMap>,
     ) -> Result<Window>,
 ) -> Result<()>
 where
@@ -247,6 +350,7 @@ where
     TRec: HasMarkerMeta,
 {
     let overlap_markers = (window_markers >> 2).max(1);
+    let mut hap_filter = SlidingHaploidFilter::from_opt(haploid_ctx);
     let mut next_targ = next_targ_rec()?;
     let mut next_ref = ref_it.next_record()?;
     if next_targ.is_none() || next_ref.is_none() {
@@ -267,22 +371,57 @@ where
 
     while let Some(ref nt) = next_targ {
         let chrom_idx = nt.marker().chrom_idx;
+        let nt_pos = nt.marker().pos;
+        let win_props = opt_hap_props(&mut hap_filter, chrom_idx, nt_pos);
+        let win_is_non_recomb = win_props.is_some_and(|p| !p.recombinant);
+        let win_gen_map: Arc<GeneticMap> = if win_is_non_recomb {
+            Arc::new(GeneticMap::default())
+        } else {
+            Arc::clone(gen_map)
+        };
+
         while let Some(ref nr) = next_ref
             && nr.marker.chrom_idx != chrom_idx
+        {
+            next_ref = ref_it.next_record()?;
+        }
+        // Skip leading unanchored reference-only records belonging to a different region (e.g. PAR1 with 0 typed SNPs).
+        while let Some(ref nr) = next_ref
+            && nr.marker.chrom_idx == chrom_idx
+            && nr.marker.pos < nt_pos
+            && opt_hap_props(&mut hap_filter, chrom_idx, nr.marker.pos) != win_props
         {
             next_ref = ref_it.next_record()?;
         }
         let Some(ref nr) = next_ref else {
             break;
         };
+        if nr.marker.chrom_idx != chrom_idx {
+            while let Some(ref t2) = next_targ
+                && t2.marker().chrom_idx == chrom_idx
+            {
+                next_targ = next_targ_rec()?;
+            }
+            continue;
+        }
 
-        let next_cm = gen_map.gen_pos(chrom_idx, nr.marker.pos)?;
-        let end_cm = if ref_overlap.is_empty() {
-            next_cm + window_cm as f64
+        let mut end_pos = if win_is_non_recomb {
+            i64::MAX
         } else {
-            next_cm + (window_cm - overlap_cm) as f64
+            let anchor_pos = if opt_hap_props(&mut hap_filter, chrom_idx, nr.marker.pos) == win_props
+            {
+                nr.marker.pos
+            } else {
+                nt_pos
+            };
+            let next_cm = gen_map.gen_pos(chrom_idx, anchor_pos)?;
+            let end_cm = if ref_overlap.is_empty() {
+                next_cm + window_cm as f64
+            } else {
+                next_cm + (window_cm - overlap_cm) as f64
+            };
+            gen_map.base_pos(chrom_idx, end_cm)? as i64
         };
-        let end_pos = gen_map.base_pos(chrom_idx, end_cm)? as i64;
 
         let ref_overlap_end = ref_overlap.len();
         targ_recs.clear();
@@ -294,10 +433,50 @@ where
 
         while let Some(ref cur_t) = next_targ
             && cur_t.marker().chrom_idx == chrom_idx
-            && (cur_t.marker().pos as i64) < end_pos
-            && ref_recs.len() < window_markers
+            && opt_hap_props(&mut hap_filter, chrom_idx, cur_t.marker().pos) == win_props
+            && (targ_recs.is_empty() || (cur_t.marker().pos as i64) < end_pos)
+            && (targ_recs.is_empty() || ref_recs.len() < window_markers)
         {
             let targ_pos = cur_t.marker().pos;
+            if !win_is_non_recomb && targ_recs.is_empty() && (targ_pos as i64) >= end_pos {
+                let cur_cm = gen_map.gen_pos(chrom_idx, targ_pos)?;
+                end_pos = gen_map.base_pos(chrom_idx, cur_cm + window_cm as f64)? as i64;
+                if impute && ref_recs.len() >= window_markers {
+                    ref_recs.clear();
+                    in_targ.clear();
+                }
+            }
+
+            let mut crossed_other_ref_region = false;
+            while let Some(ref cr) = next_ref
+                && cr.marker.chrom_idx == chrom_idx
+                && cr.marker.pos < targ_pos
+            {
+                let cr_props = opt_hap_props(&mut hap_filter, chrom_idx, cr.marker.pos);
+                if cr_props != win_props {
+                    if !targ_recs.is_empty() {
+                        crossed_other_ref_region = true;
+                        break;
+                    }
+                    let _ = next_ref.take();
+                    next_ref = ref_it.next_record()?;
+                    continue;
+                }
+                let mut r = next_ref.take().unwrap();
+                next_ref = ref_it.next_record()?;
+                if impute {
+                    if targ_recs.is_empty() && ref_recs.len() >= window_markers {
+                        ref_recs.clear();
+                        in_targ.clear();
+                    }
+                    crate::io::vcf_meta::sanitize_panel_only_marker(&mut r.marker);
+                    ref_recs.push(r);
+                    in_targ.push(false);
+                }
+            }
+            if crossed_other_ref_region {
+                break;
+            }
 
             pos_targ_buf.clear();
             while let Some(ref ct) = next_targ
@@ -306,18 +485,6 @@ where
             {
                 pos_targ_buf.push(next_targ.take().unwrap());
                 next_targ = next_targ_rec()?;
-            }
-
-            while let Some(ref cr) = next_ref
-                && cr.marker.chrom_idx == chrom_idx
-                && cr.marker.pos < targ_pos
-            {
-                let r = next_ref.take().unwrap();
-                next_ref = ref_it.next_record()?;
-                if impute {
-                    ref_recs.push(r);
-                    in_targ.push(false);
-                }
             }
 
             pos_ref_buf.clear();
@@ -335,13 +502,17 @@ where
             }
 
             let mut targ_used = vec![false; pos_targ_buf.len()];
-            for r_rec in pos_ref_buf.drain(..) {
+            for mut r_rec in pos_ref_buf.drain(..) {
                 let mut matched = false;
                 for (ti, t_rec) in pos_targ_buf.iter().enumerate() {
                     if !targ_used[ti]
-                        && let Some(adj_t) = try_match(ctx, &r_rec, t_rec)
+                        && let Some(mut adj_t) = try_match(ctx, &r_rec, t_rec)
                     {
                         targ_used[ti] = true;
+                        crate::io::vcf_meta::merge_panel_and_target_marker(
+                            &mut r_rec.marker,
+                            adj_t.marker_mut(),
+                        );
                         targ_recs.push(adj_t);
                         matched = true;
                         break;
@@ -351,6 +522,7 @@ where
                     ref_recs.push(r_rec);
                     in_targ.push(true);
                 } else if impute {
+                    crate::io::vcf_meta::sanitize_panel_only_marker(&mut r_rec.marker);
                     ref_recs.push(r_rec);
                     in_targ.push(false);
                 }
@@ -358,35 +530,78 @@ where
             on_unmatched_targs(ctx, &pos_targ_buf, &targ_used);
         }
 
+        let targ_chrom_end = next_targ
+            .as_ref()
+            .is_none_or(|nt| nt.marker().chrom_idx != chrom_idx);
+        let targ_region_end = targ_chrom_end
+            || next_targ.as_ref().is_some_and(|nt| {
+                opt_hap_props(&mut hap_filter, chrom_idx, nt.marker().pos) != win_props
+            })
+            || next_ref.as_ref().is_some_and(|nr| {
+                nr.marker.chrom_idx == chrom_idx
+                    && opt_hap_props(&mut hap_filter, chrom_idx, nr.marker.pos) != win_props
+            });
+
+        if targ_recs.is_empty() {
+            ref_recs.clear();
+            in_targ.clear();
+            if targ_chrom_end {
+                while let Some(ref cr) = next_ref
+                    && cr.marker.chrom_idx == chrom_idx
+                {
+                    next_ref = ref_it.next_record()?;
+                }
+            } else {
+                while let Some(ref cr) = next_ref
+                    && cr.marker.chrom_idx == chrom_idx
+                    && opt_hap_props(&mut hap_filter, chrom_idx, cr.marker.pos) == win_props
+                {
+                    next_ref = ref_it.next_record()?;
+                }
+            }
+            log::warn!(
+                "Skipping region on chromosome idx={chrom_idx}: 0 target markers matched reference panel"
+            );
+            continue;
+        }
+
         if impute {
             while let Some(ref cr) = next_ref
                 && cr.marker.chrom_idx == chrom_idx
-                && (cr.marker.pos as i64) < end_pos
+                && opt_hap_props(&mut hap_filter, chrom_idx, cr.marker.pos) == win_props
+                && (targ_region_end || (cr.marker.pos as i64) < end_pos)
                 && ref_recs.len() < window_markers
             {
-                let r = next_ref.take().unwrap();
+                let mut r = next_ref.take().unwrap();
                 next_ref = ref_it.next_record()?;
+                crate::io::vcf_meta::sanitize_panel_only_marker(&mut r.marker);
                 ref_recs.push(r);
                 in_targ.push(false);
             }
         }
-
-        if targ_recs.is_empty() || ref_recs.is_empty() {
-            bail!(
-                "empty synchronized window at chrom_idx={chrom_idx}, end_pos={end_pos}: ref_recs={}, targ_recs={}",
-                ref_recs.len(),
-                targ_recs.len()
-            );
+        if targ_chrom_end {
+            while let Some(ref cr) = next_ref
+                && cr.marker.chrom_idx == chrom_idx
+            {
+                next_ref = ref_it.next_record()?;
+            }
         }
 
         window_index += 1;
         let last_window = next_targ.is_none() || next_ref.is_none();
-        let chrom_end = last_window
+        let region_end = last_window
+            || targ_chrom_end
             || next_ref
                 .as_ref()
-                .is_none_or(|nr| nr.marker.chrom_idx != chrom_idx);
-        let ref_overlap_start = if chrom_end {
+                .is_none_or(|nr| nr.marker.chrom_idx != chrom_idx)
+            || targ_region_end
+            || next_ref.as_ref().is_some_and(|nr| {
+                opt_hap_props(&mut hap_filter, chrom_idx, nr.marker.pos) != win_props
+            });
+        let ref_overlap_start = if region_end {
             ref_recs.len()
+        } else if win_is_non_recomb {
+            marker_count_overlap_start(&ref_recs, |r| r.marker.pos, overlap_markers, ref_overlap_end)
         } else {
             let end_ref_pos = (end_pos - 1).max(0) as u32;
             let last_pos = ref_recs.last().unwrap().marker.pos;
@@ -401,23 +616,41 @@ where
         };
 
         let indices = MarkerIndices::new(&in_targ, ref_overlap_end, ref_overlap_start)?;
-        let window = build_window(window_index, last_window, indices, &targ_recs, &ref_recs)?;
+        let window = build_window(
+            window_index,
+            last_window,
+            indices,
+            &targ_recs,
+            &ref_recs,
+            &win_gen_map,
+        )?;
         let targ_ov_start = window.indices.targ_overlap_start;
         let ref_ov_start = window.indices.overlap_start;
         if tx.send(Ok(window)).is_err() {
             return Ok(());
         }
-        targ_overlap.extend(targ_recs.drain(targ_ov_start..));
-        targ_recs.clear();
-        ref_overlap.extend(ref_recs.drain(ref_ov_start..));
-        ref_recs.clear();
-        in_targ_overlap.extend(in_targ.drain(ref_ov_start..));
-        in_targ.clear();
+        if region_end {
+            targ_recs.clear();
+            ref_recs.clear();
+            in_targ.clear();
+        } else {
+            targ_overlap.extend(targ_recs.drain(targ_ov_start..));
+            targ_recs.clear();
+            ref_overlap.extend(ref_recs.drain(ref_ov_start..));
+            ref_recs.clear();
+            in_targ_overlap.extend(in_targ.drain(ref_ov_start..));
+            in_targ.clear();
+        }
+    }
+
+    if window_index == 0 {
+        bail!("{missing_msg}: 0 target markers matched reference panel");
     }
 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_targ_loop<T: TargetRecordIter>(
     targ_it: &mut T,
     samples: &Arc<SampleTable>,
@@ -425,9 +658,11 @@ fn run_targ_loop<T: TargetRecordIter>(
     window_cm: f32,
     window_markers: usize,
     overlap_cm: f32,
+    haploid_ctx: Option<(HaploidRegions, SharedChromIds)>,
     tx: &crossbeam_channel::Sender<Result<Window>>,
 ) -> Result<()> {
     let overlap_markers = (window_markers >> 2).max(1);
+    let mut hap_filter = SlidingHaploidFilter::from_opt(haploid_ctx);
     let mut next_rec = targ_it.next_record()?;
     if next_rec.is_none() {
         bail!("no target genotype records found");
@@ -439,13 +674,24 @@ fn run_targ_loop<T: TargetRecordIter>(
 
     while let Some(ref cur) = next_rec {
         let chrom_idx = cur.marker.chrom_idx;
-        let next_cm = gen_map.gen_pos(chrom_idx, cur.marker.pos)?;
-        let end_cm = if overlap.is_empty() {
-            next_cm + window_cm as f64
+        let win_props = opt_hap_props(&mut hap_filter, chrom_idx, cur.marker.pos);
+        let win_is_non_recomb = win_props.is_some_and(|p| !p.recombinant);
+        let win_gen_map: Arc<GeneticMap> = if win_is_non_recomb {
+            Arc::new(GeneticMap::default())
         } else {
-            next_cm + (window_cm - overlap_cm) as f64
+            Arc::clone(gen_map)
         };
-        let end_pos = gen_map.base_pos(chrom_idx, end_cm)? as i64;
+        let end_pos = if win_is_non_recomb {
+            i64::MAX
+        } else {
+            let next_cm = gen_map.gen_pos(chrom_idx, cur.marker.pos)?;
+            let end_cm = if overlap.is_empty() {
+                next_cm + window_cm as f64
+            } else {
+                next_cm + (window_cm - overlap_cm) as f64
+            };
+            gen_map.base_pos(chrom_idx, end_cm)? as i64
+        };
 
         let overlap_end = overlap.len();
         recs.clear();
@@ -453,20 +699,39 @@ fn run_targ_loop<T: TargetRecordIter>(
 
         while let Some(ref c) = next_rec
             && c.marker.chrom_idx == chrom_idx
-            && (c.marker.pos as i64) < end_pos
+            && opt_hap_props(&mut hap_filter, chrom_idx, c.marker.pos) == win_props
+            && (recs.is_empty() || (c.marker.pos as i64) < end_pos)
             && recs.len() < window_markers
         {
-            recs.push(next_rec.take().unwrap());
+            let mut r = next_rec.take().unwrap();
+            crate::io::vcf_meta::sanitize_target_only_marker(r.marker_mut());
+            recs.push(r);
             next_rec = targ_it.next_record()?;
+        }
+        if let Some(last) = recs.last() {
+            let last_pos = last.marker.pos;
+            while let Some(ref c) = next_rec
+                && c.marker.chrom_idx == chrom_idx
+                && c.marker.pos == last_pos
+                && opt_hap_props(&mut hap_filter, chrom_idx, c.marker.pos) == win_props
+            {
+                let mut r = next_rec.take().unwrap();
+                crate::io::vcf_meta::sanitize_target_only_marker(r.marker_mut());
+                recs.push(r);
+                next_rec = targ_it.next_record()?;
+            }
         }
 
         window_index += 1;
         let last_window = next_rec.is_none();
-        let chrom_end = next_rec
-            .as_ref()
-            .is_none_or(|n| n.marker.chrom_idx != chrom_idx);
-        let overlap_start = if chrom_end {
+        let region_end = next_rec.as_ref().is_none_or(|n| {
+            n.marker.chrom_idx != chrom_idx
+                || opt_hap_props(&mut hap_filter, chrom_idx, n.marker.pos) != win_props
+        });
+        let overlap_start = if region_end {
             recs.len()
+        } else if win_is_non_recomb {
+            marker_count_overlap_start(&recs, |r| r.marker.pos, overlap_markers, overlap_end)
         } else {
             let last_pos = recs.last().unwrap().marker.pos;
             compute_cm_overlap_start(
@@ -482,7 +747,7 @@ fn run_targ_loop<T: TargetRecordIter>(
         let targ_gt = build_target_gt(&recs, Arc::clone(samples))?;
         let indices = MarkerIndices::target_only(overlap_end, overlap_start, recs.len())?;
         let window = Window::new(
-            Arc::clone(gen_map),
+            win_gen_map,
             window_index,
             last_window,
             indices,
@@ -491,7 +756,9 @@ fn run_targ_loop<T: TargetRecordIter>(
             None,
         )?;
 
-        overlap.extend(recs.drain(overlap_start..));
+        if !region_end && overlap_start < recs.len() {
+            overlap.extend(recs.drain(overlap_start..));
+        }
         recs.clear();
         if tx.send(Ok(window)).is_err() {
             return Ok(());
@@ -516,6 +783,32 @@ impl RefTargSlidingWindow {
     /// Spawns a background reader thread synchronizing `ref_it` and `targ_it` into `Window`s.
     #[allow(clippy::too_many_arguments)]
     pub fn new<R: RefRecordIter + 'static, T: TargetRecordIter + 'static>(
+        ref_it: R,
+        targ_it: T,
+        gen_map: Arc<GeneticMap>,
+        ped: Option<Pedigree>,
+        window_cm: f32,
+        window_markers: usize,
+        overlap_cm: f32,
+        impute: bool,
+        allow_strand_flip: bool,
+    ) -> Result<Self> {
+        Self::new_with_haploid(
+            ref_it,
+            targ_it,
+            gen_map,
+            ped,
+            window_cm,
+            window_markers,
+            overlap_cm,
+            impute,
+            allow_strand_flip,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_haploid<R: RefRecordIter + 'static, T: TargetRecordIter + 'static>(
         mut ref_it: R,
         mut targ_it: T,
         gen_map: Arc<GeneticMap>,
@@ -525,6 +818,7 @@ impl RefTargSlidingWindow {
         overlap_cm: f32,
         impute: bool,
         allow_strand_flip: bool,
+        haploid_ctx: Option<(HaploidRegions, SharedChromIds)>,
     ) -> Result<Self> {
         validate_cm_window_params(window_cm, overlap_cm, window_markers)?;
         let samples = Arc::clone(targ_it.samples());
@@ -551,6 +845,7 @@ impl RefTargSlidingWindow {
                     overlap_cm,
                     impute,
                     allow_strand_flip,
+                    haploid_ctx,
                     &tx,
                 ) {
                     Ok(stats) => stats,
@@ -640,6 +935,7 @@ fn run_ref_targ_loop<R: RefRecordIter, T: TargetRecordIter>(
     overlap_cm: f32,
     impute: bool,
     allow_strand_flip: bool,
+    haploid_ctx: Option<(HaploidRegions, SharedChromIds)>,
     tx: &crossbeam_channel::Sender<Result<Window>>,
 ) -> Result<Option<ReconcileStats>> {
     let is_plink = targ_it.is_plink_bed();
@@ -654,6 +950,7 @@ fn run_ref_targ_loop<R: RefRecordIter, T: TargetRecordIter>(
         window_markers,
         overlap_cm,
         impute,
+        haploid_ctx,
         "missing reference or target genotype records",
         tx,
         &mut stats,
@@ -673,6 +970,11 @@ fn run_ref_targ_loop<R: RefRecordIter, T: TargetRecordIter>(
                     stats.record(m_res);
                     let mut adj_t = t_rec.clone();
                     adj_t.marker = r_ref.marker.clone();
+                    if r_ref.marker.meta.is_some() {
+                        // Preserve PLINK .bim ID so merge_panel_and_target_marker records Panel_ID if differing.
+                        adj_t.marker.id = t_rec.marker.id.clone();
+                        adj_t.marker.meta = None;
+                    }
                     if m_res.needs_dosage_flip() {
                         adj_t.row = Arc::new(t_rec.row.flip_biallelic(n_targ_samples));
                     }
@@ -710,11 +1012,11 @@ fn run_ref_targ_loop<R: RefRecordIter, T: TargetRecordIter>(
                 }
             }
         },
-        |window_index, last_window, indices, targ_recs, ref_recs| {
+        |window_index, last_window, indices, targ_recs, ref_recs, win_gm| {
             let ref_panel = build_ref_panel(ref_recs, Arc::clone(ref_samples))?;
             let targ_gt = build_target_gt(targ_recs, Arc::clone(targ_samples))?;
             Window::new(
-                Arc::clone(gen_map),
+                Arc::clone(win_gm),
                 window_index,
                 last_window,
                 indices,
@@ -742,11 +1044,22 @@ impl GlSlidingWindow {
     /// Creates a `GlSlidingWindow` using marker-count `max_markers` and `overlap_markers`
     /// (`beagle4/vcf/VcfWindow.java`, default `50_000` / `3_000`).
     pub fn new<G: GlRecordIter + 'static>(
+        gl_it: G,
+        gen_map: Arc<GeneticMap>,
+        ped: Option<Pedigree>,
+        max_markers: usize,
+        overlap_markers: usize,
+    ) -> Result<Self> {
+        Self::new_with_haploid(gl_it, gen_map, ped, max_markers, overlap_markers, None)
+    }
+
+    pub fn new_with_haploid<G: GlRecordIter + 'static>(
         mut gl_it: G,
         gen_map: Arc<GeneticMap>,
         ped: Option<Pedigree>,
         max_markers: usize,
         overlap_markers: usize,
+        haploid_ctx: Option<(HaploidRegions, SharedChromIds)>,
     ) -> Result<Self> {
         if max_markers == 0 || overlap_markers >= max_markers {
             bail!("invalid GlSlidingWindow sizes: max_markers={max_markers}, overlap_markers={overlap_markers}");
@@ -768,6 +1081,7 @@ impl GlSlidingWindow {
                     &gm,
                     max_markers,
                     overlap_markers,
+                    haploid_ctx,
                     &tx,
                 );
                 if let Err(e) = res {
@@ -820,9 +1134,10 @@ fn run_gl_marker_loop<G: GlRecordIter>(
     gen_map: &Arc<GeneticMap>,
     max_markers: usize,
     overlap_markers: usize,
+    haploid_ctx: Option<(HaploidRegions, SharedChromIds)>,
     tx: &crossbeam_channel::Sender<Result<Window>>,
 ) -> Result<()> {
-    let with_gt = gl_it.has_gt();
+    let mut hap_filter = SlidingHaploidFilter::from_opt(haploid_ctx);
     let mut next_rec = gl_it.next_record()?;
     if next_rec.is_none() {
         bail!("no GL/PL records found");
@@ -832,10 +1147,18 @@ fn run_gl_marker_loop<G: GlRecordIter>(
     let mut window_index = 0usize;
 
     while next_rec.is_some() || !overlap.is_empty() {
-        let chrom_idx = if let Some(first) = overlap.first() {
-            first.marker.chrom_idx
+        let (chrom_idx, first_pos) = if let Some(first) = overlap.first() {
+            (first.marker.chrom_idx, first.marker.pos)
         } else {
-            next_rec.as_ref().unwrap().marker.chrom_idx
+            let nr = next_rec.as_ref().unwrap();
+            (nr.marker.chrom_idx, nr.marker.pos)
+        };
+        let win_props = opt_hap_props(&mut hap_filter, chrom_idx, first_pos);
+        let win_is_non_recomb = win_props.is_some_and(|p| !p.recombinant);
+        let win_gen_map: Arc<GeneticMap> = if win_is_non_recomb {
+            Arc::new(GeneticMap::default())
+        } else {
+            Arc::clone(gen_map)
         };
         let overlap_end = overlap.len();
         recs.clear();
@@ -844,8 +1167,11 @@ fn run_gl_marker_loop<G: GlRecordIter>(
         while let Some(ref c) = next_rec
             && recs.len() < max_markers
             && c.marker.chrom_idx == chrom_idx
+            && opt_hap_props(&mut hap_filter, chrom_idx, c.marker.pos) == win_props
         {
-            recs.push(next_rec.take().unwrap());
+            let mut r = next_rec.take().unwrap();
+            crate::io::vcf_meta::sanitize_target_only_marker(r.marker_mut());
+            recs.push(r);
             next_rec = gl_it.next_record()?;
         }
         if let Some(last) = recs.last() {
@@ -853,35 +1179,31 @@ fn run_gl_marker_loop<G: GlRecordIter>(
             while let Some(ref c) = next_rec
                 && c.marker.chrom_idx == chrom_idx
                 && c.marker.pos == last_pos
+                && opt_hap_props(&mut hap_filter, chrom_idx, c.marker.pos) == win_props
             {
-                recs.push(next_rec.take().unwrap());
+                let mut r = next_rec.take().unwrap();
+                crate::io::vcf_meta::sanitize_target_only_marker(r.marker_mut());
+                recs.push(r);
                 next_rec = gl_it.next_record()?;
             }
         }
 
         window_index += 1;
         let last_window = next_rec.is_none();
-        let chrom_end = next_rec
-            .as_ref()
-            .is_none_or(|n| n.marker.chrom_idx != chrom_idx);
-        let overlap_start = if chrom_end || overlap_markers == 0 {
+        let region_end = next_rec.as_ref().is_none_or(|n| {
+            n.marker.chrom_idx != chrom_idx
+                || opt_hap_props(&mut hap_filter, chrom_idx, n.marker.pos) != win_props
+        });
+        let overlap_start = if region_end || overlap_markers == 0 {
             recs.len()
         } else {
-            let mut idx = recs.len().saturating_sub(overlap_markers);
-            let p = recs[idx].marker.pos;
-            while idx > 0 && recs[idx - 1].marker.pos == p {
-                idx -= 1;
-            }
-            if idx <= overlap_end && recs.len() > overlap_end {
-                idx = (overlap_end + 1).min(recs.len());
-            }
-            idx
+            marker_count_overlap_start(&recs, |r| r.marker.pos, overlap_markers, overlap_end)
         };
 
-        let gl_mat = build_gl_matrix(&recs, Arc::clone(samples), with_gt)?;
+        let gl_mat = build_gl_matrix(&recs, Arc::clone(samples))?;
         let indices = MarkerIndices::target_only(overlap_end, overlap_start, recs.len())?;
         let window = Window::new(
-            Arc::clone(gen_map),
+            win_gen_map,
             window_index,
             last_window,
             indices,
@@ -890,7 +1212,7 @@ fn run_gl_marker_loop<G: GlRecordIter>(
             None,
         )?;
 
-        if !chrom_end && overlap_start < recs.len() {
+        if !region_end && overlap_start < recs.len() {
             overlap.extend(recs.drain(overlap_start..));
         }
         recs.clear();
@@ -902,4 +1224,179 @@ fn run_gl_marker_loop<G: GlRecordIter>(
         }
     }
     Ok(())
+}
+
+/// Sliding window synchronizing a phased `RefRecordIter` with a target `GlRecordIter`.
+pub struct RefGlSlidingWindow {
+    samples: Arc<SampleTable>,
+    ref_samples: Arc<SampleTable>,
+    pedigree: Pedigree,
+    channel: WindowChannel,
+    cum_targ_markers: usize,
+    cum_ref_markers: usize,
+}
+
+impl RefGlSlidingWindow {
+    /// Spawns a background reader thread synchronizing `ref_it` and `gl_it` into `Window`s.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new<R: RefRecordIter + 'static, G: GlRecordIter + 'static>(
+        ref_it: R,
+        gl_it: G,
+        gen_map: Arc<GeneticMap>,
+        ped: Option<Pedigree>,
+        window_cm: f32,
+        window_markers: usize,
+        overlap_cm: f32,
+        impute: bool,
+    ) -> Result<Self> {
+        Self::new_with_haploid(
+            ref_it,
+            gl_it,
+            gen_map,
+            ped,
+            window_cm,
+            window_markers,
+            overlap_cm,
+            impute,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_haploid<R: RefRecordIter + 'static, G: GlRecordIter + 'static>(
+        mut ref_it: R,
+        mut gl_it: G,
+        gen_map: Arc<GeneticMap>,
+        ped: Option<Pedigree>,
+        window_cm: f32,
+        window_markers: usize,
+        overlap_cm: f32,
+        impute: bool,
+        haploid_ctx: Option<(HaploidRegions, SharedChromIds)>,
+    ) -> Result<Self> {
+        validate_cm_window_params(window_cm, overlap_cm, window_markers)?;
+        let samples = Arc::clone(gl_it.samples());
+        let ref_samples = Arc::clone(ref_it.samples());
+        let pedigree = ped
+            .or_else(|| gl_it.pedigree().cloned())
+            .unwrap_or_else(|| Pedigree::unrelated(samples.len()));
+        let (tx, rx) = bounded::<Result<Window>>(0);
+        let gm = Arc::clone(&gen_map);
+        let targ_s = Arc::clone(&samples);
+        let ref_s = Arc::clone(&ref_samples);
+
+        let handle = thread::Builder::new()
+            .name("ref-gl-sliding-window".into())
+            .spawn(move || {
+                let res = run_ref_gl_loop(
+                    &mut ref_it,
+                    &mut gl_it,
+                    &ref_s,
+                    &targ_s,
+                    &gm,
+                    window_cm,
+                    window_markers,
+                    overlap_cm,
+                    impute,
+                    haploid_ctx,
+                    &tx,
+                );
+                if let Err(e) = res {
+                    let _ = tx.send(Err(e));
+                }
+            })?;
+
+        Ok(Self {
+            samples,
+            ref_samples,
+            pedigree,
+            channel: WindowChannel::new(rx, handle),
+            cum_targ_markers: 0,
+            cum_ref_markers: 0,
+        })
+    }
+
+    pub fn targ_samples(&self) -> &SampleTable {
+        &self.samples
+    }
+
+    pub fn targ_samples_arc(&self) -> &Arc<SampleTable> {
+        &self.samples
+    }
+
+    pub fn ref_samples(&self) -> &SampleTable {
+        &self.ref_samples
+    }
+
+    pub fn ped(&self) -> &Pedigree {
+        &self.pedigree
+    }
+
+    pub fn cum_targ_markers(&self) -> usize {
+        self.cum_targ_markers
+    }
+
+    pub fn cum_markers(&self) -> usize {
+        self.cum_ref_markers
+    }
+
+    pub fn next_window(&mut self) -> Result<Option<Window>> {
+        if let Some(w) = self.channel.recv_next()? {
+            self.cum_targ_markers += w.indices.n_targ_markers() - w.indices.targ_overlap_end;
+            self.cum_ref_markers += w.indices.n_markers() - w.indices.overlap_end;
+            Ok(Some(w))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_ref_gl_loop<R: RefRecordIter, G: GlRecordIter>(
+    ref_it: &mut R,
+    gl_it: &mut G,
+    ref_samples: &Arc<SampleTable>,
+    targ_samples: &Arc<SampleTable>,
+    gen_map: &Arc<GeneticMap>,
+    window_cm: f32,
+    window_markers: usize,
+    overlap_cm: f32,
+    impute: bool,
+    haploid_ctx: Option<(HaploidRegions, SharedChromIds)>,
+    tx: &crossbeam_channel::Sender<Result<Window>>,
+) -> Result<()> {
+    run_ref_synced_loop(
+        ref_it,
+        || gl_it.next_record(),
+        gen_map,
+        window_cm,
+        window_markers,
+        overlap_cm,
+        impute,
+        haploid_ctx,
+        "missing reference or target GL records",
+        tx,
+        &mut (),
+        |_, r_rec, g_rec| {
+            r_rec
+                .marker
+                .same_marker(&g_rec.marker)
+                .then(|| g_rec.clone())
+        },
+        |_, _| {},
+        |_, _, _| {},
+        |window_index, last_window, indices, gl_recs, ref_recs, win_gm| {
+            let ref_panel = build_ref_panel(ref_recs, Arc::clone(ref_samples))?;
+            let gl_matrix = build_gl_matrix(gl_recs, Arc::clone(targ_samples))?;
+            Window::new(
+                Arc::clone(win_gm),
+                window_index,
+                last_window,
+                indices,
+                None,
+                Some(gl_matrix),
+                Some(ref_panel),
+            )
+        },
+    )
 }

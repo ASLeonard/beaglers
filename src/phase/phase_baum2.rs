@@ -11,6 +11,7 @@ use std::time::Instant;
 
 /// Reusable per-thread Li & Stephens diploid phase-updating HMM (`PhaseBaum2.java`).
 pub struct PhaseBaum2<'a> {
+    fpd: &'a crate::phase::fixed_phase_data::FixedPhaseData,
     use_avx512: bool,
     burnin: bool,
     lr_threshold: f32,
@@ -78,6 +79,7 @@ impl<'a> PhaseBaum2<'a> {
         let init_states_ns = t0.map_or(0, |t| t.elapsed().as_nanos() as u64);
 
         Self {
+            fpd,
             use_avx512: hmm::has_avx512(),
             burnin,
             lr_threshold,
@@ -141,6 +143,15 @@ impl<'a> PhaseBaum2<'a> {
     }
 
     pub fn phase(&mut self, sample_phase: &mut SamplePhase) {
+        if self.fpd.stage1_all_female_absent
+            && self
+                .fpd
+                .stage1_targ_gt
+                .samples()
+                .is_female(sample_phase.sample())
+        {
+            return;
+        }
         let t_states = self.profile.then(Instant::now);
         if self.mask_trailing_hets {
             sample_phase.mask_trailing_unphased_hets();
@@ -152,7 +163,15 @@ impl<'a> PhaseBaum2<'a> {
             self.n_swaps = 0;
             self.swap_haps = false;
             let mut mc = std::mem::replace(&mut self.mc, MarkerCluster::empty());
-            mc.reset_from(sample_phase, self.p_recomb);
+            let pab_masks = if !self.fpd.stage1_all_haploid {
+                self.fpd
+                    .stage1_haploid_mask
+                    .as_ref()
+                    .map(|hm| (hm, self.fpd.stage1_female_absent_mask.as_ref()))
+            } else {
+                None
+            };
+            mc.reset_from_with_pab(sample_phase, self.p_recomb, pab_masks);
             if self.chains_equal.len() < mc.n_clusters() {
                 self.chains_equal.resize(mc.n_clusters(), false);
             }
@@ -174,8 +193,8 @@ impl<'a> PhaseBaum2<'a> {
                 self.total_unph_hets += n_unph_hets;
                 return;
             }
-            self.ensure_capacity(n_unph_hets, n_missing_or_masked);
             let t_baum = self.profile.then(Instant::now);
+            self.ensure_capacity(n_unph_hets, n_missing_or_masked);
             let (first_need_bwd, last_need_fwd) = active_cluster_bounds(&mc, sample_phase);
             self.bwd_alg(&mc, sample_phase, first_need_bwd);
             self.fwd_alg(&mc, sample_phase, last_need_fwd);
@@ -655,16 +674,30 @@ impl<'a> PhaseBaum2<'a> {
 
         match sample_phase.clust_type(cluster) {
             ClustType::MissingGt => {
-                let mut a1 = 0usize;
-                let mut a2 = 0usize;
-                for j in 1..n_alleles {
-                    if self.al_freq1[j] > self.al_freq1[a1] {
-                        a1 = j;
+                let (a1, a2) = if self.fpd.is_stage1_hemi_haploid(marker, sample_phase.sample()) {
+                    let mut best = 0usize;
+                    let mut best_val = self.al_freq1[0] + self.al_freq2[0];
+                    for j in 1..n_alleles {
+                        let v = self.al_freq1[j] + self.al_freq2[j];
+                        if v > best_val {
+                            best_val = v;
+                            best = j;
+                        }
                     }
-                    if self.al_freq2[j] > self.al_freq2[a2] {
-                        a2 = j;
+                    (best, best)
+                } else {
+                    let mut a1 = 0usize;
+                    let mut a2 = 0usize;
+                    for j in 1..n_alleles {
+                        if self.al_freq1[j] > self.al_freq1[a1] {
+                            a1 = j;
+                        }
+                        if self.al_freq2[j] > self.al_freq2[a2] {
+                            a2 = j;
+                        }
                     }
-                }
+                    (a1, a2)
+                };
                 sample_phase.set_allele1(marker, a1 as u8);
                 sample_phase.set_allele2(marker, a2 as u8);
             }
@@ -713,6 +746,7 @@ impl<'a> PhaseBaum2<'a> {
             sample_phase.mark_unphased_het_cluster_as_phased(cluster);
         }
     }
+
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -809,7 +843,7 @@ fn sparse_affine_step(
 mod tests {
     use super::*;
     use crate::core::{
-        BeagleRng, BitArray, Config, GeneticMap, MarkerIndices, MarkerTable, Pedigree, SampleTable,
+        BitArray, Config, GeneticMap, MarkerIndices, MarkerTable, Pedigree, SampleTable,
         TargetGT, Window,
     };
     use crate::phase::fixed_phase_data::FixedPhaseData;
@@ -1074,7 +1108,7 @@ mod tests {
         let sample_ids: Vec<String> = (0..n_samples).map(|i| format!("S{i}")).collect();
         let samples = Arc::new(SampleTable::all_diploid(sample_ids).unwrap());
 
-        let mut rng = BeagleRng::new(98765);
+        let mut rng = fastrand::Rng::with_seed(98765);
         let mut alleles = vec![0i16; n_markers * n_samples * 2];
         let mut phased = BitArray::new(n_markers * n_samples);
         for m in 0..n_markers {
@@ -1089,8 +1123,8 @@ mod tests {
                         alleles[m * n_samples * 2 + h + 1] = 1;
                     }
                 } else {
-                    let a1 = if rng.next_int(10) == 0 { 1 } else { 0 };
-                    let a2 = if rng.next_int(10) == 0 { 1 } else { 0 };
+                    let a1 = if rng.i32(0..10) == 0 { 1 } else { 0 };
+                    let a2 = if rng.i32(0..10) == 0 { 1 } else { 0 };
                     alleles[m * n_samples * 2 + h] = a1;
                     alleles[m * n_samples * 2 + h + 1] = a2;
                     if a1 == a2 {
@@ -1103,7 +1137,7 @@ mod tests {
         let targ_gt = TargetGT::new(markers.clone(), samples, alleles, phased).unwrap();
         let cfg = Config {
             phase_states: 67, // intentionally non-multiple of 64
-            nthreads: 1,
+            threads: 1,
             burnin: 1,
             iterations: 4,
             ..Config::default()

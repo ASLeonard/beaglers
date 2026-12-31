@@ -4,7 +4,7 @@
 
 use crate::phase::fixed_phase_data::FixedPhaseData;
 use crate::phase::phase_data::SamplePhase;
-use crate::core::{BeagleRng, BitArray, TargetGT, TargetRow};
+use crate::core::{BitArray, TargetGT, TargetRow};
 use rayon::prelude::*;
 
 const SMALL_ALPHABET_LIMIT: usize = 16;
@@ -422,7 +422,7 @@ impl<'a> PbwtRecPhaser<'a> {
         next_mkr: usize,
         missing: &mut [bool],
         unph_het: &mut [bool],
-        al_cdf: &mut Vec<i32>,
+        al_cdf: &mut Vec<u32>,
     ) {
         debug_assert_eq!(alleles.len(), self.n_haps);
         debug_assert_eq!(missing.len(), self.n_targ_samples);
@@ -434,14 +434,18 @@ impl<'a> PbwtRecPhaser<'a> {
         }
         self.set_alleles(next_mkr, alleles, unph_het, missing, al_cdf);
         if next_mkr >= self.phased_overlap && !self.active.is_empty() {
-            self.phase_current(alleles, unph_het);
+            self.phase_current(next_mkr, alleles, unph_het);
         }
     }
 
-    fn phase_current(&mut self, alleles: &mut [i32], unph_het: &mut [bool]) {
+    fn phase_current(&mut self, marker: usize, alleles: &mut [i32], unph_het: &mut [bool]) {
         for (j, &h) in self.a.iter().enumerate() {
             self.inv_a[h as usize] = j;
         }
+        let is_m_haploid = self.fpd.is_stage1_marker_haploid(marker);
+        let is_m_fa = self.fpd.is_stage1_marker_female_absent(marker);
+        let is_m_all_1n = self.fpd.is_stage1_marker_all_1n(marker);
+        let samples = self.fpd.stage1_targ_gt.samples();
         let mut threshold: i32 = 2;
         let mut change_made = true;
         while (threshold > 0 || change_made) && !self.active.is_empty() {
@@ -457,17 +461,42 @@ impl<'a> PbwtRecPhaser<'a> {
                 } else {
                     let h1 = s << 1;
                     let h2 = h1 | 1;
-                    if alleles[h1] == -1 {
-                        alleles[h1] =
-                            impute_from_neighbors(&self.a, alleles, unph_het, self.inv_a[h1]);
-                        change_made |= alleles[h1] >= 0;
+                    if is_m_fa && samples.is_female(s) {
+                        alleles[h1] = 0;
+                        alleles[h2] = 0;
+                        false
+                    } else if samples.is_site_hemizygous_all1n(s, is_m_haploid, is_m_fa, is_m_all_1n) {
+                        if alleles[h1] == -1 || alleles[h2] == -1 {
+                            let mut imp =
+                                impute_from_neighbors(&self.a, alleles, unph_het, self.inv_a[h1]);
+                            if imp < 0 {
+                                imp = impute_from_neighbors(
+                                    &self.a,
+                                    alleles,
+                                    unph_het,
+                                    self.inv_a[h2],
+                                );
+                            }
+                            if imp >= 0 {
+                                alleles[h1] = imp;
+                                alleles[h2] = imp;
+                                change_made = true;
+                            }
+                        }
+                        alleles[h1] == -1 || alleles[h2] == -1
+                    } else {
+                        if alleles[h1] == -1 {
+                            alleles[h1] =
+                                impute_from_neighbors(&self.a, alleles, unph_het, self.inv_a[h1]);
+                            change_made |= alleles[h1] >= 0;
+                        }
+                        if alleles[h2] == -1 {
+                            alleles[h2] =
+                                impute_from_neighbors(&self.a, alleles, unph_het, self.inv_a[h2]);
+                            change_made |= alleles[h2] >= 0;
+                        }
+                        alleles[h1] == -1 || alleles[h2] == -1
                     }
-                    if alleles[h2] == -1 {
-                        alleles[h2] =
-                            impute_from_neighbors(&self.a, alleles, unph_het, self.inv_a[h2]);
-                        change_made |= alleles[h2] >= 0;
-                    }
-                    alleles[h1] == -1 || alleles[h2] == -1
                 };
                 if still_active {
                     self.next_active.push(s_u32);
@@ -516,10 +545,15 @@ impl<'a> PbwtRecPhaser<'a> {
         alleles: &mut [i32],
         unph_het: &mut [bool],
         missing: &mut [bool],
-        al_cnts: &mut Vec<i32>,
+        al_cnts: &mut Vec<u32>,
     ) {
         let targ_gt = &self.fpd.stage1_targ_gt;
         let n_alleles = targ_gt.markers().n_alleles(m) as usize;
+        let samples = targ_gt.samples();
+        let is_m_fa = self.fpd.is_stage1_marker_female_absent(m);
+        let is_m_all_1n = self.fpd.is_stage1_marker_all_1n(m);
+        let is_m_haploid = self.fpd.is_stage1_marker_haploid(m)
+            && (samples.any_hemizygous() || is_m_fa || is_m_all_1n);
         al_cnts.clear();
         al_cnts.resize(n_alleles, 0);
         self.active.clear();
@@ -529,8 +563,8 @@ impl<'a> PbwtRecPhaser<'a> {
             && let TargetRow::PackedBed(bytes) = targ_gt.row(m)
         {
             const BED_GT: [(i32, i32); 4] = [(1, 1), (-1, -1), (0, 1), (0, 0)];
-            let mut c0 = 0i32;
-            let mut c1 = 0i32;
+            let mut c0 = 0u32;
+            let mut c1 = 0u32;
             let full_bytes = self.n_targ_samples >> 2;
             let rem = self.n_targ_samples & 3;
             for (byte_idx, &b) in bytes.iter().enumerate() {
@@ -541,6 +575,14 @@ impl<'a> PbwtRecPhaser<'a> {
                     let s = base_s + k;
                     let h1 = s << 1;
                     let code = (raw & 0b11) as usize;
+                    if is_m_fa && samples.is_female(s) {
+                        alleles[h1] = 0;
+                        alleles[h1 | 1] = 0;
+                        unph_het[s] = false;
+                        missing[s] = false;
+                        raw >>= 2;
+                        continue;
+                    }
                     let (a1, a2) = BED_GT[code];
                     alleles[h1] = a1;
                     alleles[h1 | 1] = a2;
@@ -551,13 +593,18 @@ impl<'a> PbwtRecPhaser<'a> {
                     if is_het || is_miss {
                         self.active.push(s as u32);
                     }
+                    let wt = if samples.is_site_hemizygous_all1n(s, is_m_haploid, is_m_fa, is_m_all_1n) {
+                        1
+                    } else {
+                        2
+                    };
                     if code == 0b00 {
-                        c1 += 2;
+                        c1 += wt;
                     } else if code == 0b10 {
                         c0 += 1;
                         c1 += 1;
                     } else if code == 0b11 {
-                        c0 += 2;
+                        c0 += wt;
                     }
                     raw >>= 2;
                 }
@@ -572,6 +619,13 @@ impl<'a> PbwtRecPhaser<'a> {
             for s in 0..self.n_targ_samples {
                 let h1 = s << 1;
                 let h2 = h1 | 1;
+                if is_m_fa && samples.is_female(s) {
+                    alleles[h1] = 0;
+                    alleles[h2] = 0;
+                    unph_het[s] = false;
+                    missing[s] = false;
+                    continue;
+                }
                 let a1 = targ_gt.allele(m, h1) as i32;
                 let a2 = targ_gt.allele(m, h2) as i32;
                 alleles[h1] = a1;
@@ -583,29 +637,21 @@ impl<'a> PbwtRecPhaser<'a> {
                 if is_het || is_miss {
                     self.active.push(s as u32);
                 }
+                let hemi_m = samples.is_site_hemizygous_all1n(s, is_m_haploid, is_m_fa, is_m_all_1n);
                 if a1 >= 0 {
                     al_cnts[a1 as usize] += 1;
                 }
-                if a2 >= 0 {
+                if a2 >= 0 && !hemi_m {
                     al_cnts[a2 as usize] += 1;
                 }
             }
         }
 
         if let Some(ref ref_gt) = self.fpd.stage1_ref_gt {
-            let mut ref_hap = 0usize;
-            let mut h1 = self.n_targ_haps;
-            while h1 < self.n_haps {
-                let h2 = h1 | 1;
-                let a1 = ref_gt.allele(m, ref_hap) as i32;
-                ref_hap += 1;
-                let a2 = ref_gt.allele(m, ref_hap) as i32;
-                ref_hap += 1;
-                alleles[h1] = a1;
-                alleles[h2] = a2;
-                al_cnts[a1 as usize] += 1;
-                al_cnts[a2 as usize] += 1;
-                h1 += 2;
+            for (ref_hap, h) in (self.n_targ_haps..self.n_haps).enumerate() {
+                let a = ref_gt.allele(m, ref_hap) as i32;
+                alleles[h] = a;
+                al_cnts[a as usize] += 1;
             }
         }
 
@@ -710,7 +756,7 @@ fn read_packed_allele(bits: &BitArray, hap: usize, bpa: usize) -> u8 {
     }
     let b_start = hap * bpa;
     if bpa == 1 {
-        return bits.get_as_int(b_start);
+        return u8::from(bits.get(b_start));
     }
     if bpa == 8 {
         return bits.read_u8(b_start);
@@ -743,7 +789,7 @@ pub struct RevPbwtPhaser {
 }
 
 impl RevPbwtPhaser {
-    pub fn new(fpd: &FixedPhaseData, start: usize, end: usize, seed: i64) -> Self {
+    pub fn new(fpd: &FixedPhaseData, start: usize, end: usize, seed: u64) -> Self {
         assert!(start < end && end <= fpd.stage1_targ_gt.n_markers());
         let targ_gt = &fpd.stage1_targ_gt;
         let bits_per_allele: Vec<u8> = (start..end)
@@ -758,8 +804,8 @@ impl RevPbwtPhaser {
         }
     }
 
-    fn run_phase(fpd: &FixedPhaseData, start: usize, end: usize, seed: i64) -> Vec<BitArray> {
-        let mut rng = BeagleRng::new(seed);
+    fn run_phase(fpd: &FixedPhaseData, start: usize, end: usize, seed: u64) -> Vec<BitArray> {
+        let mut rng = fastrand::Rng::with_seed(seed);
         let overlap = fpd.stage1_overlap;
         let targ_gt = &fpd.stage1_targ_gt;
         let mut rec_phaser = PbwtRecPhaser::new(fpd);
@@ -773,7 +819,7 @@ impl RevPbwtPhaser {
         for m in (start..end).rev() {
             rec_phaser.phase(last_m, &mut alleles, m, &mut missing_gt, &mut unph_het, &mut al_cdf);
             if m >= overlap {
-                Self::finish_phasing(&mut alleles, &mut unph_het, &al_cdf, &mut rng);
+                Self::finish_phasing(fpd, m, &mut alleles, &mut unph_het, &al_cdf, &mut rng);
             }
             marker_to_bits[m - start] = Some(store_phasing(targ_gt, m, &alleles));
             last_m = Some(m);
@@ -782,31 +828,47 @@ impl RevPbwtPhaser {
     }
 
     fn finish_phasing(
+        fpd: &FixedPhaseData,
+        m: usize,
         alleles: &mut [i32],
         unph_het: &mut [bool],
-        allele_cdf: &[i32],
-        rng: &mut BeagleRng,
+        allele_cdf: &[u32],
+        rng: &mut fastrand::Rng,
     ) {
+        let is_m_haploid = fpd.is_stage1_marker_haploid(m);
+        let is_m_fa = fpd.is_stage1_marker_female_absent(m);
+        let is_m_all_1n = fpd.is_stage1_marker_all_1n(m);
+        let samples = fpd.stage1_targ_gt.samples();
         for (s, unph) in unph_het.iter_mut().enumerate() {
             let h1 = s << 1;
             let h2 = h1 | 1;
-            if *unph {
-                if rng.next_bool() {
+            if is_m_fa && samples.is_female(s) {
+                alleles[h1] = 0;
+                alleles[h2] = 0;
+                *unph = false;
+            } else if *unph {
+                if rng.bool() {
                     alleles.swap(h1, h2);
                 }
                 *unph = false;
+            } else if samples.is_site_hemizygous_all1n(s, is_m_haploid, is_m_fa, is_m_all_1n) {
+                if alleles[h1] == -1 || alleles[h2] == -1 {
+                    let imp = Self::impute_allele(allele_cdf, rng);
+                    alleles[h1] = imp;
+                    alleles[h2] = imp;
+                }
             } else {
                 impute_missing_pair(alleles, h1, h2, |_| Self::impute_allele(allele_cdf, rng));
             }
         }
     }
 
-    fn impute_allele(allele_cdf: &[i32], rng: &mut BeagleRng) -> i32 {
+    fn impute_allele(allele_cdf: &[u32], rng: &mut fastrand::Rng) -> i32 {
         let bound = *allele_cdf.last().unwrap_or(&0);
         if bound == 0 {
             return 0;
         }
-        let r = rng.next_int(bound);
+        let r = rng.u32(0..bound);
         let mut allele = 0usize;
         while r >= allele_cdf[allele] {
             allele += 1;
@@ -846,7 +908,7 @@ pub struct FwdPbwtPhaser {
 }
 
 impl FwdPbwtPhaser {
-    pub fn new(fpd: &FixedPhaseData, start: usize, end: usize, seed: i64) -> Self {
+    pub fn new(fpd: &FixedPhaseData, start: usize, end: usize, seed: u64) -> Self {
         assert!(start < end && end <= fpd.stage1_targ_gt.n_markers());
         let targ_gt = &fpd.stage1_targ_gt;
         let bits_per_allele: Vec<u8> = (start..end)
@@ -861,7 +923,7 @@ impl FwdPbwtPhaser {
         }
     }
 
-    fn run_phase(fpd: &FixedPhaseData, start: usize, end: usize, seed: i64) -> Vec<BitArray> {
+    fn run_phase(fpd: &FixedPhaseData, start: usize, end: usize, seed: u64) -> Vec<BitArray> {
         let overlap = fpd.stage1_overlap;
         let targ_gt = &fpd.stage1_targ_gt;
         let mut rec_phaser = PbwtRecPhaser::new(fpd);
@@ -879,6 +941,7 @@ impl FwdPbwtPhaser {
             rec_phaser.phase(last_m, &mut alleles, m, &mut missing_gt, &mut unph_het, &mut al_cdf);
             if m >= overlap {
                 Self::finish_phasing(
+                    fpd,
                     &mkr_to_bits,
                     &rev_pbwt,
                     start,
@@ -895,7 +958,9 @@ impl FwdPbwtPhaser {
         mkr_to_bits
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_phasing(
+        fpd: &FixedPhaseData,
         marker_to_bits: &[BitArray],
         rev_pbwt: &RevPbwtPhaser,
         start: usize,
@@ -904,10 +969,18 @@ impl FwdPbwtPhaser {
         last_het: &[Option<usize>],
         unph_het: &mut [bool],
     ) {
+        let is_m_haploid = fpd.is_stage1_marker_haploid(m);
+        let is_m_fa = fpd.is_stage1_marker_female_absent(m);
+        let is_m_all_1n = fpd.is_stage1_marker_all_1n(m);
+        let samples = fpd.stage1_targ_gt.samples();
         for (s, unph) in unph_het.iter_mut().enumerate() {
             let h1 = s << 1;
             let h2 = h1 | 1;
-            if *unph {
+            if is_m_fa && samples.is_female(s) {
+                alleles[h1] = 0;
+                alleles[h2] = 0;
+                *unph = false;
+            } else if *unph {
                 if let Some(ph) = last_het[s] {
                     let a1 = rev_pbwt.allele(ph, h1);
                     let a2 = rev_pbwt.allele(ph, h2);
@@ -923,6 +996,12 @@ impl FwdPbwtPhaser {
                     }
                 }
                 *unph = false;
+            } else if samples.is_site_hemizygous_all1n(s, is_m_haploid, is_m_fa, is_m_all_1n) {
+                if alleles[h1] == -1 || alleles[h2] == -1 {
+                    let imp = Self::impute_allele(marker_to_bits, rev_pbwt, start, last_het[s], m, h1);
+                    alleles[h1] = imp;
+                    alleles[h2] = imp;
+                }
             } else {
                 impute_missing_pair(alleles, h1, h2, |hap| {
                     Self::impute_allele(marker_to_bits, rev_pbwt, start, last_het[s], m, hap)
@@ -995,7 +1074,7 @@ struct SampleIndices {
 }
 
 impl PbwtPhaser {
-    fn new(fpd: &FixedPhaseData, start: usize, end: usize, seed: i64) -> Self {
+    fn new(fpd: &FixedPhaseData, start: usize, end: usize, seed: u64) -> Self {
         let fwd_pbwt = FwdPbwtPhaser::new(fpd, start, end, seed);
         Self {
             start,
@@ -1004,7 +1083,7 @@ impl PbwtPhaser {
         }
     }
 
-    pub fn init_phase(fpd: &FixedPhaseData, seed: i64) -> Vec<SamplePhase> {
+    pub fn init_phase(fpd: &FixedPhaseData, seed: u64) -> Vec<SamplePhase> {
         let _prof = crate::core::profiler::guard_pbwt_init();
         let ppa = Self::pbwt_phasers(fpd, seed);
         let n_samples = fpd.stage1_targ_gt.n_samples();
@@ -1049,7 +1128,7 @@ impl PbwtPhaser {
             let ss = s - s_start;
             let hh1 = ss << 1;
             let hh2 = hh1 | 1;
-            out.push(SamplePhase::new(
+            out.push(SamplePhase::new_with_region_masks(
                 s,
                 gt.markers_arc().clone(),
                 fpd.stage1_map.gen_pos(),
@@ -1057,6 +1136,8 @@ impl PbwtPhaser {
                 &haps[hh2],
                 &indices[ss].het_indices,
                 &indices[ss].miss_indices,
+                fpd.stage1_haploid_mask.as_ref(),
+                fpd.stage1_female_absent_mask.as_ref(),
             ));
         }
         out
@@ -1137,12 +1218,12 @@ impl PbwtPhaser {
         a1 == b2 && a2 == b1
     }
 
-    fn pbwt_phasers(fpd: &FixedPhaseData, seed: i64) -> Vec<PbwtPhaser> {
+    fn pbwt_phasers(fpd: &FixedPhaseData, seed: u64) -> Vec<PbwtPhaser> {
         let windows = Self::hi_freq_windows(fpd);
         windows
             .into_par_iter()
             .enumerate()
-            .map(|(j, (start, end))| PbwtPhaser::new(fpd, start, end, seed.wrapping_add(j as i64)))
+            .map(|(j, (start, end))| PbwtPhaser::new(fpd, start, end, seed.wrapping_add(j as u64)))
             .collect()
     }
 
@@ -1173,18 +1254,26 @@ impl PbwtPhaser {
         let len = s_end - s_start;
         let mut miss_indices = vec![Vec::new(); len];
         let mut het_indices = vec![Vec::new(); len];
-        let mut not_first_het = vec![false; len];
+        let is_mixed_hap = !fpd.stage1_all_haploid && fpd.stage1_haploid_mask.is_some();
+        let mut not_first_het: Vec<bool> = (s_start..s_end)
+            .map(|s| is_mixed_hap && gt.samples().is_hemizygous(s))
+            .collect();
 
         for m in 0..n_markers {
             for s in s_start..s_end {
                 let ss = s - s_start;
+                let eff_ov = if fpd.unphase_hemi_stage1_overlap && gt.samples().is_hemizygous(s) {
+                    0
+                } else {
+                    overlap
+                };
                 let h1 = s << 1;
                 let a1 = gt.allele(m, h1);
                 let a2 = gt.allele(m, h1 | 1);
                 if a1 < 0 || a2 < 0 {
                     miss_indices[ss].push(m);
                 } else if a1 != a2 {
-                    if m >= overlap && not_first_het[ss] {
+                    if m >= eff_ov && not_first_het[ss] {
                         het_indices[ss].push(m);
                     } else {
                         not_first_het[ss] = true;
@@ -1207,7 +1296,6 @@ impl PbwtPhaser {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::BeagleRng;
 
     fn naive_div_update<const FWD: bool>(
         rec: &[u32],
@@ -1246,7 +1334,7 @@ mod tests {
     #[test]
     fn pbwt_div_updater_large_alphabet_matches_naive_bit_exact() {
         let n_haps = 250usize;
-        let mut rng = BeagleRng::new(4242);
+        let mut rng = fastrand::Rng::with_seed(4242);
         for &n_alleles in &[17usize, 64, 180] {
             let mut pbwt = PbwtDivUpdater::new(n_haps);
             let mut a_fast: Vec<u32> = (0..n_haps as u32).collect();
@@ -1256,7 +1344,7 @@ mod tests {
 
             for step in 0..12 {
                 let rec: Vec<u32> = (0..n_haps)
-                    .map(|_| rng.next_usize(n_alleles) as u32)
+                    .map(|_| rng.usize(0..n_alleles) as u32)
                     .collect();
                 pbwt.fwd_update(&rec, n_alleles, step, &mut a_fast, &mut d_fast);
                 naive_div_update::<true>(&rec, n_alleles, step, &mut a_ref, &mut d_ref);
@@ -1270,7 +1358,7 @@ mod tests {
             let mut bd_ref = bd_fast.clone();
             for step in (0..12).rev() {
                 let rec: Vec<u32> = (0..n_haps)
-                    .map(|_| rng.next_usize(n_alleles) as u32)
+                    .map(|_| rng.usize(0..n_alleles) as u32)
                     .collect();
                 pbwt.bwd_update(&rec, n_alleles, step, &mut b_fast, &mut bd_fast);
                 naive_div_update::<false>(&rec, n_alleles, step, &mut b_ref, &mut bd_ref);
@@ -1283,7 +1371,7 @@ mod tests {
     #[test]
     fn pbwt_div_updater_all_alphabets_and_u16_match_naive_bit_exact() {
         let n_haps = 250usize;
-        let mut rng = BeagleRng::new(98765);
+        let mut rng = fastrand::Rng::with_seed(98765);
         for &n_alleles in &[1usize, 2, 5, 16, 32, 100] {
             let mut pbwt_u32 = PbwtDivUpdater::new(n_haps);
             let mut pbwt_u16 = PbwtDivUpdater::new(n_haps);
@@ -1296,7 +1384,7 @@ mod tests {
 
             for step in 0..10 {
                 let rec_u32: Vec<u32> = (0..n_haps)
-                    .map(|_| rng.next_usize(n_alleles) as u32)
+                    .map(|_| rng.usize(0..n_alleles) as u32)
                     .collect();
                 let rec_u16: Vec<u16> = rec_u32.iter().map(|&v| v as u16).collect();
                 pbwt_u32.fwd_update(&rec_u32, n_alleles, step, &mut a32, &mut d32);
@@ -1317,7 +1405,7 @@ mod tests {
 
             for step in (0..10).rev() {
                 let rec_u32: Vec<u32> = (0..n_haps)
-                    .map(|_| rng.next_usize(n_alleles) as u32)
+                    .map(|_| rng.usize(0..n_alleles) as u32)
                     .collect();
                 let rec_u16: Vec<u16> = rec_u32.iter().map(|&v| v as u16).collect();
                 pbwt_u32.bwd_update(&rec_u32, n_alleles, step, &mut b32, &mut bd32);

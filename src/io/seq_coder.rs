@@ -4,14 +4,19 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use crate::core::RefRecord;
+use crate::core::{BitArray, RefRecord};
 use crate::io::{MarkerMeta, RefMarkerRecord, SEQ_COMPRESS_FREQ_THRESHOLD, build_ref_record_from_haps};
 
 const MAX_NALLELES: usize = 255;
 
 enum PendingSlot {
     Ready(RefMarkerRecord),
-    SeqCoded { marker: MarkerMeta, row_idx: usize },
+    SeqCoded {
+        marker: MarkerMeta,
+        row_idx: usize,
+        missing_samples: Option<Arc<BitArray>>,
+        haploid_gt_samples: Option<Arc<BitArray>>,
+    },
 }
 
 /// Streaming reference-panel `SeqCoder3` compressor emitting `RefRecord::SeqCoded` blocks
@@ -91,7 +96,20 @@ impl RefSeqCoder {
 
     /// Compresses or buffers one marker record, flushing the active block on chromosome changes
     /// or when adding the marker would exceed `max_n_seq` distinct haplotype sequences.
+    #[cfg(test)]
     pub(crate) fn push_marker(&mut self, marker: MarkerMeta, counts: &[usize], haps: &[u8]) {
+        self.push_marker_with_missing(marker, counts, haps, None);
+    }
+
+    /// Like [`Self::push_marker`], preserving optional MSY female/unknown missing sample flags.
+    pub(crate) fn push_marker_with_flags(
+        &mut self,
+        marker: MarkerMeta,
+        counts: &[usize],
+        haps: &[u8],
+        missing_samples: Option<Arc<BitArray>>,
+        haploid_gt_samples: Option<Arc<BitArray>>,
+    ) {
         debug_assert_eq!(haps.len(), self.n_haps);
         if self.last_chrom.is_some_and(|c| c != marker.chrom_idx) {
             self.flush();
@@ -119,16 +137,43 @@ impl RefSeqCoder {
                     // Single marker alone somehow exceeded max_n_seq (can only happen if
                     // max_n_seq < n_alleles, guarded above, or defensive fallback).
                     let record = build_ref_record_from_haps(n_alleles, counts, haps);
-                    self.push_ready_preserving_order(RefMarkerRecord { marker, record });
+                    self.push_ready_preserving_order(RefMarkerRecord {
+                        marker,
+                        record,
+                        missing_samples,
+                        haploid_gt_samples,
+                    });
                     return;
                 }
             }
             let row_idx = self.n_block_recs - 1;
-            self.pending.push(PendingSlot::SeqCoded { marker, row_idx });
+            self.pending.push(PendingSlot::SeqCoded {
+                marker,
+                row_idx,
+                missing_samples,
+                haploid_gt_samples,
+            });
         } else {
             let record = build_ref_record_from_haps(n_alleles, counts, haps);
-            self.push_ready_preserving_order(RefMarkerRecord { marker, record });
+            self.push_ready_preserving_order(RefMarkerRecord {
+                marker,
+                record,
+                missing_samples,
+                haploid_gt_samples,
+            });
         }
+    }
+
+    /// Like [`Self::push_marker`], preserving optional MSY female/unknown missing sample flags.
+    #[cfg(test)]
+    pub(crate) fn push_marker_with_missing(
+        &mut self,
+        marker: MarkerMeta,
+        counts: &[usize],
+        haps: &[u8],
+        missing_samples: Option<Arc<BitArray>>,
+    ) {
+        self.push_marker_with_flags(marker, counts, haps, missing_samples, None);
     }
 
     /// Flushes any buffered block records at EOF.
@@ -291,7 +336,12 @@ impl RefSeqCoder {
         for slot in self.pending.drain(..) {
             match slot {
                 PendingSlot::Ready(rec) => self.ready_queue.push_back(rec),
-                PendingSlot::SeqCoded { marker, row_idx } => {
+                PendingSlot::SeqCoded {
+                    marker,
+                    row_idx,
+                    missing_samples,
+                    haploid_gt_samples,
+                } => {
                     let row = &block_alleles[row_idx * n_haps..(row_idx + 1) * n_haps];
                     let seq_to_allele: Box<[u8]> = first_haps.iter().map(|&h| row[h]).collect();
                     self.ready_queue.push_back(RefMarkerRecord {
@@ -301,6 +351,8 @@ impl RefSeqCoder {
                             hap_to_seq: Arc::clone(&shared_hap_to_seq),
                             seq_to_allele,
                         },
+                        missing_samples,
+                        haploid_gt_samples,
                     });
                 }
             }

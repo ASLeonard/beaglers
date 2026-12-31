@@ -1,7 +1,7 @@
 //! Composite haplotype segment IBS matching,
 //! matching `beagle5/imp/ImpIbs.java`.
 
-use crate::core::{BeagleRng, ImpIbsMode};
+use crate::core::{BitArray, ImpIbsMode, shuffle_prefix as rng_shuffle_prefix};
 use crate::imp::coded_steps::{CodedSteps, StepSeqs};
 use crate::imp::imp_data::ImpData;
 use crate::imp::imp_states::ImpStates;
@@ -54,9 +54,31 @@ impl ImpIbs {
                 let n_haps_per_step = cfg.imp_states / n_steps_per_segment;
 
                 let coded_steps = CodedSteps::new(imp_data);
+                let step_starts = coded_steps.step_starts();
+                let n_clusters = imp_data.n_clusters();
                 let ibs_haps: Vec<StepIbsData> = (0..coded_steps.n_steps())
                     .into_par_iter()
                     .map(|step_idx| {
+                        let cs = step_starts[step_idx];
+                        let ce = step_starts.get(step_idx + 1).copied().unwrap_or(n_clusters);
+                        let mut step_is_haploid = cs < ce;
+                        let mut step_is_fa = cs < ce;
+                        for c in cs..ce {
+                            if !imp_data.is_cluster_haploid(c) {
+                                step_is_haploid = false;
+                                step_is_fa = false;
+                                break;
+                            }
+                            if !imp_data.is_ref_marker_female_absent(imp_data.ref_cluster_start(c))
+                            {
+                                step_is_fa = false;
+                            }
+                        }
+                        let skip_ref_mask = if step_is_haploid {
+                            imp_data.ref_gt().haploid_skip_mask(step_is_fa)
+                        } else {
+                            None
+                        };
                         get_ibs_haps(
                             &coded_steps,
                             step_idx,
@@ -65,6 +87,7 @@ impl ImpIbs {
                             n_steps_limit,
                             n_haps_per_step,
                             seed,
+                            skip_ref_mask,
                         )
                     })
                     .collect();
@@ -124,7 +147,8 @@ fn get_ibs_haps(
     n_targ_haps: usize,
     n_steps_limit: usize,
     n_haps_per_step: usize,
-    seed: i64,
+    seed: u64,
+    skip_ref_mask: Option<&BitArray>,
 ) -> StepIbsData {
     let mut pool = Vec::new();
     let mut offsets = Vec::new();
@@ -134,7 +158,12 @@ fn get_ibs_haps(
     let n_steps_to_merge = n_steps_limit.min(coded_steps.n_steps() - index);
     let mut seq_to_bucket: Vec<usize> = Vec::new();
 
-    let children = init_partition(coded_steps.get(index), n_ref_haps, &mut seq_to_bucket);
+    let children = init_partition(
+        coded_steps.get(index),
+        n_ref_haps,
+        skip_ref_mask,
+        &mut seq_to_bucket,
+    );
     let mut next_parents = Vec::with_capacity(children.len());
     let mut scratch_ibs = Vec::with_capacity(n_haps_per_step);
     let mut scratch_uniq = Vec::new();
@@ -199,7 +228,7 @@ fn get_ibs_haps(
     for mut child in next_parents {
         let n_ref = partition_ref_count(&child, n_ref_haps);
         if n_haps_per_step < n_ref {
-            let child0 = child[0] as i64;
+            let child0 = u64::from(child[0]);
             let (ref_slice, targ_slice) = child.split_at_mut(n_ref);
             shuffle_prefix(ref_slice, n_haps_per_step, seed.wrapping_add(child0));
             let selected = &mut ref_slice[..n_haps_per_step];
@@ -260,6 +289,7 @@ fn partition_by_step(
     n_targets_and_all: (Option<&[u32]>, usize),
     coded_step: &StepSeqs,
     n_ref_haps: usize,
+    skip_ref_mask: Option<&BitArray>,
     seq_to_bucket: &mut Vec<usize>,
 ) -> Vec<Vec<u32>> {
     seq_to_bucket.clear();
@@ -276,6 +306,9 @@ fn partition_by_step(
                 }
             }
             for h in 0..n_haps {
+                if h < n_ref_haps && skip_ref_mask.is_some_and(|m| m.get(h)) {
+                    continue;
+                }
                 let b = seq_to_bucket[coded_step.get(h)];
                 if b != usize::MAX {
                     children[b].push(h as u32);
@@ -305,9 +338,16 @@ fn partition_by_step(
 fn init_partition(
     coded_step: &StepSeqs,
     n_ref_haps: usize,
+    skip_ref_mask: Option<&BitArray>,
     seq_to_bucket: &mut Vec<usize>,
 ) -> Vec<Vec<u32>> {
-    partition_by_step((None, coded_step.len()), coded_step, n_ref_haps, seq_to_bucket)
+    partition_by_step(
+        (None, coded_step.len()),
+        coded_step,
+        n_ref_haps,
+        skip_ref_mask,
+        seq_to_bucket,
+    )
 }
 
 fn partition(
@@ -316,7 +356,13 @@ fn partition(
     n_ref_haps: usize,
     seq_to_bucket: &mut Vec<usize>,
 ) -> Vec<Vec<u32>> {
-    partition_by_step((Some(parent), 0), coded_step, n_ref_haps, seq_to_bucket)
+    partition_by_step(
+        (Some(parent), 0),
+        coded_step,
+        n_ref_haps,
+        None,
+        seq_to_bucket,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -326,7 +372,7 @@ fn build_ibs_haps(
     n_child_ref: usize,
     n_ref_haps: usize,
     n_haps_per_step: usize,
-    seed: i64,
+    seed: u64,
     scratch_uniq: &mut Vec<u32>,
     out: &mut Vec<u32>,
 ) {
@@ -342,7 +388,7 @@ fn build_ibs_haps(
         );
         let n_pick = needed.min(scratch_uniq.len());
         if n_pick > 0 {
-            let rng_seed = seed.wrapping_add(parent[0] as i64);
+            let rng_seed = seed.wrapping_add(parent[0] as u64);
             shuffle_prefix(scratch_uniq, n_pick, rng_seed);
             out.extend_from_slice(&scratch_uniq[..n_pick]);
         }
@@ -370,10 +416,11 @@ fn uniq_to_parent(parent_refs: &[u32], child_refs: &[u32], out: &mut Vec<u32>) {
     }
 }
 
-fn shuffle_prefix(slice: &mut [u32], n_elements: usize, seed: i64) {
+fn shuffle_prefix(slice: &mut [u32], n_elements: usize, seed: u64) {
     if n_elements == 0 || slice.is_empty() {
         return;
     }
     let k = n_elements.min(slice.len());
-    BeagleRng::new(seed).shuffle_prefix(slice, k);
+    let mut rng = fastrand::Rng::with_seed(seed);
+    rng_shuffle_prefix(&mut rng, slice, k);
 }

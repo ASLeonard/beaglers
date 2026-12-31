@@ -1,6 +1,6 @@
 use beaglers::core::gl::quantize_pl_values;
 use beaglers::core::{
-    BeagleRng, Config, GeneticMap, GlMatrix, HaplotypeMatrix, MarkerIndices, MarkerTable, Pedigree,
+    Config, GeneticMap, GlMatrix, HaplotypeMatrix, MarkerIndices, MarkerTable, Pedigree,
     RefPanel, RefRecord, SampleTable, Window,
 };
 use beaglers::gl::gl_phase_window;
@@ -24,10 +24,10 @@ fn simulate_cohort_and_pls(
     n_ref_samples: usize,
     n_targ_samples: usize,
     n_founders: usize,
-    seed: i64,
+    seed: u64,
     noise_rate: f64,
 ) -> SimulatedCohort {
-    let mut rng = BeagleRng::new(seed);
+    let mut rng = fastrand::Rng::with_seed(seed);
     let mut mt = MarkerTable::new();
     for m in 0..n_markers {
         mt.push(0, ((m + 1) * 10_000) as u32, -1, &format!("rs{m}"), "A", &["G"], None)
@@ -39,16 +39,16 @@ fn simulate_cohort_and_pls(
     let mut founders = vec![vec![0u8; n_markers]; n_founders];
     for f in &mut founders {
         for cell in f.iter_mut() {
-            *cell = if rng.next_double() < 0.35 { 1 } else { 0 };
+            *cell = if rng.f64() < 0.35 { 1 } else { 0 };
         }
     }
 
-    let sample_mosaic_hap = |rng: &mut BeagleRng| -> Vec<u8> {
+    let sample_mosaic_hap = |rng: &mut fastrand::Rng| -> Vec<u8> {
         let mut h = vec![0u8; n_markers];
-        let mut cur = rng.next_int(n_founders as i32) as usize;
+        let mut cur = rng.usize(0..n_founders);
         for m in 0..n_markers {
-            if m > 0 && rng.next_double() < 0.015 {
-                cur = rng.next_int(n_founders as i32) as usize;
+            if m > 0 && rng.f64() < 0.015 {
+                cur = rng.usize(0..n_founders);
             }
             h[m] = founders[cur][m];
         }
@@ -80,7 +80,7 @@ fn simulate_cohort_and_pls(
     }
 
     let mut true_gt = vec![vec![(0u8, 0u8); n_targ_samples]; n_markers];
-    let mut gl_builder = GlMatrix::builder(markers.clone(), targ_samples, false);
+    let mut gl_builder = GlMatrix::builder(markers.clone(), targ_samples);
     let mut marker_pls = vec![0u8; n_targ_samples * 3];
     for m in 0..n_markers {
         for s in 0..n_targ_samples {
@@ -89,7 +89,7 @@ fn simulate_cohort_and_pls(
             true_gt[m][s] = (a1, a2);
             let true_dosage = (a1 + a2) as usize;
 
-            let r = rng.next_double();
+            let r = rng.f64();
             let raw_pl = if r < noise_rate * 0.25 {
                 // Completely uninformative / missing site (0x coverage)
                 [0, 0, 0]
@@ -112,7 +112,7 @@ fn simulate_cohort_and_pls(
             };
             quantize_pl_values(&raw_pl, 5000.0, &mut marker_pls[s * 3..(s + 1) * 3]);
         }
-        gl_builder.push_marker_pls(Some(&marker_pls)).unwrap();
+        gl_builder.push_marker_pls(&marker_pls).unwrap();
     }
     let gl_matrix = gl_builder.build().unwrap();
     (markers, ref_panel, gl_matrix, true_gt)
@@ -188,7 +188,10 @@ fn reference_free_gl_phasing_achieves_over_98pct_concordance() {
     )
     .unwrap();
 
-    let cfg = Config::default();
+    let cfg = Config {
+        seed: 99999,
+        ..Config::default()
+    };
     let ped = Pedigree::unrelated(n_targ);
     let (phased, gv, next_ov) = gl_phase_window(&cfg, &ped, &window, None).unwrap();
     assert!(next_ov.is_none());
@@ -226,7 +229,10 @@ fn reference_guided_and_gl_ref_dag_sample_chunk_exceed_98pct_concordance() {
     let ped = Pedigree::unrelated(n_targ);
 
     // 1. Standard reference-guided Beagle 4 GL mode
-    let cfg_std = Config::default();
+    let cfg_std = Config {
+        seed: 99999,
+        ..Config::default()
+    };
     let (phased_std, gv_std, _) = gl_phase_window(&cfg_std, &ped, &window, None).unwrap();
     let (conc_std, ser_std) =
         eval_concordance_and_switch(&phased_std, &gv_std, &true_gt, 0, n_markers);
@@ -240,6 +246,7 @@ fn reference_guided_and_gl_ref_dag_sample_chunk_exceed_98pct_concordance() {
     let cfg_ref_dag = Config {
         gl_ref_dag: true,
         sample_chunk: Some(8),
+        seed: 99999,
         ..Config::default()
     };
     let (phased_ref, gv_ref, _) = gl_phase_window(&cfg_ref_dag, &ped, &window, None).unwrap();
@@ -267,7 +274,6 @@ fn multi_window_overlap_alignment_preserves_phase_across_splice() {
     let mut w0_gl_b = GlMatrix::builder(
         w0_markers.clone(),
         gl_matrix.samples_arc().clone(),
-        false,
     );
     let mut pls = vec![0u8; n_targ * 3];
     for m in 0..50 {
@@ -279,7 +285,7 @@ fn multi_window_overlap_alignment_preserves_phase_across_splice() {
             ];
             beaglers::core::gl::quantize_likelihoods(&raw, 5000.0, &mut pls[s * 3..(s + 1) * 3]);
         }
-        w0_gl_b.push_marker_pls(Some(&pls)).unwrap();
+        w0_gl_b.push_marker_pls(&pls).unwrap();
     }
     let w0_gl = w0_gl_b.build().unwrap();
     let w0_idx = MarkerIndices::target_only(0, 30, 50).unwrap();
@@ -302,7 +308,6 @@ fn multi_window_overlap_alignment_preserves_phase_across_splice() {
     let mut w1_gl_b = GlMatrix::builder(
         w1_markers.clone(),
         gl_matrix.samples_arc().clone(),
-        false,
     );
     for m in 30..80 {
         for s in 0..n_targ {
@@ -313,7 +318,7 @@ fn multi_window_overlap_alignment_preserves_phase_across_splice() {
             ];
             beaglers::core::gl::quantize_likelihoods(&raw, 5000.0, &mut pls[s * 3..(s + 1) * 3]);
         }
-        w1_gl_b.push_marker_pls(Some(&pls)).unwrap();
+        w1_gl_b.push_marker_pls(&pls).unwrap();
     }
     let w1_gl = w1_gl_b.build().unwrap();
     let w1_idx = MarkerIndices::target_only(20, 50, 50).unwrap();
@@ -329,7 +334,10 @@ fn multi_window_overlap_alignment_preserves_phase_across_splice() {
     )
     .unwrap();
 
-    let cfg = Config::default();
+    let cfg = Config {
+        seed: 99999,
+        ..Config::default()
+    };
     let ped = Pedigree::unrelated(n_targ);
     let (phased0, gv0, next_ov) = gl_phase_window(&cfg, &ped, &win0, None).unwrap();
     let ov = next_ov.expect("win0 must yield overlap_haps");
@@ -408,7 +416,10 @@ fn chr22_fixture_gl_calling_concordance() {
     )
     .unwrap();
     let ped = Pedigree::unrelated(truth_gt[0].len());
-    let cfg = Config::default();
+    let cfg = Config {
+        seed: 99999,
+        ..Config::default()
+    };
     let (phased, gv, _) = gl_phase_window(&cfg, &ped, &window, None).unwrap();
     let (conc, ser) = eval_concordance_and_switch(&phased, &gv, &truth_gt, 0, n_targ_markers);
     // Java Beagle 4.1 achieves 0.9747 on this 2x-4x chr22 fixture with held-out founders
@@ -419,6 +430,7 @@ fn chr22_fixture_gl_calling_concordance() {
     let cfg_ref_dag = Config {
         gl_ref_dag: true,
         sample_chunk: Some(10),
+        seed: 99999,
         ..Config::default()
     };
     let (phased_rd, gv_rd, _) = gl_phase_window(&cfg_ref_dag, &ped, &window, None).unwrap();
@@ -429,70 +441,6 @@ fn chr22_fixture_gl_calling_concordance() {
         "chr22 fixture --gl-ref-dag concordance {conc_rd:.4} < 0.92 (ser={ser_rd:.4})"
     );
     assert!(ser_rd < 0.07, "chr22 fixture --gl-ref-dag switch error {ser_rd:.4} too high");
-}
-
-#[test]
-fn gtgl_mode_preserves_known_gts_and_calls_gl_sites() {
-    let n_markers = 40;
-    let n_targ = 24;
-    let (markers, _ref_panel, gl_raw, true_gt) =
-        simulate_cohort_and_pls(n_markers, 10, n_targ, 6, 9001, 0.15);
-
-    // Build gtgl GlMatrix: even markers have unphased known GT, odd markers have PL only
-    let mut builder = GlMatrix::builder(markers.clone(), gl_raw.samples_arc().clone(), true);
-    let mut pls = vec![0u8; n_targ * 3];
-    for (m, marker_gt) in true_gt.iter().enumerate().take(n_markers) {
-        if m % 2 == 0 {
-            builder.push_marker_pls(None).unwrap();
-            for (s, &(a1, a2)) in marker_gt.iter().enumerate().take(n_targ) {
-                builder.set_gt(m, s, a1 as i16, a2 as i16, false);
-            }
-        } else {
-            for s in 0..n_targ {
-                let raw = [
-                    gl_raw.gl(m, s, 0, 0) as f64,
-                    gl_raw.gl(m, s, 0, 1) as f64,
-                    gl_raw.gl(m, s, 1, 1) as f64,
-                ];
-                beaglers::core::gl::quantize_likelihoods(&raw, 5000.0, &mut pls[s * 3..(s + 1) * 3]);
-            }
-            builder.push_marker_pls(Some(&pls)).unwrap();
-        }
-    }
-    let gtgl_mat = builder.build().unwrap();
-    let indices = MarkerIndices::target_only(0, n_markers, n_markers).unwrap();
-    let window = Window::new(
-        Arc::new(GeneticMap::default()),
-        0,
-        true,
-        indices,
-        None,
-        Some(gtgl_mat),
-        None,
-    )
-    .unwrap();
-
-    let cfg = Config {
-        gtgl: Some(std::path::PathBuf::from("synthetic.gtgl.vcf")),
-        ..Config::default()
-    };
-    let ped = Pedigree::unrelated(n_targ);
-    let (phased, gv, _) = gl_phase_window(&cfg, &ped, &window, None).unwrap();
-
-    // Known GT sites must be 100% consistent with input genotypes
-    for m in (0..n_markers).step_by(2) {
-        for (s, &(ta1, ta2)) in true_gt[m].iter().enumerate().take(n_targ) {
-            let pa1 = phased.allele(m, 2 * s);
-            let pa2 = phased.allele(m, 2 * s + 1);
-            assert!(
-                (pa1 == ta1 && pa2 == ta2) || (pa1 == ta2 && pa2 == ta1),
-                "gtgl GT mismatch at m={m}, s={s}"
-            );
-        }
-    }
-    let (conc, ser) = eval_concordance_and_switch(&phased, &gv, &true_gt, 0, n_markers);
-    assert!(conc > 0.985, "gtgl concordance {conc:.4} <= 0.985");
-    assert!(ser < 0.05, "gtgl switch error {ser:.4} too high");
 }
 
 fn parse_vcf_gl(path: &Path, chrom_ids: &mut beaglers::core::ChromIds) -> (GlMatrix, Arc<MarkerTable>) {
@@ -547,9 +495,9 @@ fn parse_vcf_gl(path: &Path, chrom_ids: &mut beaglers::core::ChromIds) -> (GlMat
 
     let markers = Arc::new(mt);
     let samples = samples_opt.unwrap();
-    let mut b = GlMatrix::builder(markers.clone(), samples, false);
+    let mut b = GlMatrix::builder(markers.clone(), samples);
     for r in &pl_rows {
-        b.push_marker_pls(Some(r)).unwrap();
+        b.push_marker_pls(r).unwrap();
     }
     (b.build().unwrap(), markers)
 }
@@ -647,7 +595,7 @@ fn gl_pipeline_thread_determinism_bcf_and_vcf() {
             "--nthreads".to_owned(),
             nthreads.to_string(),
             "--seed".to_owned(),
-            "42".to_owned(),
+            "99999".to_owned(),
         ];
         if map_path.exists() {
             args.push("--map".to_owned());

@@ -1,6 +1,6 @@
 //! Beagle 4.1 GL front-end: arena-flattened CSR `MergeableDag`/`ImmutableDag`,
 //! `LinkageEquilibriumDag`, `SingleBaum`, `RecombSingleBaum`, `ConsensusPhaser`,
-//! `GenotypeCorrection`, `GenotypeValues`, and `gl_phase_window`.
+//! `GenotypeValues`, and `gl_phase_window`.
 
 pub mod consensus;
 pub mod dag;
@@ -11,12 +11,16 @@ pub mod sampler;
 pub mod single_baum;
 
 pub use consensus::{
-    ConsensusPhaser, GenotypeCorrection, GenotypeValues, HapPair, hap_pairs_to_matrix,
+    ConsensusPhaser, GenotypeValues, GvSiteScratch, GvSiteStats, HapPair, hap_pairs_to_matrix,
+    r2_estimator_dr2,
 };
 pub use dag::{
     Dag, ImmutableDag, ImmutableLevelSlices, LinkageEquilibriumDag, MergeableDag, MergeableDagLevel,
 };
-pub use gl_pipeline::{GlPipelineContext, gl_phase_window, gl_phase_window_with_ctx};
+pub use gl_pipeline::{
+    GlPipelineContext, PrebuiltRefDagModel, gl_phase_chunk_with_ref_dag, gl_phase_window,
+    gl_phase_window_with_ctx,
+};
 pub use gl_view::GlView;
 pub use recomb_baum::{
     PermittedStates, RecombSingleBaum, RecombSingleNodes, RestrictedDag,

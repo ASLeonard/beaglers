@@ -12,10 +12,11 @@ pub mod plink_pgen;
 pub(crate) mod seq_coder;
 pub mod sliding_window;
 pub mod vcf;
+pub mod vcf_meta;
 
 use anyhow::{Context, Result, bail};
 use crate::core::{
-    ChromIds, ChromInterval, GeneticMap, GlMatrix, MarkerTable, Pedigree, RefPanel,
+    BitArray, ChromIds, ChromInterval, GeneticMap, GlMatrix, MarkerTable, Pedigree, RefPanel,
     RefRecord, SampleTable, TargetGT, TargetRow,
 };
 use rustc_hash::FxHashSet;
@@ -48,12 +49,15 @@ pub use plink_pgen::{
     encode_pgen_biallelic_row, encode_raw_pgen_biallelic_row, quantize_pgen_dosage,
     quantize_pgen_dosage_slice, resolve_pgen_output_paths, sample_pgen_gt_and_dosage,
 };
-pub use sliding_window::{GlSlidingWindow, RefTargSlidingWindow, TargSlidingWindow};
+pub use sliding_window::{
+    GlSlidingWindow, RefGlSlidingWindow, RefTargSlidingWindow, TargSlidingWindow,
+};
 pub use vcf::{
     RawSiteMeta, VcfFusedEncoder, VcfGlReader, VcfImputedWriter, VcfRefReader, VcfTargetReader,
     VcfWorkerBufs, format_raw_vcf_prefix, format_raw_vcf_sample_cells, format_vcf_record_prefix,
     format_vcf_sample_cells, site_rlen,
 };
+pub use vcf_meta::{VcfFilterDef, VcfHeaderMeta, VcfInfoDef, VcfInfoType};
 
 /// Thread-safe shared chromosome interner across readers, genetic maps, and writers.
 pub type SharedChromIds = Arc<RwLock<ChromIds>>;
@@ -90,6 +94,8 @@ pub struct ImputedSiteSummary {
     pub hap_allele_probs: Option<Vec<f32>>,
     /// Optional per-sample posterior genotype probabilities (`GP`), flattened `(sample * n_gt + gt)`.
     pub genotype_probs: Option<Vec<f32>>,
+    /// Optional propagated `QUAL\tFILTER\tINFO` string when `--keep-info` is enabled.
+    pub raw_meta: Option<String>,
 }
 
 /// Pre-encoded worker output chunk drained in task order by [`ImputedWriter::write_preencoded_chunk`].
@@ -291,13 +297,16 @@ impl MarkerMeta {
         }
     }
 
-    /// Returns `true` if `self` and `other` have identical `(chrom_idx, pos, alleles, end_pos)`.
+    /// Returns `true` if `self` and `other` have identical `(chrom_idx, pos, alleles)` and
+    /// compatible `end_pos` (exact equality for symbolic `<...>` alleles, or allowing one side
+    /// to omit `INFO/END` for sequence-resolved alleles).
     #[inline]
     pub fn same_marker(&self, other: &Self) -> bool {
         self.chrom_idx == other.chrom_idx
             && self.pos == other.pos
             && self.alleles == other.alleles
-            && self.end_pos == other.end_pos
+            && (self.end_pos == other.end_pos
+                || (!self.alleles.contains('<') && (self.end_pos < 0 || other.end_pos < 0)))
     }
 }
 
@@ -313,29 +322,35 @@ pub struct TargetRecord {
 pub struct RefMarkerRecord {
     pub marker: MarkerMeta,
     pub record: RefRecord,
+    /// Optional bitmask of reference samples with missing (`./.`) calls on MSY (`female_absent`) sites.
+    pub missing_samples: Option<Arc<BitArray>>,
+    /// Optional bitmask of reference samples encoded with 1-allele haploid `GT` (`0`/`1`) on haploid sites.
+    pub haploid_gt_samples: Option<Arc<BitArray>>,
 }
 
 /// A single parsed genotype-likelihood marker record.
 #[derive(Debug, Clone)]
 pub struct GlMarkerRecord {
     pub marker: MarkerMeta,
-    /// Quantized PL bytes (`n_samples * n_genotypes`), or `None` for GT-only records in `gtgl=`.
-    pub pls: Option<Vec<u8>>,
-    /// Optional per-sample GT calls (`(a1, a2)`, `-1` if missing) for `gtgl=` mode.
-    pub gt_alleles: Option<Vec<(i16, i16)>>,
-    /// Optional per-sample GT phase flags for `gtgl=` mode.
-    pub gt_phased: Option<Vec<bool>>,
+    /// Quantized PL bytes (`n_samples * n_genotypes`).
+    pub pls: Vec<u8>,
 }
 
 /// Streaming record-level iterator for target genotype datasets.
 pub trait TargetRecordIter: Send {
     fn samples(&self) -> &Arc<SampleTable>;
 
+    fn samples_mut(&mut self) -> &mut Arc<SampleTable>;
+
     fn pedigree(&self) -> Option<&Pedigree> {
         None
     }
 
     fn chrom_ids(&self) -> &SharedChromIds;
+
+    fn header_meta(&self) -> Option<&VcfHeaderMeta> {
+        None
+    }
 
     fn is_plink_bed(&self) -> bool {
         false
@@ -352,7 +367,15 @@ pub trait TargetRecordIter: Send {
 pub trait RefRecordIter: Send {
     fn samples(&self) -> &Arc<SampleTable>;
 
+    fn samples_mut(&mut self) -> &mut Arc<SampleTable>;
+
+    fn set_haploid_regions(&mut self, _regions: crate::core::HaploidRegions) {}
+
     fn chrom_ids(&self) -> &SharedChromIds;
+
+    fn header_meta(&self) -> Option<&VcfHeaderMeta> {
+        None
+    }
 
     fn next_record(&mut self) -> Result<Option<RefMarkerRecord>>;
 }
@@ -361,13 +384,17 @@ pub trait RefRecordIter: Send {
 pub trait GlRecordIter: Send {
     fn samples(&self) -> &Arc<SampleTable>;
 
+    fn samples_mut(&mut self) -> &mut Arc<SampleTable>;
+
     fn pedigree(&self) -> Option<&Pedigree> {
         None
     }
 
     fn chrom_ids(&self) -> &SharedChromIds;
 
-    fn has_gt(&self) -> bool;
+    fn header_meta(&self) -> Option<&VcfHeaderMeta> {
+        None
+    }
 
     fn next_record(&mut self) -> Result<Option<GlMarkerRecord>>;
 }
@@ -378,6 +405,7 @@ pub struct ExcludeFilters {
     pub exclude_samples: FxHashSet<String>,
     pub exclude_markers: FxHashSet<String>,
     pub chrom_int: Option<ChromInterval>,
+    pub keep_info: bool,
 }
 
 impl ExcludeFilters {
@@ -398,6 +426,7 @@ impl ExcludeFilters {
             exclude_samples,
             exclude_markers,
             chrom_int,
+            keep_info: false,
         })
     }
 
@@ -477,6 +506,9 @@ pub fn build_target_gt(records: &[TargetRecord], samples: Arc<SampleTable>) -> R
 pub fn build_ref_panel(records: &[RefMarkerRecord], samples: Arc<SampleTable>) -> Result<RefPanel> {
     let mut mt = MarkerTable::with_capacity(records.len());
     let mut ref_recs = Vec::with_capacity(records.len());
+    let mut msy_missing: Option<BitArray> = None;
+    let mut haploid_gt: Option<BitArray> = None;
+    let n_samples = samples.len();
     for rec in records {
         let mm = &rec.marker;
         mt.push_raw_alleles(
@@ -489,15 +521,29 @@ pub fn build_ref_panel(records: &[RefMarkerRecord], samples: Arc<SampleTable>) -
             mm.meta.as_deref(),
         )?;
         ref_recs.push(rec.record.clone());
+        if let Some(ref mask) = rec.missing_samples {
+            let dst = msy_missing.get_or_insert_with(|| BitArray::new(n_samples));
+            dst.or_assign(mask);
+        }
+        if let Some(ref mask) = rec.haploid_gt_samples {
+            let dst = haploid_gt.get_or_insert_with(|| BitArray::new(n_samples));
+            dst.or_assign(mask);
+        }
     }
-    RefPanel::new(Arc::new(mt), samples, ref_recs)
+    let mut panel = RefPanel::new(Arc::new(mt), samples, ref_recs)?;
+    if let Some(mask) = msy_missing {
+        panel.set_msy_missing_samples(Arc::new(mask));
+    }
+    if let Some(mask) = haploid_gt {
+        panel.set_haploid_gt_samples(Arc::new(mask));
+    }
+    Ok(panel)
 }
 
 /// Builds a `GlMatrix` from a slice of `GlMarkerRecord`s.
 pub fn build_gl_matrix(
     records: &[GlMarkerRecord],
     samples: Arc<SampleTable>,
-    with_gt: bool,
 ) -> Result<GlMatrix> {
     let mut mt = MarkerTable::with_capacity(records.len());
     let mut biallelic_bytes = 0usize;
@@ -513,26 +559,16 @@ pub fn build_gl_matrix(
             mm.n_alleles,
             mm.meta.as_deref(),
         )?;
-        if let Some(ref pls) = rec.pls {
-            if mm.n_alleles == 2 {
-                biallelic_bytes += pls.len();
-            } else {
-                sidecar_bytes += pls.len();
-            }
+        if mm.n_alleles == 2 {
+            biallelic_bytes += rec.pls.len();
+        } else {
+            sidecar_bytes += rec.pls.len();
         }
     }
-    let mut builder = GlMatrix::builder(Arc::new(mt), samples.clone(), with_gt);
+    let mut builder = GlMatrix::builder(Arc::new(mt), samples);
     builder.reserve_pls(biallelic_bytes, sidecar_bytes);
-    for (m, rec) in records.iter().enumerate() {
-        builder.push_marker_pls(rec.pls.as_deref())?;
-        if with_gt
-            && let (Some(gt_al), Some(gt_ph)) = (&rec.gt_alleles, &rec.gt_phased)
-        {
-            for s in 0..samples.len() {
-                let (a1, a2) = gt_al[s];
-                builder.set_gt(m, s, a1, a2, gt_ph[s]);
-            }
-        }
+    for rec in records {
+        builder.push_marker_pls(&rec.pls)?;
     }
     builder.build()
 }
@@ -602,15 +638,15 @@ pub(crate) fn push_f32_le_slice(dst: &mut Vec<u8>, vals: &[f32]) {
 
 pub(crate) fn load_optional_pedigree(
     ped_path: Option<&Path>,
-    samples: &SampleTable,
+    samples: &mut Arc<SampleTable>,
 ) -> Result<Option<Pedigree>> {
     let Some(p) = ped_path else {
         return Ok(None);
     };
     let ped_file =
         File::open(p).with_context(|| format!("failed to open pedigree file: {}", p.display()))?;
-    Ok(Some(Pedigree::from_reader(
-        samples,
+    Ok(Some(Pedigree::from_reader_updating_sex(
+        Arc::make_mut(samples),
         BufReader::new(ped_file),
     )?))
 }

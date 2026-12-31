@@ -94,6 +94,12 @@ pub(crate) fn sample_2bit_gt_and_dosage<const IS_BED: bool>(
 ) -> (u8, Option<f32>) {
     let h1 = sample << 1;
     let h2 = h1 | 1;
+    if site.hap_alleles[h1] == u8::MAX || site.hap_alleles[h2] == u8::MAX {
+        return (
+            if IS_BED { 0b01 } else { 0b11 },
+            (!IS_BED).then_some(crate::core::MISSING_F32),
+        );
+    }
 
     let n_alt = n_al.saturating_sub(1);
     let ds_val = if !IS_BED && n_alt >= 1 && alt_idx >= 1 && alt_idx <= n_alt {
@@ -103,6 +109,39 @@ pub(crate) fn sample_2bit_gt_and_dosage<const IS_BED: bool>(
     } else {
         None
     };
+
+    if let Some(ref gp) = site.genotype_probs {
+        let (p00, p01, p11) = if n_al == 2 && alt_idx == 1 {
+            let base = sample * 3;
+            (gp[base], gp[base + 1], gp[base + 2])
+        } else {
+            let n_gt = (n_al * (n_al + 1)) >> 1;
+            let base = sample * n_gt;
+            let mut p00 = 0.0f32;
+            let mut p01 = 0.0f32;
+            let mut p11 = 0.0f32;
+            let mut gt = 0usize;
+            for i2 in 0..n_al {
+                for i1 in 0..=i2 {
+                    let p = gp[base + gt];
+                    match usize::from(i1 == alt_idx) + usize::from(i2 == alt_idx) {
+                        0 => p00 += p,
+                        1 => p01 += p,
+                        _ => p11 += p,
+                    }
+                    gt += 1;
+                }
+            }
+            (p00, p01, p11)
+        };
+        let gt = probs_to_2bit_code::<IS_BED>(p00, p01, p11, hardcall_thresh);
+        let ds = if !IS_BED {
+            ds_val.or(Some(p01 + 2.0 * p11))
+        } else {
+            None
+        };
+        return (gt, ds);
+    }
 
     if let Some(ref ap) = site.hap_allele_probs {
         let base1 = h1 * n_al;
@@ -120,23 +159,6 @@ pub(crate) fn sample_2bit_gt_and_dosage<const IS_BED: bool>(
         };
         let gt = probs_to_2bit_code::<IS_BED>(p00, p01, p11, hardcall_thresh);
         let ds = if !IS_BED { ds_val.or(Some(p1 + p2)) } else { None };
-        return (gt, ds);
-    }
-
-    if let Some(ref gp) = site.genotype_probs
-        && n_al == 2
-        && alt_idx == 1
-    {
-        let base = sample * 3;
-        let p00 = gp[base];
-        let p01 = gp[base + 1];
-        let p11 = gp[base + 2];
-        let gt = probs_to_2bit_code::<IS_BED>(p00, p01, p11, hardcall_thresh);
-        let ds = if !IS_BED {
-            ds_val.or(Some(p01 + 2.0 * p11))
-        } else {
-            None
-        };
         return (gt, ds);
     }
 
@@ -241,7 +263,8 @@ pub(crate) fn for_each_plink_alt<'a>(
     })
 }
 
-/// Writes `.fam` (`header = None, suffix = "\t0\t-9"`) or `.psam` (`header = Some(...), suffix = "\t0"`).
+/// Writes `.fam` (`header = None, suffix = "\t-9"`) or `.psam` (`header = Some(...), suffix = ""`),
+/// emitting `samples.sex(s).plink_code()` as column 5 (`SEX`).
 pub(crate) fn write_plink_sample_table(
     path: &Path,
     samples: &SampleTable,
@@ -260,7 +283,8 @@ pub(crate) fn write_plink_sample_table(
         let mat = pedigree
             .and_then(|p| p.mother(s))
             .map_or("0", |m| samples.id(m));
-        writeln!(w, "{id}\t{id}\t{pat}\t{mat}{suffix}")?;
+        let sex_code = samples.sex(s).plink_code();
+        writeln!(w, "{id}\t{id}\t{pat}\t{mat}\t{sex_code}{suffix}")?;
     }
     w.flush()?;
     Ok(())
@@ -303,7 +327,7 @@ pub(crate) fn write_dr2_record(
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-pub(crate) fn write_pvar_record(
+pub(crate) fn write_pvar_record_with_meta(
     out: &mut impl Write,
     chrom: &str,
     pos: u32,
@@ -312,14 +336,36 @@ pub(crate) fn write_pvar_record(
     alt_str: &str,
     af_val: f32,
     dr2_val: f32,
+    end_pos: i32,
     imputed: bool,
+    raw_meta: Option<&str>,
 ) -> io::Result<()> {
     let id_str = if id.is_empty() { "." } else { id };
     let imp_suffix = if imputed { ";IMP" } else { "" };
-    writeln!(
-        out,
-        "{chrom}\t{pos}\t{id_str}\t{ref_allele}\t{alt_str}\tDR2={dr2_val:.2};AF={af_val:.4}{imp_suffix}"
-    )
+    match raw_meta {
+        None => writeln!(
+            out,
+            "{chrom}\t{pos}\t{id_str}\t{ref_allele}\t{alt_str}\tDR2={dr2_val:.2};AF={af_val:.4}{imp_suffix}"
+        ),
+        Some(raw) => {
+            let (q, f, extra) = crate::io::vcf_meta::split_raw_meta_triple(raw);
+            let eff_flt = if f != "." { f } else { "PASS" };
+            let end_suffix = if end_pos >= 0 {
+                format!(";END={end_pos}")
+            } else {
+                String::new()
+            };
+            let extra_suffix = if !extra.is_empty() && extra != "." {
+                format!(";{extra}")
+            } else {
+                String::new()
+            };
+            writeln!(
+                out,
+                "{chrom}\t{pos}\t{id_str}\t{ref_allele}\t{alt_str}\t{q}\t{eff_flt}\tDR2={dr2_val:.2};AF={af_val:.4}{end_suffix}{imp_suffix}{extra_suffix}"
+            )
+        }
+    }
 }
 
 /// Encodes hard-call genotype probabilities `(p00, p01, p11)` to PLINK 2-bit code.

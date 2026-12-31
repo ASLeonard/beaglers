@@ -11,7 +11,7 @@ use crate::io::{
 use anyhow::{Context, Result, bail};
 use crate::core::{
     BedMultiallelic, BitArray, ChromIds, GeneticMap, MarkerTable, Pedigree, PlinkGenMap, RefPanel,
-    SampleTable, TargetGT, profiler,
+    SampleSex, SampleTable, TargetGT, profiler,
 };
 use crate::io::plink_common::{
     PlinkAlts, for_each_plink_alt, sample_2bit_gt_and_dosage, write_bim_record, write_dr2_record,
@@ -449,6 +449,7 @@ impl PlinkBedReader {
             .with_context(|| format!("failed to read .fam file: {}", fam_path.display()))?;
         let mut unfiltered_n_samples = 0usize;
         let mut filtered_ids = Vec::new();
+        let mut filtered_sexes = Vec::new();
         let mut included_samples = Vec::new();
 
         for (line_no, line_res) in Cursor::new(&fam_bytes).lines().enumerate() {
@@ -467,8 +468,19 @@ impl PlinkBedReader {
             }
             let iid = fields[1];
             if filters.accept_sample(iid) {
+                let sex = match fields.get(4) {
+                    Some(&tok) => SampleSex::parse(tok).with_context(|| {
+                        format!(
+                            "invalid sex column in .fam file {} line {}",
+                            fam_path.display(),
+                            line_no + 1
+                        )
+                    })?,
+                    None => SampleSex::Unknown,
+                };
                 included_samples.push(unfiltered_n_samples);
                 filtered_ids.push(iid.to_owned());
+                filtered_sexes.push(sex);
             }
             unfiltered_n_samples += 1;
         }
@@ -476,7 +488,12 @@ impl PlinkBedReader {
             bail!("no samples remaining in .fam file {}", fam_path.display());
         }
         let all_samples_included = included_samples.len() == unfiltered_n_samples;
-        let samples = Arc::new(SampleTable::all_diploid(filtered_ids)?);
+        let n_filt = filtered_ids.len();
+        let samples = Arc::new(SampleTable::with_sex(
+            filtered_ids,
+            vec![true; n_filt],
+            filtered_sexes,
+        )?);
         let pedigree = Pedigree::from_reader(&samples, Cursor::new(&fam_bytes))?;
 
         // 2. Parse .bim (reused line buffer; skip non-target chroms before interning/parsing)
@@ -819,6 +836,10 @@ fn build_bim_genetic_map(entries: &[BimEntry]) -> Result<GeneticMap> {
 impl TargetRecordIter for PlinkBedReader {
     fn samples(&self) -> &Arc<SampleTable> {
         &self.samples
+    }
+
+    fn samples_mut(&mut self) -> &mut Arc<SampleTable> {
+        &mut self.samples
     }
 
     fn pedigree(&self) -> Option<&Pedigree> {
@@ -1203,6 +1224,7 @@ impl PlinkBedWriter {
                 dr2: 1.0,
                 allele_dr2: vec![1.0; alt_alleles.len()],
                 imputed: false,
+                raw_meta: None,
                 hap_alleles,
                 dosages: None,
                 hap_allele_probs: None,
@@ -1423,7 +1445,7 @@ impl ImputedWriter for PlinkBedWriter {
             samples,
             self.pedigree.as_ref(),
             None,
-            "\t0\t-9",
+            "\t-9",
         )?;
 
         // Open .bed and write 3-byte magic, then hand over to AsyncStreamWriter
@@ -1747,6 +1769,7 @@ mod tests {
             dr2: 0.88,
             allele_dr2: vec![0.88, 0.88],
             imputed: true,
+            raw_meta: None,
             hap_alleles: vec![0, 2, 0, 1],
             dosages: Some(vec![0.04, 0.98, 0.9, 0.1]),
             hap_allele_probs: Some(vec![
@@ -1833,6 +1856,7 @@ mod tests {
                         dr2: 0.9,
                         allele_dr2: vec![0.9],
                         imputed: m % 2 == 0,
+                        raw_meta: None,
                         hap_alleles,
                         dosages: None,
                         hap_allele_probs: None,
@@ -2006,6 +2030,7 @@ mod tests {
                 dr2: 0.95,
                 allele_dr2: vec![0.95],
                 imputed: true,
+                raw_meta: None,
                 hap_alleles: (0..n_samples * 2)
                     .map(|i| if i % 13 == 0 { u8::MAX } else { (i % 3 == 0) as u8 })
                     .collect(),
@@ -2025,6 +2050,7 @@ mod tests {
                 dr2: 0.88,
                 allele_dr2: vec![0.88, 0.72],
                 imputed: false,
+                raw_meta: None,
                 hap_alleles: (0..n_samples * 2).map(|i| (i % 3) as u8).collect(),
                 dosages: None,
                 hap_allele_probs: None,
@@ -2042,6 +2068,7 @@ mod tests {
                 dr2: 0.1,
                 allele_dr2: vec![0.1],
                 imputed: true,
+                raw_meta: None,
                 hap_alleles: vec![0; n_samples * 2],
                 dosages: None,
                 hap_allele_probs: None,
@@ -2092,6 +2119,7 @@ mod tests {
                     dr2: s.dr2,
                     allele_dr2: &s.allele_dr2,
                     imputed: s.imputed,
+                    raw_meta: None,
                 };
                 enc.encode_raw_site(&meta, &s.hap_alleles, &mut bufs, &mut chunk)
                     .unwrap();
