@@ -1210,3 +1210,107 @@ fn consensus_phaser_run_with_gv_anchors_overlap_and_bridges_noisy_het() {
     // Marker 5 bridges across noisy/inconsistent markers 3 and 4 without flipping.
     assert_eq!((hp.allele1(5), hp.allele2(5)), (1, 0));
 }
+
+#[test]
+fn dag_balanced_multi_chunk_frontier_cascade_and_thread_invariance() {
+    let n_markers = 5_200;
+    let markers = make_markers(n_markers, Some(17));
+    let n_samples = 260; // 520 haps -> balanced 10-chunk cohort regime
+    let n_haps = 2 * n_samples;
+    let samples = Arc::new(
+        SampleTable::all_diploid((0..n_samples).map(|i| format!("C{i}")).collect()).unwrap(),
+    );
+
+    let mut rng = fastrand::Rng::with_seed(424242);
+    let n_founders = 12;
+    let mut founders = vec![vec![0u8; n_markers]; n_founders];
+    for f in &mut founders {
+        for (m, dst) in f.iter_mut().enumerate() {
+            *dst = rng.usize(0..markers.n_alleles(m) as usize) as u8;
+        }
+    }
+    // Insert long shared founder blocks crossing multiple 520-marker chunk boundaries
+    // (boundaries at 520, 1040, 1560, 2080, 2600, 3120, 3640, 4160, 4680) to trigger
+    // both (dp, sym) slot conflicts and multi-round frontier cascades.
+    let records: Vec<RefRecord> = (0..n_markers)
+        .map(|m| {
+            let mut row = vec![0u8; n_haps];
+            let in_shared_span = (350..1_350).contains(&m) || (2_400..3_450).contains(&m);
+            for (h, dst) in row.iter_mut().enumerate() {
+                if in_shared_span && h < 420 {
+                    *dst = (m % markers.n_alleles(m) as usize) as u8;
+                } else {
+                    let switch_blk = (m / 113 + h / 19) % n_founders;
+                    *dst = founders[(h + switch_blk) % n_founders][m];
+                }
+            }
+            RefRecord::dense_from_alleles(markers.n_alleles(m), &row)
+        })
+        .collect();
+    let panel = RefPanel::new(markers, samples, records).unwrap();
+
+    for reversed in [false, true] {
+        let build_on_threads = |threads: usize| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| MergeableDag::from_ref_panel(&panel, 0.8, 500, reversed).unwrap())
+        };
+
+        let dag1 = build_on_threads(1);
+        assert_eq!(dag1.n_levels(), n_markers);
+        assert_eq!(dag1.n_parent_nodes(0), 1);
+
+        for lvl in 0..n_markers {
+            if lvl + 1 < n_markers {
+                assert_eq!(dag1.n_child_nodes(lvl), dag1.n_parent_nodes(lvl + 1));
+            }
+            for p in 0..dag1.n_parent_nodes(lvl) {
+                let mut prob_sum = 0.0f32;
+                for oe in 0..dag1.n_out_edges(lvl, p) {
+                    let e = dag1.out_edge(lvl, p, oe);
+                    prob_sum += dag1.cond_edge_prob(lvl, e);
+                }
+                assert!(
+                    (prob_sum - 1.0).abs() < 1e-4,
+                    "reversed={reversed} lvl={lvl} p={p} prob_sum={prob_sum}"
+                );
+            }
+        }
+        for h in 0..n_haps {
+            let mut node = 0usize;
+            for lvl in 0..n_markers {
+                let pm = if reversed { n_markers - 1 - lvl } else { lvl };
+                let al = panel.allele(pm, h) as usize;
+                let e = dag1
+                    .out_edge_by_symbol(lvl, node, al)
+                    .expect("haplotype path broken across balanced stitched boundary");
+                node = dag1.child_node(lvl, e);
+            }
+        }
+
+        for threads in [2usize, 4, 10] {
+            let dagn = build_on_threads(threads);
+            assert_eq!(dag1.pos_array(), dagn.pos_array());
+            for lvl in 0..n_markers {
+                assert_eq!(dag1.n_parent_nodes(lvl), dagn.n_parent_nodes(lvl));
+                assert_eq!(dag1.n_child_nodes(lvl), dagn.n_child_nodes(lvl));
+                for p in 0..dag1.n_parent_nodes(lvl) {
+                    let oe1 = dag1.n_out_edges(lvl, p);
+                    assert_eq!(oe1, dagn.n_out_edges(lvl, p));
+                    for k in 0..oe1 {
+                        let e1 = dag1.out_edge(lvl, p, k);
+                        let en = dagn.out_edge(lvl, p, k);
+                        assert_eq!(dag1.symbol(lvl, e1), dagn.symbol(lvl, en));
+                        assert_eq!(dag1.child_node(lvl, e1), dagn.child_node(lvl, en));
+                        assert_eq!(
+                            dag1.cond_edge_prob(lvl, e1).to_bits(),
+                            dagn.cond_edge_prob(lvl, en).to_bits()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

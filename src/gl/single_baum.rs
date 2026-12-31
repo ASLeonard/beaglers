@@ -10,7 +10,16 @@ const INITIAL_LEVEL_CAPACITY: usize = 400;
 const UNDERFLOW_FLOOR: f32 = 100.0 * f32::MIN_POSITIVE;
 const FLAT_NODE_LIMIT: usize = 768;
 const HASH_INIT_CAPACITY: usize = 1usize << 10;
-const BEAM_REL_CUTOFF: f32 = 1e-12;
+#[inline]
+fn adaptive_beam_rel_cutoff(n_active: usize) -> f32 {
+    match n_active {
+        0..=1 => 0.0,
+        2..=64 => 1e-12,
+        65..=256 => 1e-9,
+        257..=1024 => 1e-7,
+        _ => 1e-6,
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct FlatCell {
@@ -1992,7 +2001,7 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
             let em_cache = EmCache::new(gl, marker, sample);
 
             let cutoff = if fwd_nodes.size() > 1 {
-                BEAM_REL_CUTOFF * fwd_nodes.max_value()
+                adaptive_beam_rel_cutoff(fwd_nodes.size()) * fwd_nodes.max_value()
             } else {
                 0.0
             };

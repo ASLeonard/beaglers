@@ -15,39 +15,84 @@ const MIN_DEPTH: usize = 10;
 const CHUNK_MAX_LOOKAHEAD: usize = 2500;
 const CHUNK_ZERO_INIT_DEPTH: usize = 500;
 const CHUNK_INIT_DEPTH: usize = 500;
-const PAR_CHUNK_THRESHOLD: usize = 384;
+const PAR_CHUNK_THRESHOLD: usize = 256;
 const CHUNK_LARGE_THRESHOLD: usize = 16_384;
+const TARGET_CHUNKS_HI: usize = 96;
+const COHORT_MAX_LOOKAHEAD: usize = 1000;
+const COHORT_ZERO_INIT_DEPTH: usize = 250;
+const COHORT_INTERIOR_INIT_DEPTH: usize = 128;
 const MAX_FLAT_ALLELE_BYTES: usize = 1024 * 1024 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DagChunkPlan {
+    Sequential,
+    FixedStep {
+        chunk_len: usize,
+        burnin_len: usize,
+        min_runt: usize,
+        max_lookahead: usize,
+        zero_init_depth: usize,
+        interior_init_depth: usize,
+    },
+    Balanced {
+        n_chunks: usize,
+        burnin_len: usize,
+        max_lookahead: usize,
+        zero_init_depth: usize,
+        interior_init_depth: usize,
+    },
+}
+
 #[inline]
-fn select_dag_chunk_params(n_markers: usize, n_haps: usize) -> (usize, usize, usize, usize) {
-    let (base_chunk, base_burnin) = if n_markers >= CHUNK_LARGE_THRESHOLD {
-        (3072, 900)
+fn select_dag_chunk_plan(n_markers: usize, n_haps: usize) -> DagChunkPlan {
+    let min_chunk = if n_haps < 500 {
+        if n_markers < 1536 {
+            return DagChunkPlan::Sequential;
+        }
+        if n_markers < CHUNK_LARGE_THRESHOLD {
+            return DagChunkPlan::FixedStep {
+                chunk_len: 1536,
+                burnin_len: 600,
+                min_runt: 512,
+                max_lookahead: CHUNK_MAX_LOOKAHEAD,
+                zero_init_depth: CHUNK_ZERO_INIT_DEPTH,
+                interior_init_depth: CHUNK_INIT_DEPTH,
+            };
+        }
+        640usize
     } else {
-        (1536, 600)
+        let par_threshold = if n_haps >= 1500 {
+            PAR_CHUNK_THRESHOLD
+        } else {
+            384
+        };
+        if n_markers < par_threshold {
+            return DagChunkPlan::Sequential;
+        }
+        if n_markers >= CHUNK_LARGE_THRESHOLD {
+            640
+        } else if n_haps >= 1500 {
+            384
+        } else {
+            512
+        }
     };
-    if n_haps < 500 {
-        return (1536, base_chunk, base_burnin, 512);
+
+    let max_chunk = 100_000usize.div_ceil(TARGET_CHUNKS_HI);
+    let ideal_chunk = (n_markers / TARGET_CHUNKS_HI).clamp(min_chunk, max_chunk);
+    let n_chunks = ((n_markers + ideal_chunk / 2) / ideal_chunk).max(1);
+    if n_chunks <= 1 {
+        return DagChunkPlan::Sequential;
     }
-    let target_chunks = if n_haps >= 1500 { 16 } else { 12 };
-    let min_chunk = if n_haps >= 1500 { 384 } else { 512 };
-    let chunk_len = (n_markers / target_chunks).clamp(min_chunk, base_chunk);
-    let burnin_len = if chunk_len <= 384 {
-        320
-    } else if chunk_len <= 512 {
-        384
-    } else if chunk_len < 1536 {
-        450
-    } else {
-        base_burnin
-    };
-    let min_runt = (chunk_len / 3).clamp(128, 512);
-    let par_threshold = if n_haps >= 1500 {
-        256
-    } else {
-        PAR_CHUNK_THRESHOLD
-    };
-    (par_threshold, chunk_len, burnin_len, min_runt)
+    let avg_len = n_markers / n_chunks;
+    let burnin_len = if avg_len <= 600 { 320 } else { 360 };
+    DagChunkPlan::Balanced {
+        n_chunks,
+        burnin_len,
+        max_lookahead: COHORT_MAX_LOOKAHEAD,
+        zero_init_depth: COHORT_ZERO_INIT_DEPTH,
+        interior_init_depth: COHORT_INTERIOR_INIT_DEPTH,
+    }
 }
 
 #[repr(C)]
@@ -1051,7 +1096,10 @@ impl MergeableDag {
         let weights = vec![1.0f32; n_haps];
         let n_markers = ref_panel.n_markers();
         let total_bytes = n_markers.saturating_mul(n_haps);
-        if n_markers >= PAR_CHUNK_THRESHOLD && n_haps > 0 && total_bytes <= MAX_FLAT_ALLELE_BYTES {
+        if !matches!(select_dag_chunk_plan(n_markers, n_haps), DagChunkPlan::Sequential)
+            && n_haps > 0
+            && total_bytes <= MAX_FLAT_ALLELE_BYTES
+        {
             let mut flat = vec![0u8; total_bytes];
             flat.par_chunks_mut(n_haps)
                 .enumerate()
@@ -1120,7 +1168,10 @@ impl MergeableDag {
 
         let n_markers = markers.len();
         let total_bytes = n_markers.saturating_mul(n_haps);
-        if n_markers >= PAR_CHUNK_THRESHOLD && n_haps > 0 && total_bytes <= MAX_FLAT_ALLELE_BYTES {
+        if !matches!(select_dag_chunk_plan(n_markers, n_haps), DagChunkPlan::Sequential)
+            && n_haps > 0
+            && total_bytes <= MAX_FLAT_ALLELE_BYTES
+        {
             const M_TILE: usize = 64;
             const HP_TILE: usize = 32;
             let mut owned_flat = Vec::new();
@@ -1234,33 +1285,68 @@ impl MergeableDag {
         F: Fn(usize, &mut [u8]) + Sync,
     {
         let n_markers = markers.len();
-        let (par_threshold, chunk_len, burnin_len, min_runt) =
-            select_dag_chunk_params(n_markers, n_haps);
-        if n_markers < par_threshold {
-            return Self::build(
-                markers,
-                n_haps,
-                weights,
-                scale,
-                n_init_levels,
-                reversed,
-                |phys_m, out| fill_marker_alleles(phys_m, out),
-            );
-        }
+        let (chunks, burnin_len, max_lookahead, zero_init_depth, interior_init_depth) =
+            match select_dag_chunk_plan(n_markers, n_haps) {
+                DagChunkPlan::Sequential => {
+                    return Self::build(
+                        markers,
+                        n_haps,
+                        weights,
+                        scale,
+                        n_init_levels,
+                        reversed,
+                        |phys_m, out| fill_marker_alleles(phys_m, out),
+                    );
+                }
+                DagChunkPlan::FixedStep {
+                    chunk_len,
+                    burnin_len,
+                    min_runt,
+                    max_lookahead,
+                    zero_init_depth,
+                    interior_init_depth,
+                } => {
+                    let mut chunks = Vec::new();
+                    let mut s = 0usize;
+                    while s < n_markers {
+                        let mut e = (s + chunk_len).min(n_markers);
+                        if n_markers - e > 0 && n_markers - e < min_runt {
+                            e = n_markers;
+                        }
+                        chunks.push((s, e));
+                        s = e;
+                    }
+                    (
+                        chunks,
+                        burnin_len,
+                        max_lookahead,
+                        zero_init_depth,
+                        interior_init_depth,
+                    )
+                }
+                DagChunkPlan::Balanced {
+                    n_chunks,
+                    burnin_len,
+                    max_lookahead,
+                    zero_init_depth,
+                    interior_init_depth,
+                } => {
+                    let chunks = (0..n_chunks)
+                        .map(|k| (k * n_markers / n_chunks, (k + 1) * n_markers / n_chunks))
+                        .collect();
+                    (
+                        chunks,
+                        burnin_len,
+                        max_lookahead,
+                        zero_init_depth,
+                        interior_init_depth,
+                    )
+                }
+            };
         Self::validate_build_args(n_markers, n_haps, weights, scale, n_init_levels)?;
 
-        let max_chunk_depth = CHUNK_MAX_LOOKAHEAD.min(n_markers);
+        let max_chunk_depth = max_lookahead.min(n_markers);
         let init_cap = n_init_levels.min(max_chunk_depth);
-        let mut chunks: Vec<(usize, usize)> = Vec::new();
-        let mut s = 0usize;
-        while s < n_markers {
-            let mut e = (s + chunk_len).min(n_markers);
-            if n_markers - e > 0 && n_markers - e < min_runt {
-                e = n_markers;
-            }
-            chunks.push((s, e));
-            s = e;
-        }
         let n_chunks = chunks.len();
         let max_unmerged = 0.01f32 * weights.iter().sum::<f32>();
 
@@ -1276,6 +1362,17 @@ impl MergeableDag {
                 };
                 (std::cmp::Reverse(prev[phys_idx]), chunk_idx)
             });
+        } else {
+            tasks.sort_unstable_by_key(|&(chunk_idx, (s_k, e_k))| {
+                let start_read = s_k.saturating_sub(burnin_len);
+                let proxy: u64 = (start_read..e_k)
+                    .map(|g| {
+                        let pm = if reversed { n_markers - 1 - g } else { g };
+                        markers.n_alleles(pm) as u64
+                    })
+                    .sum();
+                (std::cmp::Reverse(proxy), chunk_idx)
+            });
         }
         let track_costs = crate::core::profiler::is_enabled() || chunk_costs.is_some();
 
@@ -1287,9 +1384,9 @@ impl MergeableDag {
                 .map(|(chunk_idx, (s_k, e_k))| -> Result<(usize, ChunkDag, u64)> {
                     let t0 = track_costs.then(std::time::Instant::now);
                     let chunk_init = if chunk_idx == 0 {
-                        CHUNK_ZERO_INIT_DEPTH.min(init_cap)
+                        zero_init_depth.min(init_cap)
                     } else {
-                        CHUNK_INIT_DEPTH.min(init_cap)
+                        interior_init_depth.min(init_cap)
                     };
                     let start_read = s_k.saturating_sub(burnin_len);
                     let read_limit = (e_k + max_chunk_depth).min(n_markers);
@@ -1702,13 +1799,16 @@ struct StitchScratch {
     allele_buf: Vec<u8>,
     orig_node: Vec<u32>,
     routed_node: Vec<u32>,
+    hap_slot: Vec<u32>,
     pairs_buf: Vec<(u32, u32, f32)>,
     c_to_p: Vec<u32>,
+    c_conflict: Vec<u8>,
     p_dense_map: Vec<u32>,
     c_dense_map: Vec<u32>,
     orig_child: Vec<u32>,
     rout_child: Vec<u32>,
     rout_weight: Vec<f32>,
+    slot_conflict: Vec<u8>,
 }
 
 impl StitchScratch {
@@ -1717,6 +1817,7 @@ impl StitchScratch {
             allele_buf: vec![0u8; n_haps],
             orig_node: vec![0u32; n_haps],
             routed_node: vec![0u32; n_haps],
+            hap_slot: vec![0u32; n_haps],
             pairs_buf: Vec::with_capacity(n_haps),
             ..Self::default()
         }
@@ -1727,6 +1828,7 @@ impl StitchScratch {
             self.allele_buf.resize(n_haps, 0);
             self.orig_node.resize(n_haps, 0);
             self.routed_node.resize(n_haps, 0);
+            self.hap_slot.resize(n_haps, 0);
         }
     }
 }
@@ -1762,39 +1864,60 @@ where
 
     let n_p_orig = right.levels[0].n_parent_nodes;
 
-    scratch.pairs_buf.clear();
-    for h in 0..n_haps {
-        scratch.pairs_buf.push((
-            left_exit[h],
-            right.entry_hap_parent[h],
-            ctx.weights[h],
-        ));
-    }
-    scratch.pairs_buf.sort_unstable_by_key(|&(c, p, _)| (c, p));
-
     scratch.c_to_p.clear();
-    scratch.c_to_p.resize(left_n_c, 0);
-    let mut idx = 0usize;
-    while idx < scratch.pairs_buf.len() {
-        let c = scratch.pairs_buf[idx].0;
-        let mut best_p = scratch.pairs_buf[idx].1;
-        let mut best_w = -1.0f32;
-        while idx < scratch.pairs_buf.len() && scratch.pairs_buf[idx].0 == c {
-            let p = scratch.pairs_buf[idx].1;
-            let mut w_sum = 0.0f32;
-            while idx < scratch.pairs_buf.len()
-                && scratch.pairs_buf[idx].0 == c
-                && scratch.pairs_buf[idx].1 == p
-            {
-                w_sum += scratch.pairs_buf[idx].2;
-                idx += 1;
-            }
-            if w_sum > best_w {
-                best_w = w_sum;
-                best_p = p;
+    scratch.c_to_p.resize(left_n_c, u32::MAX);
+    scratch.c_conflict.clear();
+    scratch.c_conflict.resize(left_n_c, 0);
+    let mut entry_conflict = false;
+    for h in 0..n_haps {
+        let c = left_exit[h] as usize;
+        let p = right.entry_hap_parent[h];
+        let prev = scratch.c_to_p[c];
+        if prev == u32::MAX {
+            scratch.c_to_p[c] = p;
+        } else if prev != p {
+            scratch.c_conflict[c] = 1;
+            entry_conflict = true;
+        }
+    }
+    for slot in &mut scratch.c_to_p {
+        if *slot == u32::MAX {
+            *slot = 0;
+        }
+    }
+    if entry_conflict {
+        scratch.pairs_buf.clear();
+        for h in 0..n_haps {
+            let c = left_exit[h];
+            if scratch.c_conflict[c as usize] != 0 {
+                scratch
+                    .pairs_buf
+                    .push((c, right.entry_hap_parent[h], ctx.weights[h]));
             }
         }
-        scratch.c_to_p[c as usize] = best_p;
+        scratch.pairs_buf.sort_unstable_by_key(|&(c, p, _)| (c, p));
+        let mut idx = 0usize;
+        while idx < scratch.pairs_buf.len() {
+            let c = scratch.pairs_buf[idx].0;
+            let mut best_p = scratch.pairs_buf[idx].1;
+            let mut best_w = -1.0f32;
+            while idx < scratch.pairs_buf.len() && scratch.pairs_buf[idx].0 == c {
+                let p = scratch.pairs_buf[idx].1;
+                let mut w_sum = 0.0f32;
+                while idx < scratch.pairs_buf.len()
+                    && scratch.pairs_buf[idx].0 == c
+                    && scratch.pairs_buf[idx].1 == p
+                {
+                    w_sum += scratch.pairs_buf[idx].2;
+                    idx += 1;
+                }
+                if w_sum > best_w {
+                    best_w = w_sum;
+                    best_p = p;
+                }
+            }
+            scratch.c_to_p[c as usize] = best_p;
+        }
     }
 
     scratch.orig_node[..n_haps].copy_from_slice(&right.entry_hap_parent);
@@ -1852,59 +1975,77 @@ where
             scratch.orig_child[p as usize * n_al + sym as usize] = c;
         }
 
+        let n_slots = dense_n_p * n_al;
         scratch.rout_child.clear();
-        scratch.rout_child.resize(dense_n_p * n_al, u32::MAX);
+        scratch.rout_child.resize(n_slots, u32::MAX);
         scratch.rout_weight.clear();
-        scratch.rout_weight.resize(dense_n_p * n_al, 0.0);
-        scratch.pairs_buf.clear();
+        scratch.rout_weight.resize(n_slots, 0.0);
+        scratch.slot_conflict.clear();
+        scratch.slot_conflict.resize(n_slots, 0);
+        let mut level_conflict = false;
         for h in 0..n_haps {
             let sym = scratch.allele_buf[h] as usize;
             let c_orig = scratch.orig_child[scratch.orig_node[h] as usize * n_al + sym];
             debug_assert!(c_orig != u32::MAX);
             let dp = scratch.p_dense_map[scratch.routed_node[h] as usize] as usize;
-            let slot = (dp * n_al + sym) as u32;
-            scratch.pairs_buf.push((slot, c_orig, ctx.weights[h]));
+            let slot = dp * n_al + sym;
+            scratch.orig_node[h] = c_orig;
+            scratch.hap_slot[h] = slot as u32;
+            scratch.rout_weight[slot] += ctx.weights[h];
+            let prev = scratch.rout_child[slot];
+            if prev == u32::MAX {
+                scratch.rout_child[slot] = c_orig;
+            } else if prev != c_orig {
+                scratch.slot_conflict[slot] = 1;
+                level_conflict = true;
+            }
         }
-        scratch.pairs_buf.sort_unstable_by_key(|&(slot, c, _)| (slot, c));
-        let mut v_idx = 0usize;
-        while v_idx < scratch.pairs_buf.len() {
-            let slot = scratch.pairs_buf[v_idx].0;
-            let mut best_c = scratch.pairs_buf[v_idx].1;
-            let mut best_w = -1.0f32;
-            let mut total_w = 0.0f32;
-            while v_idx < scratch.pairs_buf.len() && scratch.pairs_buf[v_idx].0 == slot {
-                let c = scratch.pairs_buf[v_idx].1;
-                let mut w_sum = 0.0f32;
-                while v_idx < scratch.pairs_buf.len()
-                    && scratch.pairs_buf[v_idx].0 == slot
-                    && scratch.pairs_buf[v_idx].1 == c
-                {
-                    w_sum += scratch.pairs_buf[v_idx].2;
-                    v_idx += 1;
-                }
-                total_w += w_sum;
-                if w_sum > best_w {
-                    best_w = w_sum;
-                    best_c = c;
+        if level_conflict {
+            scratch.pairs_buf.clear();
+            for h in 0..n_haps {
+                let slot = scratch.hap_slot[h];
+                if scratch.slot_conflict[slot as usize] != 0 {
+                    scratch
+                        .pairs_buf
+                        .push((slot, scratch.orig_node[h], ctx.weights[h]));
                 }
             }
-            scratch.rout_child[slot as usize] = best_c;
-            scratch.rout_weight[slot as usize] = total_w;
+            scratch.pairs_buf.sort_unstable_by_key(|&(slot, c, _)| (slot, c));
+            let mut v_idx = 0usize;
+            while v_idx < scratch.pairs_buf.len() {
+                let slot = scratch.pairs_buf[v_idx].0;
+                let mut best_c = scratch.pairs_buf[v_idx].1;
+                let mut best_w = -1.0f32;
+                let mut total_w = 0.0f32;
+                while v_idx < scratch.pairs_buf.len() && scratch.pairs_buf[v_idx].0 == slot {
+                    let c = scratch.pairs_buf[v_idx].1;
+                    let mut w_sum = 0.0f32;
+                    while v_idx < scratch.pairs_buf.len()
+                        && scratch.pairs_buf[v_idx].0 == slot
+                        && scratch.pairs_buf[v_idx].1 == c
+                    {
+                        w_sum += scratch.pairs_buf[v_idx].2;
+                        v_idx += 1;
+                    }
+                    total_w += w_sum;
+                    if w_sum > best_w {
+                        best_w = w_sum;
+                        best_c = c;
+                    }
+                }
+                scratch.rout_child[slot as usize] = best_c;
+                scratch.rout_weight[slot as usize] = total_w;
+            }
         }
 
-        let mut all_converged = true;
+        let mut diff_bits = 0u32;
         for h in 0..n_haps {
-            let sym = scratch.allele_buf[h] as usize;
-            let c_orig = scratch.orig_child[scratch.orig_node[h] as usize * n_al + sym];
-            let dp = scratch.p_dense_map[scratch.routed_node[h] as usize] as usize;
-            let c_rout = scratch.rout_child[dp * n_al + sym];
+            let c_rout = scratch.rout_child[scratch.hap_slot[h] as usize];
             debug_assert!(c_rout != u32::MAX);
-            scratch.orig_node[h] = c_orig;
             scratch.routed_node[h] = c_rout;
-            if c_rout != c_orig {
-                all_converged = false;
-            }
+            diff_bits |= c_rout ^ scratch.orig_node[h];
         }
+        let all_converged = diff_bits == 0;
 
         let lvl = &mut right.levels[t];
         lvl.n_parent_nodes = dense_n_p;
@@ -2088,12 +2229,53 @@ fn stitch_chunk_boundaries<F>(
 
     let mut cascades = 0u64;
     let mut total_lvls: u64 = remaps.iter().map(|r| r.levels_walked).sum();
-    if needs_repair.iter().any(|&b| b) {
-        let mut scratch = StitchScratch::with_haps(n_haps);
+    let mut frontier: Vec<usize> = Vec::new();
+    loop {
+        frontier.clear();
         for j in 0..n_bounds {
-            if needs_repair[j] {
-                cascades += 1;
+            if needs_repair[j] && (j == 0 || !needs_repair[j - 1]) {
+                frontier.push(j);
+            }
+        }
+        if frontier.is_empty() {
+            break;
+        }
+        cascades += frontier.len() as u64;
+        if frontier.len() > 1 && rayon::current_num_threads() > 1 {
+            let mut pairs: Vec<(usize, &mut [ChunkDag])> = Vec::with_capacity(frontier.len());
+            let mut rest: &mut [ChunkDag] = chunk_dags;
+            let mut base = 0usize;
+            for &j in &frontier {
+                let skip = j - base;
+                let (_, after_skip) = rest.split_at_mut(skip);
+                let (pair, tail) = after_skip.split_at_mut(2);
+                pairs.push((j, pair));
+                rest = tail;
+                base = j + 2;
+            }
+            let outcomes: Vec<(usize, bool, u64)> = pairs
+                .into_par_iter()
+                .with_max_len(1)
+                .map_init(
+                    || StitchScratch::with_haps(n_haps),
+                    |scratch, (j, pair)| {
+                        let (changed, lvls) = stitch_boundary_at(pair, 0, &ctx, scratch);
+                        (j, changed, lvls)
+                    },
+                )
+                .collect();
+            for (j, changed, lvls) in outcomes {
+                needs_repair[j] = false;
+                total_lvls += lvls;
+                if changed && j + 1 < n_bounds {
+                    needs_repair[j + 1] = true;
+                }
+            }
+        } else {
+            let mut scratch = StitchScratch::with_haps(n_haps);
+            for &j in &frontier {
                 let (changed, lvls) = stitch_boundary_at(chunk_dags, j, &ctx, &mut scratch);
+                needs_repair[j] = false;
                 total_lvls += lvls;
                 if changed && j + 1 < n_bounds {
                     needs_repair[j + 1] = true;
