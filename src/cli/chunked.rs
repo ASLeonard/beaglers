@@ -8,7 +8,8 @@ use crate::core::{
     SampleTable, TargetGT, Window, profiler,
 };
 use crate::gl::{
-    GlPipelineContext, PrebuiltRefDagModel, gl_phase_chunk_with_ref_dag, gl_phase_window_with_ctx,
+    GlPipelineContext, PrebuiltRefDagModel, gl_call_unphased_chunk_with_ref_dag,
+    gl_call_unphased_window_with_ctx, gl_phase_chunk_with_ref_dag, gl_phase_window_with_ctx,
 };
 use crate::imp::{
     EmitOptions, EmitStats, ImpData, ImpIbs, ImpLS, ImpSubwindowCache, ShardSiteRaw,
@@ -396,7 +397,7 @@ fn prepare_gt_chunk_haps(
         let _prof = profiler::guard_phase_init();
         let mi = &chunk_window.indices;
         let hm = HaplotypeMatrix::from_unphased_or_phased(chunk_window.targ_gt.as_ref().unwrap())?;
-        let nov = if mi.targ_next_splice > mi.targ_overlap_start {
+        let nov = if cfg.needs_phased_haps() && mi.targ_next_splice > mi.targ_overlap_start {
             Some(Arc::new(
                 hm.restrict_markers(mi.targ_overlap_start..mi.targ_next_splice)?,
             ))
@@ -535,7 +536,7 @@ fn run_gt_chunked_windows(
             }
             let all_phased = {
                 let gt = full_targ_gt.as_ref().unwrap();
-                gt.is_all_phased() && !has_missing_alleles(gt)
+                (gt.is_all_phased() || !win_cfg.needs_phased_haps()) && !has_missing_alleles(gt)
             };
 
             let mut shard_paths = Vec::with_capacity(n_chunks);
@@ -708,6 +709,7 @@ fn run_gl_chunked_windows(
             let do_impute = has_ref
                 && win_cfg.impute
                 && window.indices.n_markers() > window.indices.n_targ_markers();
+            let needs_phased = win_cfg.needs_phased_haps();
 
             let mut full_targ_gl = Some(
                 window
@@ -719,7 +721,14 @@ fn run_gl_chunked_windows(
                 window
                     .restrict_ref_gt
                     .as_ref()
-                    .map(|rp| PrebuiltRefDagModel::build(&win_cfg, &window, rp))
+                    .map(|rp| {
+                        PrebuiltRefDagModel::build_with_phase_mode(
+                            &win_cfg,
+                            &window,
+                            rp,
+                            needs_phased,
+                        )
+                    })
                     .transpose()?
             } else {
                 None
@@ -766,33 +775,33 @@ fn run_gl_chunked_windows(
                     },
                 };
 
-                let (phased_chunk, gv_chunk, next_ov) = if let Some(ref prebuilt) = prebuilt_ref_dag
-                {
-                    let cg = chunk_window.targ_gl.as_ref().unwrap();
-                    gl_phase_chunk_with_ref_dag(
-                        &win_cfg,
-                        &chunk_window,
-                        cg,
-                        overlap_slot.as_ref(),
-                        prebuilt,
-                        start,
-                        &mut gl_ctx,
-                    )?
-                } else {
-                    gl_phase_window_with_ctx(
-                        &win_cfg,
-                        &chunk_ped,
-                        &chunk_window,
-                        overlap_slot.as_ref(),
-                        &mut gl_ctx,
-                    )?
-                };
-                *overlap_slot = next_ov;
-
                 let shard_tag = if has_ref { "gl" } else { "glonly" };
                 let shard_path =
                     tmp_path.join(format!("w{}_{shard_tag}_c{c_idx}.shard", window.window_index));
-                {
+                if needs_phased {
+                    let (phased_chunk, gv_chunk, next_ov) =
+                        if let Some(ref prebuilt) = prebuilt_ref_dag {
+                            let cg = chunk_window.targ_gl.as_ref().unwrap();
+                            gl_phase_chunk_with_ref_dag(
+                                &win_cfg,
+                                &chunk_window,
+                                cg,
+                                overlap_slot.as_ref(),
+                                prebuilt,
+                                start,
+                                &mut gl_ctx,
+                            )?
+                        } else {
+                            gl_phase_window_with_ctx(
+                                &win_cfg,
+                                &chunk_ped,
+                                &chunk_window,
+                                overlap_slot.as_ref(),
+                                &mut gl_ctx,
+                            )?
+                        };
+                    *overlap_slot = next_ov;
+
                     let mut shard_w = BufWriter::with_capacity(
                         SHARD_WRITE_BUF_BYTES,
                         File::create(&shard_path)?,
@@ -816,7 +825,7 @@ fn run_gl_chunked_windows(
                         emit_gv_chunk_to_shard(
                             &win_cfg,
                             &chunk_window,
-                            &phased_chunk,
+                            Some(&phased_chunk),
                             gv_chunk,
                             full_samples,
                             &ids,
@@ -826,6 +835,44 @@ fn run_gl_chunked_windows(
                             &mut shard_w,
                         )?;
                     }
+                    shard_w.flush()?;
+                } else {
+                    *overlap_slot = None;
+                    let gv_chunk = if let Some(ref prebuilt) = prebuilt_ref_dag {
+                        let cg = chunk_window.targ_gl.as_ref().unwrap();
+                        gl_call_unphased_chunk_with_ref_dag(
+                            &win_cfg,
+                            cg,
+                            prebuilt,
+                            start,
+                            &mut gl_ctx,
+                        )?
+                    } else {
+                        gl_call_unphased_window_with_ctx(
+                            &win_cfg,
+                            &chunk_ped,
+                            &chunk_window,
+                            &mut gl_ctx,
+                        )?
+                    };
+
+                    let mut shard_w = BufWriter::with_capacity(
+                        SHARD_WRITE_BUF_BYTES,
+                        File::create(&shard_path)?,
+                    );
+                    let ids = read_chrom_ids(chrom_ids)?;
+                    emit_gv_chunk_to_shard(
+                        &win_cfg,
+                        &chunk_window,
+                        None,
+                        gv_chunk,
+                        full_samples,
+                        &ids,
+                        shard_fmt,
+                        default_write_gp,
+                        &mut site_metas,
+                        &mut shard_w,
+                    )?;
                     shard_w.flush()?;
                 }
                 if has_ref {
@@ -1046,7 +1093,7 @@ fn impute_chunk_to_shard(
 fn emit_gv_chunk_to_shard(
     cfg: &Config,
     window: &Window,
-    phased_targ: &HaplotypeMatrix,
+    phased_targ: Option<&HaplotypeMatrix>,
     gv: &crate::gl::GenotypeValues,
     full_samples: &SampleTable,
     chrom_ids: &ChromIds,
@@ -1129,7 +1176,7 @@ fn emit_gv_chunk_to_shard(
                             .then(|| Vec::with_capacity(2 * n_samples * n_al)),
                         genotype_probs: emit_gp.then(|| Vec::with_capacity(n_samples * n_gt)),
                     };
-                    let gst = gv.populate_site_summary_all1n(
+                    let gst = gv.populate_site_summary_opt_phase(
                         m,
                         phased_targ,
                         is_haploid_site,

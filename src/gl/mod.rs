@@ -18,7 +18,8 @@ pub use dag::{
     Dag, ImmutableDag, ImmutableLevelSlices, LinkageEquilibriumDag, MergeableDag, MergeableDagLevel,
 };
 pub use gl_pipeline::{
-    GlPipelineContext, PrebuiltRefDagModel, gl_phase_chunk_with_ref_dag, gl_phase_window,
+    GlPipelineContext, PrebuiltRefDagModel, gl_call_unphased_chunk_with_ref_dag,
+    gl_call_unphased_window_with_ctx, gl_phase_chunk_with_ref_dag, gl_phase_window,
     gl_phase_window_with_ctx,
 };
 pub use gl_view::GlView;

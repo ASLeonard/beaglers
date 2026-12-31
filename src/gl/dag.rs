@@ -15,14 +15,108 @@ const MIN_DEPTH: usize = 10;
 const CHUNK_MAX_LOOKAHEAD: usize = 2500;
 const CHUNK_ZERO_INIT_DEPTH: usize = 500;
 const CHUNK_INIT_DEPTH: usize = 500;
-const PAR_CHUNK_THRESHOLD: usize = 1536;
+const PAR_CHUNK_THRESHOLD: usize = 256;
 const CHUNK_LARGE_THRESHOLD: usize = 16_384;
-const CHUNK_LEN_SMALL: usize = 1536;
-const CHUNK_LEN_LARGE: usize = 3072;
-const MIN_CHUNK_RUNT: usize = 512;
-const BURNIN_LEN_SMALL: usize = 600;
-const BURNIN_LEN_LARGE: usize = 900;
+const TARGET_CHUNKS_HI: usize = 96;
+const COHORT_MAX_LOOKAHEAD: usize = 1000;
+const COHORT_ZERO_INIT_DEPTH: usize = 250;
+const COHORT_INTERIOR_INIT_DEPTH: usize = 128;
+const COMPACT_INIT_DEPTH: usize = 24;
+const COMPACT_MAX_LOOKAHEAD: usize = 200;
+const COMPACT_BURNIN_LEN: usize = 200;
 const MAX_FLAT_ALLELE_BYTES: usize = 1024 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DagChunkPlan {
+    Sequential,
+    FixedStep {
+        chunk_len: usize,
+        burnin_len: usize,
+        min_runt: usize,
+        max_lookahead: usize,
+        zero_init_depth: usize,
+        interior_init_depth: usize,
+    },
+    Balanced {
+        n_chunks: usize,
+        burnin_len: usize,
+        max_lookahead: usize,
+        zero_init_depth: usize,
+        interior_init_depth: usize,
+    },
+}
+
+#[inline]
+fn select_dag_chunk_plan(n_markers: usize, n_haps: usize, n_init_levels: usize) -> DagChunkPlan {
+    if n_init_levels <= COMPACT_INIT_DEPTH {
+        if n_markers < 512 {
+            return DagChunkPlan::Sequential;
+        }
+        let max_chunk = 100_000usize.div_ceil(TARGET_CHUNKS_HI);
+        let ideal_chunk = (n_markers / TARGET_CHUNKS_HI).clamp(384, max_chunk);
+        let n_chunks = ((n_markers + ideal_chunk / 2) / ideal_chunk).max(1);
+        if n_chunks <= 1 {
+            return DagChunkPlan::Sequential;
+        }
+        let init_depth = n_init_levels.max(MIN_DEPTH);
+        return DagChunkPlan::Balanced {
+            n_chunks,
+            burnin_len: COMPACT_BURNIN_LEN,
+            max_lookahead: COMPACT_MAX_LOOKAHEAD,
+            zero_init_depth: init_depth,
+            interior_init_depth: init_depth,
+        };
+    }
+
+    let min_chunk = if n_haps < 500 {
+        if n_markers < 1536 {
+            return DagChunkPlan::Sequential;
+        }
+        if n_markers < CHUNK_LARGE_THRESHOLD {
+            return DagChunkPlan::FixedStep {
+                chunk_len: 1536,
+                burnin_len: 600,
+                min_runt: 512,
+                max_lookahead: CHUNK_MAX_LOOKAHEAD,
+                zero_init_depth: CHUNK_ZERO_INIT_DEPTH,
+                interior_init_depth: CHUNK_INIT_DEPTH,
+            };
+        }
+        640usize
+    } else {
+        let par_threshold = if n_haps >= 1500 {
+            PAR_CHUNK_THRESHOLD
+        } else {
+            384
+        };
+        if n_markers < par_threshold {
+            return DagChunkPlan::Sequential;
+        }
+        if n_markers >= CHUNK_LARGE_THRESHOLD {
+            640
+        } else if n_haps >= 1500 {
+            384
+        } else {
+            512
+        }
+    };
+
+    let max_chunk = 100_000usize.div_ceil(TARGET_CHUNKS_HI);
+    let ideal_chunk = (n_markers / TARGET_CHUNKS_HI).clamp(min_chunk, max_chunk);
+    let n_chunks = ((n_markers + ideal_chunk / 2) / ideal_chunk).max(1);
+    if n_chunks <= 1 {
+        return DagChunkPlan::Sequential;
+    }
+    let avg_len = n_markers / n_chunks;
+    let burnin_len = if avg_len <= 600 { 320 } else { 360 };
+    DagChunkPlan::Balanced {
+        n_chunks,
+        burnin_len,
+        max_lookahead: COHORT_MAX_LOOKAHEAD,
+        zero_init_depth: COHORT_ZERO_INIT_DEPTH,
+        interior_init_depth: COHORT_INTERIOR_INIT_DEPTH,
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -38,6 +132,17 @@ impl OutSlot {
     };
 }
 
+/// Cache-hot packed representation of an outgoing DAG edge in `parent_csr` order.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PackedOutEdge {
+    pub edge: u32,
+    pub child: u32,
+    pub sym: u16,
+    pub _pad: u16,
+    pub cond_prob: f32,
+}
+
 /// Direct per-level slice handle for `ImmutableDag` so HMM loops hoist bounds
 /// checks out of inner edge/node loops.
 #[derive(Clone, Copy)]
@@ -50,6 +155,9 @@ pub struct ImmutableLevelSlices<'a> {
     pub cond_edge_prob: &'a [f32],
     pub parent_csr_offsets: &'a [u32],
     pub parent_csr_edges: &'a [u32],
+    pub packed_out_edges: &'a [PackedOutEdge],
+    pub child_in_csr_offsets: &'a [u32],
+    pub child_in_csr_edges: &'a [u32],
 }
 
 impl<'a> ImmutableLevelSlices<'a> {
@@ -58,6 +166,20 @@ impl<'a> ImmutableLevelSlices<'a> {
         let s = self.parent_csr_offsets[parent_node] as usize;
         let e = self.parent_csr_offsets[parent_node + 1] as usize;
         &self.parent_csr_edges[s..e]
+    }
+
+    #[inline]
+    pub fn out_edges_packed(&self, parent_node: usize) -> &'a [PackedOutEdge] {
+        let s = self.parent_csr_offsets[parent_node] as usize;
+        let e = self.parent_csr_offsets[parent_node + 1] as usize;
+        &self.packed_out_edges[s..e]
+    }
+
+    #[inline]
+    pub fn in_edges(&self, child_node: usize) -> &'a [u32] {
+        let s = self.child_in_csr_offsets[child_node] as usize;
+        let e = self.child_in_csr_offsets[child_node + 1] as usize;
+        &self.child_in_csr_edges[s..e]
     }
 }
 
@@ -94,6 +216,7 @@ struct LevelMeta {
     parent_offset: u32,
     n_parent_nodes: u32,
     parent_csr_offset: u32,
+    child_csr_offset: u32,
     n_child_nodes: u32,
 }
 
@@ -115,6 +238,10 @@ pub struct ImmutableDag {
     // CSR outgoing edges per parent node
     parent_csr_offsets: Vec<u32>,
     parent_csr_edges: Vec<u32>,
+    packed_out_edges: Vec<PackedOutEdge>,
+    // CSR incoming edges per child node
+    child_in_csr_offsets: Vec<u32>,
+    child_in_csr_edges: Vec<u32>,
     // Cumulative -log10(meanScore) distance from root
     pos_array: Vec<f64>,
     n_nodes: usize,
@@ -332,6 +459,8 @@ impl Dag for ImmutableDag {
         let e1 = e0 + meta.n_edges as usize;
         let c0 = meta.parent_csr_offset as usize;
         let c1 = c0 + meta.n_parent_nodes as usize + 1;
+        let ci0 = meta.child_csr_offset as usize;
+        let ci1 = ci0 + meta.n_child_nodes as usize + 1;
         Some(ImmutableLevelSlices {
             n_parent_nodes: meta.n_parent_nodes as usize,
             n_child_nodes: meta.n_child_nodes as usize,
@@ -341,6 +470,9 @@ impl Dag for ImmutableDag {
             cond_edge_prob: &self.cond_edge_prob[e0..e1],
             parent_csr_offsets: &self.parent_csr_offsets[c0..c1],
             parent_csr_edges: &self.parent_csr_edges,
+            packed_out_edges: &self.packed_out_edges,
+            child_in_csr_offsets: &self.child_in_csr_offsets[ci0..ci1],
+            child_in_csr_edges: &self.child_in_csr_edges,
         })
     }
 }
@@ -891,6 +1023,8 @@ struct DagMergeScratch {
     scores: Vec<Score>,
     parents: Vec<usize>,
     node_counts: Vec<f32>,
+    inv_counts_f64: Vec<f64>,
+    inv_counts_f32: Vec<f32>,
     merge_stack: Vec<(u32, u32, u32)>,
 }
 
@@ -985,7 +1119,13 @@ impl MergeableDag {
         let weights = vec![1.0f32; n_haps];
         let n_markers = ref_panel.n_markers();
         let total_bytes = n_markers.saturating_mul(n_haps);
-        if n_markers >= PAR_CHUNK_THRESHOLD && n_haps > 0 && total_bytes <= MAX_FLAT_ALLELE_BYTES {
+        if !matches!(
+            select_dag_chunk_plan(n_markers, n_haps, n_init_levels),
+            DagChunkPlan::Sequential
+        )
+            && n_haps > 0
+            && total_bytes <= MAX_FLAT_ALLELE_BYTES
+        {
             let mut flat = vec![0u8; total_bytes];
             flat.par_chunks_mut(n_haps)
                 .enumerate()
@@ -1054,7 +1194,13 @@ impl MergeableDag {
 
         let n_markers = markers.len();
         let total_bytes = n_markers.saturating_mul(n_haps);
-        if n_markers >= PAR_CHUNK_THRESHOLD && n_haps > 0 && total_bytes <= MAX_FLAT_ALLELE_BYTES {
+        if !matches!(
+            select_dag_chunk_plan(n_markers, n_haps, n_init_levels),
+            DagChunkPlan::Sequential
+        )
+            && n_haps > 0
+            && total_bytes <= MAX_FLAT_ALLELE_BYTES
+        {
             const M_TILE: usize = 64;
             const HP_TILE: usize = 32;
             let mut owned_flat = Vec::new();
@@ -1168,36 +1314,68 @@ impl MergeableDag {
         F: Fn(usize, &mut [u8]) + Sync,
     {
         let n_markers = markers.len();
-        if n_markers < PAR_CHUNK_THRESHOLD {
-            return Self::build(
-                markers,
-                n_haps,
-                weights,
-                scale,
-                n_init_levels,
-                reversed,
-                |phys_m, out| fill_marker_alleles(phys_m, out),
-            );
-        }
+        let (chunks, burnin_len, max_lookahead, zero_init_depth, interior_init_depth) =
+            match select_dag_chunk_plan(n_markers, n_haps, n_init_levels) {
+                DagChunkPlan::Sequential => {
+                    return Self::build(
+                        markers,
+                        n_haps,
+                        weights,
+                        scale,
+                        n_init_levels,
+                        reversed,
+                        |phys_m, out| fill_marker_alleles(phys_m, out),
+                    );
+                }
+                DagChunkPlan::FixedStep {
+                    chunk_len,
+                    burnin_len,
+                    min_runt,
+                    max_lookahead,
+                    zero_init_depth,
+                    interior_init_depth,
+                } => {
+                    let mut chunks = Vec::new();
+                    let mut s = 0usize;
+                    while s < n_markers {
+                        let mut e = (s + chunk_len).min(n_markers);
+                        if n_markers - e > 0 && n_markers - e < min_runt {
+                            e = n_markers;
+                        }
+                        chunks.push((s, e));
+                        s = e;
+                    }
+                    (
+                        chunks,
+                        burnin_len,
+                        max_lookahead,
+                        zero_init_depth,
+                        interior_init_depth,
+                    )
+                }
+                DagChunkPlan::Balanced {
+                    n_chunks,
+                    burnin_len,
+                    max_lookahead,
+                    zero_init_depth,
+                    interior_init_depth,
+                } => {
+                    let chunks = (0..n_chunks)
+                        .map(|k| (k * n_markers / n_chunks, (k + 1) * n_markers / n_chunks))
+                        .collect();
+                    (
+                        chunks,
+                        burnin_len,
+                        max_lookahead,
+                        zero_init_depth,
+                        interior_init_depth,
+                    )
+                }
+            };
         Self::validate_build_args(n_markers, n_haps, weights, scale, n_init_levels)?;
 
-        let max_chunk_depth = CHUNK_MAX_LOOKAHEAD.min(n_markers);
+        let max_chunk_depth = max_lookahead.min(n_markers);
         let init_cap = n_init_levels.min(max_chunk_depth);
-        let (chunk_len, burnin_len) = if n_markers >= CHUNK_LARGE_THRESHOLD {
-            (CHUNK_LEN_LARGE, BURNIN_LEN_LARGE)
-        } else {
-            (CHUNK_LEN_SMALL, BURNIN_LEN_SMALL)
-        };
-        let mut chunks: Vec<(usize, usize)> = Vec::new();
-        let mut s = 0usize;
-        while s < n_markers {
-            let mut e = (s + chunk_len).min(n_markers);
-            if n_markers - e > 0 && n_markers - e < MIN_CHUNK_RUNT {
-                e = n_markers;
-            }
-            chunks.push((s, e));
-            s = e;
-        }
         let n_chunks = chunks.len();
         let max_unmerged = 0.01f32 * weights.iter().sum::<f32>();
 
@@ -1213,6 +1391,17 @@ impl MergeableDag {
                 };
                 (std::cmp::Reverse(prev[phys_idx]), chunk_idx)
             });
+        } else {
+            tasks.sort_unstable_by_key(|&(chunk_idx, (s_k, e_k))| {
+                let start_read = s_k.saturating_sub(burnin_len);
+                let proxy: u64 = (start_read..e_k)
+                    .map(|g| {
+                        let pm = if reversed { n_markers - 1 - g } else { g };
+                        markers.n_alleles(pm) as u64
+                    })
+                    .sum();
+                (std::cmp::Reverse(proxy), chunk_idx)
+            });
         }
         let track_costs = crate::core::profiler::is_enabled() || chunk_costs.is_some();
 
@@ -1224,9 +1413,9 @@ impl MergeableDag {
                 .map(|(chunk_idx, (s_k, e_k))| -> Result<(usize, ChunkDag, u64)> {
                     let t0 = track_costs.then(std::time::Instant::now);
                     let chunk_init = if chunk_idx == 0 {
-                        CHUNK_ZERO_INIT_DEPTH.min(init_cap)
+                        zero_init_depth.min(init_cap)
                     } else {
-                        CHUNK_INIT_DEPTH.min(init_cap)
+                        interior_init_depth.min(init_cap)
                     };
                     let start_read = s_k.saturating_sub(burnin_len);
                     let read_limit = (e_k + max_chunk_depth).min(n_markers);
@@ -1639,13 +1828,16 @@ struct StitchScratch {
     allele_buf: Vec<u8>,
     orig_node: Vec<u32>,
     routed_node: Vec<u32>,
+    hap_slot: Vec<u32>,
     pairs_buf: Vec<(u32, u32, f32)>,
     c_to_p: Vec<u32>,
+    c_conflict: Vec<u8>,
     p_dense_map: Vec<u32>,
     c_dense_map: Vec<u32>,
     orig_child: Vec<u32>,
     rout_child: Vec<u32>,
     rout_weight: Vec<f32>,
+    slot_conflict: Vec<u8>,
 }
 
 impl StitchScratch {
@@ -1654,6 +1846,7 @@ impl StitchScratch {
             allele_buf: vec![0u8; n_haps],
             orig_node: vec![0u32; n_haps],
             routed_node: vec![0u32; n_haps],
+            hap_slot: vec![0u32; n_haps],
             pairs_buf: Vec::with_capacity(n_haps),
             ..Self::default()
         }
@@ -1664,6 +1857,7 @@ impl StitchScratch {
             self.allele_buf.resize(n_haps, 0);
             self.orig_node.resize(n_haps, 0);
             self.routed_node.resize(n_haps, 0);
+            self.hap_slot.resize(n_haps, 0);
         }
     }
 }
@@ -1699,39 +1893,60 @@ where
 
     let n_p_orig = right.levels[0].n_parent_nodes;
 
-    scratch.pairs_buf.clear();
-    for h in 0..n_haps {
-        scratch.pairs_buf.push((
-            left_exit[h],
-            right.entry_hap_parent[h],
-            ctx.weights[h],
-        ));
-    }
-    scratch.pairs_buf.sort_unstable_by_key(|&(c, p, _)| (c, p));
-
     scratch.c_to_p.clear();
-    scratch.c_to_p.resize(left_n_c, 0);
-    let mut idx = 0usize;
-    while idx < scratch.pairs_buf.len() {
-        let c = scratch.pairs_buf[idx].0;
-        let mut best_p = scratch.pairs_buf[idx].1;
-        let mut best_w = -1.0f32;
-        while idx < scratch.pairs_buf.len() && scratch.pairs_buf[idx].0 == c {
-            let p = scratch.pairs_buf[idx].1;
-            let mut w_sum = 0.0f32;
-            while idx < scratch.pairs_buf.len()
-                && scratch.pairs_buf[idx].0 == c
-                && scratch.pairs_buf[idx].1 == p
-            {
-                w_sum += scratch.pairs_buf[idx].2;
-                idx += 1;
-            }
-            if w_sum > best_w {
-                best_w = w_sum;
-                best_p = p;
+    scratch.c_to_p.resize(left_n_c, u32::MAX);
+    scratch.c_conflict.clear();
+    scratch.c_conflict.resize(left_n_c, 0);
+    let mut entry_conflict = false;
+    for h in 0..n_haps {
+        let c = left_exit[h] as usize;
+        let p = right.entry_hap_parent[h];
+        let prev = scratch.c_to_p[c];
+        if prev == u32::MAX {
+            scratch.c_to_p[c] = p;
+        } else if prev != p {
+            scratch.c_conflict[c] = 1;
+            entry_conflict = true;
+        }
+    }
+    for slot in &mut scratch.c_to_p {
+        if *slot == u32::MAX {
+            *slot = 0;
+        }
+    }
+    if entry_conflict {
+        scratch.pairs_buf.clear();
+        for h in 0..n_haps {
+            let c = left_exit[h];
+            if scratch.c_conflict[c as usize] != 0 {
+                scratch
+                    .pairs_buf
+                    .push((c, right.entry_hap_parent[h], ctx.weights[h]));
             }
         }
-        scratch.c_to_p[c as usize] = best_p;
+        scratch.pairs_buf.sort_unstable_by_key(|&(c, p, _)| (c, p));
+        let mut idx = 0usize;
+        while idx < scratch.pairs_buf.len() {
+            let c = scratch.pairs_buf[idx].0;
+            let mut best_p = scratch.pairs_buf[idx].1;
+            let mut best_w = -1.0f32;
+            while idx < scratch.pairs_buf.len() && scratch.pairs_buf[idx].0 == c {
+                let p = scratch.pairs_buf[idx].1;
+                let mut w_sum = 0.0f32;
+                while idx < scratch.pairs_buf.len()
+                    && scratch.pairs_buf[idx].0 == c
+                    && scratch.pairs_buf[idx].1 == p
+                {
+                    w_sum += scratch.pairs_buf[idx].2;
+                    idx += 1;
+                }
+                if w_sum > best_w {
+                    best_w = w_sum;
+                    best_p = p;
+                }
+            }
+            scratch.c_to_p[c as usize] = best_p;
+        }
     }
 
     scratch.orig_node[..n_haps].copy_from_slice(&right.entry_hap_parent);
@@ -1789,59 +2004,77 @@ where
             scratch.orig_child[p as usize * n_al + sym as usize] = c;
         }
 
+        let n_slots = dense_n_p * n_al;
         scratch.rout_child.clear();
-        scratch.rout_child.resize(dense_n_p * n_al, u32::MAX);
+        scratch.rout_child.resize(n_slots, u32::MAX);
         scratch.rout_weight.clear();
-        scratch.rout_weight.resize(dense_n_p * n_al, 0.0);
-        scratch.pairs_buf.clear();
+        scratch.rout_weight.resize(n_slots, 0.0);
+        scratch.slot_conflict.clear();
+        scratch.slot_conflict.resize(n_slots, 0);
+        let mut level_conflict = false;
         for h in 0..n_haps {
             let sym = scratch.allele_buf[h] as usize;
             let c_orig = scratch.orig_child[scratch.orig_node[h] as usize * n_al + sym];
             debug_assert!(c_orig != u32::MAX);
             let dp = scratch.p_dense_map[scratch.routed_node[h] as usize] as usize;
-            let slot = (dp * n_al + sym) as u32;
-            scratch.pairs_buf.push((slot, c_orig, ctx.weights[h]));
+            let slot = dp * n_al + sym;
+            scratch.orig_node[h] = c_orig;
+            scratch.hap_slot[h] = slot as u32;
+            scratch.rout_weight[slot] += ctx.weights[h];
+            let prev = scratch.rout_child[slot];
+            if prev == u32::MAX {
+                scratch.rout_child[slot] = c_orig;
+            } else if prev != c_orig {
+                scratch.slot_conflict[slot] = 1;
+                level_conflict = true;
+            }
         }
-        scratch.pairs_buf.sort_unstable_by_key(|&(slot, c, _)| (slot, c));
-        let mut v_idx = 0usize;
-        while v_idx < scratch.pairs_buf.len() {
-            let slot = scratch.pairs_buf[v_idx].0;
-            let mut best_c = scratch.pairs_buf[v_idx].1;
-            let mut best_w = -1.0f32;
-            let mut total_w = 0.0f32;
-            while v_idx < scratch.pairs_buf.len() && scratch.pairs_buf[v_idx].0 == slot {
-                let c = scratch.pairs_buf[v_idx].1;
-                let mut w_sum = 0.0f32;
-                while v_idx < scratch.pairs_buf.len()
-                    && scratch.pairs_buf[v_idx].0 == slot
-                    && scratch.pairs_buf[v_idx].1 == c
-                {
-                    w_sum += scratch.pairs_buf[v_idx].2;
-                    v_idx += 1;
-                }
-                total_w += w_sum;
-                if w_sum > best_w {
-                    best_w = w_sum;
-                    best_c = c;
+        if level_conflict {
+            scratch.pairs_buf.clear();
+            for h in 0..n_haps {
+                let slot = scratch.hap_slot[h];
+                if scratch.slot_conflict[slot as usize] != 0 {
+                    scratch
+                        .pairs_buf
+                        .push((slot, scratch.orig_node[h], ctx.weights[h]));
                 }
             }
-            scratch.rout_child[slot as usize] = best_c;
-            scratch.rout_weight[slot as usize] = total_w;
+            scratch.pairs_buf.sort_unstable_by_key(|&(slot, c, _)| (slot, c));
+            let mut v_idx = 0usize;
+            while v_idx < scratch.pairs_buf.len() {
+                let slot = scratch.pairs_buf[v_idx].0;
+                let mut best_c = scratch.pairs_buf[v_idx].1;
+                let mut best_w = -1.0f32;
+                let mut total_w = 0.0f32;
+                while v_idx < scratch.pairs_buf.len() && scratch.pairs_buf[v_idx].0 == slot {
+                    let c = scratch.pairs_buf[v_idx].1;
+                    let mut w_sum = 0.0f32;
+                    while v_idx < scratch.pairs_buf.len()
+                        && scratch.pairs_buf[v_idx].0 == slot
+                        && scratch.pairs_buf[v_idx].1 == c
+                    {
+                        w_sum += scratch.pairs_buf[v_idx].2;
+                        v_idx += 1;
+                    }
+                    total_w += w_sum;
+                    if w_sum > best_w {
+                        best_w = w_sum;
+                        best_c = c;
+                    }
+                }
+                scratch.rout_child[slot as usize] = best_c;
+                scratch.rout_weight[slot as usize] = total_w;
+            }
         }
 
-        let mut all_converged = true;
+        let mut diff_bits = 0u32;
         for h in 0..n_haps {
-            let sym = scratch.allele_buf[h] as usize;
-            let c_orig = scratch.orig_child[scratch.orig_node[h] as usize * n_al + sym];
-            let dp = scratch.p_dense_map[scratch.routed_node[h] as usize] as usize;
-            let c_rout = scratch.rout_child[dp * n_al + sym];
+            let c_rout = scratch.rout_child[scratch.hap_slot[h] as usize];
             debug_assert!(c_rout != u32::MAX);
-            scratch.orig_node[h] = c_orig;
             scratch.routed_node[h] = c_rout;
-            if c_rout != c_orig {
-                all_converged = false;
-            }
+            diff_bits |= c_rout ^ scratch.orig_node[h];
         }
+        let all_converged = diff_bits == 0;
 
         let lvl = &mut right.levels[t];
         lvl.n_parent_nodes = dense_n_p;
@@ -2025,12 +2258,53 @@ fn stitch_chunk_boundaries<F>(
 
     let mut cascades = 0u64;
     let mut total_lvls: u64 = remaps.iter().map(|r| r.levels_walked).sum();
-    if needs_repair.iter().any(|&b| b) {
-        let mut scratch = StitchScratch::with_haps(n_haps);
+    let mut frontier: Vec<usize> = Vec::new();
+    loop {
+        frontier.clear();
         for j in 0..n_bounds {
-            if needs_repair[j] {
-                cascades += 1;
+            if needs_repair[j] && (j == 0 || !needs_repair[j - 1]) {
+                frontier.push(j);
+            }
+        }
+        if frontier.is_empty() {
+            break;
+        }
+        cascades += frontier.len() as u64;
+        if frontier.len() > 1 && rayon::current_num_threads() > 1 {
+            let mut pairs: Vec<(usize, &mut [ChunkDag])> = Vec::with_capacity(frontier.len());
+            let mut rest: &mut [ChunkDag] = chunk_dags;
+            let mut base = 0usize;
+            for &j in &frontier {
+                let skip = j - base;
+                let (_, after_skip) = rest.split_at_mut(skip);
+                let (pair, tail) = after_skip.split_at_mut(2);
+                pairs.push((j, pair));
+                rest = tail;
+                base = j + 2;
+            }
+            let outcomes: Vec<(usize, bool, u64)> = pairs
+                .into_par_iter()
+                .with_max_len(1)
+                .map_init(
+                    || StitchScratch::with_haps(n_haps),
+                    |scratch, (j, pair)| {
+                        let (changed, lvls) = stitch_boundary_at(pair, 0, &ctx, scratch);
+                        (j, changed, lvls)
+                    },
+                )
+                .collect();
+            for (j, changed, lvls) in outcomes {
+                needs_repair[j] = false;
+                total_lvls += lvls;
+                if changed && j + 1 < n_bounds {
+                    needs_repair[j + 1] = true;
+                }
+            }
+        } else {
+            let mut scratch = StitchScratch::with_haps(n_haps);
+            for &j in &frontier {
                 let (changed, lvls) = stitch_boundary_at(chunk_dags, j, &ctx, &mut scratch);
+                needs_repair[j] = false;
                 total_lvls += lvls;
                 if changed && j + 1 < n_bounds {
                     needs_repair[j + 1] = true;
@@ -2086,9 +2360,15 @@ fn merge_parent_nodes(
 
         levels[0].merge_child_nodes(retained, removed);
         merge_parent_nodes_subtrees(levels, retained, removed, &mut scratch.merge_stack);
-        scratch.node_counts[retained] = levels[1].node_count(retained);
+        let new_cnt = levels[1].node_count(retained);
+        scratch.node_counts[retained] = new_cnt;
+        let new_inv_f64 = 1.0 / (new_cnt as f64);
+        scratch.inv_counts_f64[retained] = new_inv_f64;
+        scratch.inv_counts_f32[retained] = new_inv_f64 as f32;
 
         let node_counts = &scratch.node_counts;
+        let inv_f64 = &scratch.inv_counts_f64;
+        let inv_f32 = &scratch.inv_counts_f32;
         let mut next_min = Score::MAX;
         let mut write = 0usize;
         for read in 0..scratch.scores.len() {
@@ -2104,6 +2384,10 @@ fn merge_parent_nodes(
                     s.node_b,
                     node_counts[s.node_a],
                     node_counts[s.node_b],
+                    inv_f64[s.node_a],
+                    inv_f64[s.node_b],
+                    inv_f32[s.node_a],
+                    inv_f32[s.node_b],
                     scale,
                 );
                 *n_unmerged_at_leaf += d;
@@ -2262,18 +2546,42 @@ fn get_pairwise_scores(
 
     scratch.node_counts.clear();
     scratch.node_counts.resize(levels[1].n_parent_slots, 0.0);
+    scratch.inv_counts_f64.clear();
+    scratch.inv_counts_f64.resize(levels[1].n_parent_slots, 0.0);
+    scratch.inv_counts_f32.clear();
+    scratch.inv_counts_f32.resize(levels[1].n_parent_slots, 0.0);
     for &p in parents.iter() {
-        scratch.node_counts[p] = levels[1].node_count(p);
+        let cnt = levels[1].node_count(p);
+        scratch.node_counts[p] = cnt;
+        let inv64 = 1.0 / (cnt as f64);
+        scratch.inv_counts_f64[p] = inv64;
+        scratch.inv_counts_f32[p] = inv64 as f32;
     }
 
     scratch.scores.clear();
     let mut min_score = Score::MAX;
     let node_counts = &scratch.node_counts;
+    let inv_f64 = &scratch.inv_counts_f64;
+    let inv_f32 = &scratch.inv_counts_f32;
     for j in 0..n_with_sibs {
         let na = parents[j];
         let cnt_a = node_counts[na];
+        let inv_a_f64 = inv_f64[na];
+        let inv_a_f32 = inv_f32[na];
         for &nb in &parents[(j + 1)..] {
-            let (s_opt, d) = score_pair(levels, 1, na, nb, cnt_a, node_counts[nb], scale);
+            let (s_opt, d) = score_pair(
+                levels,
+                1,
+                na,
+                nb,
+                cnt_a,
+                node_counts[nb],
+                inv_a_f64,
+                inv_f64[nb],
+                inv_a_f32,
+                inv_f32[nb],
+                scale,
+            );
             *n_unmerged_at_leaf += d;
             if let Some(s) = s_opt {
                 if s.is_mergeable && s.score < min_score.score {
@@ -2286,6 +2594,7 @@ fn get_pairwise_scores(
     min_score
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn score_pair(
     levels: &[MergeableDagLevel],
@@ -2294,13 +2603,13 @@ fn score_pair(
     node_b: usize,
     cnt_a: f32,
     cnt_b: f32,
+    inv_a_f64: f64,
+    inv_b_f64: f64,
+    inv_a: f32,
+    inv_b: f32,
     scale: f32,
 ) -> (Option<Score>, f32) {
-    let inv_a_f64 = 1.0 / (cnt_a as f64);
-    let inv_b_f64 = 1.0 / (cnt_b as f64);
     let threshold = ((scale as f64) * (inv_a_f64 + inv_b_f64).sqrt()) as f32;
-    let inv_a = inv_a_f64 as f32;
-    let inv_b = inv_b_f64 as f32;
     let mut unmerged = 0.0f32;
     let max_diff = similar(
         levels,
@@ -2361,12 +2670,13 @@ fn similar(
 
         let lvl = &levels[level_pos];
         let n_al = lvl.n_alleles;
+        let slots = &lvl.out_slots;
 
         if n_al == 2 {
             let a_base = na_usize << 1;
             let b_base = nb_usize << 1;
-            let row_a = &lvl.out_slots[a_base..a_base + 2];
-            let row_b = &lvl.out_slots[b_base..b_base + 2];
+            let row_a = &slots[a_base..a_base + 2];
+            let row_b = &slots[b_base..b_base + 2];
             let a0 = row_a[0];
             let b0 = row_b[0];
             let a1 = row_a[1];
@@ -2397,6 +2707,14 @@ fn similar(
                 node_cnt_b = b0.count;
                 continue 'outer;
             } else {
+                let d0 = (a0.count * inv_a - b0.count * inv_b).abs();
+                if d0 >= threshold {
+                    return d0;
+                }
+                let d1 = (a1.count * inv_a - b1.count * inv_b).abs();
+                if d1 >= threshold {
+                    return d1;
+                }
                 let child_max_diff = similar(
                     levels,
                     level_pos + 1,
@@ -2448,8 +2766,8 @@ fn similar(
             }
         }
 
-        let row_a = &lvl.out_slots[na_usize * n_al..(na_usize + 1) * n_al];
-        let row_b = &lvl.out_slots[nb_usize * n_al..(nb_usize + 1) * n_al];
+        let row_a = &slots[na_usize * n_al..(na_usize + 1) * n_al];
+        let row_b = &slots[nb_usize * n_al..(nb_usize + 1) * n_al];
 
         let mut last_active = 0usize;
         for j in (0..n_al).rev() {
@@ -2529,6 +2847,9 @@ struct ArenaDagBuilder {
     inv_parent_prob: Vec<f32>,
     parent_csr_offsets: Vec<u32>,
     parent_csr_edges: Vec<u32>,
+    packed_out_edges: Vec<PackedOutEdge>,
+    child_in_csr_offsets: Vec<u32>,
+    child_in_csr_edges: Vec<u32>,
     pos_array: Vec<f64>,
     n_nodes: usize,
     max_nodes: usize,
@@ -2537,6 +2858,7 @@ struct ArenaDagBuilder {
     rank_buf: Vec<i32>,
     child_rank_buf: Vec<i32>,
     p_cursor: Vec<u32>,
+    c_cursor: Vec<u32>,
     level_edge_weight: Vec<f32>,
     level_parent_weight: Vec<f32>,
 }
@@ -2556,6 +2878,9 @@ impl ArenaDagBuilder {
             inv_parent_prob: Vec::new(),
             parent_csr_offsets: Vec::new(),
             parent_csr_edges: Vec::new(),
+            packed_out_edges: Vec::new(),
+            child_in_csr_offsets: Vec::new(),
+            child_in_csr_edges: Vec::new(),
             pos_array: Vec::with_capacity(n_markers),
             n_nodes: 1, // root node
             max_nodes: 0,
@@ -2563,6 +2888,7 @@ impl ArenaDagBuilder {
             rank_buf: Vec::new(),
             child_rank_buf: Vec::new(),
             p_cursor: Vec::new(),
+            c_cursor: Vec::new(),
             level_edge_weight: Vec::new(),
             level_parent_weight: Vec::new(),
         }
@@ -2596,6 +2922,7 @@ impl ArenaDagBuilder {
         let edge_offset = self.edge_parent_node.len() as u32;
         let parent_offset = self.parent_prob.len() as u32;
         let parent_csr_offset = self.parent_csr_offsets.len() as u32;
+        let child_csr_offset = self.child_in_csr_offsets.len() as u32;
         let start_e = self.edge_parent_node.len();
 
         self.edge_parent_node.reserve(n_edges);
@@ -2604,11 +2931,13 @@ impl ArenaDagBuilder {
         self.level_edge_weight.clear();
         self.level_edge_weight.reserve(n_edges);
 
-        // Parent weights & outgoing CSR counts
+        // Parent weights & outgoing/incoming CSR counts
         self.level_parent_weight.clear();
         self.level_parent_weight.resize(n_parent_nodes, 0.0);
         self.p_cursor.clear();
         self.p_cursor.resize(n_parent_nodes, 0);
+        self.c_cursor.clear();
+        self.c_cursor.resize(n_child_nodes, 0);
 
         for &(p, c, sym, w) in &raw.edges {
             self.edge_parent_node.push(p);
@@ -2618,6 +2947,7 @@ impl ArenaDagBuilder {
             let pu = p as usize;
             self.level_parent_weight[pu] += w;
             self.p_cursor[pu] += 1;
+            self.c_cursor[c as usize] += 1;
         }
 
         let total_weight: f32 = self.level_parent_weight.iter().sum();
@@ -2630,7 +2960,7 @@ impl ArenaDagBuilder {
             self.inv_parent_prob.push(if pp > 0.0 { 1.0 / pp } else { 0.0 });
         }
 
-        // Build global offsets into parent_csr_edges
+        // Build global offsets into parent_csr_edges / packed_out_edges
         let mut p_acc = edge_offset;
         self.parent_csr_offsets.push(p_acc);
         for p in 0..n_parent_nodes {
@@ -2640,14 +2970,37 @@ impl ArenaDagBuilder {
             self.parent_csr_offsets.push(p_acc);
         }
 
+        // Build global offsets into child_in_csr_edges
+        let mut c_acc = edge_offset;
+        self.child_in_csr_offsets.push(c_acc);
+        for c in 0..n_child_nodes {
+            let cnt = self.c_cursor[c];
+            self.c_cursor[c] = c_acc;
+            c_acc += cnt;
+            self.child_in_csr_offsets.push(c_acc);
+        }
+
         let csr_start = self.parent_csr_edges.len();
         self.parent_csr_edges.resize(csr_start + n_edges, 0);
+        self.packed_out_edges.resize(
+            csr_start + n_edges,
+            PackedOutEdge {
+                edge: 0,
+                child: 0,
+                sym: 0,
+                _pad: 0,
+                cond_prob: 0.0,
+            },
+        );
+        self.child_in_csr_edges.resize(csr_start + n_edges, 0);
         self.cond_edge_prob.reserve(n_edges);
         self.edge_prob.reserve(n_edges);
 
         let mut mean_score = 0.0f32;
         for e in 0..n_edges {
             let p = self.edge_parent_node[start_e + e] as usize;
+            let c = self.edge_child_node[start_e + e];
+            let sym = self.edge_symbol[start_e + e];
             let w = self.level_edge_weight[e];
             let cond = w / self.level_parent_weight[p];
             let ep = w / total_weight;
@@ -2657,7 +3010,19 @@ impl ArenaDagBuilder {
 
             let p_slot = self.p_cursor[p] as usize;
             self.parent_csr_edges[p_slot] = e as u32;
+            self.packed_out_edges[p_slot] = PackedOutEdge {
+                edge: e as u32,
+                child: c,
+                sym,
+                _pad: 0,
+                cond_prob: cond,
+            };
             self.p_cursor[p] += 1;
+
+            let cu = c as usize;
+            let c_slot = self.c_cursor[cu] as usize;
+            self.child_in_csr_edges[c_slot] = e as u32;
+            self.c_cursor[cu] += 1;
         }
 
         let d = -(mean_score as f64).log10();
@@ -2674,6 +3039,7 @@ impl ArenaDagBuilder {
             parent_offset,
             n_parent_nodes: n_parent_nodes as u32,
             parent_csr_offset,
+            child_csr_offset,
             n_child_nodes: n_child_nodes as u32,
         });
 
@@ -2700,6 +3066,9 @@ impl ArenaDagBuilder {
             inv_parent_prob: self.inv_parent_prob,
             parent_csr_offsets: self.parent_csr_offsets,
             parent_csr_edges: self.parent_csr_edges,
+            packed_out_edges: self.packed_out_edges,
+            child_in_csr_offsets: self.child_in_csr_offsets,
+            child_in_csr_edges: self.child_in_csr_edges,
             pos_array: self.pos_array,
             n_nodes: self.n_nodes,
             n_edges,
@@ -2715,6 +3084,7 @@ impl ArenaDagBuilder {
         edge_offs: &[usize],
         parent_offs: &[usize],
         csr_offs: &[usize],
+        child_csr_offs: &[usize],
         levels: &mut [LevelMeta],
         edge_parent_node: &mut [u32],
         edge_child_node: &mut [u32],
@@ -2725,6 +3095,9 @@ impl ArenaDagBuilder {
         inv_parent_prob: &mut [f32],
         parent_csr_offsets: &mut [u32],
         parent_csr_edges: &mut [u32],
+        packed_out_edges: &mut [PackedOutEdge],
+        child_in_csr_offsets: &mut [u32],
+        child_in_csr_edges: &mut [u32],
         pos_array: &mut [f64],
     ) {
         let base_e = edge_offs[0];
@@ -2733,6 +3106,7 @@ impl ArenaDagBuilder {
             let base_l = lvl_offs[0];
             let base_p = parent_offs[0];
             let base_c = csr_offs[0];
+            let base_ci = child_csr_offs[0];
             for (i, chunk) in chunks.iter().enumerate() {
                 let l0 = lvl_offs[i] - base_l;
                 let l1 = lvl_offs[i + 1] - base_l;
@@ -2742,21 +3116,31 @@ impl ArenaDagBuilder {
                 let p1 = parent_offs[i + 1] - base_p;
                 let c0 = csr_offs[i] - base_c;
                 let c1 = csr_offs[i + 1] - base_c;
+                let ci0 = child_csr_offs[i] - base_ci;
+                let ci1 = child_csr_offs[i + 1] - base_ci;
 
                 let edge_base = edge_offs[i] as u32;
                 let parent_base = parent_offs[i] as u32;
                 let csr_off_base = csr_offs[i] as u32;
+                let child_csr_off_base = child_csr_offs[i] as u32;
 
                 for (dst, &meta) in levels[l0..l1].iter_mut().zip(chunk.levels.iter()) {
                     let mut m = meta;
                     m.edge_offset += edge_base;
                     m.parent_offset += parent_base;
                     m.parent_csr_offset += csr_off_base;
+                    m.child_csr_offset += child_csr_off_base;
                     *dst = m;
                 }
                 for (dst, &off) in parent_csr_offsets[c0..c1]
                     .iter_mut()
                     .zip(chunk.parent_csr_offsets.iter())
+                {
+                    *dst = off + edge_base;
+                }
+                for (dst, &off) in child_in_csr_offsets[ci0..ci1]
+                    .iter_mut()
+                    .zip(chunk.child_in_csr_offsets.iter())
                 {
                     *dst = off + edge_base;
                 }
@@ -2768,6 +3152,8 @@ impl ArenaDagBuilder {
                 parent_prob[p0..p1].copy_from_slice(&chunk.parent_prob);
                 inv_parent_prob[p0..p1].copy_from_slice(&chunk.inv_parent_prob);
                 parent_csr_edges[e0..e1].copy_from_slice(&chunk.parent_csr_edges);
+                packed_out_edges[e0..e1].copy_from_slice(&chunk.packed_out_edges);
+                child_in_csr_edges[e0..e1].copy_from_slice(&chunk.child_in_csr_edges);
                 pos_array[l0..l1].copy_from_slice(&chunk.pos_array);
             }
             return;
@@ -2778,6 +3164,7 @@ impl ArenaDagBuilder {
         let e_split = edge_offs[mid] - edge_offs[0];
         let p_split = parent_offs[mid] - parent_offs[0];
         let c_split = csr_offs[mid] - csr_offs[0];
+        let ci_split = child_csr_offs[mid] - child_csr_offs[0];
 
         let (lvl_l, lvl_r) = levels.split_at_mut(l_split);
         let (epn_l, epn_r) = edge_parent_node.split_at_mut(e_split);
@@ -2789,6 +3176,9 @@ impl ArenaDagBuilder {
         let (ipprob_l, ipprob_r) = inv_parent_prob.split_at_mut(p_split);
         let (pcsroff_l, pcsroff_r) = parent_csr_offsets.split_at_mut(c_split);
         let (pcsred_l, pcsred_r) = parent_csr_edges.split_at_mut(e_split);
+        let (poe_l, poe_r) = packed_out_edges.split_at_mut(e_split);
+        let (cicsroff_l, cicsroff_r) = child_in_csr_offsets.split_at_mut(ci_split);
+        let (cicsred_l, cicsred_r) = child_in_csr_edges.split_at_mut(e_split);
         let (pos_l, pos_r) = pos_array.split_at_mut(l_split);
 
         rayon::join(
@@ -2799,6 +3189,7 @@ impl ArenaDagBuilder {
                     &edge_offs[..=mid],
                     &parent_offs[..=mid],
                     &csr_offs[..=mid],
+                    &child_csr_offs[..=mid],
                     lvl_l,
                     epn_l,
                     ecn_l,
@@ -2809,6 +3200,9 @@ impl ArenaDagBuilder {
                     ipprob_l,
                     pcsroff_l,
                     pcsred_l,
+                    poe_l,
+                    cicsroff_l,
+                    cicsred_l,
                     pos_l,
                 );
             },
@@ -2819,6 +3213,7 @@ impl ArenaDagBuilder {
                     &edge_offs[mid..],
                     &parent_offs[mid..],
                     &csr_offs[mid..],
+                    &child_csr_offs[mid..],
                     lvl_r,
                     epn_r,
                     ecn_r,
@@ -2829,6 +3224,9 @@ impl ArenaDagBuilder {
                     ipprob_r,
                     pcsroff_r,
                     pcsred_r,
+                    poe_r,
+                    cicsroff_r,
+                    cicsred_r,
                     pos_r,
                 );
             },
@@ -2844,10 +3242,12 @@ impl ArenaDagBuilder {
         let mut edge_offs = Vec::with_capacity(chunks.len() + 1);
         let mut parent_offs = Vec::with_capacity(chunks.len() + 1);
         let mut csr_offs = Vec::with_capacity(chunks.len() + 1);
+        let mut child_csr_offs = Vec::with_capacity(chunks.len() + 1);
         lvl_offs.push(0usize);
         edge_offs.push(0usize);
         parent_offs.push(0usize);
         csr_offs.push(0usize);
+        child_csr_offs.push(0usize);
 
         let mut prev_last_child: Option<u32> = None;
         let mut n_nodes = 1usize;
@@ -2872,6 +3272,7 @@ impl ArenaDagBuilder {
             edge_offs.push(edge_offs.last().unwrap() + chunk.edge_parent_node.len());
             parent_offs.push(parent_offs.last().unwrap() + chunk.parent_prob.len());
             csr_offs.push(csr_offs.last().unwrap() + chunk.parent_csr_offsets.len());
+            child_csr_offs.push(child_csr_offs.last().unwrap() + chunk.child_in_csr_offsets.len());
             n_nodes += chunk.n_nodes - 1;
             max_nodes = max_nodes.max(chunk.max_nodes);
             max_edges = max_edges.max(chunk.max_edges);
@@ -2881,6 +3282,7 @@ impl ArenaDagBuilder {
         let total_edges = *edge_offs.last().unwrap();
         let total_parents = *parent_offs.last().unwrap();
         let total_csr_offsets = *csr_offs.last().unwrap();
+        let total_child_csr_offsets = *child_csr_offs.last().unwrap();
 
         let (
             levels,
@@ -2893,6 +3295,9 @@ impl ArenaDagBuilder {
             inv_parent_prob,
             parent_csr_offsets,
             parent_csr_edges,
+            packed_out_edges,
+            child_in_csr_offsets,
+            child_in_csr_edges,
             mut pos_array,
         ) = if total_edges >= 65_536 && rayon::current_num_threads() > 1 {
             let zero_meta = LevelMeta {
@@ -2901,7 +3306,15 @@ impl ArenaDagBuilder {
                 parent_offset: 0,
                 n_parent_nodes: 0,
                 parent_csr_offset: 0,
+                child_csr_offset: 0,
                 n_child_nodes: 0,
+            };
+            let zero_packed = PackedOutEdge {
+                edge: 0,
+                child: 0,
+                sym: 0,
+                _pad: 0,
+                cond_prob: 0.0,
             };
             let mut levels = vec![zero_meta; total_levels];
             let mut edge_parent_node = vec![0u32; total_edges];
@@ -2913,6 +3326,9 @@ impl ArenaDagBuilder {
             let mut inv_parent_prob = vec![0.0f32; total_parents];
             let mut parent_csr_offsets = vec![0u32; total_csr_offsets];
             let mut parent_csr_edges = vec![0u32; total_edges];
+            let mut packed_out_edges = vec![zero_packed; total_edges];
+            let mut child_in_csr_offsets = vec![0u32; total_child_csr_offsets];
+            let mut child_in_csr_edges = vec![0u32; total_edges];
             let mut pos_array = vec![0.0f64; total_levels];
 
             Self::fill_merged_chunks_par(
@@ -2921,6 +3337,7 @@ impl ArenaDagBuilder {
                 &edge_offs,
                 &parent_offs,
                 &csr_offs,
+                &child_csr_offs,
                 &mut levels,
                 &mut edge_parent_node,
                 &mut edge_child_node,
@@ -2931,6 +3348,9 @@ impl ArenaDagBuilder {
                 &mut inv_parent_prob,
                 &mut parent_csr_offsets,
                 &mut parent_csr_edges,
+                &mut packed_out_edges,
+                &mut child_in_csr_offsets,
+                &mut child_in_csr_edges,
                 &mut pos_array,
             );
             (
@@ -2944,6 +3364,9 @@ impl ArenaDagBuilder {
                 inv_parent_prob,
                 parent_csr_offsets,
                 parent_csr_edges,
+                packed_out_edges,
+                child_in_csr_offsets,
+                child_in_csr_edges,
                 pos_array,
             )
         } else {
@@ -2957,21 +3380,29 @@ impl ArenaDagBuilder {
             let mut inv_parent_prob = Vec::with_capacity(total_parents);
             let mut parent_csr_offsets = Vec::with_capacity(total_csr_offsets);
             let mut parent_csr_edges = Vec::with_capacity(total_edges);
+            let mut packed_out_edges = Vec::with_capacity(total_edges);
+            let mut child_in_csr_offsets = Vec::with_capacity(total_child_csr_offsets);
+            let mut child_in_csr_edges = Vec::with_capacity(total_edges);
             let mut pos_array = Vec::with_capacity(total_levels);
 
             for chunk in chunks {
                 let edge_base = edge_parent_node.len() as u32;
                 let parent_base = parent_prob.len() as u32;
                 let csr_off_base = parent_csr_offsets.len() as u32;
+                let child_csr_off_base = child_in_csr_offsets.len() as u32;
 
                 for mut meta in chunk.levels {
                     meta.edge_offset += edge_base;
                     meta.parent_offset += parent_base;
                     meta.parent_csr_offset += csr_off_base;
+                    meta.child_csr_offset += child_csr_off_base;
                     levels.push(meta);
                 }
                 for off in chunk.parent_csr_offsets {
                     parent_csr_offsets.push(off + edge_base);
+                }
+                for off in chunk.child_in_csr_offsets {
+                    child_in_csr_offsets.push(off + edge_base);
                 }
                 edge_parent_node.extend_from_slice(&chunk.edge_parent_node);
                 edge_child_node.extend_from_slice(&chunk.edge_child_node);
@@ -2981,6 +3412,8 @@ impl ArenaDagBuilder {
                 parent_prob.extend_from_slice(&chunk.parent_prob);
                 inv_parent_prob.extend_from_slice(&chunk.inv_parent_prob);
                 parent_csr_edges.extend_from_slice(&chunk.parent_csr_edges);
+                packed_out_edges.extend_from_slice(&chunk.packed_out_edges);
+                child_in_csr_edges.extend_from_slice(&chunk.child_in_csr_edges);
                 pos_array.extend_from_slice(&chunk.pos_array);
             }
             (
@@ -2994,6 +3427,9 @@ impl ArenaDagBuilder {
                 inv_parent_prob,
                 parent_csr_offsets,
                 parent_csr_edges,
+                packed_out_edges,
+                child_in_csr_offsets,
+                child_in_csr_edges,
                 pos_array,
             )
         };
@@ -3018,6 +3454,9 @@ impl ArenaDagBuilder {
             inv_parent_prob,
             parent_csr_offsets,
             parent_csr_edges,
+            packed_out_edges,
+            child_in_csr_offsets,
+            child_in_csr_edges,
             pos_array,
             n_nodes,
             n_edges,

@@ -568,38 +568,46 @@ fn run_subcluster_sample_pass(
         let mut visited_cells = 0u64;
         for s in 0..n_samples {
             let h = s << 1;
+            let mut known_single_h1 = None;
             if det_qc_only
-                && let (Some(u1), Some(u2)) = (
-                    try_single_seq(cluster_sp, h, &scratch.rhh),
-                    try_single_seq(cluster_sp, h + 1, &scratch.rhh),
-                )
+                && let Some(u1) = try_single_seq(cluster_sp, h, &scratch.rhh)
             {
-                scratch.seq.seq_det_count[u1] += 1;
-                scratch.seq.seq_det_count[u2] += 1;
-                for &(mm, tmu) in &scratch.targ_markers {
-                    let a1 = targ_gt.allele(tmu, h) as usize;
-                    let a2 = targ_gt.allele(tmu, h + 1) as usize;
-                    if a1 > 0 || a2 > 0 {
-                        let off = scratch.al_offsets[mm];
-                        if a1 > 0 {
-                            scratch.sum_al_probs_f64[off + a1] += 1.0;
-                            scratch.sum_al_probs2_f64[off + a1] += 1.0;
-                        }
-                        if a2 > 0 {
-                            scratch.sum_al_probs_f64[off + a2] += 1.0;
-                            scratch.sum_al_probs2_f64[off + a2] += 1.0;
+                if let Some(u2) = try_single_seq(cluster_sp, h + 1, &scratch.rhh) {
+                    scratch.seq.seq_det_count[u1] += 1;
+                    scratch.seq.seq_det_count[u2] += 1;
+                    for &(mm, tmu) in &scratch.targ_markers {
+                        let a1 = targ_gt.allele(tmu, h) as usize;
+                        let a2 = targ_gt.allele(tmu, h + 1) as usize;
+                        if a1 > 0 || a2 > 0 {
+                            let off = scratch.al_offsets[mm];
+                            if a1 > 0 {
+                                scratch.sum_al_probs_f64[off + a1] += 1.0;
+                                scratch.sum_al_probs2_f64[off + a1] += 1.0;
+                            }
+                            if a2 > 0 {
+                                scratch.sum_al_probs_f64[off + a2] += 1.0;
+                                scratch.sum_al_probs2_f64[off + a2] += 1.0;
+                            }
                         }
                     }
+                    if track_sparse {
+                        let est = scratch.rhh.seq_alt_alleles(u1).len()
+                            + scratch.rhh.seq_alt_alleles(u2).len()
+                            + scratch.targ_markers.len();
+                        visited_cells += est.min(n_m) as u64;
+                    }
+                    continue;
                 }
-                if track_sparse {
-                    let est = scratch.rhh.seq_alt_alleles(u1).len()
-                        + scratch.rhh.seq_alt_alleles(u2).len()
-                        + scratch.targ_markers.len();
-                    visited_cells += est.min(n_m) as u64;
-                }
-                continue;
+                known_single_h1 = Some(u1);
             }
-            let totals = eval_sparse_diploid_sample(imp_data, cluster_sp, h, range, scratch);
+            let totals = eval_sparse_diploid_sample(
+                imp_data,
+                cluster_sp,
+                h,
+                known_single_h1,
+                range,
+                scratch,
+            );
             if track_sparse {
                 visited_cells += scratch.dirty_markers.len() as u64;
             }
@@ -1205,6 +1213,12 @@ fn run_tiled_subcluster_slabs(
         scratch.seq.seq_det_count[..n_unique_seqs].fill(0);
     }
     let targ_gt = imp_data.targ_gt();
+    let targ_samples = imp_data.targ_samples();
+    let has_hemi = imp_data.has_hemizygous_haploid_sites();
+    let is_hap_win = has_hemi && imp_data.is_all_ref_haploid();
+    let is_fa_win = has_hemi && imp_data.is_all_ref_female_absent();
+    let is_all1n_win = imp_data.has_all_1n_sites() && imp_data.is_all_ref_all_1n();
+    let has_gv = imp_data.targ_gv().is_some();
     let track_sparse = !has_qc && prof;
     let mut visited_cells = 0u64;
 
@@ -1218,86 +1232,259 @@ fn run_tiled_subcluster_slabs(
 
         for s in s0..s1 {
             let ls = s - s0;
-            let h = s << 1;
-            if let (Some(u1), Some(u2)) = (
-                try_single_seq(cluster_sp, h, &scratch.rhh),
-                try_single_seq(cluster_sp, h + 1, &scratch.rhh),
-            ) {
-                if !has_qc {
-                    scratch.seq.seq_det_count[u1] += 1;
-                    scratch.seq.seq_det_count[u2] += 1;
+            if is_fa_win && targ_samples.is_female(s) {
+                for slot in 0..n_kept {
+                    let th_off = slot * FUSED_TILE_HAP_STRIDE + (ls << 1);
+                    scratch.tile_hap[th_off] = u8::MAX;
+                    scratch.tile_hap[th_off + 1] = u8::MAX;
+                    if options.include_ds {
+                        let mm = if has_qc { qc_kept[slot] } else { slot };
+                        let n_alt = scratch.n_alleles[mm].saturating_sub(1);
+                        if n_alt == 1 {
+                            scratch.tile_ds[scratch.tile_ds_offsets[slot] + ls] = f32::NAN;
+                        } else if n_alt > 1 {
+                            let d_base = scratch.tile_ds_offsets[slot] + ls * n_alt;
+                            scratch.tile_ds[d_base..d_base + n_alt].fill(f32::NAN);
+                        }
+                    }
                 }
-                for (hap_off, u) in [(0usize, u1), (1usize, u2)] {
-                    for &(mm_u32, al_u16) in scratch.rhh.seq_alt_alleles(u) {
+                continue;
+            }
+            let h = s << 1;
+            if is_hap_win && (is_all1n_win || targ_samples.is_hemizygous(s)) {
+                if let Some(u1) = try_single_seq(cluster_sp, h, &scratch.rhh) {
+                    if !has_qc {
+                        scratch.seq.seq_det_count[u1] += 1;
+                    }
+                    for &(mm_u32, al_u16) in scratch.rhh.seq_alt_alleles(u1) {
                         let mm = mm_u32 as usize;
                         if scratch.targ_m[mm].is_some() || (has_qc && !scratch.keep_mask[mm]) {
                             continue;
                         }
                         let slot = if has_qc { scratch.out_slot_map[mm] } else { mm };
-                        scratch.tile_hap[slot * FUSED_TILE_HAP_STRIDE + (ls << 1) + hap_off] =
-                            al_u16 as u8;
+                        let th_off = slot * FUSED_TILE_HAP_STRIDE + (ls << 1);
+                        let al_u8 = al_u16 as u8;
+                        scratch.tile_hap[th_off] = al_u8;
+                        scratch.tile_hap[th_off + 1] = al_u8;
                         if options.include_ds {
                             let n_alt = scratch.n_alleles[mm].saturating_sub(1);
                             if n_alt == 1 {
-                                scratch.tile_ds[scratch.tile_ds_offsets[slot] + ls] += 1.0;
+                                scratch.tile_ds[scratch.tile_ds_offsets[slot] + ls] = 2.0;
                             } else if n_alt > 1 {
                                 let ds_idx = scratch.tile_ds_offsets[slot]
                                     + ls * n_alt
                                     + (al_u16 as usize - 1);
-                                scratch.tile_ds[ds_idx] += 1.0;
+                                scratch.tile_ds[ds_idx] = 2.0;
                             }
                         }
                     }
+                    if !has_gv {
+                        for &(mm, tmu) in &scratch.targ_markers {
+                            let a1 = targ_gt.allele(tmu, h) as usize;
+                            if a1 == 0 {
+                                continue;
+                            }
+                            if !has_qc {
+                                let off = scratch.al_offsets[mm];
+                                scratch.sum_al_probs_f64[off + a1] += 1.0;
+                                scratch.sum_al_probs2_f64[off + a1] += 1.0;
+                            }
+                            if !has_qc || scratch.keep_mask[mm] {
+                                let slot = if has_qc { scratch.out_slot_map[mm] } else { mm };
+                                let th_off = slot * FUSED_TILE_HAP_STRIDE + (ls << 1);
+                                scratch.tile_hap[th_off] = a1 as u8;
+                                scratch.tile_hap[th_off + 1] = a1 as u8;
+                                if options.include_ds {
+                                    let n_alt = scratch.n_alleles[mm].saturating_sub(1);
+                                    if n_alt == 1 {
+                                        scratch.tile_ds[scratch.tile_ds_offsets[slot] + ls] = 2.0;
+                                    } else if n_alt > 1 {
+                                        let ds_idx = scratch.tile_ds_offsets[slot]
+                                            + ls * n_alt
+                                            + (a1 - 1);
+                                        scratch.tile_ds[ds_idx] = 2.0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if track_sparse {
+                        let est =
+                            scratch.rhh.seq_alt_alleles(u1).len() + scratch.targ_markers.len();
+                        visited_cells += est.min(n_m) as u64;
+                    }
+                    continue;
                 }
-                for &(mm, tmu) in &scratch.targ_markers {
-                    let a1 = targ_gt.allele(tmu, h) as usize;
-                    let a2 = targ_gt.allele(tmu, h + 1) as usize;
-                    if a1 == 0 && a2 == 0 {
-                        continue;
-                    }
-                    if !has_qc {
-                        let off = scratch.al_offsets[mm];
-                        if a1 > 0 {
-                            scratch.sum_al_probs_f64[off + a1] += 1.0;
-                            scratch.sum_al_probs2_f64[off + a1] += 1.0;
-                        }
-                        if a2 > 0 {
-                            scratch.sum_al_probs_f64[off + a2] += 1.0;
-                            scratch.sum_al_probs2_f64[off + a2] += 1.0;
-                        }
-                    }
-                    if !has_qc || scratch.keep_mask[mm] {
-                        let slot = if has_qc { scratch.out_slot_map[mm] } else { mm };
-                        let th_off = slot * FUSED_TILE_HAP_STRIDE + (ls << 1);
-                        scratch.tile_hap[th_off] = a1 as u8;
-                        scratch.tile_hap[th_off + 1] = a2 as u8;
-                        if options.include_ds {
-                            let n_alt = scratch.n_alleles[mm].saturating_sub(1);
-                            if n_alt == 1 {
-                                scratch.tile_ds[scratch.tile_ds_offsets[slot] + ls] =
-                                    (usize::from(a1 == 1) + usize::from(a2 == 1)) as f32;
-                            } else if n_alt > 1 {
-                                let ds_base = scratch.tile_ds_offsets[slot] + ls * n_alt;
-                                if a1 > 0 {
-                                    scratch.tile_ds[ds_base + a1 - 1] += 1.0;
-                                }
-                                if a2 > 0 {
-                                    scratch.tile_ds[ds_base + a2 - 1] += 1.0;
-                                }
-                            }
-                        }
-                    }
+                let stamp = next_marker_stamp(
+                    &mut scratch.marker_gen,
+                    &mut scratch.cur_marker_gen,
+                    &mut scratch.dirty_markers,
+                    n_m,
+                );
+                let (tot1, tot1_p1) = set_hap_al_probs_inner::<true>(
+                    imp_data,
+                    cluster_sp,
+                    h,
+                    range,
+                    &scratch.rhh,
+                    &scratch.al_offsets,
+                    &scratch.n_alleles,
+                    &mut scratch.seq,
+                    Some((&mut scratch.marker_gen, stamp, &mut scratch.dirty_markers)),
+                    false,
+                    &mut scratch.a1_probs,
+                );
+                if !has_gv {
+                    mark_nonzero_targ_markers(
+                        targ_gt,
+                        h,
+                        &scratch.targ_markers,
+                        &mut scratch.marker_gen,
+                        stamp,
+                        &mut scratch.dirty_markers,
+                    );
                 }
                 if track_sparse {
-                    let est = scratch.rhh.seq_alt_alleles(u1).len()
-                        + scratch.rhh.seq_alt_alleles(u2).len()
-                        + scratch.targ_markers.len();
-                    visited_cells += est.min(n_m) as u64;
+                    visited_cells += scratch.dirty_markers.len() as u64;
+                }
+                let totals = EvalPairTotals {
+                    tot1,
+                    tot1_p1,
+                    tot2: tot1,
+                    tot2_p1: tot1_p1,
+                };
+                for &mm in &scratch.dirty_markers {
+                    let off = scratch.al_offsets[mm];
+                    let na = scratch.n_alleles[mm];
+                    let tm = scratch.targ_m[mm];
+                    let a1 = &mut scratch.a1_probs[off..off + na];
+                    if (has_gv && tm.is_some()) || (has_qc && !scratch.keep_mask[mm]) {
+                        a1.fill(0.0);
+                        continue;
+                    }
+                    let (total_m1, _) = compute_pair_totals(mm, range, imp_data, totals);
+                    if let Some(tmu) = tm {
+                        a1.fill(0.0);
+                        a1[targ_gt.allele(tmu as usize, h) as usize] = 1.0;
+                    } else {
+                        normalize_marker_from_alt(a1, total_m1);
+                    }
+                    if a1[0] != 1.0 {
+                        if !has_qc {
+                            accum_site_sums(
+                                a1,
+                                None,
+                                &mut scratch.sum_al_probs_f64[off..off + na],
+                                &mut scratch.sum_al_probs2_f64[off..off + na],
+                            );
+                        }
+                        let slot = if has_qc { scratch.out_slot_map[mm] } else { mm };
+                        let th_off = slot * FUSED_TILE_HAP_STRIDE + (ls << 1);
+                        let call = max_index(a1);
+                        scratch.tile_hap[th_off] = call;
+                        scratch.tile_hap[th_off + 1] = call;
+                        let n_alt = na.saturating_sub(1);
+                        if options.include_ds && n_alt >= 1 {
+                            let ds_base = scratch.tile_ds_offsets[slot] + ls * n_alt;
+                            for a in 1..na {
+                                scratch.tile_ds[ds_base + (a - 1)] = 2.0 * a1[a];
+                            }
+                        }
+                    }
+                    a1.fill(0.0);
                 }
                 continue;
             }
+            let known_single_h1 = if let Some(u1) = try_single_seq(cluster_sp, h, &scratch.rhh) {
+                if let Some(u2) = try_single_seq(cluster_sp, h + 1, &scratch.rhh) {
+                    if !has_qc {
+                        scratch.seq.seq_det_count[u1] += 1;
+                        scratch.seq.seq_det_count[u2] += 1;
+                    }
+                    for (hap_off, u) in [(0usize, u1), (1usize, u2)] {
+                        for &(mm_u32, al_u16) in scratch.rhh.seq_alt_alleles(u) {
+                            let mm = mm_u32 as usize;
+                            if scratch.targ_m[mm].is_some() || (has_qc && !scratch.keep_mask[mm]) {
+                                continue;
+                            }
+                            let slot = if has_qc { scratch.out_slot_map[mm] } else { mm };
+                            scratch.tile_hap[slot * FUSED_TILE_HAP_STRIDE + (ls << 1) + hap_off] =
+                                al_u16 as u8;
+                            if options.include_ds {
+                                let n_alt = scratch.n_alleles[mm].saturating_sub(1);
+                                if n_alt == 1 {
+                                    scratch.tile_ds[scratch.tile_ds_offsets[slot] + ls] += 1.0;
+                                } else if n_alt > 1 {
+                                    let ds_idx = scratch.tile_ds_offsets[slot]
+                                        + ls * n_alt
+                                        + (al_u16 as usize - 1);
+                                    scratch.tile_ds[ds_idx] += 1.0;
+                                }
+                            }
+                        }
+                    }
+                    if !has_gv {
+                        for &(mm, tmu) in &scratch.targ_markers {
+                            let a1 = targ_gt.allele(tmu, h) as usize;
+                            let a2 = targ_gt.allele(tmu, h + 1) as usize;
+                            if a1 == 0 && a2 == 0 {
+                                continue;
+                            }
+                            if !has_qc {
+                                let off = scratch.al_offsets[mm];
+                                if a1 > 0 {
+                                    scratch.sum_al_probs_f64[off + a1] += 1.0;
+                                    scratch.sum_al_probs2_f64[off + a1] += 1.0;
+                                }
+                                if a2 > 0 {
+                                    scratch.sum_al_probs_f64[off + a2] += 1.0;
+                                    scratch.sum_al_probs2_f64[off + a2] += 1.0;
+                                }
+                            }
+                            if !has_qc || scratch.keep_mask[mm] {
+                                let slot = if has_qc { scratch.out_slot_map[mm] } else { mm };
+                                let th_off = slot * FUSED_TILE_HAP_STRIDE + (ls << 1);
+                                scratch.tile_hap[th_off] = a1 as u8;
+                                scratch.tile_hap[th_off + 1] = a2 as u8;
+                                if options.include_ds {
+                                    let n_alt = scratch.n_alleles[mm].saturating_sub(1);
+                                    if n_alt == 1 {
+                                        scratch.tile_ds[scratch.tile_ds_offsets[slot] + ls] =
+                                            (usize::from(a1 == 1) + usize::from(a2 == 1)) as f32;
+                                    } else if n_alt > 1 {
+                                        let ds_base = scratch.tile_ds_offsets[slot] + ls * n_alt;
+                                        if a1 > 0 {
+                                            scratch.tile_ds[ds_base + a1 - 1] += 1.0;
+                                        }
+                                        if a2 > 0 {
+                                            scratch.tile_ds[ds_base + a2 - 1] += 1.0;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if track_sparse {
+                        let est = scratch.rhh.seq_alt_alleles(u1).len()
+                            + scratch.rhh.seq_alt_alleles(u2).len()
+                            + scratch.targ_markers.len();
+                        visited_cells += est.min(n_m) as u64;
+                    }
+                    continue;
+                }
+                Some(u1)
+            } else {
+                None
+            };
 
-            let totals = eval_sparse_diploid_sample(imp_data, cluster_sp, h, range, scratch);
+            let totals = eval_sparse_diploid_sample(
+                imp_data,
+                cluster_sp,
+                h,
+                known_single_h1,
+                range,
+                scratch,
+            );
             if track_sparse {
                 visited_cells += scratch.dirty_markers.len() as u64;
             }
@@ -1306,6 +1493,12 @@ fn run_tiled_subcluster_slabs(
                 let off = scratch.al_offsets[mm];
                 let na = scratch.n_alleles[mm];
                 let tm = scratch.targ_m[mm];
+
+                if has_gv && tm.is_some() {
+                    scratch.a1_probs[off..off + na].fill(0.0);
+                    scratch.a2_probs[off..off + na].fill(0.0);
+                    continue;
+                }
 
                 if na == 2 && tm.is_none() {
                     let raw1 = scratch.a1_probs[off + 1];
@@ -1433,9 +1626,16 @@ fn emit_and_encode_task<S: StateProbsAccess + ?Sized>(
     let targ_samples = imp_data.targ_samples();
     let n_samples = imp_data.n_targ_samples();
     let has_qc = options.min_dr2 > 0.0 || options.min_maf > 0.0;
+    let is_pab_gap = task.targ_cluster + 1 < imp_data.n_clusters()
+        && imp_data.is_pab_cluster_break(task.targ_cluster + 1);
+    let pure_or_auto = !imp_data.has_hemizygous_haploid_sites()
+        || (imp_data.is_all_ref_haploid()
+            && imp_data.is_all_targ_haploid()
+            && (imp_data.is_all_ref_female_absent() || !imp_data.has_female_absent_sites())
+            && (imp_data.is_all_ref_all_1n() || !imp_data.has_all_1n_sites()));
     let fast_tiled = targ_samples.is_all_diploid()
-        && !imp_data.has_hemizygous_haploid_sites()
-        && imp_data.targ_gv().is_none()
+        && pure_or_auto
+        && !is_pab_gap
         && !options.include_ap
         && !options.include_gp;
 
@@ -1476,8 +1676,6 @@ fn emit_and_encode_task<S: StateProbsAccess + ?Sized>(
         ));
     }
     let hap_stride = 2 * n_samples;
-
-    let n_input_targ_haps_f64 = imp_data.n_input_targ_haps() as f64;
     let emit_ns = t_emit0.map_or(0, |t| t.elapsed().as_nanos() as u64);
     let t_vcf0 = prof.then(Instant::now);
 
@@ -1489,9 +1687,35 @@ fn emit_and_encode_task<S: StateProbsAccess + ?Sized>(
     for slot in 0..n_kept {
         let mm = if has_qc { qc_kept[slot] } else { slot };
         let m = ref_start + mm;
+        if let (Some(gv), Some(tmu)) = (imp_data.targ_gv(), scratch.targ_m[mm]) {
+            let mut site = allocate_site_summaries(
+                imp_data,
+                chrom_ids,
+                ref_start,
+                &[mm],
+                &scratch.targ_m,
+                options,
+            )
+            .pop()
+            .unwrap();
+            let n_bio_haps = imp_data.n_bio_haps_for_ref_marker(m);
+            let _ = gv.populate_site_summary_all1n(
+                tmu as usize,
+                imp_data.phased_targ(),
+                imp_data.is_ref_marker_haploid(m),
+                imp_data.is_ref_marker_female_absent(m),
+                imp_data.is_ref_marker_all_1n(m),
+                n_bio_haps,
+                &mut site,
+                &mut scratch.gv_scratch,
+            );
+            encoder.encode_site_summary(&site, enc_bufs, &mut chunk)?;
+            continue;
+        }
         let off = scratch.al_offsets[mm];
         let na = scratch.n_alleles[mm];
         let n_alt = na.saturating_sub(1);
+        let n_bio_haps_f64 = imp_data.n_bio_haps_for_ref_marker(m) as f64;
 
         scratch.af_buf.clear();
         scratch.allele_dr2_buf.clear();
@@ -1499,11 +1723,11 @@ fn emit_and_encode_task<S: StateProbsAccess + ?Sized>(
         for a in 1..na {
             scratch
                 .af_buf
-                .push((scratch.sum_al_probs_f64[off + a] / n_input_targ_haps_f64) as f32);
+                .push((scratch.sum_al_probs_f64[off + a] / n_bio_haps_f64) as f32);
             let dr2 = beagle_dr2(
                 scratch.sum_al_probs_f64[off + a],
                 scratch.sum_al_probs2_f64[off + a],
-                n_input_targ_haps_f64,
+                n_bio_haps_f64,
             );
             scratch.allele_dr2_buf.push(dr2);
             if dr2 > max_dr2 {
@@ -1823,7 +2047,7 @@ where
 
 #[inline]
 fn shard_reorder_budget_bytes(n_threads: usize) -> usize {
-    (n_threads.saturating_mul(64 * 1024 * 1024)).clamp(1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024)
+    (n_threads.saturating_mul(16 * 1024 * 1024)).clamp(128 * 1024 * 1024, 1024 * 1024 * 1024)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2027,9 +2251,13 @@ where
     let max_reorder_bytes =
         (n_threads.saturating_mul(32 * 1024 * 1024)).clamp(256 * 1024 * 1024, 1024 * 1024 * 1024);
 
+    let pure_or_auto = !imp_data.has_hemizygous_haploid_sites()
+        || (imp_data.is_all_ref_haploid()
+            && imp_data.is_all_targ_haploid()
+            && (imp_data.is_all_ref_female_absent() || !imp_data.has_female_absent_sites())
+            && (imp_data.is_all_ref_all_1n() || !imp_data.has_all_1n_sites()));
     let fast_tiled = imp_data.targ_samples().is_all_diploid()
-        && !imp_data.has_hemizygous_haploid_sites()
-        && imp_data.targ_gv().is_none()
+        && pure_or_auto
         && !raw_opts.include_ap
         && !raw_opts.include_gp
         && hardcall_thresh <= 0.0;
@@ -2047,8 +2275,10 @@ where
             let ref_start = task.sub_start;
             let targ_cluster = task.targ_cluster;
             let cluster_sp = &state_probs.acquire_cluster(targ_cluster);
+            let is_pab_gap = targ_cluster + 1 < imp_data.n_clusters()
+                && imp_data.is_pab_cluster_break(targ_cluster + 1);
 
-            if fast_tiled {
+            if fast_tiled && !is_pab_gap {
                 let (n_kept, _stats, _qc_kept, _empty) =
                     run_tiled_subcluster_slabs(imp_data, cluster_sp, task, raw_opts, scratch, prof);
                 let mut out = ShardTaskOutput::with_capacity(n_kept, n_samples, false, false);
@@ -2056,6 +2286,40 @@ where
                     let m = ref_start + slot;
                     let off = scratch.al_offsets[slot];
                     let na = scratch.n_alleles[slot];
+                    if let (Some(gv), Some(tmu)) = (imp_data.targ_gv(), scratch.targ_m[slot]) {
+                        let mut site = allocate_site_summaries(
+                            imp_data,
+                            chrom_ids,
+                            ref_start,
+                            &[slot],
+                            &scratch.targ_m,
+                            raw_opts,
+                        )
+                        .pop()
+                        .unwrap();
+                        let n_bio_haps = imp_data.n_bio_haps_for_ref_marker(m);
+                        let gst = gv.populate_site_summary_all1n(
+                            tmu as usize,
+                            imp_data.phased_targ(),
+                            imp_data.is_ref_marker_haploid(m),
+                            imp_data.is_ref_marker_female_absent(m),
+                            imp_data.is_ref_marker_all_1n(m),
+                            n_bio_haps,
+                            &mut site,
+                            &mut scratch.gv_scratch,
+                        );
+                        summary_enc(&site, enc_bufs, &mut out.shard_bytes)?;
+                        let has_ds = site.dosages.is_some();
+                        out.push_site(
+                            m,
+                            site.imputed,
+                            has_ds,
+                            &scratch.gv_scratch.af_sums,
+                            &scratch.sum_al_probs2_f64[off..off + na],
+                            Some(gst.dr2_sums),
+                        );
+                        continue;
+                    }
                     let n_alt = na.saturating_sub(1);
                     let hap_slice = &scratch.slab_hap[slot * hap_stride..(slot + 1) * hap_stride];
                     let ds_slice = if raw_opts.include_ds && n_alt > 0 {
@@ -2185,6 +2449,7 @@ fn eval_sparse_diploid_sample(
     imp_data: &ImpData<'_>,
     cluster_sp: &ClusterHandle<'_>,
     h: usize,
+    known_single_h1: Option<usize>,
     range: FusedTask,
     scratch: &mut EmitterScratch,
 ) -> EvalPairTotals {
@@ -2195,19 +2460,30 @@ fn eval_sparse_diploid_sample(
         &mut scratch.dirty_markers,
         n_m,
     );
-    let (tot1, tot1_p1) = set_hap_al_probs_inner::<true>(
-        imp_data,
-        cluster_sp,
-        h,
-        range,
-        &scratch.rhh,
-        &scratch.al_offsets,
-        &scratch.n_alleles,
-        &mut scratch.seq,
-        Some((&mut scratch.marker_gen, stamp, &mut scratch.dirty_markers)),
-        false,
-        &mut scratch.a1_probs,
-    );
+    let (tot1, tot1_p1) = if let Some(u1) = known_single_h1 {
+        apply_single_seq::<true>(
+            u1,
+            &scratch.rhh,
+            &scratch.al_offsets,
+            Some((&mut scratch.marker_gen, stamp, &mut scratch.dirty_markers)),
+            &mut scratch.a1_probs,
+        );
+        (1.0, 1.0)
+    } else {
+        set_hap_al_probs_inner::<true>(
+            imp_data,
+            cluster_sp,
+            h,
+            range,
+            &scratch.rhh,
+            &scratch.al_offsets,
+            &scratch.n_alleles,
+            &mut scratch.seq,
+            Some((&mut scratch.marker_gen, stamp, &mut scratch.dirty_markers)),
+            false,
+            &mut scratch.a1_probs,
+        )
+    };
     let (tot2, tot2_p1) = set_hap_al_probs_inner::<true>(
         imp_data,
         cluster_sp,
@@ -2442,6 +2718,31 @@ fn accumulate_active_seqs(
     seq.seq_indices.len()
 }
 
+#[inline]
+fn apply_single_seq<const SPARSE: bool>(
+    u: usize,
+    rhh: &RefHapHash,
+    al_offsets: &[usize],
+    mut dirty: Option<(&mut [u32], u32, &mut Vec<usize>)>,
+    al_probs: &mut [f32],
+) {
+    for &(mm_u32, al_u16) in rhh.seq_alt_alleles(u) {
+        let mm = mm_u32 as usize;
+        if SPARSE
+            && let Some((marker_gen, stamp, dirty_markers)) = &mut dirty
+            && marker_gen[mm] != *stamp
+        {
+            marker_gen[mm] = *stamp;
+            dirty_markers.push(mm);
+        }
+        let off = al_offsets[mm];
+        if !SPARSE {
+            al_probs[off] = 0.0_f32;
+        }
+        al_probs[off + (al_u16 as usize)] = 1.0_f32;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn set_hap_al_probs_inner<const SPARSE: bool>(
     imp_data: &ImpData<'_>,
@@ -2466,15 +2767,6 @@ fn set_hap_al_probs_inner<const SPARSE: bool>(
             }
         }
     };
-    let mut mark_dirty = |mm: usize| {
-        if SPARSE
-            && let Some((marker_gen, stamp, dirty_markers)) = &mut dirty
-            && marker_gen[mm] != *stamp
-        {
-            marker_gen[mm] = *stamp;
-            dirty_markers.push(mm);
-        }
-    };
 
     if rhh.n_unique_seqs() == 0 {
         set_all_ref(al_probs);
@@ -2488,17 +2780,19 @@ fn set_hap_al_probs_inner<const SPARSE: bool>(
     }
     if n_seq == 1 {
         set_all_ref(al_probs);
-        for &(mm_u32, al_u16) in rhh.seq_alt_alleles(seq.seq_indices[0]) {
-            let mm = mm_u32 as usize;
-            mark_dirty(mm);
-            let off = al_offsets[mm];
-            if !SPARSE {
-                al_probs[off] = 0.0_f32;
-            }
-            al_probs[off + (al_u16 as usize)] = 1.0_f32;
-        }
+        apply_single_seq::<SPARSE>(seq.seq_indices[0], rhh, al_offsets, dirty, al_probs);
         return (1.0, 1.0);
     }
+
+    let mut mark_dirty = |mm: usize| {
+        if SPARSE
+            && let Some((marker_gen, stamp, dirty_markers)) = &mut dirty
+            && marker_gen[mm] != *stamp
+        {
+            marker_gen[mm] = *stamp;
+            dirty_markers.push(mm);
+        }
+    };
 
     let clust_rel_end = clust_end - ref_start;
     let mut tot_prob = 0.0_f32;
@@ -3683,5 +3977,214 @@ mod tests {
             assert_eq!(f_bytes, d_bytes, "fused vs dense VCF mismatch dr2={min_dr2}");
             assert!(fused_stats.emitted_sites > 0);
         }
+    }
+
+    #[test]
+    fn fast_tiled_matches_emit_subcluster_on_haploid_msy_mt_and_targ_gv() {
+        use crate::core::{
+            ChromIds, Config, GeneticMap, HaploidRegions, HaplotypeMatrix, MarkerIndices,
+            MarkerTable, RefPanel, RefRecord, SampleSex, SampleTable, Window,
+        };
+        use crate::gl::GenotypeValues;
+        use crate::imp::imp_states::ImpStates;
+        use crate::imp::state_probs::{BlockStateStaging, WindowStateProbs};
+        use crate::io::{BcfImputedWriter, PlinkPgenWriter, PgenWriteMode};
+        use std::sync::Arc;
+
+        let make_wsp = |n_clusters: usize, n_targ_haps: usize, n_ref_haps: usize| {
+            let mut staging = BlockStateStaging::new();
+            staging.prepare_block(n_clusters, n_targ_haps);
+            let mut imp_states = ImpStates::new(2);
+            let mut fwd_flat = vec![0.0f32; n_clusters * 2];
+            let mut ref_cands = Vec::new();
+            for h in 0..n_targ_haps {
+                for j in 0..2usize {
+                    imp_states.comp_hap_hap[j].clear();
+                    imp_states.comp_hap_end[j].clear();
+                    imp_states.comp_hap_hap[j].push(((h + j) % n_ref_haps) as u32);
+                    imp_states.comp_hap_end[j].push(n_clusters);
+                }
+                for c in 0..n_clusters {
+                    if (h + c) % 3 == 0 {
+                        fwd_flat[c * 2] = 0.7;
+                        fwd_flat[c * 2 + 1] = 0.3;
+                    } else {
+                        fwd_flat[c * 2] = 1.0;
+                        fwd_flat[c * 2 + 1] = 0.0;
+                    }
+                }
+                staging.compact_hap_subwindow(
+                    h,
+                    0..n_clusters,
+                    0..n_clusters,
+                    n_clusters,
+                    2,
+                    n_ref_haps,
+                    &mut imp_states,
+                    &fwd_flat,
+                    None,
+                    &mut ref_cands,
+                );
+            }
+            let bricks = staging.into_bucket_bricks(n_targ_haps, n_clusters, n_ref_haps);
+            WindowStateProbs::from_block_bricks(
+                n_targ_haps,
+                n_clusters,
+                0..n_clusters,
+                n_targ_haps,
+                vec![bricks],
+            )
+        };
+
+        let read_bcf_raw = |p: &std::path::Path| -> Vec<u8> {
+            use std::io::Read as _;
+            let mut r = crate::io::bgzip::MultiGzReader::new(std::fs::File::open(p).unwrap());
+            let mut out = Vec::new();
+            r.read_to_end(&mut out).unwrap();
+            out
+        };
+        let dir = tempfile::tempdir().unwrap();
+        // 1. Test pure non-PAR X, MSY, MT regions with mixed male/female diploid VCF samples.
+        for (label, chrom_name, spec) in [
+            ("nonpar_x", "chrX", "chrX:1-10000000"),
+            ("msy", "chrY", "chrY"),
+            ("mt", "chrM", "chrM"),
+        ] {
+            let mut chrom_ids = ChromIds::new();
+            let c0 = chrom_ids.get_or_insert(chrom_name).unwrap();
+            let mut ref_mt = MarkerTable::new();
+            for i in 0..8usize {
+                ref_mt
+                    .push(c0, 100_000 + (i as u32) * 10_000, -1, &format!("m{i}"), "A", &["G"], None)
+                    .unwrap();
+            }
+            let ref_markers = Arc::new(ref_mt);
+            let ref_samples = Arc::new(
+                SampleTable::with_sex(
+                    vec!["R0".into(), "R1".into(), "R2".into(), "R3".into()],
+                    vec![true; 4],
+                    vec![SampleSex::Male, SampleSex::Female, SampleSex::Male, SampleSex::Female],
+                )
+                .unwrap(),
+            );
+            let mut recs = Vec::new();
+            for m in 0..8usize {
+                let mut v = vec![0u8; 8];
+                for (h, slot) in v.iter_mut().enumerate() {
+                    *slot = u8::from((h / 2 + m) % 2 == 1);
+                }
+                recs.push(RefRecord::dense_from_alleles(2, &v));
+            }
+            let ref_panel = RefPanel::new(ref_markers, ref_samples, recs).unwrap();
+            let targ_markers = Arc::new(ref_panel.markers().restrict(&[0, 3, 7]).unwrap());
+            let targ_samples = Arc::new(
+                SampleTable::with_sex(
+                    vec!["M0".into(), "F0".into(), "M1".into(), "F1".into()],
+                    vec![true; 4],
+                    vec![SampleSex::Male, SampleSex::Female, SampleSex::Male, SampleSex::Female],
+                )
+                .unwrap(),
+            );
+            let mut ta = vec![0u8; 3 * 8];
+            ta[2] = 1; ta[3] = 1; // F0 hom alt at m0
+            ta[8] = 1; ta[9] = 1; // M0 hom alt at m3
+            ta[18] = 1; ta[19] = 1; // F0 hom alt at m7
+            let phased_targ = HaplotypeMatrix::from_phased_alleles(targ_markers, targ_samples, &ta).unwrap();
+            let is_targ = [true, false, false, true, false, false, false, true];
+            let mi = MarkerIndices::new(&is_targ, 0, 8).unwrap();
+            let window = Window::new(Arc::new(GeneticMap::default()), 0, true, mi, None, None, Some(ref_panel)).unwrap();
+            let hr = HaploidRegions::from_specs(&[spec.to_owned()]).unwrap().resolve_with_chrom_ids(&chrom_ids);
+            let cfg = Config { cluster: 0.05, imp_states: 4, haploid_regions: hr, ..Config::default() };
+            let imp_data = ImpData::new(&cfg, &window, &phased_targ).unwrap();
+            let wsp = make_wsp(imp_data.n_clusters(), 8, 8);
+            let fast_opt = EmitOptions { include_ds: true, include_ap: false, include_gp: false, min_dr2: 0.0, min_maf: 0.0 };
+            let mut scratch = EmitterScratch::default();
+            let ref_path = dir.path().join(format!("{label}_ref.bcf"));
+            let fast_path = dir.path().join(format!("{label}_fast.bcf"));
+            let mut rw = BcfImputedWriter::with_options(&ref_path, true, false, false, 0.0, 0.0, 1).with_indexing(false);
+            rw.write_header(imp_data.targ_samples(), &chrom_ids).unwrap();
+            for c in 0..imp_data.n_clusters() {
+                let res = emit_cluster(&imp_data, &wsp, &chrom_ids, 0, 8, c, fast_opt, &mut scratch);
+                for s in &res.sites { rw.write_site(s).unwrap(); }
+            }
+            rw.finish().unwrap();
+            let mut fw = BcfImputedWriter::with_options(&fast_path, true, false, false, 0.0, 0.0, 2).with_indexing(false);
+            fw.write_header(imp_data.targ_samples(), &chrom_ids).unwrap();
+            stream_imputed_window(&imp_data, &wsp, &chrom_ids, 0, 8, fast_opt, &mut fw).unwrap();
+            fw.finish().unwrap();
+            assert_eq!(read_bcf_raw(&fast_path), read_bcf_raw(&ref_path), "fast_tiled BCF mismatch on {label}");
+        }
+
+        // 2. Test mixed GL + ref (targ_gv present) with typed + untyped sites to .bcf and .pgen-dosages.
+        let mut chrom_ids = ChromIds::new();
+        let c0 = chrom_ids.get_or_insert("1").unwrap();
+        let mut ref_mt = MarkerTable::new();
+        for i in 0..8usize {
+            ref_mt
+                .push(c0, 100_000 + (i as u32) * 10_000, -1, &format!("g{i}"), "A", &["G"], None)
+                .unwrap();
+        }
+        let ref_markers = Arc::new(ref_mt);
+        let ref_samples = Arc::new(SampleTable::all_diploid(vec!["R0".into(), "R1".into(), "R2".into(), "R3".into()]).unwrap());
+        let recs: Vec<RefRecord> = (0..8)
+            .map(|m| {
+                let v: Vec<u8> = (0..8).map(|h| u8::from((h + m) % 3 == 0)).collect();
+                RefRecord::dense_from_alleles(2, &v)
+            })
+            .collect();
+        let ref_panel = RefPanel::new(ref_markers, ref_samples, recs).unwrap();
+        let targ_markers = Arc::new(ref_panel.markers().restrict(&[0, 3, 7]).unwrap());
+        let targ_samples = Arc::new(SampleTable::all_diploid(vec!["T0".into(), "T1".into(), "T2".into(), "T3".into()]).unwrap());
+        let mut ta = vec![0u8; 3 * 8];
+        ta[1] = 1; ta[10] = 1; ta[19] = 1;
+        let phased_targ = HaplotypeMatrix::from_phased_alleles(targ_markers.clone(), targ_samples.clone(), &ta).unwrap();
+        let mut gv = GenotypeValues::new(targ_markers, targ_samples);
+        for s in 0..4usize {
+            for m in 0..3usize {
+                gv.add(m, s, 0, 0.2);
+                gv.add(m, s, 1, 0.7);
+                gv.add(m, s, 2, 0.1);
+            }
+        }
+        let is_targ = [true, false, false, true, false, false, false, true];
+        let mi = MarkerIndices::new(&is_targ, 0, 8).unwrap();
+        let window = Window::new(Arc::new(GeneticMap::default()), 0, true, mi, None, None, Some(ref_panel)).unwrap();
+        let cfg = Config { cluster: 0.0, imp_states: 4, ..Config::default() };
+        let imp_data = ImpData::new(&cfg, &window, &phased_targ).unwrap().with_targ_gv(Some(&gv)).unwrap();
+        let wsp = make_wsp(imp_data.n_clusters(), 8, 8);
+        let fast_opt = EmitOptions { include_ds: true, include_ap: false, include_gp: false, min_dr2: 0.0, min_maf: 0.0 };
+        let mut scratch = EmitterScratch::default();
+
+        // BCF parity
+        let gv_ref_bcf = dir.path().join("gv_ref.bcf");
+        let gv_fast_bcf = dir.path().join("gv_fast.bcf");
+        let mut rw = BcfImputedWriter::with_options(&gv_ref_bcf, true, false, false, 0.0, 0.0, 1).with_indexing(false);
+        rw.write_header(imp_data.targ_samples(), &chrom_ids).unwrap();
+        let mut sites_all = Vec::new();
+        for c in 0..imp_data.n_clusters() {
+            let res = emit_cluster(&imp_data, &wsp, &chrom_ids, 0, 8, c, fast_opt, &mut scratch);
+            for s in res.sites { rw.write_site(&s).unwrap(); sites_all.push(s); }
+        }
+        rw.finish().unwrap();
+        let mut fw = BcfImputedWriter::with_options(&gv_fast_bcf, true, false, false, 0.0, 0.0, 2).with_indexing(false);
+        fw.write_header(imp_data.targ_samples(), &chrom_ids).unwrap();
+        stream_imputed_window(&imp_data, &wsp, &chrom_ids, 0, 8, fast_opt, &mut fw).unwrap();
+        fw.finish().unwrap();
+        assert_eq!(read_bcf_raw(&gv_fast_bcf), read_bcf_raw(&gv_ref_bcf), "targ_gv BCF mismatch");
+
+        // PGEN-dosages parity (fresh wsp since stream_imputed_window consumes buckets)
+        let wsp_pgen = make_wsp(imp_data.n_clusters(), 8, 8);
+        let gv_ref_pgen = dir.path().join("gv_ref");
+        let gv_fast_pgen = dir.path().join("gv_fast");
+        let mut pr = PlinkPgenWriter::with_options(&gv_ref_pgen, PgenWriteMode::HardcallAndDosage, 0.0, crate::core::BedMultiallelic::Skip, 0.0, 0.0);
+        pr.write_header(imp_data.targ_samples(), &chrom_ids).unwrap();
+        for s in &sites_all { pr.write_site(s).unwrap(); }
+        pr.finish().unwrap();
+        let mut pf = PlinkPgenWriter::with_options(&gv_fast_pgen, PgenWriteMode::HardcallAndDosage, 0.0, crate::core::BedMultiallelic::Skip, 0.0, 0.0);
+        pf.write_header(imp_data.targ_samples(), &chrom_ids).unwrap();
+        stream_imputed_window(&imp_data, &wsp_pgen, &chrom_ids, 0, 8, fast_opt, &mut pf).unwrap();
+        pf.finish().unwrap();
+        assert_eq!(std::fs::read(gv_fast_pgen.with_extension("pgen")).unwrap(), std::fs::read(gv_ref_pgen.with_extension("pgen")).unwrap(), "targ_gv PGEN mismatch");
+        assert_eq!(std::fs::read(gv_fast_pgen.with_extension("pvar")).unwrap(), std::fs::read(gv_ref_pgen.with_extension("pvar")).unwrap(), "targ_gv PVAR mismatch");
     }
 }

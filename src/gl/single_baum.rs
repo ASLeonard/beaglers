@@ -8,9 +8,17 @@ use crate::gl::gl_view::GlView;
 
 const INITIAL_LEVEL_CAPACITY: usize = 400;
 const UNDERFLOW_FLOOR: f32 = 100.0 * f32::MIN_POSITIVE;
-const FLAT_NODE_LIMIT: usize = 256;
+const FLAT_NODE_LIMIT: usize = 768;
 const HASH_INIT_CAPACITY: usize = 1usize << 10;
-const BEAM_REL_CUTOFF: f32 = 1e-12;
+#[inline]
+fn adaptive_beam_rel_cutoff(n_active: usize) -> f32 {
+    match n_active {
+        0..=1 => 0.0,
+        2..=32 => 1e-12,
+        33..=128 => 1e-8,
+        _ => 1e-6,
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct FlatCell {
@@ -44,7 +52,7 @@ struct HashEntry {
 /// probability mass (`beagle4/sample/SingleNodes.java`).
 ///
 /// Uses a generation-stamped flat lookup table + compact active-pair list when
-/// level `n_nodes <= 256`, and falls back to a generation-stamped open-addressed
+/// level `n_nodes <= 768`, and falls back to a generation-stamped open-addressed
 /// hash table with linear probing otherwise.
 #[derive(Debug, Clone)]
 pub struct SingleNodes {
@@ -164,11 +172,16 @@ impl SingleNodes {
                 if value > self.max_val {
                     self.max_val = value;
                 }
-                self.flat_entries.push(FlatNodePair {
+                let entry = FlatNodePair {
                     node1: node1 as u16,
                     node2: node2 as u16,
                     idx: idx as u32,
-                });
+                };
+                if self.size < self.flat_entries.len() {
+                    self.flat_entries[self.size] = entry;
+                } else {
+                    self.flat_entries.push(entry);
+                }
                 self.size += 1;
             } else {
                 let new_val = cell.value + value;
@@ -271,16 +284,18 @@ impl SingleNodes {
             let len = self.level_n_nodes * stride;
             let flat_cells = &mut self.flat_cells[..len];
             let flat_entries = &mut self.flat_entries;
-            let start_len = flat_entries.len();
+            let start_len = self.size;
             let needed = start_len + states.len();
-            flat_entries.resize(
-                needed,
-                FlatNodePair {
-                    node1: 0,
-                    node2: 0,
-                    idx: 0,
-                },
-            );
+            if flat_entries.len() < needed {
+                flat_entries.resize(
+                    needed,
+                    FlatNodePair {
+                        node1: 0,
+                        node2: 0,
+                        idx: 0,
+                    },
+                );
+            }
             let entries_slice = &mut flat_entries[start_len..needed];
             let mut added = 0usize;
             let mut max_val = self.max_val;
@@ -332,7 +347,6 @@ impl SingleNodes {
                     added += usize::from(is_new);
                 }
             }
-            flat_entries.truncate(start_len + added);
             self.size = start_len + added;
             self.max_val = max_val;
         } else {
@@ -387,7 +401,6 @@ impl SingleNodes {
     pub fn clear(&mut self) {
         self.max_val = 0.0;
         if self.use_flat {
-            self.flat_entries.clear();
             self.size = 0;
             self.advance_flat_gen();
         } else {
@@ -422,7 +435,7 @@ impl SingleNodes {
     #[inline]
     pub(crate) fn for_each_active_pair(&self, mut f: impl FnMut(usize, usize)) {
         if self.use_flat {
-            for e in &self.flat_entries {
+            for e in &self.flat_entries[..self.size] {
                 f(e.node1 as usize, e.node2 as usize);
             }
         } else {
@@ -432,11 +445,10 @@ impl SingleNodes {
         }
     }
 
-    /// Clears all entries and configures flat-table mode when `n_nodes <= 256`,
+    /// Clears all entries and configures flat-table mode when `n_nodes <= 768`,
     /// reusing allocations across levels and samples.
     #[inline]
     pub fn clear_for_level(&mut self, n_nodes: usize) {
-        self.flat_entries.clear();
         self.hash_entries.clear();
         self.size = 0;
         self.max_val = 0.0;
@@ -500,6 +512,36 @@ impl EmCache {
             self.table[(s1 << 2) | s2]
         } else {
             gl.gl(marker, sample, s1, s2)
+        }
+    }
+}
+
+/// Stack-resident haploid emission likelihood cache for `<= 4` alleles.
+pub(crate) struct HapEmCache {
+    pub(crate) use_cache: bool,
+    pub(crate) table: [f32; 4],
+}
+
+impl HapEmCache {
+    #[inline]
+    pub(crate) fn new(gl: &GlView<'_>, marker: usize, sample: usize) -> Self {
+        let n_al = gl.n_alleles(marker);
+        let mut table = [0.0f32; 4];
+        let use_cache = n_al <= 4;
+        if use_cache {
+            for (a, slot) in table.iter_mut().enumerate().take(n_al) {
+                *slot = gl.haploid_gl(marker, sample, a);
+            }
+        }
+        Self { use_cache, table }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, gl: &GlView<'_>, marker: usize, sample: usize, sym: usize) -> f32 {
+        if self.use_cache {
+            self.table[sym]
+        } else {
+            gl.haploid_gl(marker, sample, sym)
         }
     }
 }
@@ -831,6 +873,8 @@ pub(crate) struct SingleSamplingState {
     pub(crate) node_value: Vec<f64>,
     pub(crate) alleles1: Vec<Vec<u8>>,
     pub(crate) alleles2: Vec<Vec<u8>>,
+    e1_mask: Vec<u8>,
+    e2_mask: Vec<u8>,
 }
 
 impl SingleSamplingState {
@@ -842,6 +886,8 @@ impl SingleSamplingState {
             node_value: vec![0.0; n_copies],
             alleles1: vec![vec![0u8; n_markers]; n_copies],
             alleles2: vec![vec![0u8; n_markers]; n_copies],
+            e1_mask: Vec::new(),
+            e2_mask: Vec::new(),
         }
     }
 }
@@ -967,7 +1013,20 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
         let visited = trace.total_states();
         match gt_sink {
             GtProbSink::None => {
-                Self::run_backward_sample(dag, gl, sample, n_copies, trace, sample_state);
+                if n_copies > 0 {
+                    Self::run_backward_sample(dag, gl, sample, n_copies, trace, sample_state);
+                }
+            }
+            _ if n_copies == 0 => {
+                Self::run_backward_gp(
+                    dag,
+                    gl,
+                    sample,
+                    trace,
+                    bwd_nodes,
+                    bwd_scratch,
+                    &mut gt_sink,
+                );
             }
             _ if gl.n_samples() < 2 * rayon::current_num_threads() => {
                 rayon::join(
@@ -1030,6 +1089,7 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
             let start = scratch.h_fwd_vals.len();
             let mut sum = 0.0f32;
             let mut used_fb = false;
+            let hap_em = HapEmCache::new(gl, m, sample);
             if let Some(lvl) = dag.immutable_level_slices(m) {
                 let n_edges = lvl.edge_symbol.len();
                 visited += n_edges;
@@ -1041,7 +1101,7 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
                     let nv = fwd_node[pn];
                     let tp = lvl.cond_edge_prob[e];
                     let sym = lvl.edge_symbol[e] as usize;
-                    let ep = gl.haploid_gl(m, sample, sym);
+                    let ep = hap_em.get(gl, m, sample, sym);
                     let mut val = nv * tp * ep;
                     if val < UNDERFLOW_FLOOR && nv > 0.0 && tp > 0.0 && ep > 0.0 {
                         val = UNDERFLOW_FLOOR;
@@ -1087,7 +1147,7 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
                     let nv = fwd_node[pn];
                     let tp = dag.cond_edge_prob(m, e);
                     let sym = dag.symbol(m, e);
-                    let ep = gl.haploid_gl(m, sample, sym);
+                    let ep = hap_em.get(gl, m, sample, sym);
                     let mut val = nv * tp * ep;
                     if val < UNDERFLOW_FLOOR && nv > 0.0 && tp > 0.0 && ep > 0.0 {
                         val = UNDERFLOW_FLOOR;
@@ -1257,6 +1317,7 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
             }
             scratch.gt_scratch[..n_gt].fill(0.0);
             let use_fb = scratch.h_used_fallback[m];
+            let hap_em = HapEmCache::new(gl, m, sample);
             let mut gt_probs_sum = 0.0f32;
             let mut prev_bwd_sum = 0.0f32;
 
@@ -1275,7 +1336,7 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
                         let ep = if use_fb {
                             1.0
                         } else {
-                            gl.haploid_gl(m, sample, sym)
+                            hap_em.get(gl, m, sample, sym)
                         };
                         let tp = lvl.cond_edge_prob[e];
                         let mut contrib = bv * tp * ep;
@@ -1308,7 +1369,7 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
                         let ep = if use_fb {
                             1.0
                         } else {
-                            gl.haploid_gl(m, sample, sym)
+                            hap_em.get(gl, m, sample, sym)
                         };
                         let tp = dag.cond_edge_prob(m, e);
                         let mut contrib = bv * tp * ep;
@@ -1386,134 +1447,72 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
             let level_states = &states_buf[range.clone()];
             if let Some(lvl) = dag.immutable_level_slices(m) {
                 let fwd_sum = fwd_value_sums[m] as f64;
-                if m < last_m && n_copies == 4 {
+                if m < last_m && n_copies > 1 && n_copies <= 8 {
                     let last_idx = range.end - 1;
-                    let c_nodes = lvl.edge_child_node;
-                    let d0 = st.rng.f64() * st.node_value[0];
-                    let d1 = st.rng.f64() * st.node_value[1];
-                    let d2 = st.rng.f64() * st.node_value[2];
-                    let d3 = st.rng.f64() * st.node_value[3];
-                    let mut n1_0 = st.node1[0] as u32;
-                    let mut n1_1 = st.node1[1] as u32;
-                    let mut n1_2 = st.node1[2] as u32;
-                    let mut n1_3 = st.node1[3] as u32;
-                    let n2_0 = st.node2[0] as u32;
-                    let n2_1 = st.node2[1] as u32;
-                    let n2_2 = st.node2[2] as u32;
-                    let n2_3 = st.node2[3] as u32;
-                    let mut chosen = [last_idx; 4];
-                    let mut sum0 = 0.0f64;
-                    let mut sum1 = 0.0f64;
-                    let mut sum2 = 0.0f64;
-                    let mut sum3 = 0.0f64;
-                    let mut rem = 4u32;
-
-                    for (off, &ts) in level_states.iter().enumerate() {
-                        let cn1 = c_nodes[ts.e1()];
-                        if cn1 == n1_0 || cn1 == n1_1 || cn1 == n1_2 || cn1 == n1_3 {
-                            let cn2 = c_nodes[ts.e2()];
-                            let val = ts.val() as f64;
-                            if cn1 == n1_0 && cn2 == n2_0 {
-                                sum0 += val;
-                                if d0 <= sum0 {
-                                    chosen[0] = range.start + off;
-                                    n1_0 = u32::MAX;
-                                    rem -= 1;
-                                }
-                            }
-                            if cn1 == n1_1 && cn2 == n2_1 {
-                                sum1 += val;
-                                if d1 <= sum1 {
-                                    chosen[1] = range.start + off;
-                                    n1_1 = u32::MAX;
-                                    rem -= 1;
-                                }
-                            }
-                            if cn1 == n1_2 && cn2 == n2_2 {
-                                sum2 += val;
-                                if d2 <= sum2 {
-                                    chosen[2] = range.start + off;
-                                    n1_2 = u32::MAX;
-                                    rem -= 1;
-                                }
-                            }
-                            if cn1 == n1_3 && cn2 == n2_3 {
-                                sum3 += val;
-                                if d3 <= sum3 {
-                                    chosen[3] = range.start + off;
-                                    n1_3 = u32::MAX;
-                                    rem -= 1;
-                                }
-                            }
-                            if rem == 0 {
-                                break;
-                            }
-                        }
+                    let n_edges = lvl.edge_child_node.len();
+                    if st.e1_mask.len() < n_edges {
+                        st.e1_mask.resize(n_edges, 0);
+                        st.e2_mask.resize(n_edges, 0);
                     }
-
-                    for (copy, &state) in chosen.iter().enumerate() {
-                        Self::apply_sampled_slices_state(
-                            &lvl,
-                            gl,
-                            &em_cache,
-                            states_buf[state],
-                            st,
-                            m,
-                            sample,
-                            copy,
-                            fwd_sum,
-                        );
-                    }
-                } else if m < last_m && n_copies > 1 && n_copies <= 8 {
-                    let last_idx = range.end - 1;
-                    let c_nodes = lvl.edge_child_node;
                     let mut d = [0.0f64; 8];
-                    let mut n1s = [0u32; 8];
-                    let mut n2s = [0u32; 8];
+                    let mut n1s = [0usize; 8];
+                    let mut n2s = [0usize; 8];
                     for copy in 0..n_copies {
                         d[copy] = st.rng.f64() * st.node_value[copy];
-                        n1s[copy] = st.node1[copy] as u32;
-                        n2s[copy] = st.node2[copy] as u32;
+                        let n1 = st.node1[copy];
+                        let n2 = st.node2[copy];
+                        n1s[copy] = n1;
+                        n2s[copy] = n2;
+                        let bit = 1u8 << copy;
+                        for &e in lvl.in_edges(n1) {
+                            st.e1_mask[e as usize] |= bit;
+                        }
+                        for &e in lvl.in_edges(n2) {
+                            st.e2_mask[e as usize] |= bit;
+                        }
                     }
-                    let mut states = [last_idx; 8];
+                    let mut chosen = [last_idx; 8];
                     let mut sums = [0.0f64; 8];
-                    let mut done_mask = 0u8;
-                    let all_done_mask = if n_copies == 8 {
+                    let mut active_mask: u8 = if n_copies == 8 {
                         u8::MAX
                     } else {
                         (1u8 << n_copies) - 1
                     };
+                    let e1_mask = &st.e1_mask;
+                    let e2_mask = &st.e2_mask;
 
                     for (off, &ts) in level_states.iter().enumerate() {
-                        let cn1 = c_nodes[ts.e1()];
-                        let mut cand_mask = 0u8;
-                        for (c, &n1) in n1s.iter().enumerate().take(n_copies) {
-                            let bit = 1u8 << c;
-                            if (done_mask & bit) == 0 && n1 == cn1 {
-                                cand_mask |= bit;
+                        let hit = e1_mask[ts.e1()] & e2_mask[ts.e2()] & active_mask;
+                        if hit == 0 {
+                            continue;
+                        }
+                        let val = ts.val() as f64;
+                        let abs_idx = range.start + off;
+                        let mut bits = hit;
+                        while bits != 0 {
+                            let c = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            sums[c] += val;
+                            if d[c] <= sums[c] {
+                                chosen[c] = abs_idx;
+                                active_mask &= !(1u8 << c);
                             }
                         }
-                        if cand_mask != 0 {
-                            let cn2 = c_nodes[ts.e2()];
-                            let val = ts.val() as f64;
-                            let abs_idx = range.start + off;
-                            for c in 0..n_copies {
-                                let bit = 1u8 << c;
-                                if (cand_mask & bit) != 0 && n2s[c] == cn2 {
-                                    sums[c] += val;
-                                    if d[c] <= sums[c] {
-                                        states[c] = abs_idx;
-                                        done_mask |= bit;
-                                    }
-                                }
-                            }
-                            if done_mask == all_done_mask {
-                                break;
-                            }
+                        if active_mask == 0 {
+                            break;
                         }
                     }
 
-                    for (copy, &state) in states.iter().enumerate().take(n_copies) {
+                    for copy in 0..n_copies {
+                        for &e in lvl.in_edges(n1s[copy]) {
+                            st.e1_mask[e as usize] = 0;
+                        }
+                        for &e in lvl.in_edges(n2s[copy]) {
+                            st.e2_mask[e as usize] = 0;
+                        }
+                    }
+
+                    for (copy, &state) in chosen.iter().enumerate().take(n_copies) {
                         Self::apply_sampled_slices_state(
                             &lvl,
                             gl,
@@ -1791,30 +1790,26 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
             if node_val < cutoff {
                 continue;
             }
-            let out1 = lvl.out_edges(e.node1 as usize);
-            let out2 = lvl.out_edges(e.node2 as usize);
-            for &e1_u32 in out1 {
-                let edge1 = e1_u32 as usize;
-                let sym1 = lvl.edge_symbol[edge1] as usize;
+            let out1 = lvl.out_edges_packed(e.node1 as usize);
+            let out2 = lvl.out_edges_packed(e.node2 as usize);
+            for &pe1 in out1 {
+                let sym1 = pe1.sym as usize;
                 if (valid_s1 & (1u8 << sym1)) == 0 {
                     continue;
                 }
-                let nv_tp1 = node_val * lvl.cond_edge_prob[edge1];
+                let nv_tp1 = node_val * pe1.cond_prob;
                 let base = sym1 << 2;
                 let em_row = &em_cache.table[base..base + 4];
-                for &e2_u32 in out2 {
-                    let edge2 = e2_u32 as usize;
-                    let sym2 = lvl.edge_symbol[edge2] as usize;
-                    let ep = em_row[sym2];
+                for &pe2 in out2 {
+                    let ep = em_row[pe2.sym as usize];
                     if ep <= 0.0 {
                         continue;
                     }
-                    let tp2 = lvl.cond_edge_prob[edge2];
-                    let mut fwd_val = ep * (nv_tp1 * tp2);
+                    let mut fwd_val = ep * (nv_tp1 * pe2.cond_prob);
                     if fwd_val < UNDERFLOW_FLOOR && node_val > 0.0 {
                         fwd_val = UNDERFLOW_FLOOR;
                     }
-                    out_states.push(T::make(e1_u32, e2_u32, fwd_val));
+                    out_states.push(T::make(pe1.edge, pe2.edge, fwd_val));
                     value_sum += fwd_val;
                 }
             }
@@ -1851,36 +1846,86 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
             if valid_s1 != 0 {
                 if fwd_nodes.use_flat {
                     let flat_cells = &fwd_nodes.flat_cells;
-                    for e in &fwd_nodes.flat_entries {
+                    for e in &fwd_nodes.flat_entries[..fwd_nodes.size] {
                         let node_val = flat_cells[e.idx as usize].value;
                         if node_val < cutoff {
                             continue;
                         }
-                        let out1 = lvl.out_edges(e.node1 as usize);
-                        let out2 = lvl.out_edges(e.node2 as usize);
-                        for &e1_u32 in out1 {
-                            let edge1 = e1_u32 as usize;
-                            let sym1 = lvl.edge_symbol[edge1] as usize;
-                            if (valid_s1 & (1u8 << sym1)) == 0 {
-                                continue;
-                            }
-                            let nv_tp1 = node_val * lvl.cond_edge_prob[edge1];
-                            let base = sym1 << 2;
-                            let em_row = &em_cache.table[base..base + 4];
-                            for &e2_u32 in out2 {
-                                let edge2 = e2_u32 as usize;
-                                let sym2 = lvl.edge_symbol[edge2] as usize;
-                                let ep = em_row[sym2];
-                                if ep <= 0.0 {
+                        let out1 = lvl.out_edges_packed(e.node1 as usize);
+                        let out2 = lvl.out_edges_packed(e.node2 as usize);
+                        if out2.len() == 2 {
+                            let pe2_0 = out2[0];
+                            let pe2_1 = out2[1];
+                            let s2_0 = pe2_0.sym as usize;
+                            let s2_1 = pe2_1.sym as usize;
+                            for &pe1 in out1 {
+                                let sym1 = pe1.sym as usize;
+                                if (valid_s1 & (1u8 << sym1)) == 0 {
                                     continue;
                                 }
-                                let tp2 = lvl.cond_edge_prob[edge2];
-                                let mut fwd_val = ep * (nv_tp1 * tp2);
+                                let nv_tp1 = node_val * pe1.cond_prob;
+                                let base = sym1 << 2;
+                                let em_row = &em_cache.table[base..base + 4];
+                                let ep0 = em_row[s2_0];
+                                if ep0 > 0.0 {
+                                    let mut fwd_val = ep0 * (nv_tp1 * pe2_0.cond_prob);
+                                    if fwd_val < UNDERFLOW_FLOOR && node_val > 0.0 {
+                                        fwd_val = UNDERFLOW_FLOOR;
+                                    }
+                                    out_states.push(T::make(pe1.edge, pe2_0.edge, fwd_val));
+                                    value_sum += fwd_val;
+                                }
+                                let ep1 = em_row[s2_1];
+                                if ep1 > 0.0 {
+                                    let mut fwd_val = ep1 * (nv_tp1 * pe2_1.cond_prob);
+                                    if fwd_val < UNDERFLOW_FLOOR && node_val > 0.0 {
+                                        fwd_val = UNDERFLOW_FLOOR;
+                                    }
+                                    out_states.push(T::make(pe1.edge, pe2_1.edge, fwd_val));
+                                    value_sum += fwd_val;
+                                }
+                            }
+                        } else if out2.len() == 1 {
+                            let pe2_0 = out2[0];
+                            let s2_0 = pe2_0.sym as usize;
+                            for &pe1 in out1 {
+                                let sym1 = pe1.sym as usize;
+                                if (valid_s1 & (1u8 << sym1)) == 0 {
+                                    continue;
+                                }
+                                let ep0 = em_cache.table[(sym1 << 2) + s2_0];
+                                if ep0 <= 0.0 {
+                                    continue;
+                                }
+                                let nv_tp1 = node_val * pe1.cond_prob;
+                                let mut fwd_val = ep0 * (nv_tp1 * pe2_0.cond_prob);
                                 if fwd_val < UNDERFLOW_FLOOR && node_val > 0.0 {
                                     fwd_val = UNDERFLOW_FLOOR;
                                 }
-                                out_states.push(T::make(e1_u32, e2_u32, fwd_val));
+                                out_states.push(T::make(pe1.edge, pe2_0.edge, fwd_val));
                                 value_sum += fwd_val;
+                            }
+                        } else {
+                            for &pe1 in out1 {
+                                let sym1 = pe1.sym as usize;
+                                if (valid_s1 & (1u8 << sym1)) == 0 {
+                                    continue;
+                                }
+                                let nv_tp1 = node_val * pe1.cond_prob;
+                                let base = sym1 << 2;
+                                let em_row = &em_cache.table[base..base + 4];
+                                for &pe2 in out2 {
+                                    let ep = em_row[pe2.sym as usize];
+                                    if ep <= 0.0 {
+                                        continue;
+                                    }
+                                    let mut fwd_val = ep * (nv_tp1 * pe2.cond_prob);
+                                    if fwd_val < UNDERFLOW_FLOOR && node_val > 0.0 {
+                                        fwd_val = UNDERFLOW_FLOOR;
+                                    }
+                                    out_states.push(T::make(pe1.edge, pe2.edge, fwd_val));
+                                    value_sum += fwd_val;
+                                }
                             }
                         }
                     }
@@ -1903,25 +1948,21 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
                 }
                 let node1 = fwd_nodes.enum_node1(j);
                 let node2 = fwd_nodes.enum_node2(j);
-                let out1 = lvl.out_edges(node1);
-                let out2 = lvl.out_edges(node2);
-                for &e1_u32 in out1 {
-                    let edge1 = e1_u32 as usize;
-                    let sym1 = lvl.edge_symbol[edge1] as usize;
-                    let nv_tp1 = node_val * lvl.cond_edge_prob[edge1];
-                    for &e2_u32 in out2 {
-                        let edge2 = e2_u32 as usize;
-                        let sym2 = lvl.edge_symbol[edge2] as usize;
-                        let ep = gl.gl(marker, sample, sym1, sym2);
+                let out1 = lvl.out_edges_packed(node1);
+                let out2 = lvl.out_edges_packed(node2);
+                for &pe1 in out1 {
+                    let sym1 = pe1.sym as usize;
+                    let nv_tp1 = node_val * pe1.cond_prob;
+                    for &pe2 in out2 {
+                        let ep = gl.gl(marker, sample, sym1, pe2.sym as usize);
                         if ep <= 0.0 {
                             continue;
                         }
-                        let tp2 = lvl.cond_edge_prob[edge2];
-                        let mut fwd_val = ep * (nv_tp1 * tp2);
+                        let mut fwd_val = ep * (nv_tp1 * pe2.cond_prob);
                         if fwd_val < UNDERFLOW_FLOOR && node_val > 0.0 {
                             fwd_val = UNDERFLOW_FLOOR;
                         }
-                        out_states.push(T::make(e1_u32, e2_u32, fwd_val));
+                        out_states.push(T::make(pe1.edge, pe2.edge, fwd_val));
                         value_sum += fwd_val;
                     }
                 }
@@ -1937,19 +1978,16 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
                 }
                 let node1 = fwd_nodes.enum_node1(j);
                 let node2 = fwd_nodes.enum_node2(j);
-                let out1 = lvl.out_edges(node1);
-                let out2 = lvl.out_edges(node2);
-                for &e1_u32 in out1 {
-                    let edge1 = e1_u32 as usize;
-                    let nv_tp1 = node_val * lvl.cond_edge_prob[edge1];
-                    for &e2_u32 in out2 {
-                        let edge2 = e2_u32 as usize;
-                        let tp2 = lvl.cond_edge_prob[edge2];
-                        let mut fwd_val = nv_tp1 * tp2;
+                let out1 = lvl.out_edges_packed(node1);
+                let out2 = lvl.out_edges_packed(node2);
+                for &pe1 in out1 {
+                    let nv_tp1 = node_val * pe1.cond_prob;
+                    for &pe2 in out2 {
+                        let mut fwd_val = nv_tp1 * pe2.cond_prob;
                         if fwd_val < UNDERFLOW_FLOOR && node_val > 0.0 {
                             fwd_val = UNDERFLOW_FLOOR;
                         }
-                        out_states.push(T::make(e1_u32, e2_u32, fwd_val));
+                        out_states.push(T::make(pe1.edge, pe2.edge, fwd_val));
                         value_sum += fwd_val;
                     }
                 }
@@ -1975,7 +2013,7 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
             let em_cache = EmCache::new(gl, marker, sample);
 
             let cutoff = if fwd_nodes.size() > 1 {
-                BEAM_REL_CUTOFF * fwd_nodes.max_value()
+                adaptive_beam_rel_cutoff(fwd_nodes.size()) * fwd_nodes.max_value()
             } else {
                 0.0
             };

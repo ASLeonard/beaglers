@@ -6,7 +6,7 @@ use beaglers::core::{
 use beaglers::gl::{
     ConsensusPhaser, Dag, GenotypeValues, GlPipelineContext, GlView, HapPair,
     LinkageEquilibriumDag, MergeableDag, RecombSingleBaum, RecombSingleNodes, RestrictedDag,
-    SingleBaum, SingleNodes, gl_phase_window_with_ctx,
+    SingleBaum, SingleNodes, gl_call_unphased_window_with_ctx, gl_phase_window_with_ctx,
 };
 use std::sync::Arc;
 
@@ -1209,4 +1209,229 @@ fn consensus_phaser_run_with_gv_anchors_overlap_and_bridges_noisy_het() {
     assert_eq!((hp.allele1(2), hp.allele2(2)), (1, 0));
     // Marker 5 bridges across noisy/inconsistent markers 3 and 4 without flipping.
     assert_eq!((hp.allele1(5), hp.allele2(5)), (1, 0));
+}
+
+#[test]
+fn dag_balanced_multi_chunk_frontier_cascade_and_thread_invariance() {
+    let n_markers = 5_200;
+    let markers = make_markers(n_markers, Some(17));
+    let n_samples = 260; // 520 haps -> balanced 10-chunk cohort regime
+    let n_haps = 2 * n_samples;
+    let samples = Arc::new(
+        SampleTable::all_diploid((0..n_samples).map(|i| format!("C{i}")).collect()).unwrap(),
+    );
+
+    let mut rng = fastrand::Rng::with_seed(424242);
+    let n_founders = 12;
+    let mut founders = vec![vec![0u8; n_markers]; n_founders];
+    for f in &mut founders {
+        for (m, dst) in f.iter_mut().enumerate() {
+            *dst = rng.usize(0..markers.n_alleles(m) as usize) as u8;
+        }
+    }
+    // Insert long shared founder blocks crossing multiple 520-marker chunk boundaries
+    // (boundaries at 520, 1040, 1560, 2080, 2600, 3120, 3640, 4160, 4680) to trigger
+    // both (dp, sym) slot conflicts and multi-round frontier cascades.
+    let records: Vec<RefRecord> = (0..n_markers)
+        .map(|m| {
+            let mut row = vec![0u8; n_haps];
+            let in_shared_span = (350..1_350).contains(&m) || (2_400..3_450).contains(&m);
+            for (h, dst) in row.iter_mut().enumerate() {
+                if in_shared_span && h < 420 {
+                    *dst = (m % markers.n_alleles(m) as usize) as u8;
+                } else {
+                    let switch_blk = (m / 113 + h / 19) % n_founders;
+                    *dst = founders[(h + switch_blk) % n_founders][m];
+                }
+            }
+            RefRecord::dense_from_alleles(markers.n_alleles(m), &row)
+        })
+        .collect();
+    let panel = RefPanel::new(markers, samples, records).unwrap();
+
+    for reversed in [false, true] {
+        let build_on_threads = |threads: usize| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| MergeableDag::from_ref_panel(&panel, 0.8, 500, reversed).unwrap())
+        };
+
+        let dag1 = build_on_threads(1);
+        assert_eq!(dag1.n_levels(), n_markers);
+        assert_eq!(dag1.n_parent_nodes(0), 1);
+
+        for lvl in 0..n_markers {
+            if lvl + 1 < n_markers {
+                assert_eq!(dag1.n_child_nodes(lvl), dag1.n_parent_nodes(lvl + 1));
+            }
+            for p in 0..dag1.n_parent_nodes(lvl) {
+                let mut prob_sum = 0.0f32;
+                for oe in 0..dag1.n_out_edges(lvl, p) {
+                    let e = dag1.out_edge(lvl, p, oe);
+                    prob_sum += dag1.cond_edge_prob(lvl, e);
+                }
+                assert!(
+                    (prob_sum - 1.0).abs() < 1e-4,
+                    "reversed={reversed} lvl={lvl} p={p} prob_sum={prob_sum}"
+                );
+            }
+        }
+        for h in 0..n_haps {
+            let mut node = 0usize;
+            for lvl in 0..n_markers {
+                let pm = if reversed { n_markers - 1 - lvl } else { lvl };
+                let al = panel.allele(pm, h) as usize;
+                let e = dag1
+                    .out_edge_by_symbol(lvl, node, al)
+                    .expect("haplotype path broken across balanced stitched boundary");
+                node = dag1.child_node(lvl, e);
+            }
+        }
+
+        for threads in [2usize, 4, 10] {
+            let dagn = build_on_threads(threads);
+            assert_eq!(dag1.pos_array(), dagn.pos_array());
+            for lvl in 0..n_markers {
+                assert_eq!(dag1.n_parent_nodes(lvl), dagn.n_parent_nodes(lvl));
+                assert_eq!(dag1.n_child_nodes(lvl), dagn.n_child_nodes(lvl));
+                for p in 0..dag1.n_parent_nodes(lvl) {
+                    let oe1 = dag1.n_out_edges(lvl, p);
+                    assert_eq!(oe1, dagn.n_out_edges(lvl, p));
+                    for k in 0..oe1 {
+                        let e1 = dag1.out_edge(lvl, p, k);
+                        let en = dagn.out_edge(lvl, p, k);
+                        assert_eq!(dag1.symbol(lvl, e1), dagn.symbol(lvl, en));
+                        assert_eq!(dag1.child_node(lvl, e1), dagn.child_node(lvl, en));
+                        assert_eq!(
+                            dag1.cond_edge_prob(lvl, e1).to_bits(),
+                            dagn.cond_edge_prob(lvl, en).to_bits()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn gl_call_unphased_window_thread_invariance_and_haploid_safety() {
+    use beaglers::core::{ChromIds, HaploidRegions};
+    use std::io::Cursor;
+
+    let mut chrom_ids = ChromIds::new();
+    let cx = chrom_ids.get_or_insert("chrX").unwrap();
+    let n_markers = 48usize;
+    let n_samples = 12usize;
+    let mut mt = MarkerTable::new();
+    for m in 0..n_markers {
+        let pos = ((m + 1) * 1000) as u32;
+        if m % 9 == 1 {
+            mt.push(cx, pos, -1, &format!("x{m}"), "A", &["G", "T"], None)
+                .unwrap();
+        } else {
+            mt.push(cx, pos, -1, &format!("x{m}"), "A", &["G"], None)
+                .unwrap();
+        }
+    }
+    let markers = Arc::new(mt);
+    let ids: Vec<String> = (0..n_samples).map(|i| format!("S{i}")).collect();
+    let mut samples = SampleTable::all_diploid(ids).unwrap();
+    let mut sex_tsv = String::from("IID\tSEX\n");
+    for s in 0..n_samples {
+        let sex = if s < 6 { 2 } else { 1 };
+        sex_tsv.push_str(&format!("S{s}\t{sex}\n"));
+    }
+    samples
+        .apply_sex_map_reader(Cursor::new(sex_tsv), "test_sex")
+        .unwrap();
+    let samples = Arc::new(samples);
+
+    let mut gl_builder = GlMatrix::builder(markers.clone(), samples.clone());
+    let mut rng = fastrand::Rng::with_seed(91827);
+    for m in 0..n_markers {
+        let n_gt = markers.n_genotypes(m) as usize;
+        let mut pls = vec![0u8; n_samples * n_gt];
+        for s in 0..n_samples {
+            let best = rng.usize(0..n_gt);
+            for g in 0..n_gt {
+                pls[s * n_gt + g] = if g == best { 0 } else { 12 };
+            }
+        }
+        gl_builder.push_marker_pls(&pls).unwrap();
+    }
+    let gl = gl_builder.build().unwrap();
+    let idx = MarkerIndices::target_only(0, n_markers, n_markers).unwrap();
+    let window = Window::new(
+        Arc::new(GeneticMap::default()),
+        1,
+        true,
+        idx,
+        None,
+        Some(gl),
+        None,
+    )
+    .unwrap();
+    let (haploid_raw, _) = HaploidRegions::from_specs_with_files(&["chrX".to_owned()]).unwrap();
+    let haploid_regions = haploid_raw.resolve_with_chrom_ids(&chrom_ids);
+    let ped = Pedigree::unrelated(n_samples);
+
+    for (gl_burnin_its, gl_phase_its, gl_niterations) in [(2, 3, 2), (2, 2, 0), (0, 0, 0)] {
+        let cfg = Config {
+            nsamples: 4,
+            gl_burnin_its,
+            gl_phase_its,
+            gl_niterations,
+            seed: 55123,
+            haploid_regions: haploid_regions.clone(),
+            ..Config::default()
+        };
+        let run_on = |threads: usize| -> Vec<f32> {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let mut ctx = GlPipelineContext::default();
+                let gv = gl_call_unphased_window_with_ctx(&cfg, &ped, &window, &mut ctx).unwrap();
+                let mut out = Vec::new();
+                for m in 0..n_markers {
+                    let n_al = markers.n_alleles(m) as usize;
+                    for s in 0..n_samples {
+                        let raw = gv.raw_probs(m, s);
+                        let sum: f32 = raw.iter().sum();
+                        assert!(sum > 0.0 && sum.is_finite());
+                        if samples.is_hemizygous(s) {
+                            for a2 in 0..n_al {
+                                for a1 in 0..a2 {
+                                    let gi = beaglers::core::genotype_index(a1, a2);
+                                    assert_eq!(
+                                        raw[gi], 0.0,
+                                        "hemi sample {s} marker {m} got het posterior"
+                                    );
+                                }
+                            }
+                        }
+                        out.extend_from_slice(raw);
+                    }
+                }
+                out
+            })
+        };
+        let p1 = run_on(1);
+        let p4 = run_on(4);
+        assert_eq!(
+            p1.len(),
+            p4.len(),
+            "length mismatch for ({gl_burnin_its},{gl_phase_its},{gl_niterations})"
+        );
+        for (i, (&a, &b)) in p1.iter().zip(p4.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "posterior mismatch at {i} for ({gl_burnin_its},{gl_phase_its},{gl_niterations}): {a} vs {b}"
+            );
+        }
+    }
 }

@@ -188,6 +188,53 @@ fn try_scan_biallelic_diploid_gt0(line: &[u8], cur: &mut usize) -> Option<(i16, 
     }
 }
 
+#[inline(always)]
+fn try_scan_biallelic_haploid_gt0(line: &[u8], cur: &mut usize) -> Option<(i16, i16, bool, bool)> {
+    let pos = *cur;
+    let rem = line.get(pos..)?;
+    if rem.is_empty() {
+        return None;
+    }
+    let res = match rem[0] {
+        b'0' => (0, 0, true, true),
+        b'1' => (1, 1, true, true),
+        b'.' => (-1, -1, false, false),
+        _ => return None,
+    };
+    if rem.len() == 1 {
+        *cur = line.len() + 1;
+        return Some(res);
+    }
+    match rem[1] {
+        b'\t' => {
+            *cur = pos + 2;
+            Some(res)
+        }
+        b':' => {
+            match memchr(b'\t', &rem[2..]) {
+                Some(rel) => *cur = pos + 2 + rel + 1,
+                None => *cur = line.len() + 1,
+            }
+            Some(res)
+        }
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn try_scan_biallelic_any_gt0(
+    line: &[u8],
+    cur: &mut usize,
+    is_diploid: bool,
+) -> Option<(i16, i16, bool, bool)> {
+    if is_diploid
+        && let Some((a1, a2, is_p)) = try_scan_biallelic_diploid_gt0(line, cur)
+    {
+        return Some((a1, a2, is_p, false));
+    }
+    try_scan_biallelic_haploid_gt0(line, cur)
+}
+
 #[inline]
 fn parse_gt_subfield(gt: &[u8], n_alleles: u16, is_diploid: bool) -> Result<(i16, i16, bool)> {
     if is_diploid {
@@ -510,6 +557,9 @@ fn detect_diploid_flags(
 pub struct VcfTargetReader {
     stream: VcfLineStream,
     pedigree: Option<Pedigree>,
+    decoded_queue: VecDeque<TargetRecord>,
+    raw_batch: Vec<(MarkerMeta, FormatIndices, usize, Vec<u8>)>,
+    line_pool: Vec<Vec<u8>>,
 }
 
 impl VcfTargetReader {
@@ -541,7 +591,81 @@ impl VcfTargetReader {
         Ok(Self {
             stream,
             pedigree,
+            decoded_queue: VecDeque::with_capacity(256),
+            raw_batch: Vec::with_capacity(256),
+            line_pool: Vec::new(),
         })
+    }
+
+    fn fill_decoded_queue(&mut self) -> Result<()> {
+        const MAX_BATCH_RECS: usize = 256;
+        const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
+
+        self.raw_batch.clear();
+        let mut batch_bytes = 0usize;
+        while self.raw_batch.len() < MAX_BATCH_RECS && batch_bytes < MAX_BATCH_BYTES {
+            let Some((marker, fmt, cur)) = self.stream.next_accepted_line()? else {
+                break;
+            };
+            let line = std::mem::replace(
+                &mut self.stream.line_buf,
+                self.line_pool.pop().unwrap_or_default(),
+            );
+            batch_bytes += line.len();
+            self.raw_batch.push((marker, fmt, cur, line));
+        }
+        if self.raw_batch.is_empty() {
+            return Ok(());
+        }
+
+        let samples_tbl = &self.stream.samples;
+        let unfiltered_n_samples = self.stream.unfiltered_n_samples;
+        let all_samples_included = self.stream.all_samples_included;
+        let included_sample_mask = &self.stream.included_sample_mask;
+
+        let decoded: Vec<Result<TargetRecord>> =
+            if self.raw_batch.len() > 1 && rayon::current_num_threads() > 1 {
+                self.raw_batch
+                    .par_iter()
+                    .map(|(marker, fmt, cur, line)| {
+                        decode_vcf_target_record(
+                            marker,
+                            *fmt,
+                            *cur,
+                            line,
+                            samples_tbl,
+                            unfiltered_n_samples,
+                            all_samples_included,
+                            included_sample_mask,
+                        )
+                    })
+                    .collect()
+            } else {
+                self.raw_batch
+                    .iter()
+                    .map(|(marker, fmt, cur, line)| {
+                        decode_vcf_target_record(
+                            marker,
+                            *fmt,
+                            *cur,
+                            line,
+                            samples_tbl,
+                            unfiltered_n_samples,
+                            all_samples_included,
+                            included_sample_mask,
+                        )
+                    })
+                    .collect()
+            };
+
+        for (_, _, _, mut line) in self.raw_batch.drain(..) {
+            line.clear();
+            self.line_pool.push(line);
+        }
+        for rec in decoded {
+            self.decoded_queue.push_back(rec?);
+        }
+        Ok(())
     }
 
     /// Reads all remaining VCF records into a single `TargetGT`.
@@ -555,6 +679,101 @@ impl VcfTargetReader {
         }
         build_target_gt(&recs, Arc::clone(&self.stream.samples))
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_vcf_target_record(
+    marker: &MarkerMeta,
+    fmt: FormatIndices,
+    mut cur: usize,
+    line: &[u8],
+    samples_tbl: &SampleTable,
+    unfiltered_n_samples: usize,
+    all_samples_included: bool,
+    included_sample_mask: &[bool],
+) -> Result<TargetRecord> {
+    let gt_idx = fmt.gt.ok_or_else(|| {
+        anyhow::anyhow!(
+            "VCF record at {}:{} lacks GT FORMAT field",
+            marker.chrom_idx,
+            marker.pos
+        )
+    })?;
+    let n_out = samples_tbl.len();
+    let all_dip = samples_tbl.is_all_diploid();
+    let fast_gt0 = all_samples_included && marker.n_alleles == 2 && gt_idx == 0;
+
+    let row = if marker.n_alleles <= 2 {
+        let mut builder = crate::core::BiallelicRowBuilder::new(n_out);
+        if fast_gt0 && all_dip {
+            for s in 0..n_out {
+                let (a1, a2, is_p) = match try_scan_biallelic_diploid_gt0(line, &mut cur) {
+                    Some(v) => v,
+                    None => {
+                        let cell = next_tab_slice(line, &mut cur)?;
+                        let gt = extract_colon_subfield(cell, 0);
+                        parse_gt_subfield(gt, marker.n_alleles, true)?
+                    }
+                };
+                builder.push(s, a1, a2, is_p);
+            }
+        } else if fast_gt0 {
+            for s in 0..n_out {
+                let is_dip = samples_tbl.is_diploid(s);
+                let (a1, a2, is_p) = match try_scan_biallelic_any_gt0(line, &mut cur, is_dip) {
+                    Some((a1, a2, is_p, _)) => (a1, a2, is_p),
+                    None => {
+                        let cell = next_tab_slice(line, &mut cur)?;
+                        let gt = extract_colon_subfield(cell, 0);
+                        parse_gt_subfield(gt, marker.n_alleles, is_dip)?
+                    }
+                };
+                builder.push(s, a1, a2, is_p);
+            }
+        } else {
+            let mut out_s = 0usize;
+            for &included in included_sample_mask.iter().take(unfiltered_n_samples) {
+                let cell = next_tab_slice(line, &mut cur)?;
+                if !all_samples_included && !included {
+                    continue;
+                }
+                let gt = extract_colon_subfield(cell, gt_idx);
+                let is_dip = samples_tbl.is_diploid(out_s);
+                let (a1, a2, is_p) = parse_gt_subfield(gt, marker.n_alleles, is_dip)?;
+                builder.push(out_s, a1, a2, is_p);
+                out_s += 1;
+            }
+        }
+        Arc::new(builder.finish())
+    } else {
+        let mut alleles = Vec::with_capacity(n_out * 2);
+        let mut phased = crate::core::BitArray::new(n_out);
+        let mut out_s = 0usize;
+        for &included in included_sample_mask.iter().take(unfiltered_n_samples) {
+            let cell = next_tab_slice(line, &mut cur)?;
+            if !all_samples_included && !included {
+                continue;
+            }
+            let gt = extract_colon_subfield(cell, gt_idx);
+            let is_dip = samples_tbl.is_diploid(out_s);
+            let (a1, a2, is_p) = parse_gt_subfield(gt, marker.n_alleles, is_dip)?;
+            alleles.push(a1);
+            alleles.push(a2);
+            if is_p {
+                phased.set(out_s);
+            }
+            out_s += 1;
+        }
+        Arc::new(crate::core::TargetRow::dense(alleles, phased))
+    };
+    if cur <= line.len() {
+        bail!("too many sample columns in VCF record at pos {}", marker.pos);
+    }
+
+    Ok(TargetRecord {
+        marker: marker.clone(),
+        row,
+    })
 }
 
 impl TargetRecordIter for VcfTargetReader {
@@ -579,91 +798,42 @@ impl TargetRecordIter for VcfTargetReader {
     }
 
     fn next_record(&mut self) -> Result<Option<TargetRecord>> {
-        let Some((marker, fmt, mut cur)) = self.stream.next_accepted_line()? else {
-            return Ok(None);
-        };
-        let gt_idx = fmt
-            .gt
-            .ok_or_else(|| anyhow::anyhow!("VCF record at {}:{} lacks GT FORMAT field", marker.chrom_idx, marker.pos))?;
-        let n_out = self.stream.samples.len();
-        let line = &self.stream.line_buf;
-
-        let fast_gt0 = self.stream.all_samples_included
-            && marker.n_alleles == 2
-            && gt_idx == 0
-            && self.stream.samples.is_all_diploid();
-
-        let row = if marker.n_alleles <= 2 {
-            let mut builder = crate::core::BiallelicRowBuilder::new(n_out);
-            if fast_gt0 {
-                for s in 0..n_out {
-                    let (a1, a2, is_p) = match try_scan_biallelic_diploid_gt0(line, &mut cur) {
-                        Some(v) => v,
-                        None => {
-                            let cell = next_tab_slice(line, &mut cur)?;
-                            let gt = extract_colon_subfield(cell, 0);
-                            parse_gt_subfield(gt, marker.n_alleles, true)?
-                        }
-                    };
-                    builder.push(s, a1, a2, is_p);
-                }
-            } else {
-                let mut out_s = 0usize;
-                for orig_s in 0..self.stream.unfiltered_n_samples {
-                    let cell = next_tab_slice(line, &mut cur)?;
-                    if !self.stream.all_samples_included && !self.stream.included_sample_mask[orig_s]
-                    {
-                        continue;
-                    }
-                    let gt = extract_colon_subfield(cell, gt_idx);
-                    let is_dip = self.stream.samples.is_diploid(out_s);
-                    let (a1, a2, is_p) = parse_gt_subfield(gt, marker.n_alleles, is_dip)?;
-                    builder.push(out_s, a1, a2, is_p);
-                    out_s += 1;
-                }
-            }
-            Arc::new(builder.finish())
-        } else {
-            let mut alleles = Vec::with_capacity(n_out * 2);
-            let mut phased = crate::core::BitArray::new(n_out);
-            let mut out_s = 0usize;
-            for orig_s in 0..self.stream.unfiltered_n_samples {
-                let cell = next_tab_slice(line, &mut cur)?;
-                if !self.stream.all_samples_included && !self.stream.included_sample_mask[orig_s] {
-                    continue;
-                }
-                let gt = extract_colon_subfield(cell, gt_idx);
-                let is_dip = self.stream.samples.is_diploid(out_s);
-                let (a1, a2, is_p) = parse_gt_subfield(gt, marker.n_alleles, is_dip)?;
-                alleles.push(a1);
-                alleles.push(a2);
-                if is_p {
-                    phased.set(out_s);
-                }
-                out_s += 1;
-            }
-            Arc::new(crate::core::TargetRow::dense(alleles, phased))
-        };
-        if cur <= line.len() {
-            bail!("too many sample columns in VCF record at pos {}", marker.pos);
+        if self.decoded_queue.is_empty() {
+            self.fill_decoded_queue()?;
         }
-
-        Ok(Some(TargetRecord { marker, row }))
+        Ok(self.decoded_queue.pop_front())
     }
 }
+
+type VcfRefRawItem = (
+    MarkerMeta,
+    FormatIndices,
+    usize,
+    Option<crate::core::HaploidRegionProps>,
+    Vec<u8>,
+);
 
 /// Zero-copy `&[u8]` VCF / `.vcf.gz` reader for phased reference panels (`RefPanel`).
 pub struct VcfRefReader {
     stream: VcfLineStream,
-    hap_scratch: Vec<u8>,
-    counts_scratch: Vec<usize>,
     seq_coder: RefSeqCoder,
     haploid_regions: crate::core::HaploidRegions,
     resolved_haploid_chrom_len: usize,
     resolved_haploid: crate::core::HaploidRegions,
+    raw_batch: Vec<VcfRefRawItem>,
+    line_pool: Vec<Vec<u8>>,
     warned_ref_het: bool,
     eof: bool,
     pending_err: Option<anyhow::Error>,
+}
+
+struct VcfRefDecoded {
+    marker: MarkerMeta,
+    haps: Vec<u8>,
+    counts: Vec<usize>,
+    missing_mask: Option<Arc<crate::core::BitArray>>,
+    haploid_gt_mask: Option<Arc<crate::core::BitArray>>,
+    first_het_warn: Option<(usize, u32)>,
 }
 
 impl VcfRefReader {
@@ -690,15 +860,14 @@ impl VcfRefReader {
     ) -> Result<Self> {
         let stream = VcfLineStream::open(path, chrom_ids, filters, true, io_opts)?;
         let n_samples = stream.samples.len();
-        let n_haps = n_samples * 2;
         Ok(Self {
             stream,
-            hap_scratch: Vec::with_capacity(n_haps),
-            counts_scratch: Vec::with_capacity(8),
             seq_coder: RefSeqCoder::new(n_samples),
             haploid_regions: crate::core::HaploidRegions::default(),
             resolved_haploid_chrom_len: 0,
             resolved_haploid: crate::core::HaploidRegions::default(),
+            raw_batch: Vec::with_capacity(256),
+            line_pool: Vec::new(),
             warned_ref_het: false,
             eof: false,
             pending_err: None,
@@ -733,138 +902,235 @@ impl VcfRefReader {
         build_ref_panel(&recs, Arc::clone(&self.stream.samples))
     }
 
-    fn read_next_into_coder(&mut self) -> Result<bool> {
-        let Some((marker, fmt, mut cur)) = self.stream.next_accepted_line()? else {
-            return Ok(false);
-        };
-        let gt_idx = fmt.gt.ok_or_else(|| {
-            anyhow::anyhow!("reference VCF record at pos {} lacks GT field", marker.pos)
-        })?;
-        let n_out = self.stream.samples.len();
-        let n_alleles = marker.n_alleles as usize;
-        let hap_props = self.marker_haploid_props(marker.chrom_idx, marker.pos);
-        let is_haploid = hap_props.is_some();
-        let is_female_absent = hap_props.is_some_and(|p| p.is_female_absent());
-        let is_all_1n = hap_props.is_some_and(|p| p.is_all_1n());
-        self.hap_scratch.clear();
-        self.counts_scratch.clear();
-        self.counts_scratch.resize(n_alleles, 0);
-        let mut missing_mask: Option<crate::core::BitArray> = None;
-        let mut haploid_gt_mask: Option<crate::core::BitArray> = None;
-        let line = &self.stream.line_buf;
+    fn fill_coder_batch(&mut self) -> Result<bool> {
+        const MAX_BATCH_RECS: usize = 256;
+        const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
 
-        let fast_gt0 = self.stream.all_samples_included
-            && marker.n_alleles == 2
-            && gt_idx == 0
-            && self.stream.samples.is_all_diploid()
-            && !is_haploid;
-
-        if fast_gt0 {
-            for out_s in 0..n_out {
-                let (a1, a2, is_p) = match try_scan_biallelic_diploid_gt0(line, &mut cur) {
-                    Some(v) => v,
-                    None => {
-                        let cell = next_tab_slice(line, &mut cur)?;
-                        let gt = extract_colon_subfield(cell, 0);
-                        parse_gt_subfield(gt, 2, true)?
-                    }
-                };
-                if a1 < 0 || a2 < 0 || (!is_p && a1 != a2) {
-                    bail!(
-                        "reference VCF record at pos {} contains unphased het or missing genotype for sample {}",
-                        marker.pos,
-                        self.stream.samples.id(out_s)
-                    );
-                }
-                let u1 = a1 as u8;
-                let u2 = a2 as u8;
-                self.hap_scratch.push(u1);
-                self.hap_scratch.push(u2);
-                self.counts_scratch[u1 as usize] += 1;
-                self.counts_scratch[u2 as usize] += 1;
-            }
-        } else {
-            let mut out_s = 0usize;
-            for orig_s in 0..self.stream.unfiltered_n_samples {
-                let cell = next_tab_slice(line, &mut cur)?;
-                if !self.stream.all_samples_included && !self.stream.included_sample_mask[orig_s]
-                {
-                    continue;
-                }
-                let gt = extract_colon_subfield(cell, gt_idx);
-                let is_dip = self.stream.samples.is_diploid(out_s)
-                    || self.haploid_regions.has_any_configured();
-                let (a1, a2, is_p) = parse_gt_subfield(gt, marker.n_alleles, is_dip)?;
-                let is_single_allele_gt = a1 >= 0 && !gt.contains(&b'|') && !gt.contains(&b'/');
-                if is_haploid && is_single_allele_gt {
-                    haploid_gt_mask
-                        .get_or_insert_with(|| crate::core::BitArray::new(n_out))
-                        .set(out_s);
-                }
-                if a1 < 0 || a2 < 0 {
-                    if is_female_absent && !self.stream.samples.is_hemizygous(out_s) {
-                        missing_mask
-                            .get_or_insert_with(|| crate::core::BitArray::new(n_out))
-                            .set(out_s);
-                        self.hap_scratch.push(0);
-                        self.hap_scratch.push(0);
-                        self.counts_scratch[0] += 2;
-                        out_s += 1;
-                        continue;
-                    }
-                    bail!(
-                        "reference VCF record at pos {} contains missing genotype for sample {}",
-                        marker.pos,
-                        self.stream.samples.id(out_s)
-                    );
-                }
-                let u1 = a1 as u8;
-                let mut u2 = a2 as u8;
-                if is_haploid
-                    && (is_all_1n
-                        || self.stream.samples.is_hemizygous(out_s)
-                        || (is_female_absent && !self.stream.samples.is_female(out_s)))
-                    && u1 != u2
-                {
-                    if !self.warned_ref_het {
-                        self.warned_ref_het = true;
-                        log::warn!(
-                            "Sanitizing heterozygous genotype in hemizygous reference sample {} at pos {} (keeping first allele)",
-                            self.stream.samples.id(out_s),
-                            marker.pos
-                        );
-                    }
-                    u2 = u1;
-                } else if !is_p && u1 != u2 {
-                    bail!(
-                        "reference VCF record at pos {} contains unphased heterozygous genotype for sample {}",
-                        marker.pos,
-                        self.stream.samples.id(out_s)
-                    );
-                }
-                self.hap_scratch.push(u1);
-                self.hap_scratch.push(u2);
-                self.counts_scratch[u1 as usize] += 1;
-                self.counts_scratch[u2 as usize] += 1;
-                out_s += 1;
-            }
+        self.raw_batch.clear();
+        let mut batch_bytes = 0usize;
+        while self.raw_batch.len() < MAX_BATCH_RECS && batch_bytes < MAX_BATCH_BYTES {
+            let Some((marker, fmt, cur)) = self.stream.next_accepted_line()? else {
+                break;
+            };
+            let hap_props = self.marker_haploid_props(marker.chrom_idx, marker.pos);
+            let line = std::mem::replace(
+                &mut self.stream.line_buf,
+                self.line_pool.pop().unwrap_or_default(),
+            );
+            batch_bytes += line.len();
+            self.raw_batch.push((marker, fmt, cur, hap_props, line));
         }
-        if cur <= line.len() {
-            bail!(
-                "too many sample columns in reference VCF record at pos {}",
-                marker.pos
+        if self.raw_batch.is_empty() {
+            return Ok(false);
+        }
+
+        let samples_tbl = &self.stream.samples;
+        let unfiltered_n_samples = self.stream.unfiltered_n_samples;
+        let all_samples_included = self.stream.all_samples_included;
+        let included_sample_mask = &self.stream.included_sample_mask;
+        let has_haploid_cfg = self.haploid_regions.has_any_configured();
+
+        let decoded: Vec<Result<VcfRefDecoded>> =
+            if self.raw_batch.len() > 1 && rayon::current_num_threads() > 1 {
+                self.raw_batch
+                    .par_iter()
+                    .map(|(marker, fmt, cur, hap_props, line)| {
+                        decode_vcf_ref_record(
+                            marker,
+                            *fmt,
+                            *cur,
+                            *hap_props,
+                            line,
+                            samples_tbl,
+                            unfiltered_n_samples,
+                            all_samples_included,
+                            included_sample_mask,
+                            has_haploid_cfg,
+                        )
+                    })
+                    .collect()
+            } else {
+                self.raw_batch
+                    .iter()
+                    .map(|(marker, fmt, cur, hap_props, line)| {
+                        decode_vcf_ref_record(
+                            marker,
+                            *fmt,
+                            *cur,
+                            *hap_props,
+                            line,
+                            samples_tbl,
+                            unfiltered_n_samples,
+                            all_samples_included,
+                            included_sample_mask,
+                            has_haploid_cfg,
+                        )
+                    })
+                    .collect()
+            };
+
+        for (_, _, _, _, mut line) in self.raw_batch.drain(..) {
+            line.clear();
+            self.line_pool.push(line);
+        }
+        for item in decoded {
+            let dec = item?;
+            if let Some((out_s, pos)) = dec.first_het_warn
+                && !self.warned_ref_het
+            {
+                self.warned_ref_het = true;
+                log::warn!(
+                    "Sanitizing heterozygous genotype in hemizygous reference sample {} at pos {} (keeping first allele)",
+                    self.stream.samples.id(out_s),
+                    pos
+                );
+            }
+            self.seq_coder.push_marker_with_flags(
+                dec.marker,
+                &dec.counts,
+                &dec.haps,
+                dec.missing_mask,
+                dec.haploid_gt_mask,
             );
         }
-
-        self.seq_coder.push_marker_with_flags(
-            marker,
-            &self.counts_scratch,
-            &self.hap_scratch,
-            missing_mask.map(Arc::new),
-            haploid_gt_mask.map(Arc::new),
-        );
         Ok(true)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_vcf_ref_record(
+    marker: &MarkerMeta,
+    fmt: FormatIndices,
+    mut cur: usize,
+    hap_props: Option<crate::core::HaploidRegionProps>,
+    line: &[u8],
+    samples_tbl: &SampleTable,
+    unfiltered_n_samples: usize,
+    all_samples_included: bool,
+    included_sample_mask: &[bool],
+    has_haploid_cfg: bool,
+) -> Result<VcfRefDecoded> {
+    let gt_idx = fmt.gt.ok_or_else(|| {
+        anyhow::anyhow!("reference VCF record at pos {} lacks GT field", marker.pos)
+    })?;
+    let n_out = samples_tbl.len();
+    let n_alleles = marker.n_alleles as usize;
+    let is_haploid = hap_props.is_some();
+    let is_female_absent = hap_props.is_some_and(|p| p.is_female_absent());
+    let is_all_1n = hap_props.is_some_and(|p| p.is_all_1n());
+    let mut haps = Vec::with_capacity(n_out * 2);
+    let mut counts = vec![0usize; n_alleles];
+    let mut missing_mask: Option<crate::core::BitArray> = None;
+    let mut haploid_gt_mask: Option<crate::core::BitArray> = None;
+    let mut first_het_warn: Option<(usize, u32)> = None;
+
+    let fast_gt0 = all_samples_included && marker.n_alleles == 2 && gt_idx == 0;
+    if fast_gt0 && samples_tbl.is_all_diploid() && !is_haploid {
+        for out_s in 0..n_out {
+            let (a1, a2, is_p) = match try_scan_biallelic_diploid_gt0(line, &mut cur) {
+                Some(v) => v,
+                None => {
+                    let cell = next_tab_slice(line, &mut cur)?;
+                    let gt = extract_colon_subfield(cell, 0);
+                    parse_gt_subfield(gt, 2, true)?
+                }
+            };
+            if a1 < 0 || a2 < 0 || (!is_p && a1 != a2) {
+                bail!(
+                    "reference VCF record at pos {} contains unphased het or missing genotype for sample {}",
+                    marker.pos,
+                    samples_tbl.id(out_s)
+                );
+            }
+            let u1 = a1 as u8;
+            let u2 = a2 as u8;
+            haps.push(u1);
+            haps.push(u2);
+            counts[u1 as usize] += 1;
+            counts[u2 as usize] += 1;
+        }
+    } else {
+        let mut out_s = 0usize;
+        for &included in included_sample_mask.iter().take(unfiltered_n_samples) {
+            if !all_samples_included && !included {
+                let _ = next_tab_slice(line, &mut cur)?;
+                continue;
+            }
+            let is_dip = samples_tbl.is_diploid(out_s) || has_haploid_cfg;
+            let (a1, a2, is_p, is_single_allele_gt) = if fast_gt0
+                && let Some(v) = try_scan_biallelic_any_gt0(line, &mut cur, is_dip)
+            {
+                v
+            } else {
+                let cell = next_tab_slice(line, &mut cur)?;
+                let gt = extract_colon_subfield(cell, gt_idx);
+                let (a1, a2, is_p) = parse_gt_subfield(gt, marker.n_alleles, is_dip)?;
+                let single = a1 >= 0 && !gt.contains(&b'|') && !gt.contains(&b'/');
+                (a1, a2, is_p, single)
+            };
+            if is_haploid && is_single_allele_gt {
+                haploid_gt_mask
+                    .get_or_insert_with(|| crate::core::BitArray::new(n_out))
+                    .set(out_s);
+            }
+            if a1 < 0 || a2 < 0 {
+                if is_female_absent && !samples_tbl.is_hemizygous(out_s) {
+                    missing_mask
+                        .get_or_insert_with(|| crate::core::BitArray::new(n_out))
+                        .set(out_s);
+                    haps.push(0);
+                    haps.push(0);
+                    counts[0] += 2;
+                    out_s += 1;
+                    continue;
+                }
+                bail!(
+                    "reference VCF record at pos {} contains missing genotype for sample {}",
+                    marker.pos,
+                    samples_tbl.id(out_s)
+                );
+            }
+            let u1 = a1 as u8;
+            let mut u2 = a2 as u8;
+            if is_haploid
+                && (is_all_1n
+                    || samples_tbl.is_hemizygous(out_s)
+                    || (is_female_absent && !samples_tbl.is_female(out_s)))
+                && u1 != u2
+            {
+                if first_het_warn.is_none() {
+                    first_het_warn = Some((out_s, marker.pos));
+                }
+                u2 = u1;
+            } else if !is_p && u1 != u2 {
+                bail!(
+                    "reference VCF record at pos {} contains unphased heterozygous genotype for sample {}",
+                    marker.pos,
+                    samples_tbl.id(out_s)
+                );
+            }
+            haps.push(u1);
+            haps.push(u2);
+            counts[u1 as usize] += 1;
+            counts[u2 as usize] += 1;
+            out_s += 1;
+        }
+    }
+    if cur <= line.len() {
+        bail!(
+            "too many sample columns in reference VCF record at pos {}",
+            marker.pos
+        );
+    }
+
+    Ok(VcfRefDecoded {
+        marker: marker.clone(),
+        haps,
+        counts,
+        missing_mask: missing_mask.map(Arc::new),
+        haploid_gt_mask: haploid_gt_mask.map(Arc::new),
+        first_het_warn,
+    })
 }
 
 impl RefRecordIter for VcfRefReader {
@@ -901,7 +1167,7 @@ impl RefRecordIter for VcfRefReader {
             if self.eof {
                 return Ok(None);
             }
-            match self.read_next_into_coder() {
+            match self.fill_coder_batch() {
                 Ok(true) => {}
                 Ok(false) => {
                     self.eof = true;
@@ -1472,6 +1738,7 @@ impl VcfFusedEncoder {
             && emit_ds
             && !self.write_ap
             && !self.write_gp
+            && memchr(u8::MAX, hap_alleles).is_none()
         {
             let sample_len = format_biallelic_diploid_ds_into_scratch(
                 hap_alleles,
@@ -3193,7 +3460,13 @@ pub fn format_raw_vcf_sample_cells(
             hap_alleles.len()
         );
     }
-    if n_al == 2 && has_alt && samples.is_all_diploid() && write_ds && dosages.is_some() {
+    if n_al == 2
+        && has_alt
+        && samples.is_all_diploid()
+        && write_ds
+        && dosages.is_some()
+        && memchr(u8::MAX, hap_alleles).is_none()
+    {
         let len =
             format_biallelic_diploid_ds_into_scratch(hap_alleles, dosages, n_samples, sample_scratch);
         out.extend_from_slice(&sample_scratch[..len.saturating_sub(1)]);
