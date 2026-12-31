@@ -3036,3 +3036,106 @@ fn keep_info_propagates_sv_tags_panel_prefix_and_bcf_pvar_chunk_parity() {
         "expected .bref3 warning with --keep-info, got stderr:\n{bref_stderr}"
     );
 }
+
+#[test]
+fn gl_unphased_bed_fast_path_determinism_and_concordance() {
+    let tmp = TempDir::new().unwrap();
+    let gl = fixture("targ_chr22_gl.vcf.gz");
+    let map = fixture("plink_chr22.map");
+    let truth = fixture("targ_chr22_truth.vcf.gz");
+    let bref = fixture("ref_chr22.bref3");
+
+    let out_t1 = tmp.path().join("gl_bed_t1");
+    let out_t4 = tmp.path().join("gl_bed_t4");
+    for (out, threads) in [(&out_t1, "1"), (&out_t4, "4")] {
+        let r = run_beaglers(&[
+            "--gl",
+            gl.to_str().unwrap(),
+            "--map",
+            map.to_str().unwrap(),
+            "--gl-window",
+            "140",
+            "--gl-overlap",
+            "25",
+            "--out-format",
+            "bed",
+            "--seed",
+            "12345",
+            "--threads",
+            threads,
+            "--out",
+            out.to_str().unwrap(),
+        ]);
+        assert!(
+            r.status.success(),
+            "unphased GL BED threads={threads} failed: {}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+    }
+
+    for ext in ["bed", "bim", "fam", "dr2.tsv"] {
+        assert_eq!(
+            fs::read(out_t1.with_extension(ext)).unwrap(),
+            fs::read(out_t4.with_extension(ext)).unwrap(),
+            "unphased GL BED .{ext} must be byte-identical across --threads 1 and 4"
+        );
+    }
+
+    let mut bed_r = PlinkBedReader::open(&out_t1).unwrap();
+    let bed_gt = bed_r.read_all().unwrap();
+    let (m_t, d_t) = read_vcf_positions_and_dosages(&truth);
+    let n_samples = bed_gt.n_samples();
+    let mut d_bed = Vec::with_capacity(bed_gt.n_markers() * n_samples);
+    let mut d_truth = Vec::with_capacity(bed_gt.n_markers() * n_samples);
+    let mut ti = 0usize;
+    for m in 0..bed_gt.n_markers() {
+        let pos = bed_gt.markers().pos(m);
+        while m_t[ti].0 != pos {
+            ti += 1;
+        }
+        d_truth.extend_from_slice(&d_t[ti * n_samples..(ti + 1) * n_samples]);
+        for s in 0..n_samples {
+            let a1 = bed_gt.allele(m, 2 * s);
+            let a2 = bed_gt.allele(m, 2 * s + 1);
+            d_bed.push(f64::from(a1 + a2));
+        }
+    }
+    let r2 = pearson_r2(&d_bed, &d_truth);
+    assert!(
+        r2 > 0.88,
+        "unphased GL BED concordance R^2 too low vs truth: {r2:.5}"
+    );
+
+    // Ensure --gl --ref --out-format bed still takes the phased path and imputes all ref markers.
+    let out_imp_bed = tmp.path().join("gl_ref_bed");
+    let r_imp = run_beaglers(&[
+        "--gl",
+        gl.to_str().unwrap(),
+        "--ref",
+        bref.to_str().unwrap(),
+        "--map",
+        map.to_str().unwrap(),
+        "--out-format",
+        "bed",
+        "--seed",
+        "12345",
+        "--threads",
+        "2",
+        "--out",
+        out_imp_bed.to_str().unwrap(),
+    ]);
+    assert!(
+        r_imp.status.success(),
+        "--gl --ref --out-format bed failed: {}",
+        String::from_utf8_lossy(&r_imp.stderr)
+    );
+    let bim_lines = fs::read_to_string(out_imp_bed.with_extension("bim"))
+        .unwrap()
+        .lines()
+        .count();
+    assert!(
+        bim_lines > bed_gt.n_markers(),
+        "expected imputed ref sites in --gl --ref BED output ({bim_lines} <= {})",
+        bed_gt.n_markers()
+    );
+}

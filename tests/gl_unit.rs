@@ -6,7 +6,7 @@ use beaglers::core::{
 use beaglers::gl::{
     ConsensusPhaser, Dag, GenotypeValues, GlPipelineContext, GlView, HapPair,
     LinkageEquilibriumDag, MergeableDag, RecombSingleBaum, RecombSingleNodes, RestrictedDag,
-    SingleBaum, SingleNodes, gl_phase_window_with_ctx,
+    SingleBaum, SingleNodes, gl_call_unphased_window_with_ctx, gl_phase_window_with_ctx,
 };
 use std::sync::Arc;
 
@@ -1311,6 +1311,127 @@ fn dag_balanced_multi_chunk_frontier_cascade_and_thread_invariance() {
                     }
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn gl_call_unphased_window_thread_invariance_and_haploid_safety() {
+    use beaglers::core::{ChromIds, HaploidRegions};
+    use std::io::Cursor;
+
+    let mut chrom_ids = ChromIds::new();
+    let cx = chrom_ids.get_or_insert("chrX").unwrap();
+    let n_markers = 48usize;
+    let n_samples = 12usize;
+    let mut mt = MarkerTable::new();
+    for m in 0..n_markers {
+        let pos = ((m + 1) * 1000) as u32;
+        if m % 9 == 1 {
+            mt.push(cx, pos, -1, &format!("x{m}"), "A", &["G", "T"], None)
+                .unwrap();
+        } else {
+            mt.push(cx, pos, -1, &format!("x{m}"), "A", &["G"], None)
+                .unwrap();
+        }
+    }
+    let markers = Arc::new(mt);
+    let ids: Vec<String> = (0..n_samples).map(|i| format!("S{i}")).collect();
+    let mut samples = SampleTable::all_diploid(ids).unwrap();
+    let mut sex_tsv = String::from("IID\tSEX\n");
+    for s in 0..n_samples {
+        let sex = if s < 6 { 2 } else { 1 };
+        sex_tsv.push_str(&format!("S{s}\t{sex}\n"));
+    }
+    samples
+        .apply_sex_map_reader(Cursor::new(sex_tsv), "test_sex")
+        .unwrap();
+    let samples = Arc::new(samples);
+
+    let mut gl_builder = GlMatrix::builder(markers.clone(), samples.clone());
+    let mut rng = fastrand::Rng::with_seed(91827);
+    for m in 0..n_markers {
+        let n_gt = markers.n_genotypes(m) as usize;
+        let mut pls = vec![0u8; n_samples * n_gt];
+        for s in 0..n_samples {
+            let best = rng.usize(0..n_gt);
+            for g in 0..n_gt {
+                pls[s * n_gt + g] = if g == best { 0 } else { 12 };
+            }
+        }
+        gl_builder.push_marker_pls(&pls).unwrap();
+    }
+    let gl = gl_builder.build().unwrap();
+    let idx = MarkerIndices::target_only(0, n_markers, n_markers).unwrap();
+    let window = Window::new(
+        Arc::new(GeneticMap::default()),
+        1,
+        true,
+        idx,
+        None,
+        Some(gl),
+        None,
+    )
+    .unwrap();
+    let (haploid_raw, _) = HaploidRegions::from_specs_with_files(&["chrX".to_owned()]).unwrap();
+    let haploid_regions = haploid_raw.resolve_with_chrom_ids(&chrom_ids);
+    let ped = Pedigree::unrelated(n_samples);
+
+    for (gl_burnin_its, gl_phase_its, gl_niterations) in [(2, 3, 2), (2, 2, 0), (0, 0, 0)] {
+        let cfg = Config {
+            nsamples: 4,
+            gl_burnin_its,
+            gl_phase_its,
+            gl_niterations,
+            seed: 55123,
+            haploid_regions: haploid_regions.clone(),
+            ..Config::default()
+        };
+        let run_on = |threads: usize| -> Vec<f32> {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let mut ctx = GlPipelineContext::default();
+                let gv = gl_call_unphased_window_with_ctx(&cfg, &ped, &window, &mut ctx).unwrap();
+                let mut out = Vec::new();
+                for m in 0..n_markers {
+                    let n_al = markers.n_alleles(m) as usize;
+                    for s in 0..n_samples {
+                        let raw = gv.raw_probs(m, s);
+                        let sum: f32 = raw.iter().sum();
+                        assert!(sum > 0.0 && sum.is_finite());
+                        if samples.is_hemizygous(s) {
+                            for a2 in 0..n_al {
+                                for a1 in 0..a2 {
+                                    let gi = beaglers::core::genotype_index(a1, a2);
+                                    assert_eq!(
+                                        raw[gi], 0.0,
+                                        "hemi sample {s} marker {m} got het posterior"
+                                    );
+                                }
+                            }
+                        }
+                        out.extend_from_slice(raw);
+                    }
+                }
+                out
+            })
+        };
+        let p1 = run_on(1);
+        let p4 = run_on(4);
+        assert_eq!(
+            p1.len(),
+            p4.len(),
+            "length mismatch for ({gl_burnin_its},{gl_phase_its},{gl_niterations})"
+        );
+        for (i, (&a, &b)) in p1.iter().zip(p4.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "posterior mismatch at {i} for ({gl_burnin_its},{gl_phase_its},{gl_niterations}): {a} vs {b}"
+            );
         }
     }
 }

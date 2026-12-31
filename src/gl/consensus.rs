@@ -1108,7 +1108,7 @@ impl GenotypeValues {
             is_female_absent,
             false,
             n_bio_haps,
-            Some((phased_targ, site)),
+            Some((Some(phased_targ), site)),
             scratch,
         )
     }
@@ -1118,6 +1118,31 @@ impl GenotypeValues {
         &self,
         marker: usize,
         phased_targ: &HaplotypeMatrix,
+        is_haploid_site: bool,
+        is_female_absent: bool,
+        is_all_1n: bool,
+        n_bio_haps: usize,
+        site: &mut ImputedSiteSummary,
+        scratch: &mut GvSiteScratch,
+    ) -> GvSiteStats {
+        self.process_marker(
+            marker,
+            is_haploid_site,
+            is_female_absent,
+            is_all_1n,
+            n_bio_haps,
+            Some((Some(phased_targ), site)),
+            scratch,
+        )
+    }
+
+    /// Like [`Self::populate_site_summary_all1n`], emitting unphased best-guess `(ba1, ba2)`
+    /// alleles directly when `phased_targ` is `None`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn populate_site_summary_opt_phase(
+        &self,
+        marker: usize,
+        phased_targ: Option<&HaplotypeMatrix>,
         is_haploid_site: bool,
         is_female_absent: bool,
         is_all_1n: bool,
@@ -1144,7 +1169,7 @@ impl GenotypeValues {
         is_female_absent: bool,
         is_all_1n: bool,
         n_bio_haps: usize,
-        mut out: Option<(&HaplotypeMatrix, &mut ImputedSiteSummary)>,
+        mut out: Option<(Option<&HaplotypeMatrix>, &mut ImputedSiteSummary)>,
         scratch: &mut GvSiteScratch,
     ) -> GvSiteStats {
         let n_samples = self.n_samples();
@@ -1279,11 +1304,15 @@ impl GenotypeValues {
                 sum_expected_sq += 0.5 * exp2;
                 sum_sq_expected += 0.5 * alt_dose * alt_dose;
 
-                if let Some((phased_targ, ref mut site)) = out {
-                    let pa1 = phased_targ.allele(marker, 2 * s);
-                    let pa2 = phased_targ.allele(marker, 2 * s + 1);
-                    let (oa1, oa2) = if (pa1 == ba1 && pa2 == ba2) || (pa1 == ba2 && pa2 == ba1) {
-                        (pa1, pa2)
+                if let Some((phased_targ_opt, ref mut site)) = out {
+                    let (oa1, oa2) = if let Some(phased_targ) = phased_targ_opt {
+                        let pa1 = phased_targ.allele(marker, 2 * s);
+                        let pa2 = phased_targ.allele(marker, 2 * s + 1);
+                        if (pa1 == ba1 && pa2 == ba2) || (pa1 == ba2 && pa2 == ba1) {
+                            (pa1, pa2)
+                        } else {
+                            (ba1, ba2)
+                        }
                     } else {
                         (ba1, ba2)
                     };
@@ -1466,11 +1495,15 @@ impl GenotypeValues {
                 sum_expected_sq += 0.5 * exp2;
                 sum_sq_expected += 0.5 * exp * exp;
 
-                if let Some((phased_targ, ref mut site)) = out {
-                    let pa1 = phased_targ.allele(marker, 2 * s);
-                    let pa2 = phased_targ.allele(marker, 2 * s + 1);
-                    let (oa1, oa2) = if (pa1 == ba1 && pa2 == ba2) || (pa1 == ba2 && pa2 == ba1) {
-                        (pa1, pa2)
+                if let Some((phased_targ_opt, ref mut site)) = out {
+                    let (oa1, oa2) = if let Some(phased_targ) = phased_targ_opt {
+                        let pa1 = phased_targ.allele(marker, 2 * s);
+                        let pa2 = phased_targ.allele(marker, 2 * s + 1);
+                        if (pa1 == ba1 && pa2 == ba2) || (pa1 == ba2 && pa2 == ba1) {
+                            (pa1, pa2)
+                        } else {
+                            (ba1, ba2)
+                        }
                     } else {
                         (ba1, ba2)
                     };

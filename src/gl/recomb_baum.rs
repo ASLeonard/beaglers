@@ -1318,6 +1318,7 @@ struct IbsQueryScratch {
 pub struct PermittedStates {
     all_edges: bool,
     has_ext_self: bool,
+    sparse_supplement: bool,
     top_fallback_cap: u8,
     ext_self_edges1: Vec<u32>,
     ext_self_edges2: Vec<u32>,
@@ -1346,6 +1347,7 @@ impl PermittedStates {
         Self {
             all_edges: true,
             has_ext_self: false,
+            sparse_supplement: true,
             top_fallback_cap: 0,
             ext_self_edges1: Vec::new(),
             ext_self_edges2: Vec::new(),
@@ -1381,6 +1383,11 @@ impl PermittedStates {
         self.all_edges = false;
         self.has_ext_self = false;
         self.top_fallback_cap = cap.clamp(1, EMPTY_IBS_FALLBACK_CAP) as u8;
+    }
+
+    #[inline]
+    pub(crate) fn set_sparse_supplement(&mut self, enable: bool) {
+        self.sparse_supplement = enable;
     }
 
     #[inline]
@@ -1510,12 +1517,15 @@ impl PermittedStates {
             } else {
                 16
             }
-        } else {
+        } else if self.sparse_supplement {
             MIN_PERMITTED_EDGES
+        } else {
+            1
         };
-        if self.edges1.len() < min_edges {
+        if self.edges1.is_empty() || self.edges1.len() < min_edges {
+            let target = min_edges.max(MIN_PERMITTED_EDGES);
             for &e in rdag.top_fallback_edges(marker) {
-                if self.edges1.len() >= min_edges {
+                if self.edges1.len() >= target {
                     break;
                 }
                 if self.stamp1[e as usize] != stamp_gen {
@@ -1527,9 +1537,10 @@ impl PermittedStates {
         if self.edges1.len() > 1 {
             self.edges1.sort_unstable();
         }
-        if self.edges2.len() < min_edges {
+        if self.edges2.is_empty() || self.edges2.len() < min_edges {
+            let target = min_edges.max(MIN_PERMITTED_EDGES);
             for &e in rdag.top_fallback_edges(marker) {
-                if self.edges2.len() >= min_edges {
+                if self.edges2.len() >= target {
                     break;
                 }
                 if self.stamp2[e as usize] != stamp_gen {
@@ -1774,7 +1785,29 @@ impl<'a> RecombSingleBaum<'a> {
         let visited = trace.total_states();
         match gt_sink {
             GtProbSink::None => {
-                Self::run_backward_sample(rdag, gl, p_recomb, sample, n_copies, trace, sample_state);
+                if n_copies > 0 {
+                    Self::run_backward_sample(
+                        rdag,
+                        gl,
+                        p_recomb,
+                        sample,
+                        n_copies,
+                        trace,
+                        sample_state,
+                    );
+                }
+            }
+            _ if n_copies == 0 => {
+                Self::run_backward_gp(
+                    rdag,
+                    gl,
+                    p_recomb,
+                    sample,
+                    trace,
+                    bwd_nodes,
+                    bwd_scratch,
+                    &mut gt_sink,
+                );
             }
             _ if gl.n_samples() < 2 * rayon::current_num_threads() => {
                 rayon::join(

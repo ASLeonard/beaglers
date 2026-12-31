@@ -21,6 +21,9 @@ const TARGET_CHUNKS_HI: usize = 96;
 const COHORT_MAX_LOOKAHEAD: usize = 1000;
 const COHORT_ZERO_INIT_DEPTH: usize = 250;
 const COHORT_INTERIOR_INIT_DEPTH: usize = 128;
+const COMPACT_INIT_DEPTH: usize = 24;
+const COMPACT_MAX_LOOKAHEAD: usize = 200;
+const COMPACT_BURNIN_LEN: usize = 200;
 const MAX_FLAT_ALLELE_BYTES: usize = 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +47,27 @@ enum DagChunkPlan {
 }
 
 #[inline]
-fn select_dag_chunk_plan(n_markers: usize, n_haps: usize) -> DagChunkPlan {
+fn select_dag_chunk_plan(n_markers: usize, n_haps: usize, n_init_levels: usize) -> DagChunkPlan {
+    if n_init_levels <= COMPACT_INIT_DEPTH {
+        if n_markers < 512 {
+            return DagChunkPlan::Sequential;
+        }
+        let max_chunk = 100_000usize.div_ceil(TARGET_CHUNKS_HI);
+        let ideal_chunk = (n_markers / TARGET_CHUNKS_HI).clamp(384, max_chunk);
+        let n_chunks = ((n_markers + ideal_chunk / 2) / ideal_chunk).max(1);
+        if n_chunks <= 1 {
+            return DagChunkPlan::Sequential;
+        }
+        let init_depth = n_init_levels.max(MIN_DEPTH);
+        return DagChunkPlan::Balanced {
+            n_chunks,
+            burnin_len: COMPACT_BURNIN_LEN,
+            max_lookahead: COMPACT_MAX_LOOKAHEAD,
+            zero_init_depth: init_depth,
+            interior_init_depth: init_depth,
+        };
+    }
+
     let min_chunk = if n_haps < 500 {
         if n_markers < 1536 {
             return DagChunkPlan::Sequential;
@@ -1096,7 +1119,10 @@ impl MergeableDag {
         let weights = vec![1.0f32; n_haps];
         let n_markers = ref_panel.n_markers();
         let total_bytes = n_markers.saturating_mul(n_haps);
-        if !matches!(select_dag_chunk_plan(n_markers, n_haps), DagChunkPlan::Sequential)
+        if !matches!(
+            select_dag_chunk_plan(n_markers, n_haps, n_init_levels),
+            DagChunkPlan::Sequential
+        )
             && n_haps > 0
             && total_bytes <= MAX_FLAT_ALLELE_BYTES
         {
@@ -1168,7 +1194,10 @@ impl MergeableDag {
 
         let n_markers = markers.len();
         let total_bytes = n_markers.saturating_mul(n_haps);
-        if !matches!(select_dag_chunk_plan(n_markers, n_haps), DagChunkPlan::Sequential)
+        if !matches!(
+            select_dag_chunk_plan(n_markers, n_haps, n_init_levels),
+            DagChunkPlan::Sequential
+        )
             && n_haps > 0
             && total_bytes <= MAX_FLAT_ALLELE_BYTES
         {
@@ -1286,7 +1315,7 @@ impl MergeableDag {
     {
         let n_markers = markers.len();
         let (chunks, burnin_len, max_lookahead, zero_init_depth, interior_init_depth) =
-            match select_dag_chunk_plan(n_markers, n_haps) {
+            match select_dag_chunk_plan(n_markers, n_haps, n_init_levels) {
                 DagChunkPlan::Sequential => {
                     return Self::build(
                         markers,

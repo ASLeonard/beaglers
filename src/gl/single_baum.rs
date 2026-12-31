@@ -14,9 +14,8 @@ const HASH_INIT_CAPACITY: usize = 1usize << 10;
 fn adaptive_beam_rel_cutoff(n_active: usize) -> f32 {
     match n_active {
         0..=1 => 0.0,
-        2..=64 => 1e-12,
-        65..=256 => 1e-9,
-        257..=1024 => 1e-7,
+        2..=32 => 1e-12,
+        33..=128 => 1e-8,
         _ => 1e-6,
     }
 }
@@ -1014,7 +1013,20 @@ impl<'a, D: Dag> SingleBaum<'a, D> {
         let visited = trace.total_states();
         match gt_sink {
             GtProbSink::None => {
-                Self::run_backward_sample(dag, gl, sample, n_copies, trace, sample_state);
+                if n_copies > 0 {
+                    Self::run_backward_sample(dag, gl, sample, n_copies, trace, sample_state);
+                }
+            }
+            _ if n_copies == 0 => {
+                Self::run_backward_gp(
+                    dag,
+                    gl,
+                    sample,
+                    trace,
+                    bwd_nodes,
+                    bwd_scratch,
+                    &mut gt_sink,
+                );
             }
             _ if gl.n_samples() < 2 * rayon::current_num_threads() => {
                 rayon::join(

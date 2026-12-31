@@ -12,7 +12,10 @@ use crate::core::{
     ChromIds, Config, GeneticMap, HaplotypeMatrix, OutFormat, Pedigree, SampleTable, TargetGT,
     Window, genotype_index, profiler,
 };
-use crate::gl::{GenotypeValues, GlPipelineContext, GvSiteScratch, gl_phase_window_with_ctx};
+use crate::gl::{
+    GenotypeValues, GlPipelineContext, GvSiteScratch, gl_call_unphased_window_with_ctx,
+    gl_phase_window_with_ctx,
+};
 use crate::imp::{EmitStats, impute_window, impute_window_with_gv};
 use crate::io::{
     BcfGlReader, BcfRefReader, BcfTargetReader, Bref3Reader, ExcludeFilters, GlRecordIter,
@@ -877,21 +880,32 @@ fn run_ref_gl_pipeline<R: RefRecordIter + 'static, G: GlRecordIter + 'static>(
         || sw.next_window(),
         |window, ids, w| {
             let win_cfg = resolve_window_config(cfg, window, &targ_samples, ids)?;
-            let (phased_targ, gv, next_overlap) = gl_phase_window_with_ctx(
-                &win_cfg,
-                &ped_owned,
-                window,
-                overlap_haps.as_ref(),
-                &mut gl_ctx,
-            )?;
-            overlap_haps = next_overlap;
             let span = format_window_span(window, ids);
             let do_impute =
                 win_cfg.impute && window.indices.n_markers() > window.indices.n_targ_markers();
-            let w_stats = if do_impute {
-                impute_window_with_gv(&win_cfg, window, &phased_targ, Some(gv), ids, w)?
+            let w_stats = if win_cfg.needs_phased_haps() {
+                let (phased_targ, gv, next_overlap) = gl_phase_window_with_ctx(
+                    &win_cfg,
+                    &ped_owned,
+                    window,
+                    overlap_haps.as_ref(),
+                    &mut gl_ctx,
+                )?;
+                overlap_haps = next_overlap;
+                if do_impute {
+                    impute_window_with_gv(&win_cfg, window, &phased_targ, Some(gv), ids, w)?
+                } else {
+                    emit_gv_window(&win_cfg, window, Some(&phased_targ), gv, ids, w)?
+                }
             } else {
-                emit_gv_window(&win_cfg, window, &phased_targ, gv, ids, w)?
+                overlap_haps = None;
+                let gv = gl_call_unphased_window_with_ctx(
+                    &win_cfg,
+                    &ped_owned,
+                    window,
+                    &mut gl_ctx,
+                )?;
+                emit_gv_window(&win_cfg, window, None, gv, ids, w)?
             };
             log::info!(
                 "GL window {} ({span}): {} target markers, {} reference markers, {} emitted sites",
@@ -967,16 +981,27 @@ fn run_gl_only_pipeline<G: GlRecordIter + 'static>(
         || sw.next_window(),
         |window, ids, w| {
             let win_cfg = resolve_window_config(cfg, window, &targ_samples, ids)?;
-            let (phased_targ, gv, next_overlap) = gl_phase_window_with_ctx(
-                &win_cfg,
-                &ped_owned,
-                window,
-                overlap_haps.as_ref(),
-                &mut gl_ctx,
-            )?;
-            overlap_haps = next_overlap;
             let span = format_window_span(window, ids);
-            let w_stats = emit_gv_window(&win_cfg, window, &phased_targ, gv, ids, w)?;
+            let w_stats = if win_cfg.needs_phased_haps() {
+                let (phased_targ, gv, next_overlap) = gl_phase_window_with_ctx(
+                    &win_cfg,
+                    &ped_owned,
+                    window,
+                    overlap_haps.as_ref(),
+                    &mut gl_ctx,
+                )?;
+                overlap_haps = next_overlap;
+                emit_gv_window(&win_cfg, window, Some(&phased_targ), gv, ids, w)?
+            } else {
+                overlap_haps = None;
+                let gv = gl_call_unphased_window_with_ctx(
+                    &win_cfg,
+                    &ped_owned,
+                    window,
+                    &mut gl_ctx,
+                )?;
+                emit_gv_window(&win_cfg, window, None, gv, ids, w)?
+            };
             log::info!(
                 "Ref-free GL window {} ({span}): {} markers, {} emitted sites",
                 window.window_index,
@@ -1010,11 +1035,12 @@ pub(crate) fn phase_or_extract_haps(
         .as_ref()
         .context("sliding window missing targ_gt")?;
 
-    if targ_gt.is_all_phased() && !targ_gt.has_missing_alleles() {
+    let needs_phased = cfg.needs_phased_haps();
+    if (targ_gt.is_all_phased() || !needs_phased) && !targ_gt.has_missing_alleles() {
         let _prof = profiler::guard_phase_init();
         let phased_targ = HaplotypeMatrix::from_unphased_or_phased(targ_gt)?;
         let mi = &window.indices;
-        let next_overlap = if mi.targ_next_splice > mi.targ_overlap_start {
+        let next_overlap = if needs_phased && mi.targ_next_splice > mi.targ_overlap_start {
             Some(Arc::new(
                 phased_targ.restrict_markers(mi.targ_overlap_start..mi.targ_next_splice)?,
             ))
@@ -1086,7 +1112,7 @@ fn emit_sites_in_batches<S: Default>(
 pub(crate) fn emit_gv_window(
     cfg: &Config,
     window: &Window,
-    phased_targ: &HaplotypeMatrix,
+    phased_targ: Option<&HaplotypeMatrix>,
     gv: &GenotypeValues,
     chrom_ids: &ChromIds,
     writer: &mut dyn ImputedWriter,
@@ -1153,7 +1179,7 @@ pub(crate) fn emit_gv_window(
                 genotype_probs: (include_gp && has_alt)
                     .then(|| Vec::with_capacity(n_samples * n_gt)),
             };
-            let gst = gv.populate_site_summary_all1n(
+            let gst = gv.populate_site_summary_opt_phase(
                 m,
                 phased_targ,
                 is_haploid_site,

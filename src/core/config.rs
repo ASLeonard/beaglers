@@ -121,6 +121,16 @@ pub enum OutFormat {
     PgenDosage,
 }
 
+impl OutFormat {
+    /// Returns `true` if this output format encodes phased alleles (`0|1` vs `1|0`).
+    /// PLINK1 `.bed` and PLINK2 `.pgen` / `.pgen-dosages` (modes `0x02` and `0x10`) encode
+    /// unphased 2-bit genotypes and optional diploid dosages (`DS`) without phase bits.
+    #[inline]
+    pub const fn stores_phase(self) -> bool {
+        matches!(self, Self::Vcf | Self::Bcf)
+    }
+}
+
 impl std::str::FromStr for OutFormat {
     type Err = anyhow::Error;
 
@@ -358,6 +368,16 @@ impl Config {
             _ => Self::li_stephens_p_mismatch(n_haps),
         }
     }
+
+    /// Returns `true` when target haplotype phasing is required — either because the output
+    /// format stores phase (`VCF`/`BCF` or `--ap`), or because Stage 2 haploid imputation (`ImpLS`)
+    /// will impute untyped reference markers onto phased target haplotypes.
+    #[inline]
+    pub fn needs_phased_haps(&self) -> bool {
+        self.out_format.stores_phase()
+            || self.ap
+            || (self.ref_panel.is_some() && self.impute)
+    }
 }
 
 #[cfg(test)]
@@ -455,5 +475,37 @@ mod tests {
             (theta / (2.0 * (theta + 1000.0))) as f32
         };
         assert!((p - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn out_format_stores_phase_and_needs_phased_haps() {
+        assert!(OutFormat::Vcf.stores_phase());
+        assert!(OutFormat::Bcf.stores_phase());
+        assert!(!OutFormat::Bed.stores_phase());
+        assert!(!OutFormat::Pgen.stores_phase());
+        assert!(!OutFormat::PgenDosage.stores_phase());
+
+        for fmt in [OutFormat::Vcf, OutFormat::Bcf] {
+            let cfg = Config {
+                out_format: fmt,
+                ..Config::default()
+            };
+            assert!(cfg.needs_phased_haps());
+        }
+        for fmt in [OutFormat::Bed, OutFormat::Pgen, OutFormat::PgenDosage] {
+            let mut cfg = Config {
+                out_format: fmt,
+                ..Config::default()
+            };
+            assert!(!cfg.needs_phased_haps());
+            cfg.ap = true;
+            assert!(cfg.needs_phased_haps());
+            cfg.ap = false;
+            cfg.ref_panel = Some(PathBuf::from("panel.bcf"));
+            cfg.impute = true;
+            assert!(cfg.needs_phased_haps());
+            cfg.impute = false;
+            assert!(!cfg.needs_phased_haps());
+        }
     }
 }
